@@ -499,7 +499,8 @@ jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 
 A document with `status: draft` creates a draft. `move` works within one space.
 `copy` copies one page with its attachments, labels and properties, but not its
-restrictions.
+restrictions, and prints the title of the new page, which Confluence changes if
+the one asked for is taken.
 
 ### Deleting pages
 
@@ -656,6 +657,11 @@ jiraiya confluence restriction grant 12345678 --operation update --account-id AC
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
 ```
 
+`label add` refuses a name containing a space, which Confluence would split into
+several labels, and prints the labels as Confluence stores them. `label remove`
+tries every label and, if any cannot be removed, says which were and which were
+not.
+
 A restriction names an operation, `read` or `update`, and either a user
 (`--account-id`) or a group (`--group`). There is no command that lists all of a
 page's watchers; `watcher status` answers for one user.
@@ -726,7 +732,8 @@ jiraiya confluence attachment delete att98765                  # to the trash
 - `upload` adds a new attachment. A name the page already has, in any case, is
   refused; use `update` to add a version.
 - `update` adds a version and keeps the attachment's name unless `--filename`
-  renames it. It also takes `--comment` and `--minor-edit`.
+  renames it, and its comment (shown as the description) unless `--comment`
+  gives another; `--comment ""` clears it. It also takes `--minor-edit`.
 - `download` writes to the attachment's name in the current directory, or to
   `--out-file` (a directory keeps the name). It replaces a file only with
   `--overwrite`.
