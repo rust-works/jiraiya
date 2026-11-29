@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use tracing::{debug, warn};
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
-use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
+use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
     try_parse_leaf_directive,
@@ -18,9 +18,9 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 mod escape;
 
 use escape::{
-    brackets_need_escape, escape_directive_text, guard_lines, link_destination,
-    shield_quoted_values, unescape_destination, unescape_directive_text,
-    url_safe_in_bracket_content, InlineBuf, Place,
+    append_list_item_ids, brackets_need_escape, escape_directive_text, guard_lines,
+    link_destination, shield_quoted_values, unescape_destination, unescape_directive_text,
+    url_safe_in_bracket_content, InlineBuf, Place, BRACKET_CHARS, EMPHASIS_CHARS,
 };
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
@@ -1435,7 +1435,8 @@ impl<'a> MarkdownParser<'a> {
         // Body rows
         while !self.at_end() {
             let line = self.current_line();
-            if !line.contains('|') || line.trim().is_empty() {
+            // The table's attributes follow it, whatever their values hold.
+            if !line.contains('|') || line.trim().is_empty() || is_attrs_block(line) {
                 break;
             }
 
@@ -1625,6 +1626,12 @@ fn epoch_ms_to_iso_date(timestamp: &str) -> String {
     }
     // Fallback: pass through
     timestamp.to_string()
+}
+
+/// Checks if a line is nothing but a `{…}` attribute block.
+fn is_attrs_block(line: &str) -> bool {
+    let trimmed = line.trim();
+    parse_attrs(trimmed, 0).is_some_and(|(end, _)| end == trimmed.len())
 }
 
 /// Checks if a line is a standalone block-level attrs line like `{align=center}`.
@@ -2129,9 +2136,10 @@ fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
 
     let (alt, destination) = parse_image_syntax(line)?;
     let url = &*unescape_destination(destination);
-    let alt_opt = if alt.is_empty() { None } else { Some(alt) };
+    let alt = unescape_directive_text(alt);
+    let alt_opt = (!alt.is_empty()).then_some(&*alt);
 
-    let paren_open = line.find("](")? + 1; // index of '('
+    let paren_open = image_alt_end(line)? + 1; // index of '('
     let img_end = find_closing_paren(line, paren_open)? + 1;
     let after_img = line[img_end..].trim_start();
 
@@ -2245,14 +2253,24 @@ fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     Some(AdfNode::media_single(url, alt_opt))
 }
 
-/// Parses `![alt](url)` image syntax.
+/// Returns the index of the `]` between the alt text and the destination of an
+/// image line starting `![`.
+fn image_alt_end(line: &str) -> Option<usize> {
+    find_closing_bracket(&line[1..])
+        .map(|close| close + 1)
+        .filter(|&close| line[close + 1..].starts_with('('))
+        // Alt text with an unmatched `[` ends at the first `](`.
+        .or_else(|| line.find("]("))
+}
+
+/// Parses `![alt](url)` image syntax, returning both parts as written.
 fn parse_image_syntax(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     if !line.starts_with("![") {
         return None;
     }
 
-    let alt_end = line.find("](")?;
+    let alt_end = image_alt_end(line)?;
     let alt = &line[2..alt_end];
     let paren_start = alt_end + 1; // index of the '('
     let url_end = find_closing_paren(line, paren_start)?;
@@ -3298,30 +3316,39 @@ fn extract_trailing_local_id(text: &str) -> (&str, Option<String>, Option<String
     if !trimmed.ends_with('}') {
         return (text, None, None);
     }
-    // Find the opening brace.  Only match a standalone `{…}` block that is
-    // preceded by whitespace (or is at the start of the string).  A `{` that
-    // immediately follows `]` is part of an inline directive (e.g.
-    // `:mention[text]{id=… localId=…}`) and must NOT be consumed here.
-    if let Some(brace_pos) = trimmed.rfind('{') {
-        if brace_pos > 0 && !trimmed.as_bytes()[brace_pos - 1].is_ascii_whitespace() {
-            return (text, None, None);
-        }
-        let attr_str = &trimmed[brace_pos..];
-        // The block has to be what the line ends with, not braces further
-        // back, such as in a code span (issue #8).
-        let ends_line = |&(end, _): &(usize, Attrs)| end == attr_str.len();
-        if let Some((_, attrs)) = parse_attrs(attr_str, 0).filter(ends_line) {
-            let local_id = attrs.get("localId").map(str::to_string);
-            let para_local_id = attrs.get("paraLocalId").map(str::to_string);
-            if local_id.is_some() || para_local_id.is_some() {
-                let before = trimmed[..brace_pos]
-                    .strip_suffix(' ')
-                    .unwrap_or(&trimmed[..brace_pos]);
-                return (before, local_id, para_local_id);
-            }
-        }
+    let Some((brace_pos, attrs)) = trailing_local_id_attrs(trimmed) else {
+        return (text, None, None);
+    };
+    let local_id = attrs.get("localId").map(str::to_string);
+    let para_local_id = attrs.get("paraLocalId").map(str::to_string);
+    let before = trimmed[..brace_pos]
+        .strip_suffix(' ')
+        .unwrap_or(&trimmed[..brace_pos]);
+    (before, local_id, para_local_id)
+}
+
+/// Finds the `{…}` block holding a list item's ids at the end of `text`,
+/// returning where it starts.
+///
+/// Only a standalone block counts, one preceded by whitespace or at the start
+/// of the string: a `{` that immediately follows `]` is part of an inline
+/// directive (e.g. `:mention[text]{id=… localId=…}`).  The block has to be what
+/// the text ends with, not braces further back, such as in a code span (issue
+/// #8), and its quoted values may hold braces of their own (issue #9).
+fn trailing_local_id_attrs(text: &str) -> Option<(usize, Attrs)> {
+    if !text.ends_with('}') {
+        return None;
     }
-    (text, None, None)
+    // The outermost block that reaches the end is the one: a later `{` that
+    // also does is inside one of its quoted values.
+    text.match_indices('{')
+        .filter(|&(pos, _)| pos == 0 || text.as_bytes()[pos - 1].is_ascii_whitespace())
+        .find_map(|(pos, _)| {
+            let block = &text[pos..];
+            let (end, attrs) = parse_attrs(block, 0)?;
+            let has_id = attrs.get("localId").is_some() || attrs.get("paraLocalId").is_some();
+            (end == block.len() && has_id).then_some((pos, attrs))
+        })
 }
 
 /// Creates a `listItem` node, optionally with a `localId` attribute
@@ -3746,11 +3773,10 @@ fn render_block_node_separated(
                 } else {
                     // URL would break `::card[URL]` parsing; use quoted attr form.
                     output.push_str("::card[]");
-                    let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-                    attr_parts.push(format!("url=\"{escaped}\""));
+                    attr_parts.push(format_quoted("url", url));
                 }
                 if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("layout={layout}"));
+                    attr_parts.push(format_kv("layout", layout));
                 }
                 if let Some(width) = attrs.get("width").and_then(serde_json::Value::as_u64) {
                     attr_parts.push(format!("width={width}"));
@@ -3772,11 +3798,10 @@ fn render_block_node_separated(
                     output.push_str(&format!("::embed[{url}]"));
                 } else {
                     output.push_str("::embed[]");
-                    let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-                    attr_parts.push(format!("url=\"{escaped}\""));
+                    attr_parts.push(format_quoted("url", url));
                 }
                 if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("layout={layout}"));
+                    attr_parts.push(format_kv("layout", layout));
                 }
                 if let Some(h) = attrs
                     .get("originalHeight")
@@ -3803,13 +3828,13 @@ fn render_block_node_separated(
                     .get("extensionKey")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let mut attr_parts = vec![format!("type={ext_type}"), format!("key={ext_key}")];
+                let mut attr_parts = vec![format_kv("type", ext_type), format_kv("key", ext_key)];
                 if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("layout={layout}"));
+                    attr_parts.push(format_kv("layout", layout));
                 }
                 if let Some(params) = attrs.get("parameters") {
                     if let Ok(json_str) = serde_json::to_string(params) {
-                        attr_parts.push(format!("params='{json_str}'"));
+                        attr_parts.push(format_single_quoted("params", &json_str));
                     }
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
@@ -3823,13 +3848,13 @@ fn render_block_node_separated(
                 .and_then(|a| a.get("panelType"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("info");
-            let mut attr_parts = vec![format!("type={panel_type}")];
+            let mut attr_parts = vec![format_kv("type", panel_type)];
             if let Some(ref attrs) = node.attrs {
                 if let Some(icon) = attrs.get("panelIcon").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("icon=\"{icon}\""));
+                    attr_parts.push(format_quoted("icon", icon));
                 }
                 if let Some(color) = attrs.get("panelColor").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("color=\"{color}\""));
+                    attr_parts.push(format_quoted("color", color));
                 }
             }
             output.push_str(&format!(":::panel{{{}}}\n", attr_parts.join(" ")));
@@ -3851,12 +3876,12 @@ fn render_block_node_separated(
                 .and_then(|a| a.get("title"))
                 .and_then(serde_json::Value::as_str)
             {
-                attr_parts.push(format!("title=\"{t}\""));
+                attr_parts.push(format_quoted("title", t));
             }
             // Check top-level localId first, then fall back to attrs.localId
             if let Some(ref lid) = node.local_id {
                 if !opts.strip_local_ids && lid != "00000000-0000-0000-0000-000000000000" {
-                    attr_parts.push(format!("localId={lid}"));
+                    attr_parts.push(format_kv("localId", lid));
                 }
             } else if let Some(ref attrs) = node.attrs {
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
@@ -3864,7 +3889,7 @@ fn render_block_node_separated(
             // Emit top-level parameters as params='...'
             if let Some(ref params) = node.parameters {
                 if let Ok(json_str) = serde_json::to_string(params) {
-                    attr_parts.push(format!("params='{json_str}'"));
+                    attr_parts.push(format_single_quoted("params", &json_str));
                 }
             }
             if attr_parts.is_empty() {
@@ -3925,13 +3950,13 @@ fn render_block_node_separated(
                     .get("extensionKey")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let mut attr_parts = vec![format!("type={ext_type}"), format!("key={ext_key}")];
+                let mut attr_parts = vec![format_kv("type", ext_type), format_kv("key", ext_key)];
                 if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("layout={layout}"));
+                    attr_parts.push(format_kv("layout", layout));
                 }
                 if let Some(params) = attrs.get("parameters") {
                     if let Ok(json_str) = serde_json::to_string(params) {
-                        attr_parts.push(format!("params='{json_str}'"));
+                        attr_parts.push(format_single_quoted("params", &json_str));
                     }
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
@@ -3960,7 +3985,7 @@ fn render_block_node_separated(
                         .and_then(|a| a.get("align"))
                         .and_then(serde_json::Value::as_str)
                     {
-                        parts.push(format!("align={align}"));
+                        parts.push(format_kv("align", align));
                     }
                 }
                 "indentation" => {
@@ -3980,7 +4005,7 @@ fn render_block_node_separated(
                         .and_then(|a| a.get("mode"))
                         .and_then(serde_json::Value::as_str)
                     {
-                        parts.push(format!("breakout={mode}"));
+                        parts.push(format_kv("breakout", mode));
                     }
                     if let Some(width) = mark
                         .attrs
@@ -4105,13 +4130,13 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
     let Some(ref content) = item.content else {
         // Still emit localId and newline for items with no content (e.g. empty taskItem).
         let bare = AdfNode::text("");
-        emit_list_item_local_ids(item, &bare, output, opts);
+        output.push_str(&list_item_local_ids(item, &bare, opts));
         output.push('\n');
         return;
     };
     if content.is_empty() {
         let bare = AdfNode::text("");
-        emit_list_item_local_ids(item, &bare, output, opts);
+        output.push_str(&list_item_local_ids(item, &bare, opts));
         output.push('\n');
         return;
     }
@@ -4128,9 +4153,10 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let buf = buf.trim_end_matches('\n');
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #402).
-        push_with_continuations(&guard_lines(buf, Place::ListItem), output);
-        // Emit paragraph + listItem localIds as trailing inline attrs on the first line
-        emit_list_item_local_ids(item, first, output, opts);
+        // The listItem and paragraph localIds trail the text as inline attrs.
+        let ids = list_item_local_ids(item, first, opts);
+        let line = append_list_item_ids(guard_lines(buf, Place::ListItem), &ids);
+        push_with_continuations(&line, output);
         output.push('\n');
         rest_start = 1;
     } else if is_inline_node_type(&first.node_type) {
@@ -4143,10 +4169,11 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #521).
         let buf = buf.trim_end_matches('\n');
-        push_with_continuations(&guard_lines(buf, Place::ListItem), output);
         // No paragraph wrapper — pass a bare node so paraLocalId is omitted.
         let bare = AdfNode::text("");
-        emit_list_item_local_ids(item, &bare, output, opts);
+        let ids = list_item_local_ids(item, &bare, opts);
+        let line = append_list_item_ids(guard_lines(buf, Place::ListItem), &ids);
+        push_with_continuations(&line, output);
         output.push('\n');
         // Any remaining children are block nodes — fall through to the
         // indented-block loop below.
@@ -4156,7 +4183,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         // indented nested task list to preserve the data without
         // corrupting the surrounding structure (issue #489).
         let bare = AdfNode::text("");
-        emit_list_item_local_ids(item, &bare, output, opts);
+        output.push_str(&list_item_local_ids(item, &bare, opts));
         output.push('\n');
         for (i, child) in content.iter().enumerate() {
             if child.node_type == "taskItem" {
@@ -4198,7 +4225,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         for line in buf.lines() {
             if is_first {
                 output.push_str(line);
-                emit_list_item_local_ids(item, &bare, output, opts);
+                output.push_str(&list_item_local_ids(item, &bare, opts));
                 output.push('\n');
                 is_first = false;
             } else {
@@ -4246,16 +4273,11 @@ fn is_inline_node_type(node_type: &str) -> bool {
     )
 }
 
-/// Emits trailing `{localId=... paraLocalId=...}` on a list item line
-/// for both the listItem and its first (unwrapped) paragraph.
-fn emit_list_item_local_ids(
-    item: &AdfNode,
-    paragraph: &AdfNode,
-    output: &mut String,
-    opts: &RenderOptions,
-) {
+/// Returns the trailing ` {localId=... paraLocalId=...}` of a list item line
+/// for both the listItem and its first (unwrapped) paragraph, or nothing.
+fn list_item_local_ids(item: &AdfNode, paragraph: &AdfNode, opts: &RenderOptions) -> String {
     if opts.strip_local_ids {
-        return;
+        return String::new();
     }
     let mut parts = Vec::new();
     if let Some(ref attrs) = item.attrs {
@@ -4269,7 +4291,7 @@ fn emit_list_item_local_ids(
             .and_then(serde_json::Value::as_str)
             .filter(|id| !id.is_empty() && *id != "00000000-0000-0000-0000-000000000000");
         if let Some(local_id) = has_real_id {
-            parts.push(format!("paraLocalId={local_id}"));
+            parts.push(format_kv("paraLocalId", local_id));
         } else if item.node_type == "taskItem" {
             // taskItem content may or may not have a paragraph wrapper;
             // emit a sentinel so the round-trip can distinguish the two
@@ -4277,8 +4299,10 @@ fn emit_list_item_local_ids(
             parts.push("paraLocalId=_".to_string());
         }
     }
-    if !parts.is_empty() {
-        output.push_str(&format!(" {{{}}}", parts.join(" ")));
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {{{}}}", parts.join(" "))
     }
 }
 
@@ -4409,7 +4433,7 @@ fn render_directive_table(
     let mut attr_parts = Vec::new();
     if let Some(ref attrs) = node.attrs {
         if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-            attr_parts.push(format!("layout={layout}"));
+            attr_parts.push(format_kv("layout", layout));
         }
         if let Some(numbered) = attrs
             .get("isNumberColumnEnabled")
@@ -4496,7 +4520,7 @@ fn render_directive_table(
                                 if !cell_attr_str.is_empty() {
                                     cell_attr_str.push(' ');
                                 }
-                                cell_attr_str.push_str(&format!("border-color={color}"));
+                                cell_attr_str.push_str(&format_kv("border-color", color));
                             }
                             if let Some(size) =
                                 attrs.get("size").and_then(serde_json::Value::as_u64)
@@ -4547,11 +4571,11 @@ fn build_cell_attrs_string(cell: &AdfNode) -> String {
         parts.push(format!("rowspan={rowspan}"));
     }
     if let Some(bg) = attrs.get("background").and_then(serde_json::Value::as_str) {
+        // Colours such as `rgb(1, 2, 3)` are quoted for their punctuation.
         if needs_attr_quoting(bg) {
-            let escaped = bg.replace('\\', "\\\\").replace('"', "\\\"");
-            parts.push(format!("bg=\"{escaped}\""));
+            parts.push(format_quoted("bg", bg));
         } else {
-            parts.push(format!("bg={bg}"));
+            parts.push(format_kv("bg", bg));
         }
     }
     if let Some(colwidth) = attrs.get("colwidth").and_then(serde_json::Value::as_array) {
@@ -4616,7 +4640,7 @@ fn render_table_level_attrs(node: &AdfNode, output: &mut String, opts: &RenderOp
     if let Some(ref attrs) = node.attrs {
         let mut parts = Vec::new();
         if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-            parts.push(format!("layout={layout}"));
+            parts.push(format_kv("layout", layout));
         }
         if let Some(numbered) = attrs
             .get("isNumberColumnEnabled")
@@ -4662,7 +4686,7 @@ fn push_border_mark_attrs(marks: &Option<Vec<AdfMark>>, parts: &mut Vec<String>)
             if mark.mark_type == "border" {
                 if let Some(ref attrs) = mark.attrs {
                     if let Some(color) = attrs.get("color").and_then(serde_json::Value::as_str) {
-                        parts.push(format!("border-color={color}"));
+                        parts.push(format_kv("border-color", color));
                     }
                     if let Some(size) = attrs.get("size").and_then(serde_json::Value::as_u64) {
                         parts.push(format!("border-size={size}"));
@@ -4692,7 +4716,7 @@ fn render_media(
 
         if media_type == "file" {
             // Confluence file attachment — encode metadata in {attrs} block so it survives round-trip
-            output.push_str(&format!("![{alt}]()"));
+            output.push_str(&format!("![{}]()", escape_directive_text(alt)));
             let mut parts = vec!["type=file".to_string()];
             if let Some(id) = attrs.get("id").and_then(serde_json::Value::as_str) {
                 parts.push(format_kv("id", id));
@@ -4717,17 +4741,17 @@ fn render_media(
             if let Some(p_attrs) = parent_attrs {
                 if let Some(layout) = p_attrs.get("layout").and_then(serde_json::Value::as_str) {
                     if layout != "center" {
-                        parts.push(format!("layout={layout}"));
+                        parts.push(format_kv("layout", layout));
                     }
                 }
                 if let Some(ms_width_str) = p_attrs.get("width").and_then(fmt_numeric_attr) {
                     parts.push(format!("mediaWidth={ms_width_str}"));
                 }
                 if let Some(wt) = p_attrs.get("widthType").and_then(serde_json::Value::as_str) {
-                    parts.push(format!("widthType={wt}"));
+                    parts.push(format_kv("widthType", wt));
                 }
                 if let Some(mode) = p_attrs.get("mode").and_then(serde_json::Value::as_str) {
-                    parts.push(format!("mode={mode}"));
+                    parts.push(format_kv("mode", mode));
                 }
             }
             push_border_mark_attrs(&node.marks, &mut parts);
@@ -4738,7 +4762,11 @@ fn render_media(
                 .get("url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            output.push_str(&format!("![{alt}]({})", link_destination(url, &[], false)));
+            output.push_str(&format!(
+                "![{}]({})",
+                escape_directive_text(alt),
+                link_destination(url, &[], false)
+            ));
 
             // Emit {layout=... width=... widthType=... mode=... localId=...} if non-default attrs present
             {
@@ -4749,17 +4777,17 @@ fn render_media(
                     let width_type = p_attrs.get("widthType").and_then(serde_json::Value::as_str);
                     if let Some(l) = layout {
                         if l != "center" {
-                            parts.push(format!("layout={l}"));
+                            parts.push(format_kv("layout", l));
                         }
                     }
                     if let Some(w) = width_str {
                         parts.push(format!("width={w}"));
                     }
                     if let Some(wt) = width_type {
-                        parts.push(format!("widthType={wt}"));
+                        parts.push(format_kv("widthType", wt));
                     }
                     if let Some(mode) = p_attrs.get("mode").and_then(serde_json::Value::as_str) {
-                        parts.push(format!("mode={mode}"));
+                        parts.push(format_kv("mode", mode));
                     }
                 }
                 maybe_push_local_id(attrs, &mut parts, opts);
@@ -4932,7 +4960,7 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
 
             // Inside brackets, an attribute value's own must not be counted.
             if output.is_bracketed() || !annotations.is_empty() {
-                body = shield_quoted_values(&body).into_owned();
+                body = shield_quoted_values(&body, BRACKET_CHARS).into_owned();
             }
 
             if annotations.is_empty() {
@@ -4942,21 +4970,34 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
                 for ann in &annotations {
                     if let Some(ref attrs) = ann.attrs {
                         if let Some(id) = attrs.get("id").and_then(serde_json::Value::as_str) {
-                            let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
-                            attr_parts.push(format!("annotation-id=\"{escaped}\""));
+                            attr_parts.push(format_quoted("annotation-id", id));
                         }
                         if let Some(at) = attrs
                             .get("annotationType")
                             .and_then(serde_json::Value::as_str)
                         {
-                            attr_parts.push(format!("annotation-type={at}"));
+                            attr_parts.push(format_kv("annotation-type", at));
                         }
                     }
                 }
-                output.syntax(&format!("[{body}]{{{}}}", attr_parts.join(" ")));
+                let mut attrs = format!("{{{}}}", attr_parts.join(" "));
+                if output.is_bracketed() {
+                    attrs = shield_quoted_values(&attrs, BRACKET_CHARS).into_owned();
+                }
+                output.syntax(&format!("[{body}]{attrs}"));
             }
         }
     }
+}
+
+/// Whether the whole of `text` reads as one or more `:name:` shortcodes, which
+/// is what an emoji is written as.
+fn is_emoji_shortcodes(text: &str) -> bool {
+    let mut end = 0;
+    while let Some((next, _)) = try_parse_emoji_shortcode(text, end) {
+        end = next;
+    }
+    end == text.len()
 }
 
 /// Renders the body of a non-text inline node (without mark wrapping).
@@ -4980,8 +5021,7 @@ fn render_non_text_inline_body(
                         // unbalanced `]` or a newline).  Fall back to quoted
                         // attribute form so the URL round-trips losslessly.
                         output.push_str(":card[]");
-                        let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-                        attr_parts.push(format!("url=\"{escaped}\""));
+                        attr_parts.push(format_quoted("url", url));
                     }
                     maybe_push_local_id(attrs, &mut attr_parts, opts);
                     if !attr_parts.is_empty() {
@@ -4996,22 +5036,21 @@ fn render_non_text_inline_body(
             if let Some(ref attrs) = node.attrs {
                 if let Some(short_name) = attrs.get("shortName").and_then(serde_json::Value::as_str)
                 {
-                    output.push(':');
                     let name = short_name.strip_prefix(':').unwrap_or(short_name);
                     let name = name.strip_suffix(':').unwrap_or(name);
-                    output.push_str(name);
-                    output.push(':');
+                    let mut shortcode = format!(":{name}:");
+                    if !is_emoji_shortcodes(&shortcode) {
+                        // The attribute below carries the real name.
+                        shortcode = ":emoji:".to_string();
+                    }
+                    output.push_str(&shortcode);
 
-                    let mut parts = Vec::new();
-                    let escaped_sn = short_name.replace('\\', "\\\\").replace('"', "\\\"");
-                    parts.push(format!("shortName=\"{escaped_sn}\""));
+                    let mut parts = vec![format_quoted("shortName", short_name)];
                     if let Some(id) = attrs.get("id").and_then(serde_json::Value::as_str) {
-                        let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("id=\"{escaped}\""));
+                        parts.push(format_quoted("id", id));
                     }
                     if let Some(text) = attrs.get("text").and_then(serde_json::Value::as_str) {
-                        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-                        parts.push(format!("text=\"{escaped}\""));
+                        parts.push(format_quoted("text", text));
                     }
                     maybe_push_local_id(attrs, &mut parts, opts);
                     output.push('{');
@@ -5030,9 +5069,9 @@ fn render_non_text_inline_body(
                     .get("color")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("neutral");
-                let mut attr_parts = vec![format!("color={color}")];
+                let mut attr_parts = vec![format_kv("color", color)];
                 if let Some(style) = attrs.get("style").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("style={style}"));
+                    attr_parts.push(format_kv("style", style));
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
                 let text = escape_directive_text(text);
@@ -5044,7 +5083,7 @@ fn render_non_text_inline_body(
                 if let Some(timestamp) = attrs.get("timestamp").and_then(serde_json::Value::as_str)
                 {
                     let display = epoch_ms_to_iso_date(timestamp);
-                    let mut attr_parts = vec![format!("timestamp={timestamp}")];
+                    let mut attr_parts = vec![format_kv("timestamp", timestamp)];
                     maybe_push_local_id(attrs, &mut attr_parts, opts);
                     let display = escape_directive_text(&display);
                     output.push_str(&format!(":date[{display}]{{{}}}", attr_parts.join(" ")));
@@ -5061,12 +5100,12 @@ fn render_non_text_inline_body(
                     .get("text")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let mut attr_parts = vec![format!("id={id}")];
+                let mut attr_parts = vec![format_kv("id", id)];
                 if let Some(ut) = attrs.get("userType").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("userType={ut}"));
+                    attr_parts.push(format_kv("userType", ut));
                 }
                 if let Some(al) = attrs.get("accessLevel").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format!("accessLevel={al}"));
+                    attr_parts.push(format_kv("accessLevel", al));
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
                 let text = escape_directive_text(text);
@@ -5095,7 +5134,9 @@ fn render_non_text_inline_body(
                     .unwrap_or("");
                 let fallback = escape_directive_text(node.text.as_deref().unwrap_or(""));
                 output.push_str(&format!(
-                    ":extension[{fallback}]{{type={ext_type} key={ext_key}}}"
+                    ":extension[{fallback}]{{{} {}}}",
+                    format_kv("type", ext_type),
+                    format_kv("key", ext_key)
                 ));
             }
         }
@@ -5249,6 +5290,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
         }
     }
 
+    shield_wrapper_attrs(&mut wrappers, output.is_bracketed());
     // The first wrapper is the outermost.
     for (open, _) in &wrappers {
         output.syntax(open);
@@ -5264,6 +5306,25 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
 fn push_link_wrapper(link: &AdfMark, wrappers: &mut Vec<(String, String)>, in_brackets: bool) {
     let destination = link_destination(link_href(link), wrappers, in_brackets);
     wrappers.push(("[".to_string(), format!("]({destination})")));
+}
+
+/// Escapes, in the quoted attribute values of each wrapper, the characters that
+/// the wrappers around it could be taken to end at.
+fn shield_wrapper_attrs(wrappers: &mut [(String, String)], in_brackets: bool) {
+    let mut brackets = in_brackets;
+    let mut emphasis = false;
+    for (open, close) in wrappers {
+        // A link's closing part is its destination, escaped as it is written.
+        if !close.starts_with("](") {
+            for (inside, chars) in [(brackets, BRACKET_CHARS), (emphasis, EMPHASIS_CHARS)] {
+                if inside {
+                    *close = shield_quoted_values(close, chars).into_owned();
+                }
+            }
+        }
+        brackets |= open.ends_with('[');
+        emphasis |= matches!(open.as_str(), "*" | "_" | "**" | "~~");
+    }
 }
 
 /// Renders a text node with a `code` mark.  Code content is emitted verbatim
@@ -5304,12 +5365,24 @@ fn render_code_marked_text(text: &str, marks: &[AdfMark], in_brackets: bool, out
         }
     }
 
+    shield_wrapper_attrs(&mut wrappers, in_brackets);
     for (open, _) in &wrappers {
         output.push_str(open);
     }
     render_inline_code(text, output);
     for (_, close) in wrappers.iter().rev() {
         output.push_str(close);
+    }
+}
+
+/// Formats an attribute of a wrapper that may sit inside emphasis, quoting a
+/// value with a delimiter character so that [`shield_wrapper_attrs`] can escape
+/// it there.
+fn format_span_attr(key: &str, value: &str) -> String {
+    if value.contains(['*', '_', '~']) {
+        format_quoted(key, value)
+    } else {
+        format_kv(key, value)
     }
 }
 
@@ -5323,7 +5396,7 @@ fn collect_span_attr(mark: &AdfMark, attrs: &mut Vec<String>) {
                 .and_then(|a| a.get("color"))
                 .and_then(serde_json::Value::as_str)
             {
-                attrs.push(format!("color={c}"));
+                attrs.push(format_span_attr("color", c));
             }
         }
         "backgroundColor" => {
@@ -5333,7 +5406,7 @@ fn collect_span_attr(mark: &AdfMark, attrs: &mut Vec<String>) {
                 .and_then(|a| a.get("color"))
                 .and_then(serde_json::Value::as_str)
             {
-                attrs.push(format!("bg={c}"));
+                attrs.push(format_span_attr("bg", c));
             }
         }
         "subsup" => {
@@ -5357,11 +5430,10 @@ fn collect_bracketed_attr(mark: &AdfMark, attrs: &mut Vec<String>) {
         "annotation" => {
             if let Some(ref a) = mark.attrs {
                 if let Some(id) = a.get("id").and_then(serde_json::Value::as_str) {
-                    let escaped = id.replace('\\', "\\\\").replace('"', "\\\"");
-                    attrs.push(format!("annotation-id=\"{escaped}\""));
+                    attrs.push(format_quoted("annotation-id", id));
                 }
                 if let Some(at) = a.get("annotationType").and_then(serde_json::Value::as_str) {
-                    attrs.push(format!("annotation-type={at}"));
+                    attrs.push(format_span_attr("annotation-type", at));
                 }
             }
         }
@@ -6181,6 +6253,76 @@ mod tests {
         assert!(nodes
             .iter()
             .all(|n| n.marks.iter().flatten().any(|m| m.mark_type == "textColor")));
+    }
+
+    // ── issue #9: attribute values are escaped ──────────────────────
+
+    #[test]
+    fn expand_title_with_quotes_survives() {
+        let mut doc = AdfDocument::new();
+        doc.content = vec![AdfNode::expand(
+            Some(r#"What does "done" mean?"#),
+            vec![AdfNode::paragraph(vec![AdfNode::text("x")])],
+        )];
+        let md = adf_to_markdown(&doc).unwrap();
+        assert!(
+            md.starts_with(r#":::expand{title="What does \"done\" mean?"}"#),
+            "{md}"
+        );
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
+    }
+
+    #[test]
+    fn macro_parameters_with_quotes_and_backslashes_survive() {
+        for value in ["John's page", r#"say "hi""#, r"a\b", "line\nbreak", "}' x"] {
+            let params = serde_json::json!({"macroParams": {"page": {"value": value}}});
+            let mut doc = AdfDocument::new();
+            doc.content = vec![
+                AdfNode::extension("com.example", "include", Some(params.clone())),
+                AdfNode::bodied_extension(
+                    "com.example",
+                    "excerpt",
+                    vec![AdfNode::paragraph(vec![AdfNode::text("x")])],
+                ),
+            ];
+            doc.content[1].attrs.as_mut().unwrap()["parameters"] = params;
+            let md = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md}");
+        }
+    }
+
+    #[test]
+    fn image_alt_text_with_brackets_survives() {
+        for alt in ["a](b", "[draft]", "x]", "[", "two\nlines", r"a\b"] {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![AdfNode::media_single(
+                "https://example.com/a.png",
+                Some(alt),
+            )];
+            let md = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md}");
+        }
+    }
+
+    #[test]
+    fn emoji_whose_name_is_no_shortcode_survives() {
+        let node = AdfNode::emoji(":two words:");
+        let md = paragraph_jfm(vec![node]);
+        assert_eq!(md, ":emoji:{shortName=\":two words:\"}\n");
+    }
+
+    #[test]
+    fn ordinary_attributes_are_written_as_before() {
+        let doc = markdown_to_adf(
+            ":::panel{type=custom icon=\":smile:\" color=\"#FEDEC8\"}\nx\n:::\n\n\
+             :status[On]{color=green} :span[y]{color=#ff0000}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            adf_to_markdown(&doc).unwrap(),
+            ":::panel{type=custom icon=\":smile:\" color=\"#FEDEC8\"}\nx\n:::\n\n\
+             :status[On]{color=green} :span[y]{color=#ff0000}\n"
+        );
     }
 
     #[test]

@@ -596,6 +596,8 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   a backtick stands for that character, `\n` for a line break, and any other
   backslash is itself. Brackets that pair up need no escape:
   `:status[[A] B]{color=green}`, but `:status[A\] B]{color=green}`
+- An emoji whose short name is not a `:name:` shortcode is written
+  `:emoji:{shortName="..."}`
 - The content of `:span` is markdown, and may hold several runs:
   `:span[red and **bold**]{color=#ff0000}`
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
@@ -653,14 +655,22 @@ Attributes follow Pandoc-style `{key=value flag}` syntax:
 {type=info}                          # simple key-value
 {color="bright red"}                 # quoted value with spaces
 {bg=#DEEBFF numbered}               # mixed key-value and flag
-{title="Click to expand"}           # quoted string
+{title="What does \"done\" mean?"}   # quotes inside a quoted value
 {params='{"jql":"project=PROJ"}'}   # single-quoted JSON value
+{params='{"title":"John\'s page"}'}  # a single quote inside it
 ```
 
 - Keys: alphanumeric, hyphens, underscores
-- Values: unquoted (stop at whitespace/`}`) or quoted (single/double)
+- Values: unquoted or quoted (single/double). An unquoted value stops at
+  whitespace or `}`; a quote starts a quoted value only right after the `=`.
+- In a double-quoted value a backslash stands before the character it escapes
+  (`\"`, `\\`, `\[`), and `\n` and `\r` are line breaks.
+- In a single-quoted value, used for JSON, only `\'` and `\\` are escapes. Any
+  other backslash is itself, so JSON escapes such as `\"` and `\n` pass
+  through.
 - Flags: bare words treated as boolean true
-- Round-trip safe: `parse -> render -> parse` preserves structure
+- ADF to JFM conversion quotes and escapes any string value that needs it, so
+  every value survives a round trip
 
 ## Markdown to ADF Conversion
 
@@ -841,6 +851,10 @@ External media:
 ![alt](https://example.com/image.png){layout=center width=600}
 ```
 
+In the alt text, as in directive content, a backslash before `\`, `[`, `]` or a
+backtick stands for that character and `\n` for a line break. Brackets that
+pair up need no escape.
+
 ### `mediaSingle` with Caption
 
 A `:::caption` block immediately following the image line attaches a caption
@@ -911,6 +925,9 @@ parent list node:
 ```markdown
 - Item text {localId=item-id paraLocalId=para-id}
 ```
+
+Only a block that the item's text ends with is read this way; braces that are
+text there are written `\{...}` when they could be taken for it.
 
 The `paraLocalId` attribute preserves the localId of a `paragraph` wrapper
 inside a `taskItem` when the original ADF used paragraph children rather than

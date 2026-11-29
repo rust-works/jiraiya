@@ -8,7 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use jiraiya::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
-use jiraiya::atlassian::adf_schema::validate_document;
+use jiraiya::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
 use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use serde_json::json;
 
@@ -1225,6 +1225,363 @@ fn awkward_urls_survive() {
             }
         }
         check_inline(&mut report, &[AdfNode::inline_card(url)]);
+    }
+    report.assert_clean();
+}
+
+// ── Attribute values ────────────────────────────────────────────────
+
+/// Values with every character an attribute value, or the syntax around it,
+/// gives a meaning to.
+const VALUES: &[&str] = &[
+    "plain",
+    " ",
+    "a b",
+    " padded ",
+    "\"",
+    "'",
+    "a\"b'c",
+    "John's page",
+    "What does \"done\" mean?",
+    "\\",
+    "a\\",
+    "\\n",
+    "C:\\new\\\"x",
+    "\\'",
+    "\n",
+    "a\nb",
+    "\r\n",
+    "a\r",
+    "\t",
+    "{",
+    "}",
+    "{x}",
+    "a}b",
+    "a{b",
+    "[",
+    "]",
+    "a]b[",
+    "[x](y)",
+    "](",
+    "]{",
+    "`",
+    "``a",
+    "*",
+    "**",
+    "_",
+    "__",
+    "~",
+    "~~",
+    "|",
+    "a|b",
+    "=",
+    "a=b",
+    "x=\"y\"",
+    "key='value'",
+    "{localId=x}",
+    " {localId=x}",
+    "'}",
+    "\"}",
+    "\" x=\"",
+    "' params='",
+    ":x:",
+    "::",
+    ":::",
+    "<>",
+    "&",
+    "é漢",
+    "\u{a0}",
+    "#",
+    "(",
+    ")",
+    "a)b",
+    ",",
+    "100%",
+    "http://x/a_b",
+    "---",
+    "a  ",
+];
+
+/// Whether ADF allows each node where `doc` has it.
+fn validate_nesting(doc: &AdfDocument) -> bool {
+    !validate_document(doc)
+        .iter()
+        .any(|violation| matches!(violation, AdfSchemaViolation::DisallowedChild { .. }))
+}
+
+fn node(value: serde_json::Value) -> AdfNode {
+    serde_json::from_value(value).unwrap()
+}
+
+fn mark(value: serde_json::Value) -> AdfMark {
+    serde_json::from_value(value).unwrap()
+}
+
+/// Every awkward value, and every pair of the single-character ones.
+fn attribute_values() -> Vec<String> {
+    let mut values: Vec<String> = VALUES.iter().map(|v| (*v).to_string()).collect();
+    let short: Vec<&&str> = VALUES.iter().filter(|v| v.chars().count() == 1).collect();
+    for first in &short {
+        for second in &short {
+            values.push(format!("a{first}{second}b"));
+        }
+    }
+    values
+}
+
+/// Blocks with `v` in each of their string attributes.
+fn blocks_with(v: &str) -> Vec<AdfNode> {
+    let p = || json!({"type": "paragraph", "content": [{"type": "text", "text": "p"}]});
+    let params = json!({"macroParams": {"title": {"value": v}, v: v}, "list": [v]});
+    let extension = json!({"extensionType": v, "extensionKey": v, "layout": v,
+        "parameters": params, "localId": "l-1"});
+    let mut blocks = vec![
+        json!({"type": "panel", "attrs": {"panelType": v}, "content": [p()]}),
+        json!({"type": "panel", "attrs": {"panelType": "custom", "panelIcon": v, "panelColor": v},
+            "content": [p()]}),
+        json!({"type": "expand", "attrs": {"title": v}, "content": [p()]}),
+        json!({"type": "expand", "attrs": {"title": v}, "localId": v, "parameters": params,
+            "content": [p()]}),
+        json!({"type": "extension", "attrs": extension}),
+        json!({"type": "bodiedExtension", "attrs": extension, "content": [p()]}),
+        json!({"type": "blockCard", "attrs": {"url": v, "layout": v}}),
+        json!({"type": "embedCard", "attrs": {"url": v, "layout": v}}),
+        json!({"type": "mediaSingle", "attrs": {"layout": v, "widthType": v, "mode": v},
+        "content": [
+            {"type": "media", "attrs": {"type": "file", "id": v, "collection": v,
+                "occurrenceKey": v, "alt": v, "localId": v},
+                "marks": [{"type": "border", "attrs": {"color": v, "size": 2}}]},
+            {"type": "caption", "attrs": {"localId": v}, "content": [{"type": "text", "text": "c"}]}
+        ]}),
+        json!({"type": "mediaSingle", "attrs": {"layout": v}, "content": [
+            {"type": "media", "attrs": {"type": "external", "url": "https://example.com/a.png",
+                "alt": v, "localId": v}}]}),
+        json!({"type": "table", "attrs": {"layout": v, "localId": v}, "content": [
+            {"type": "tableRow", "attrs": {"localId": v}, "content": [
+                {"type": "tableHeader", "attrs": {"background": v, "localId": v},
+                    "marks": [{"type": "border", "attrs": {"color": v, "size": 1}}],
+                    "content": [p()]}]}]}),
+        json!({"type": "table", "attrs": {"layout": v, "localId": v}, "content": [
+            {"type": "tableRow", "content": [
+                {"type": "tableHeader", "attrs": {"background": v}, "content": [p()]}]}]}),
+        json!({"type": "paragraph", "attrs": {"localId": v},
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "heading", "attrs": {"level": 2, "localId": v},
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "paragraph", "attrs": {"localId": v}}),
+        json!({"type": "paragraph", "content": [{"type": "text", "text": "x"}],
+            "marks": [{"type": "alignment", "attrs": {"align": v}}]}),
+        json!({"type": "codeBlock", "attrs": {"localId": v},
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "bulletList", "content": [
+            {"type": "listItem", "attrs": {"localId": v}, "content": [
+                {"type": "paragraph", "attrs": {"localId": v},
+                    "content": [{"type": "text", "text": "x"}]}]},
+            {"type": "listItem", "attrs": {"localId": v}, "content": [p()]}]}),
+        json!({"type": "taskList", "attrs": {"localId": v}, "content": [
+            {"type": "taskItem", "attrs": {"localId": v, "state": "TODO"},
+                "content": [{"type": "text", "text": "x"}]}]}),
+    ];
+    if v.is_empty() {
+        blocks.clear();
+    }
+    blocks.into_iter().map(node).collect()
+}
+
+/// Inline nodes with `v` in each of their string attributes.
+fn inline_nodes_with(v: &str) -> Vec<AdfNode> {
+    let comment = json!({"type": "annotation",
+        "attrs": {"id": v, "annotationType": v}});
+    let mut nodes: Vec<AdfNode> = [
+        json!({"type": "status", "attrs": {"text": v, "color": v, "style": v, "localId": v}}),
+        json!({"type": "mention", "attrs": {"id": v, "text": v, "userType": v, "accessLevel": v,
+            "localId": v}}),
+        json!({"type": "date", "attrs": {"timestamp": v, "localId": v}}),
+        json!({"type": "placeholder", "attrs": {"text": v}}),
+        json!({"type": "emoji", "attrs": {"shortName": v, "id": v, "text": v, "localId": v}}),
+        json!({"type": "emoji", "attrs": {"shortName": format!(":{v}:")}}),
+        json!({"type": "inlineCard", "attrs": {"url": v, "localId": v}}),
+        json!({"type": "mediaInline", "attrs": {"type": v, "id": v, "collection": v, "url": v,
+            "alt": v, "localId": v}}),
+    ]
+    .into_iter()
+    .map(node)
+    .collect();
+    nodes.push(AdfNode::inline_extension(v, v, Some(v)));
+    // The same, carrying a comment whose attributes are as awkward.
+    let commented: Vec<AdfNode> = nodes
+        .iter()
+        .filter(|n| n.node_type != "inlineExtension")
+        .map(|n| {
+            let mut n = n.clone();
+            n.marks = Some(vec![mark(comment.clone())]);
+            n
+        })
+        .collect();
+    nodes.extend(commented);
+    // Text under marks with attributes, alone and inside emphasis.
+    let coloured = json!({"type": "textColor", "attrs": {"color": v}});
+    let background = json!({"type": "backgroundColor", "attrs": {"color": v}});
+    let outer = [
+        None,
+        Some(AdfMark::strong()),
+        Some(AdfMark::em()),
+        Some(AdfMark::strike()),
+        Some(AdfMark::underline()),
+        Some(AdfMark::link("https://example.com")),
+    ];
+    for marked in [&comment, &coloured, &background] {
+        for around in &outer {
+            let marks: Vec<AdfMark> = around
+                .iter()
+                .cloned()
+                .chain([mark(marked.clone())])
+                .collect();
+            nodes.push(AdfNode::text_with_marks("m", marks));
+        }
+        // Between two kinds of emphasis, the second of which uses `_`.
+        let marks = vec![
+            AdfMark::em(),
+            mark(marked.clone()),
+            AdfMark::strong(),
+            mark(background.clone()),
+        ];
+        nodes.push(AdfNode::text_with_marks("m", marks));
+    }
+    nodes
+}
+
+#[test]
+fn block_attribute_values_survive() {
+    let mut report = Report::default();
+    for v in attribute_values() {
+        for block in blocks_with(&v) {
+            let label = format!("{} {v:?}", block.node_type);
+            report.check(&label, &document(vec![block, text_paragraph("after")]));
+        }
+    }
+    // Everywhere, for the values on their own.
+    for v in VALUES {
+        for block in blocks_with(v) {
+            for (name, place) in block_contexts() {
+                // In a list item the parser reads only code, and paragraphs
+                // without ids or marks of their own: a leaf directive is taken
+                // for text there, and attributes for the list's.  A pipe table
+                // cell holds only the alignments its separator row can say.
+                let plain = block.attrs.is_none() && block.marks.is_none();
+                let readable_in_list = match block.node_type.as_str() {
+                    "codeBlock" => true,
+                    "paragraph" => plain,
+                    _ => false,
+                };
+                if name.contains("list item") && !readable_in_list
+                    || name == "table cell" && block.marks.is_some()
+                {
+                    continue;
+                }
+                let doc = document(place(block.clone()));
+                if validate_nesting(&doc) {
+                    report.check(&format!("{name} {v:?}"), &doc);
+                }
+            }
+        }
+    }
+    report.assert_clean();
+}
+
+#[test]
+fn inline_attribute_values_survive() {
+    let mut report = Report::default();
+    for v in attribute_values() {
+        for inline in inline_nodes_with(&v) {
+            for content in [
+                vec![inline.clone()],
+                vec![
+                    AdfNode::text("[a `"),
+                    inline.clone(),
+                    AdfNode::text("* ]{x}"),
+                ],
+                // Written between brackets, for its leading space.
+                vec![AdfNode::text(" "), inline.clone()],
+                vec![inline.clone(), inline.clone()],
+            ] {
+                report.check(
+                    &format!("{} {v:?}", inline.node_type),
+                    &document(vec![AdfNode::paragraph(content)]),
+                );
+            }
+        }
+    }
+    for v in VALUES {
+        for inline in inline_nodes_with(v) {
+            let content = vec![AdfNode::text("a "), inline];
+            for (name, place) in line_places() {
+                report.check(&format!("{name} {v:?}"), &document(place(content.clone())));
+            }
+            report.check(
+                &format!("pipe table {v:?}"),
+                &document(vec![pipe_table(content), text_paragraph("after")]),
+            );
+        }
+    }
+    report.assert_clean();
+}
+
+/// Random values, in random blocks and inline nodes.
+#[test]
+fn random_attribute_values_survive() {
+    const ROUNDS: usize = if cfg!(debug_assertions) {
+        1_000
+    } else {
+        20_000
+    };
+    let mut report = Report::default();
+    let mut rng = Rng(0x8f3d_91c2_5a6b_e407);
+    for _ in 0..ROUNDS {
+        let count = 1 + rng.below(4);
+        let value: String = (0..count).map(|_| *rng.pick(VALUES)).collect();
+        let block = rng.pick(&blocks_with(&value)).clone();
+        report.check(
+            &format!("{} {value:?}", block.node_type),
+            &document(vec![block, text_paragraph("after")]),
+        );
+        let inline = inline_nodes_with(&value);
+        let content = vec![
+            AdfNode::text(if rng.below(2) == 0 { "a " } else { " " }),
+            rng.pick(&inline).clone(),
+            rng.pick(&inline).clone(),
+        ];
+        let content = join_runs(content);
+        report.check(
+            &format!("inline {value:?}"),
+            &document(vec![AdfNode::paragraph(content)]),
+        );
+    }
+    report.assert_clean();
+}
+
+#[test]
+fn empty_attribute_values_survive() {
+    let blocks = [
+        json!({"type": "expand", "attrs": {"title": ""},
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "p"}]}]}),
+        json!({"type": "panel", "attrs": {"panelType": "custom", "panelIcon": "", "panelColor": ""},
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "p"}]}]}),
+        json!({"type": "extension", "attrs": {"extensionType": "", "extensionKey": "",
+            "parameters": {"": ""}}}),
+    ];
+    let mut report = Report::default();
+    for block in blocks {
+        report.check("block", &document(vec![node(block)]));
+    }
+    let inline = [
+        json!({"type": "status", "attrs": {"text": "", "color": "", "localId": ""}}),
+        json!({"type": "mention", "attrs": {"id": "", "text": "", "userType": "",
+            "accessLevel": ""}}),
+    ];
+    for inline in inline {
+        let content = vec![node(inline), AdfNode::text(" x")];
+        report.check("inline", &document(vec![AdfNode::paragraph(content)]));
     }
     report.assert_clean();
 }
