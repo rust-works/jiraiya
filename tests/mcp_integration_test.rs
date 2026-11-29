@@ -1261,7 +1261,7 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/wiki/rest/api/content/1/child/page"))
+        .and(path("/wiki/api/v2/pages/1/direct-children"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": [{"id": "2", "title": "Child", "status": "current"}]
         })))

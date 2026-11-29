@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ChildPage, ConfluenceAttachment};
+use crate::atlassian::confluence_types::{ChildPage, ConfluenceAttachment, PAGE_CONTENT_TYPE};
 use crate::atlassian::document::content_item_to_document;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -33,6 +33,10 @@ pub enum OnConflict {
 }
 
 /// Recursively downloads a Confluence page tree.
+///
+/// Pages inside folders, whiteboards and databases are included. The command
+/// fails if any page or attachment could not be downloaded, or the children of
+/// any item could not be listed.
 ///
 /// Takes either a single root page ID (positional) or a space key
 /// (`--space`), from which every top-level page in the space becomes
@@ -86,9 +90,10 @@ pub struct DownloadCommand {
     pub on_conflict: OnConflict,
 }
 
-/// A page to download.
+/// A page to download, or other content to look for pages under.
 struct PageTask {
     id: String,
+    content_type: String,
     title: String,
     dir: PathBuf,
     depth: u32,
@@ -111,6 +116,9 @@ struct DownloadStats {
     skipped: AtomicUsize,
     clobbered: AtomicUsize,
     failed: AtomicUsize,
+    /// Items whose children could not be listed.
+    unlisted: AtomicUsize,
+    attachments_failed: AtomicUsize,
 }
 
 impl DownloadStats {
@@ -120,6 +128,8 @@ impl DownloadStats {
             skipped: AtomicUsize::new(0),
             clobbered: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
+            unlisted: AtomicUsize::new(0),
+            attachments_failed: AtomicUsize::new(0),
         }
     }
 }
@@ -248,6 +258,7 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
         let dir = params.output_dir.join(format!("{}-{}", root.id, slug));
         queue.push_back(PageTask {
             id: root.id,
+            content_type: root.content_type,
             title: root.title,
             dir,
             depth: 0,
@@ -256,8 +267,28 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
     }
 
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Why parts of the tree are missing, for the error that ends the run.
+    let mut unlisted: Vec<String> = Vec::new();
 
     while let Some(task) = queue.pop_front() {
+        // Folders and the like have no page body, but pages can sit below them.
+        if task.content_type != PAGE_CONTENT_TYPE {
+            eprintln!(
+                "  Entering {}: {} - {}",
+                task.content_type, task.id, task.title
+            );
+            log_entries.lock().await.push(LogEntry {
+                action: "entered".to_string(),
+                id: task.id.clone(),
+                path: String::new(),
+                detail: task.content_type.clone(),
+            });
+            if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+                record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
+            }
+            continue;
+        }
+
         // Title filter: when present, non-matching pages are skipped
         // (not downloaded) but their children are still enumerated.
         if !title_matches(&title_filter, &task.title) {
@@ -269,7 +300,9 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
                 path: String::new(),
                 detail: "title-filter".to_string(),
             });
-            enqueue_children(api, &task, params.max_depth, &mut queue).await;
+            if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+                record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
+            }
             continue;
         }
 
@@ -357,12 +390,17 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
             );
         }
 
-        enqueue_children(api, &task, params.max_depth, &mut queue).await;
+        if let Err(problem) = enqueue_children(api, &task, params.max_depth, &mut queue).await {
+            record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
+        }
     }
 
     // Await all download tasks
     for handle in handles {
-        let _ = handle.await;
+        if let Err(e) = handle.await {
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!("  FAILED: a download task stopped: {e}");
+        }
     }
 
     // Write manifest
@@ -383,41 +421,89 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
             "\nDone. Downloaded: {downloaded}, Clobbered: {clobbered}, Skipped: {skipped}, Failed: {failed}"
         );
 
+    let attachments_failed = stats.attachments_failed.load(Ordering::Relaxed);
+    let mut problems = Vec::new();
     if failed > 0 {
-        anyhow::bail!("{failed} page(s) failed to download");
+        problems.push(format!("{failed} page(s) failed to download"));
+    }
+    if attachments_failed > 0 {
+        problems.push(format!(
+            "{attachments_failed} attachment download(s) or listing(s) failed"
+        ));
+    }
+    if !unlisted.is_empty() {
+        let shown = unlisted.len().min(MAX_REPORTED_PROBLEMS);
+        let mut detail = unlisted[..shown].join("; ");
+        if unlisted.len() > shown {
+            detail.push_str(&format!("; and {} more", unlisted.len() - shown));
+        }
+        problems.push(format!(
+            "the children of {} item(s) could not be listed, so anything below them is missing \
+             ({detail})",
+            unlisted.len()
+        ));
+    }
+    if !problems.is_empty() {
+        anyhow::bail!(
+            "Download incomplete: {}. See {} for each failure.",
+            problems.join("; "),
+            params.output_dir.join("download.log").display()
+        );
     }
 
     Ok(())
 }
 
-/// A candidate root page for seeding the download queue.
+/// How many unlisted items the final error describes.
+const MAX_REPORTED_PROBLEMS: usize = 5;
+
+/// Records that the children of `task` could not be listed.
+async fn record_unlisted(
+    task: &PageTask,
+    problem: &anyhow::Error,
+    stats: &DownloadStats,
+    log_entries: &Mutex<Vec<LogEntry>>,
+    unlisted: &mut Vec<String>,
+) {
+    stats.unlisted.fetch_add(1, Ordering::Relaxed);
+    eprintln!(
+        "  FAILED to list children of {} ({}): {problem:#}",
+        task.id, task.title
+    );
+    log_entries.lock().await.push(LogEntry {
+        action: "children-failed".to_string(),
+        id: task.id.clone(),
+        path: String::new(),
+        detail: format!("{problem:#}"),
+    });
+    unlisted.push(format!("{} {:?}: {problem:#}", task.id, task.title));
+}
+
+/// A candidate root for seeding the download queue.
 #[derive(Debug)]
 struct RootPage {
     id: String,
+    content_type: String,
     title: String,
     parent_id: Option<String>,
 }
 
-/// Resolves the starting set of pages. Either a single root page ID
-/// is given, or a space key from which every top-level page is used.
+/// Resolves the starting set of content. Either a single root page ID
+/// is given, or a space key from which everything top-level is used.
 async fn seed_roots(
     api: &ConfluenceApi,
     id: Option<&str>,
     space: Option<&str>,
 ) -> Result<Vec<RootPage>> {
     if let Some(space_key) = space {
-        eprintln!("Resolving space {space_key}...");
-        let space_id = api
-            .resolve_space_id(space_key)
-            .await
-            .with_context(|| format!("Failed to resolve space key \"{space_key}\""))?;
-        eprintln!("Listing root pages in space {space_key}...");
-        let pages = api.get_space_root_pages(&space_id).await?;
-        eprintln!("Found {} root page(s) in space {space_key}.", pages.len());
-        return Ok(pages
+        eprintln!("Listing the top level of space {space_key}...");
+        let roots = api.get_space_roots(space_key).await?;
+        eprintln!("Found {} root item(s) in space {space_key}.", roots.len());
+        return Ok(roots
             .into_iter()
             .map(|p| RootPage {
                 id: p.id,
+                content_type: p.content_type,
                 title: p.title,
                 parent_id: None,
             })
@@ -429,6 +515,7 @@ async fn seed_roots(
     let root = api.get_content(id).await?;
     Ok(vec![RootPage {
         parent_id: metadata_parent_id(&root.metadata),
+        content_type: PAGE_CONTENT_TYPE.to_string(),
         id: root.id,
         title: root.title,
     }])
@@ -445,32 +532,24 @@ fn metadata_parent_id(metadata: &crate::atlassian::api::ContentMetadata) -> Opti
     }
 }
 
-/// Fetches a page's children and enqueues them for download.
+/// Fetches an item's children and enqueues them.
 ///
-/// Tolerates child-listing failures by logging a warning — one broken
-/// sub-tree shouldn't abort a whole-space download.
+/// A failure is returned rather than raised, so that the rest of the tree is
+/// still downloaded before the run is reported as incomplete.
 async fn enqueue_children(
     api: &ConfluenceApi,
     task: &PageTask,
     max_depth: u32,
     queue: &mut VecDeque<PageTask>,
-) {
+) -> Result<()> {
     if max_depth > 0 && task.depth >= max_depth {
-        return;
+        return Ok(());
     }
-    match api.get_children(&task.id).await {
-        Ok(children) => {
-            for child in children {
-                queue.push_back(child_to_task(child, task));
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "WARNING: Failed to fetch children of {} ({}): {}",
-                task.id, task.title, e
-            );
-        }
+    let children = api.get_children_of(&task.id, &task.content_type).await?;
+    for child in children {
+        queue.push_back(child_to_task(child, task));
     }
+    Ok(())
 }
 
 /// Converts a `ChildPage` into a `PageTask` under the parent's directory.
@@ -479,6 +558,7 @@ fn child_to_task(child: ChildPage, parent: &PageTask) -> PageTask {
     let dir = parent.dir.join(format!("{}-{}", child.id, slug));
     PageTask {
         id: child.id,
+        content_type: child.content_type,
         title: child.title,
         dir,
         depth: parent.depth + 1,
@@ -695,9 +775,13 @@ async fn download_page(
         detail: String::new(),
     });
 
-    // Best-effort: fetch attachment binaries beside the page content.
+    // Fetch attachment binaries beside the page content. A failure leaves the
+    // page in place and is counted against the run.
     if config.include_attachments {
-        download_page_attachments(api, id, title, dir, log_entries).await;
+        let failures = download_page_attachments(api, id, title, dir, log_entries).await;
+        stats
+            .attachments_failed
+            .fetch_add(failures, Ordering::Relaxed);
     }
 
     true
@@ -705,16 +789,14 @@ async fn download_page(
 
 /// Downloads every attachment on a page into `dir/attachments/`.
 ///
-/// Best-effort: listing failures and individual binary failures are logged
-/// and swallowed — a broken attachment shouldn't fail an otherwise-successful
-/// page download, mirroring how child-listing errors are tolerated.
+/// Every attachment is tried. Failures are logged, and their number returned.
 async fn download_page_attachments(
     api: &ConfluenceApi,
     id: &str,
     title: &str,
     dir: &Path,
     log_entries: &Mutex<Vec<LogEntry>>,
-) {
+) -> usize {
     let attachments = match drain_attachments(api, id).await {
         Ok(list) => list,
         Err(e) => {
@@ -725,19 +807,20 @@ async fn download_page_attachments(
                 path: String::new(),
                 detail: format!("list failed: {e}"),
             });
-            return;
+            return 1;
         }
     };
     if attachments.is_empty() {
-        return;
+        return 0;
     }
 
     let att_dir = dir.join("attachments");
     if let Err(e) = tokio::fs::create_dir_all(&att_dir).await {
         eprintln!("  WARNING: failed to create attachments dir for {id}: {e}");
-        return;
+        return attachments.len();
     }
 
+    let mut failures = 0;
     for att in &attachments {
         let dest = att_dir.join(attachment_filename(&att.title, &att.id));
         let entry = match api.download_attachment_bytes(att).await {
@@ -774,8 +857,12 @@ async fn download_page_attachments(
                 }
             }
         };
+        if entry.action == "attachment-failed" {
+            failures += 1;
+        }
         log_entries.lock().await.push(entry);
     }
+    failures
 }
 
 /// Drains every page of a page's attachment list into one vector.
@@ -851,9 +938,18 @@ fn write_log(output_dir: &Path, timestamp: &str, entries: &[LogEntry], stats: &D
     let clobbered = stats.clobbered.load(Ordering::Relaxed);
     let skipped = stats.skipped.load(Ordering::Relaxed);
     let failed = stats.failed.load(Ordering::Relaxed);
+    let unlisted = stats.unlisted.load(Ordering::Relaxed);
+    let attachments_failed = stats.attachments_failed.load(Ordering::Relaxed);
+    let mut incomplete = String::new();
+    if attachments_failed > 0 {
+        let _ = write!(incomplete, ", {attachments_failed} attachment failures");
+    }
+    if unlisted > 0 {
+        let _ = write!(incomplete, ", {unlisted} children not listed");
+    }
     let _ = writeln!(
         buf,
-        "=== done: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed ==="
+        "=== done: {downloaded} downloaded, {clobbered} clobbered, {skipped} skipped, {failed} failed{incomplete} ==="
     );
 
     // Append to log file
@@ -1307,6 +1403,7 @@ mod tests {
     #[test]
     fn child_to_task_builds_nested_dir() {
         let parent = PageTask {
+            content_type: "page".to_string(),
             id: "100".to_string(),
             title: "Parent".to_string(),
             dir: PathBuf::from("out/100-parent"),
@@ -1314,6 +1411,7 @@ mod tests {
             parent_id: None,
         };
         let child = ChildPage {
+            content_type: "page".to_string(),
             id: "200".to_string(),
             title: "Child Page".to_string(),
             status: String::new(),
@@ -1348,6 +1446,7 @@ mod tests {
     #[tokio::test]
     async fn seed_roots_from_space_key() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
@@ -1428,6 +1527,7 @@ mod tests {
                 .unwrap();
         let api = ConfluenceApi::new(client);
         let task = PageTask {
+            content_type: "page".to_string(),
             id: "100".to_string(),
             title: "Leaf".to_string(),
             dir: PathBuf::from("out/100-leaf"),
@@ -1435,17 +1535,18 @@ mod tests {
             parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
-        enqueue_children(&api, &task, 3, &mut queue).await;
+        enqueue_children(&api, &task, 3, &mut queue).await.unwrap();
         assert!(queue.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn enqueue_children_swallows_errors() {
+    async fn enqueue_children_returns_errors() {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("oops"))
             .mount(&server)
@@ -1456,6 +1557,7 @@ mod tests {
                 .unwrap();
         let api = ConfluenceApi::new(client);
         let parent = PageTask {
+            content_type: "page".to_string(),
             id: "100".to_string(),
             title: "Parent".to_string(),
             dir: PathBuf::from("out/100-parent"),
@@ -1463,7 +1565,10 @@ mod tests {
             parent_id: None,
         };
         let mut queue: VecDeque<PageTask> = VecDeque::new();
-        enqueue_children(&api, &parent, 0, &mut queue).await;
+        let err = enqueue_children(&api, &parent, 0, &mut queue)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
         assert!(queue.is_empty());
     }
 
@@ -1512,7 +1617,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!(
-                "/wiki/rest/api/content/{id}/child/page"
+                "/wiki/api/v2/pages/{id}/direct-children"
             )))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -1600,11 +1705,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_download_include_attachments_tolerates_list_failure() {
+    async fn run_download_include_attachments_reports_list_failure() {
         let server = wiremock::MockServer::start().await;
         mock_leaf_page(&server, "12345").await;
 
-        // Attachment listing fails — the page download must still succeed.
+        // Attachment listing fails: the page is kept, the run is incomplete.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/wiki/api/v2/pages/12345/attachments",
@@ -1618,7 +1723,12 @@ mod tests {
         let mut params = base_params(temp.path(), server.uri());
         params.include_attachments = true;
 
-        assert!(run_download(&api, &params).await.is_ok());
+        let err = run_download(&api, &params).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("1 attachment download(s) or listing(s) failed"),
+            "{err}"
+        );
         assert!(temp.path().join("12345-root-page/index.md").exists());
         assert!(!temp.path().join("12345-root-page/attachments").exists());
     }
@@ -1936,7 +2046,7 @@ mod tests {
         // Children of "100" returns a child whose get_content fails with 500.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1954,7 +2064,7 @@ mod tests {
         // Child's child listing returns empty so the loop terminates.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/500/child/page",
+                "/wiki/api/v2/pages/500/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -1972,9 +2082,222 @@ mod tests {
         assert!(err.to_string().contains("failed to download"));
     }
 
+    // ── folders and incomplete downloads ───────────────────────────
+
+    /// Mocks `{collection}/{id}/direct-children` as `(id, type, title)`.
+    async fn mock_children(
+        server: &wiremock::MockServer,
+        collection: &str,
+        id: &str,
+        children: &[(&str, &str, &str)],
+    ) {
+        let results: Vec<_> = children
+            .iter()
+            .map(|(id, content_type, title)| {
+                serde_json::json!({"id": id, "type": content_type, "title": title})
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/{collection}/{id}/direct-children"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": results})),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_download_includes_pages_inside_folders() {
+        let server = wiremock::MockServer::start().await;
+        mock_children(&server, "pages", "100", &[("200", "folder", "Docs")]).await;
+        mock_children(&server, "folders", "200", &[("300", "whiteboard", "Board")]).await;
+        mock_children(&server, "whiteboards", "300", &[("400", "page", "Deep")]).await;
+        mock_leaf_page(&server, "100").await;
+        mock_leaf_page(&server, "400").await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = Some("100".to_string());
+
+        run_download(&api, &params).await.unwrap();
+
+        let deep = "100-root-page/200-docs/300-board/400-deep";
+        assert!(temp.path().join(deep).join("index.md").exists());
+        // Only pages have content files and manifest entries.
+        assert!(!temp.path().join("100-root-page/200-docs/index.md").exists());
+        let manifest = load_manifest(temp.path());
+        assert_eq!(manifest.keys().collect::<Vec<_>>(), ["100", "400"]);
+        assert_eq!(manifest["400"].parent_id.as_deref(), Some("300"));
+        let asked_for_folder_as_page = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/wiki/api/v2/pages/200");
+        assert!(!asked_for_folder_as_page);
+    }
+
+    #[tokio::test]
+    async fn run_download_stops_at_max_depth_inside_folders() {
+        let server = wiremock::MockServer::start().await;
+        mock_children(&server, "pages", "100", &[("200", "folder", "Docs")]).await;
+        mock_leaf_page(&server, "100").await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = Some("100".to_string());
+        params.max_depth = 1;
+
+        run_download(&api, &params).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_download_fails_when_children_cannot_be_listed() {
+        let server = wiremock::MockServer::start().await;
+        mock_children(
+            &server,
+            "pages",
+            "100",
+            &[("200", "folder", "Broken"), ("300", "page", "Fine")],
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/folders/200/direct-children",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        mock_leaf_page(&server, "100").await;
+        mock_leaf_page(&server, "300").await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = Some("100".to_string());
+
+        let err = run_download(&api, &params).await.unwrap_err().to_string();
+
+        assert!(
+            err.contains("the children of 1 item(s) could not be listed"),
+            "{err}"
+        );
+        assert!(err.contains("200 \"Broken\""), "{err}");
+        // The rest of the tree was still downloaded and recorded.
+        assert!(temp.path().join("100-root-page/300-fine/index.md").exists());
+        assert_eq!(load_manifest(temp.path()).len(), 2);
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        assert!(log.contains("[children-failed]  200"), "{log}");
+        assert!(log.contains("1 children not listed"), "{log}");
+    }
+
+    /// A title filter does not hide a failure to look below a filtered page.
+    #[tokio::test]
+    async fn run_download_fails_when_a_filtered_page_cannot_be_listed() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "100").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/100/direct-children",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = Some("100".to_string());
+        params.title_filter = Some("nothing".to_string());
+
+        let err = run_download(&api, &params).await.unwrap_err();
+
+        assert!(err.to_string().contains("could not be listed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_download_fails_when_an_attachment_cannot_be_fetched() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "att1", "title": "gone.png",
+                        "downloadLink": "/download/attachments/12345/gone.png"
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.include_attachments = true;
+
+        let err = run_download(&api, &params).await.unwrap_err();
+
+        assert!(err.to_string().contains("1 attachment"), "{err}");
+        assert!(temp.path().join("12345-root-page/index.md").exists());
+    }
+
+    #[tokio::test]
+    async fn run_download_from_space_includes_root_folders() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "200", "type": "folder", "title": "Loose", "ancestors": []}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        mock_children(&server, "folders", "200", &[("300", "page", "Inside")]).await;
+        mock_leaf_page(&server, "300").await;
+
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = None;
+        params.space = Some("ENG".to_string());
+
+        run_download(&api, &params).await.unwrap();
+
+        assert!(temp.path().join("200-loose/300-inside/index.md").exists());
+    }
+
     #[tokio::test]
     async fn run_download_from_space() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         // resolve_space_id
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -2020,6 +2343,7 @@ mod tests {
     #[tokio::test]
     async fn run_download_empty_space_early_return() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
@@ -2053,6 +2377,7 @@ mod tests {
     #[tokio::test]
     async fn run_download_title_filter_skips_non_matching() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         // space → one root called "Welcome" with a child called "Architecture".
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -2076,7 +2401,7 @@ mod tests {
         // children("100") = [{id: "200", title: "Architecture"}]
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2115,7 +2440,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/200/child/page",
+                "/wiki/api/v2/pages/200/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)

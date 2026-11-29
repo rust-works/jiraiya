@@ -173,7 +173,8 @@ jiraiya confluence search --space ENG --title auth
 jiraiya confluence create page.md --space ENG --title "New Page"
 jiraiya confluence write 12345678 page.md
 
-# Download a page tree, or a whole space, as JFM files
+# Download a page tree, or a whole space, as JFM files. Pages inside folders
+# are included, and the command fails if anything could not be fetched
 jiraiya confluence download 12345678 --output-dir ./docs
 jiraiya confluence download --space ENG --output-dir ./eng
 

@@ -338,19 +338,39 @@ pub struct PageSummaryPage {
 
 // ── Children response ──────────────────────────────────────────────
 
+/// One response of a listing that continues through `_links.next`.
 #[derive(Deserialize)]
-pub(crate) struct ConfluenceChildrenResponse {
-    pub(crate) results: Vec<ConfluenceChildEntry>,
+pub(crate) struct ConfluenceListing<T> {
+    pub(crate) results: Vec<T>,
     #[serde(rename = "_links", default)]
     pub(crate) links: Option<ConfluenceChildrenLinks>,
 }
 
+/// An entry of a v2 `direct-children` listing.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceChildEntry {
     pub(crate) id: String,
+    #[serde(default)]
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) status: Option<String>,
+    #[serde(rename = "type", default)]
+    pub(crate) content_type: Option<String>,
+}
+
+/// An entry of a v1 content search made with `expand=ancestors`.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceContainerEntry {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "type")]
+    pub(crate) content_type: String,
+    /// Absent when the response did not expand it.
+    #[serde(default)]
+    pub(crate) ancestors: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -358,14 +378,7 @@ pub(crate) struct ConfluenceChildrenLinks {
     pub(crate) next: Option<String>,
 }
 
-// V2 space-pages response (for `depth=root`).
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceSpacePagesResponse {
-    pub(crate) results: Vec<ConfluenceSpacePageEntry>,
-    #[serde(rename = "_links", default)]
-    pub(crate) links: Option<ConfluenceChildrenLinks>,
-}
-
+// V2 space-pages entry (for `depth=root`).
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceSpacePageEntry {
     pub(crate) id: String,
@@ -400,11 +413,18 @@ pub(crate) struct ConfluenceSpacePageSummaryEntry {
     pub(crate) created_at: Option<String>,
 }
 
-/// A child page returned from the children API.
+/// The content type of a [`ChildPage`] that is a page.
+pub(crate) const PAGE_CONTENT_TYPE: &str = "page";
+
+/// A page, or other content that can hold pages, returned from a listing.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChildPage {
-    /// Page ID.
+    /// Content ID.
     pub id: String,
+    /// Content type: `page`, or something else that can hold pages, such as
+    /// `folder`, `whiteboard` or `database`.
+    #[serde(rename = "type")]
+    pub content_type: String,
     /// Page title.
     pub title: String,
     /// Page status (e.g. "current", "draft"). Empty if not provided by the API.

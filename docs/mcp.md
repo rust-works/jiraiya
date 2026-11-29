@@ -199,6 +199,14 @@ not fill the assistant's context. The assistant can then read the file in
 parts. `confluence_download` and `jira_attachment_download` write to disk by
 design, and `confluence_attachment_download` takes an `output_path`.
 
+### Page trees
+
+`confluence_children` lists folders, whiteboards, databases and embeds along
+with child pages, each carrying a `type` field; an entry without one is a page.
+Recursion and `confluence_download` continue into them. `confluence_download`
+returns an error, naming what is missing, if any page or requested attachment
+could not be downloaded or any children could not be listed.
+
 ### `*_path` on write tools
 
 Every text body a write tool takes inline can instead be read from a file, so

@@ -24,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
-    PageSummaryPage,
+    PageSummaryPage, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::{content_item_to_document, JfmDocument, JfmFrontmatter};
@@ -303,7 +303,8 @@ pub struct ConfluenceDownloadParams {
 /// Parameters for the `confluence_children` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceChildrenParams {
-    /// Page ID whose children should be listed. Omit when using `space`.
+    /// Page or folder ID whose children should be listed. Omit when using
+    /// `space`.
     #[serde(default)]
     pub id: Option<String>,
     /// Space key (mutually exclusive with `id`): list top-level pages in
@@ -716,8 +717,11 @@ struct DownloadSummaryEntry {
 /// downstream consumers see a stable schema.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChildrenEntry {
-    /// Page ID.
+    /// Content ID.
     pub id: String,
+    /// Content type when it is not a page, e.g. `folder` or `whiteboard`.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
     /// Page title.
     pub title: String,
     /// Page status (e.g. "current", "draft"); empty when unknown.
@@ -738,6 +742,7 @@ impl From<ChildPage> for ChildrenEntry {
     fn from(p: ChildPage) -> Self {
         Self {
             id: p.id,
+            content_type: (p.content_type != PAGE_CONTENT_TYPE).then_some(p.content_type),
             title: p.title,
             status: p.status,
             parent_id: p.parent_id,
@@ -993,8 +998,7 @@ async fn fetch_top_level(
         return api.get_children(page_id).await;
     }
     let space_key = space.context("Provide either `id` or `space`")?;
-    let space_id = api.resolve_space_id(space_key).await?;
-    api.get_space_root_pages(&space_id).await
+    api.get_space_roots(space_key).await
 }
 
 /// Whether recursion should continue at the given depth.
@@ -1027,7 +1031,9 @@ fn populate_descendants<'a>(
         if !should_recurse(depth, max_depth) {
             return Ok(());
         }
-        entry.children = to_entries(api.get_children(&entry.id).await?, space_key);
+        let content_type = entry.content_type.as_deref().unwrap_or(PAGE_CONTENT_TYPE);
+        let children = api.get_children_of(&entry.id, content_type).await?;
+        entry.children = to_entries(children, space_key);
         for child in &mut entry.children {
             populate_descendants(api, child, depth + 1, max_depth, space_key).await?;
         }
@@ -1870,6 +1876,8 @@ impl JiraiyaServer {
                        Either `id` (root page) or `space` (space key) must be provided. \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
+                       Pages inside folders are included. Fails if any page could not be \
+                       downloaded or any children could not be listed. \
                        Returns a YAML manifest summary of downloaded pages. To read a single \
                        page's body instead (no files written), use `confluence_read`. \
                        Mirrors `jiraiya confluence download`."
@@ -1887,8 +1895,10 @@ impl JiraiyaServer {
     #[tool(
         description = "List children of a Confluence page (pass `id`, e.g. \"12345678\"), or top-level \
                        pages in a space (pass `space`, e.g. \"ENG\") — `id` and `space` are mutually \
-                       exclusive. Supports optional recursion with a max depth, so this is the tool for \
-                       walking a page hierarchy. To enumerate EVERY page in a space (flat, with status/sort \
+                       exclusive. Folders, whiteboards and other content that can hold pages are \
+                       listed too, with a `type` field; entries without one are pages. Supports \
+                       optional recursion with a max depth, so this is the tool for walking a page \
+                       hierarchy. To enumerate EVERY page in a space (flat, with status/sort \
                        filters and cursor pagination) use `confluence_space_pages` instead. Mirrors \
                        `jiraiya confluence children`."
     )]
@@ -2804,7 +2814,7 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
 
     // Hold the TempDir guard (if any) across the entire download so the
     // directory is not deleted before the manifest is read.
-    let (output_dir, _guard) = resolve_output_dir(params.output_dir)?;
+    let (output_dir, guard) = resolve_output_dir(params.output_dir)?;
     let format = parse_format(params.format.as_deref())?;
 
     let download_params = DownloadParams {
@@ -2821,7 +2831,14 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
         instance_url,
     };
 
-    run_download(&api, &download_params).await?;
+    if let Err(error) = run_download(&api, &download_params).await {
+        // The error names the download log, so a temporary directory has to
+        // outlive it, along with whatever was downloaded.
+        if let Some(guard) = guard {
+            let _ = guard.keep();
+        }
+        return Err(error);
+    }
     build_download_summary(&output_dir)
 }
 
@@ -3912,7 +3929,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+                "/wiki/api/v2/pages/12345/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -5086,7 +5103,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+                "/wiki/api/v2/pages/12345/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -5297,6 +5314,7 @@ mod tests {
     #[test]
     fn children_entry_from_child_page_copies_fields() {
         let entry = ChildrenEntry::from(ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "Page".to_string(),
             status: "current".to_string(),
@@ -5314,6 +5332,7 @@ mod tests {
     #[test]
     fn children_entry_serialize_skips_empty() {
         let entry = ChildrenEntry {
+            content_type: None,
             id: "1".to_string(),
             title: "P".to_string(),
             status: String::new(),
@@ -5349,6 +5368,7 @@ mod tests {
     #[test]
     fn to_entries_fills_missing_space_key() {
         let pages = vec![ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "P".to_string(),
             status: "current".to_string(),
@@ -5362,6 +5382,7 @@ mod tests {
     #[test]
     fn to_entries_preserves_existing_space_key() {
         let pages = vec![ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "P".to_string(),
             status: "current".to_string(),
@@ -5395,7 +5416,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -5418,6 +5439,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_children_yaml_by_space_propagates_space_key() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_no_root_containers(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
             .respond_with(
@@ -5447,7 +5469,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/1/child/page",
+                "/wiki/api/v2/pages/1/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -5458,7 +5480,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/2/child/page",
+                "/wiki/api/v2/pages/2/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(500))
             .expect(0)
@@ -5476,7 +5498,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/1/child/page",
+                "/wiki/api/v2/pages/1/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -5487,7 +5509,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/2/child/page",
+                "/wiki/api/v2/pages/2/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -5498,7 +5520,7 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/3/child/page",
+                "/wiki/api/v2/pages/3/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -5519,7 +5541,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/99/child/page",
+                "/wiki/api/v2/pages/99/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
@@ -7177,6 +7199,46 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_keeps_the_temp_dir_it_reports_a_failure_in() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Root", "status": "current", "spaceId": "1"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        // The children listing is left unmocked, so it fails.
+        let _env = EnvGuard::set(&srv.uri());
+
+        let error = make_server()
+            .confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("12345".to_string()),
+                space: None,
+                output_dir: None,
+                title_filter: None,
+                concurrency: None,
+                max_depth: None,
+                format: None,
+                include_attachments: None,
+            }))
+            .await
+            .unwrap_err();
+
+        let message = error.message.to_string();
+        assert!(message.contains("could not be listed"), "{message}");
+        let log = message
+            .split("See ")
+            .nth(1)
+            .and_then(|rest| rest.split(" for each failure").next())
+            .unwrap();
+        assert!(std::path::Path::new(log).exists(), "{message}");
+        std::fs::remove_dir_all(std::path::Path::new(log).parent().unwrap()).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

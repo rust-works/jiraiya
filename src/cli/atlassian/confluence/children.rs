@@ -5,14 +5,17 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::ChildPage;
+use crate::atlassian::confluence_types::{ChildPage, PAGE_CONTENT_TYPE};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Lists child pages of a Confluence page, or top-level pages in a space.
+///
+/// Folders, whiteboards and other content that can hold pages are listed too,
+/// marked with their type.
 #[derive(Parser)]
 pub struct ChildrenCommand {
-    /// Page ID whose children should be listed. Omit when using `--space`.
+    /// Page or folder ID whose children should be listed. Omit when using `--space`.
     pub id: Option<String>,
 
     /// List top-level pages in this space (mutually exclusive with `id`).
@@ -35,8 +38,11 @@ pub struct ChildrenCommand {
 /// A single entry in the children listing, with optional children for tree output.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChildrenEntry {
-    /// Page ID.
+    /// Content ID.
     pub id: String,
+    /// Content type when it is not a page, e.g. `folder` or `whiteboard`.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
     /// Page title.
     pub title: String,
     /// Page status (e.g. "current", "draft"). Empty if unknown.
@@ -57,6 +63,7 @@ impl From<ChildPage> for ChildrenEntry {
     fn from(p: ChildPage) -> Self {
         Self {
             id: p.id,
+            content_type: (p.content_type != PAGE_CONTENT_TYPE).then_some(p.content_type),
             title: p.title,
             status: p.status,
             parent_id: p.parent_id,
@@ -134,8 +141,7 @@ async fn fetch_top_level(
         return api.get_children(page_id).await;
     }
     if let Some(space_key) = space {
-        let space_id = api.resolve_space_id(space_key).await?;
-        return api.get_space_root_pages(&space_id).await;
+        return api.get_space_roots(space_key).await;
     }
     unreachable!("caller guarantees id or space is Some")
 }
@@ -170,7 +176,9 @@ async fn fetch_and_populate<'a>(
     max_depth: u32,
     space_key: Option<&'a str>,
 ) -> Result<()> {
-    entry.children = to_entries(api.get_children(&entry.id).await?, space_key);
+    let content_type = entry.content_type.as_deref().unwrap_or(PAGE_CONTENT_TYPE);
+    let children = api.get_children_of(&entry.id, content_type).await?;
+    entry.children = to_entries(children, space_key);
     for child in &mut entry.children {
         populate_descendants(api, child, depth + 1, max_depth, space_key).await?;
     }
@@ -188,6 +196,19 @@ fn to_entries(pages: Vec<ChildPage>, space_key: Option<&str>) -> Vec<ChildrenEnt
         entries.push(ChildrenEntry::from(page));
     }
     entries
+}
+
+/// ` [folder]` and the like for an entry that is not a page.
+fn type_suffix(entry: &ChildrenEntry) -> String {
+    entry
+        .content_type
+        .as_ref()
+        .map_or_else(String::new, |kind| format!(" [{kind}]"))
+}
+
+/// The title of an entry as the table shows it.
+fn display_title(entry: &ChildrenEntry) -> String {
+    format!("{}{}", entry.title, type_suffix(entry))
 }
 
 /// Prints a flat table of top-level entries.
@@ -215,7 +236,9 @@ fn print_table(entries: &[ChildrenEntry]) {
     for entry in entries {
         println!(
             "{:<id_width$}  {:<status_width$}  {}",
-            entry.id, entry.status, entry.title
+            entry.id,
+            entry.status,
+            display_title(entry)
         );
     }
 }
@@ -234,7 +257,12 @@ fn print_tree(entries: &[ChildrenEntry]) {
 
 fn print_tree_node(entry: &ChildrenEntry, prefix: &str, is_last: bool) {
     let connector = if is_last { "└── " } else { "├── " };
-    println!("{prefix}{connector}{} ({})", entry.title, entry.id);
+    println!(
+        "{prefix}{connector}{} ({}){}",
+        entry.title,
+        entry.id,
+        type_suffix(entry)
+    );
 
     let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
     let last = entry.children.len().saturating_sub(1);
@@ -251,6 +279,7 @@ mod tests {
 
     fn sample_child(id: &str, title: &str) -> ChildPage {
         ChildPage {
+            content_type: "page".to_string(),
             id: id.to_string(),
             title: title.to_string(),
             status: "current".to_string(),
@@ -274,6 +303,7 @@ mod tests {
     #[test]
     fn children_entry_serialize_skips_empty() {
         let entry = ChildrenEntry {
+            content_type: None,
             id: "1".to_string(),
             title: "P".to_string(),
             status: String::new(),
@@ -317,6 +347,7 @@ mod tests {
     #[test]
     fn to_entries_preserves_existing_space_key() {
         let pages = vec![ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "P".to_string(),
             status: "current".to_string(),
@@ -330,6 +361,7 @@ mod tests {
     #[test]
     fn to_entries_fills_missing_space_key() {
         let pages = vec![ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "P".to_string(),
             status: "current".to_string(),
@@ -349,6 +381,7 @@ mod tests {
     #[test]
     fn to_entries_none_space_key_leaves_none() {
         let pages = vec![ChildPage {
+            content_type: "page".to_string(),
             id: "1".to_string(),
             title: "P".to_string(),
             status: "current".to_string(),
@@ -367,7 +400,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/42/child/page",
+                "/wiki/api/v2/pages/42/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -385,6 +418,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_top_level_by_space() {
         let (server, api) = setup_api().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
@@ -416,7 +450,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/42/child/page",
+                "/wiki/api/v2/pages/42/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -483,6 +517,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recursion_walks_folders_through_their_own_endpoint() {
+        let (server, api) = setup_api().await;
+        for (path, id, content_type) in [
+            ("/wiki/api/v2/pages/1/direct-children", "2", "folder"),
+            ("/wiki/api/v2/folders/2/direct-children", "3", "page"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "results": [{"id": id, "type": content_type, "title": id}]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/3/direct-children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut entries = to_entries(api.get_children("1").await.unwrap(), None);
+        populate_descendants(&api, &mut entries[0], 1, 0, None)
+            .await
+            .unwrap();
+
+        let yaml = serde_norway::to_string(&entries).unwrap();
+        assert_eq!(yaml.matches("type: folder").count(), 1, "{yaml}");
+        // Pages carry no type.
+        assert_eq!(yaml.matches("type:").count(), 1, "{yaml}");
+        assert_eq!(entries[0].children[0].id, "3");
+        assert_eq!(display_title(&entries[0]), "2 [folder]");
+        assert_eq!(display_title(&entries[0].children[0]), "3");
+    }
+
+    #[tokio::test]
     async fn run_children_requires_target() {
         let (_server, api) = setup_api().await;
         let err = run_children(&api, None, None, false, 0, &OutputFormat::Json)
@@ -497,7 +575,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -521,7 +599,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -544,7 +622,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/100/child/page",
+                "/wiki/api/v2/pages/100/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -561,6 +639,7 @@ mod tests {
     #[tokio::test]
     async fn run_children_by_space_yaml() {
         let (server, api) = setup_api().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         // Space key → space ID lookup.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -595,6 +674,7 @@ mod tests {
     #[tokio::test]
     async fn run_children_by_space_recursive_propagates_space_key() {
         let (server, api) = setup_api().await;
+        crate::test_support::mount_no_root_containers(&server).await;
 
         // Space key → space ID lookup.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -622,7 +702,7 @@ mod tests {
         // Descendants of 777.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/777/child/page",
+                "/wiki/api/v2/pages/777/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -637,7 +717,7 @@ mod tests {
         // Leaf with no children.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/888/child/page",
+                "/wiki/api/v2/pages/888/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -684,7 +764,7 @@ mod tests {
         // Root page → two children.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/1/child/page",
+                "/wiki/api/v2/pages/1/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -703,7 +783,7 @@ mod tests {
         // default is permissive. Configure stricter expectations below.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/2/child/page",
+                "/wiki/api/v2/pages/2/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(500))
             .expect(0)
@@ -712,7 +792,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/3/child/page",
+                "/wiki/api/v2/pages/3/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(500))
             .expect(0)
@@ -730,7 +810,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/1/child/page",
+                "/wiki/api/v2/pages/1/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -744,7 +824,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/2/child/page",
+                "/wiki/api/v2/pages/2/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -758,7 +838,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/3/child/page",
+                "/wiki/api/v2/pages/3/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -778,7 +858,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/99999/child/page",
+                "/wiki/api/v2/pages/99999/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
@@ -812,7 +892,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+                "/wiki/api/v2/pages/12345/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)

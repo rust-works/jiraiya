@@ -251,7 +251,7 @@ Lists child pages of a Confluence page or top-level pages in a space (mirrors th
 Usage: children [OPTIONS] [ID]
 
 Arguments:
-  [ID]  Page ID whose children should be listed. Omit when using `--space`
+  [ID]  Page or folder ID whose children should be listed. Omit when using `--space`
 
 Options:
       --space <SPACE>          List top-level pages in this space (mutually exclusive with `id`)

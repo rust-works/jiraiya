@@ -4,6 +4,7 @@
 //! Pages are fetched with ADF body format and updated with version
 //! number increments for optimistic locking.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -29,18 +30,20 @@ use crate::atlassian::confluence_types::{
     ConfluenceAttachmentEntry,
     ConfluenceAttachmentPage,
     ConfluenceAttachmentsResponse,
-    ConfluenceChildrenResponse,
+    ConfluenceChildEntry,
     ConfluenceComment,
     ConfluenceCommentDetail,
     ConfluenceCommentsResponse,
+    ConfluenceContainerEntry,
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceLabel,
     ConfluenceLabelsResponse,
+    ConfluenceListing,
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
     ConfluenceSpacePage,
-    ConfluenceSpacePagesResponse,
+    ConfluenceSpacePageEntry,
     ConfluenceSpacePagesSummaryResponse,
     ConfluenceSpaceResponse,
     ConfluenceSpacesResponse,
@@ -61,9 +64,10 @@ use crate::atlassian::confluence_types::{
     PageSummaryPage,
     PageVersion,
     SinceFilter,
+    PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::request_url::{path_segment, query_list, query_value};
+use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;
@@ -90,6 +94,30 @@ fn confluence_write_error(status: u16, body: String, body_adf: &AdfDocument) -> 
         }
     }
     AtlassianError::ApiRequestFailed { status, body }.into()
+}
+
+/// The content types of the page tree, each with the v2 collection serving it.
+const TREE_COLLECTIONS: [(&str, &str); 6] = [
+    ("page", "pages"),
+    ("folder", "folders"),
+    ("whiteboard", "whiteboards"),
+    ("database", "databases"),
+    ("embed", "embeds"),
+    ("slide", "slides"),
+];
+
+/// Whether an API error says the resource does not exist.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 404, .. })
+    )
+}
+
+/// Whether listed content is current. Listings that report no status list only
+/// current content.
+fn is_current(status: Option<&str>) -> bool {
+    status.is_none_or(|status| status == "current")
 }
 
 /// Confluence Cloud REST API v2 backend.
@@ -792,93 +820,168 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// Fetches all child pages of a given page, handling pagination.
+    /// Lists the direct children of a page: its child pages, and the folders,
+    /// whiteboards, databases and other content that can hold pages. Only
+    /// current content is listed.
     ///
-    /// Uses the v1 content API (`/wiki/rest/api/content/{id}/child/page`)
-    /// which is more widely supported than the v2 children endpoint.
-    pub async fn get_children(&self, page_id: &str) -> Result<Vec<ChildPage>> {
-        let mut all_children = Vec::new();
-        let mut url = format!("{}/child/page?limit=50", self.content_url(page_id)?);
-
-        loop {
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch child pages")?;
-
-            let resp: ConfluenceChildrenResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse children response",
-            )
-            .await?;
-
-            let page_count = resp.results.len();
-            for child in resp.results {
-                all_children.push(ChildPage {
-                    id: child.id,
-                    title: child.title,
-                    status: child.status.unwrap_or_default(),
-                    parent_id: Some(page_id.to_string()),
-                    space_key: None,
-                });
-            }
-
-            match resp.links.and_then(|l| l.next) {
-                Some(next_path) if page_count > 0 => {
-                    url = format!("{}{}", self.client.instance_url(), next_path);
+    /// `content_id` may name any of those types. A page is assumed, and the
+    /// others are tried when there is no such page.
+    pub async fn get_children(&self, content_id: &str) -> Result<Vec<ChildPage>> {
+        let mut not_found = None;
+        for (_, collection) in TREE_COLLECTIONS {
+            match self.list_direct_children(collection, content_id).await {
+                Err(error) if is_not_found(&error) => {
+                    // The first error is the one about the page.
+                    not_found.get_or_insert(error);
                 }
-                _ => break,
+                result => return result,
             }
         }
+        Err(not_found.unwrap_or_else(|| anyhow::anyhow!("Content {content_id} not found")))
+    }
 
-        Ok(all_children)
+    /// [`Self::get_children`] for content whose type is already known, as it is
+    /// for anything returned by a listing.
+    pub async fn get_children_of(
+        &self,
+        content_id: &str,
+        content_type: &str,
+    ) -> Result<Vec<ChildPage>> {
+        let Some((_, collection)) = TREE_COLLECTIONS
+            .iter()
+            .find(|(known, _)| *known == content_type)
+        else {
+            anyhow::bail!(
+                "Cannot list the children of {content_id}: unsupported content type \
+                 {content_type:?}"
+            );
+        };
+        self.list_direct_children(collection, content_id).await
+    }
+
+    /// Drains `/wiki/api/v2/{collection}/{id}/direct-children`.
+    async fn list_direct_children(
+        &self,
+        collection: &str,
+        content_id: &str,
+    ) -> Result<Vec<ChildPage>> {
+        let url = format!(
+            "{}/wiki/api/v2/{collection}/{}/direct-children?limit=250",
+            self.client.instance_url(),
+            path_segment("content ID", content_id)?
+        );
+        let children: Vec<ConfluenceChildEntry> = self.drain_listing(url, "child pages").await?;
+
+        Ok(children
+            .into_iter()
+            // The listing includes drafts.
+            .filter(|child| is_current(child.status.as_deref()))
+            .map(|child| ChildPage {
+                id: child.id,
+                content_type: child
+                    .content_type
+                    .unwrap_or_else(|| PAGE_CONTENT_TYPE.to_string()),
+                title: child.title,
+                status: child.status.unwrap_or_default(),
+                parent_id: Some(content_id.to_string()),
+                space_key: None,
+            })
+            .collect())
+    }
+
+    /// Lists the top of a space's content tree: the pages with no parent, and
+    /// the folders, whiteboards, databases and embeds with none.
+    pub async fn get_space_roots(&self, space_key: &str) -> Result<Vec<ChildPage>> {
+        let space_id = self.resolve_space_id(space_key).await?;
+        let mut roots = self.get_space_root_pages(&space_id).await?;
+        roots.extend(self.get_space_root_containers(space_key).await?);
+        Ok(roots)
     }
 
     /// Fetches top-level pages in a space (pages with no parent), handling pagination.
     ///
     /// Uses the v2 API endpoint `/wiki/api/v2/spaces/{space-id}/pages?depth=root`.
     pub async fn get_space_root_pages(&self, space_id: &str) -> Result<Vec<ChildPage>> {
-        let mut all_pages = Vec::new();
-        let mut url = format!(
+        let url = format!(
             "{}/wiki/api/v2/spaces/{}/pages?depth=root&limit=50",
             self.client.instance_url(),
             path_segment("space ID", space_id)?
         );
+        let pages: Vec<ConfluenceSpacePageEntry> =
+            self.drain_listing(url, "space root pages").await?;
 
+        Ok(pages
+            .into_iter()
+            .map(|entry| ChildPage {
+                id: entry.id,
+                content_type: PAGE_CONTENT_TYPE.to_string(),
+                title: entry.title,
+                status: entry.status.unwrap_or_default(),
+                parent_id: entry.parent_id,
+                space_key: None,
+            })
+            .collect())
+    }
+
+    /// Finds the content other than pages that sits at the top of a space. The
+    /// v2 API lists only root *pages*, so this searches by type and keeps what
+    /// has no ancestors.
+    async fn get_space_root_containers(&self, space_key: &str) -> Result<Vec<ChildPage>> {
+        let literal = space_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let cql = format!("space=\"{literal}\" and type in (folder,whiteboard,database,embed)");
+        let url = format!(
+            "{}/wiki/rest/api/content/search?cql={}&expand=ancestors&limit=100",
+            self.client.instance_url(),
+            query_value(&cql)
+        );
+        let found: Vec<ConfluenceContainerEntry> =
+            self.drain_listing(url, "space root folders").await?;
+
+        Ok(found
+            .into_iter()
+            .filter(|entry| entry.ancestors.as_ref().is_some_and(Vec::is_empty))
+            .filter(|entry| is_current(entry.status.as_deref()))
+            .map(|entry| ChildPage {
+                id: entry.id,
+                content_type: entry.content_type,
+                title: entry.title,
+                status: entry.status.unwrap_or_default(),
+                parent_id: None,
+                space_key: None,
+            })
+            .collect())
+    }
+
+    /// Fetches every response of a listing, following `_links.next` until there
+    /// is none. A response may be empty and still link onwards.
+    async fn drain_listing<T: serde::de::DeserializeOwned>(
+        &self,
+        mut url: String,
+        what: &str,
+    ) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        let mut visited = HashSet::new();
         loop {
             let response = self
                 .client
                 .get_json(&url)
                 .await
-                .context("Failed to fetch space root pages")?;
+                .with_context(|| format!("Failed to fetch {what}"))?;
+            let listing: ConfluenceListing<T> = AtlassianClient::ensure_success(response)
+                .await?
+                .json()
+                .await
+                .with_context(|| format!("Failed to parse the {what} response"))?;
 
-            let resp: ConfluenceSpacePagesResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse space pages response",
-            )
-            .await?;
-
-            let page_count = resp.results.len();
-            for entry in resp.results {
-                all_pages.push(ChildPage {
-                    id: entry.id,
-                    title: entry.title,
-                    status: entry.status.unwrap_or_default(),
-                    parent_id: entry.parent_id,
-                    space_key: None,
-                });
-            }
-
-            match resp.links.and_then(|l| l.next) {
-                Some(next_path) if page_count > 0 => {
-                    url = format!("{}{}", self.client.instance_url(), next_path);
-                }
-                _ => break,
+            all.extend(listing.results);
+            let Some(next) = listing.links.and_then(|l| l.next) else {
+                return Ok(all);
+            };
+            url = confluence_next_url(self.client.instance_url(), &next);
+            if !visited.insert(url.clone()) {
+                anyhow::bail!("Incomplete listing of {what}: Confluence repeated a next-page link");
             }
         }
-
-        Ok(all_pages)
     }
 
     /// Lists footer comments on a Confluence page, handling pagination.
@@ -3984,7 +4087,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+                "/wiki/api/v2/pages/12345/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -4014,7 +4117,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+                "/wiki/api/v2/pages/12345/direct-children",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -4030,47 +4133,270 @@ mod tests {
         assert!(children.is_empty());
     }
 
+    /// A `direct-children` listing of `(id, type, status)`, linking to `next`.
+    fn children_listing(entries: &[(&str, &str, &str)], next: Option<&str>) -> serde_json::Value {
+        let results: Vec<_> = entries
+            .iter()
+            .map(|(id, content_type, status)| {
+                serde_json::json!({
+                    "id": id, "type": content_type, "status": status, "title": id
+                })
+            })
+            .collect();
+        match next {
+            Some(next) => serde_json::json!({"results": results, "_links": {"next": next}}),
+            None => serde_json::json!({"results": results}),
+        }
+    }
+
+    /// Mounts `body` for GETs of `path`.
+    async fn mount_get(server: &wiremock::MockServer, path: &str, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// The path of every request the server received.
+    async fn requested_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    fn listing_api(server: &wiremock::MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap())
+    }
+
     #[tokio::test]
     async fn get_children_pagination() {
+        // The v2 link carries the `/wiki` context; one without it works too.
+        for next in [
+            "/wiki/api/v2/pages/12345/direct-children?cursor=c2",
+            "/api/v2/pages/12345/direct-children?cursor=c2",
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/wiki/api/v2/pages/12345/direct-children",
+                ))
+                .and(wiremock::matchers::query_param("cursor", "c2"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(children_listing(&[("222", "page", "current")], None)),
+                )
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            mount_get(
+                &server,
+                "/wiki/api/v2/pages/12345/direct-children",
+                children_listing(&[("111", "page", "current")], Some(next)),
+            )
+            .await;
+
+            let children = listing_api(&server).get_children("12345").await.unwrap();
+
+            let ids: Vec<_> = children.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, ["111", "222"]);
+            assert_eq!(children[1].parent_id.as_deref(), Some("12345"));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_children_follows_a_link_from_an_empty_response() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::query_param("cursor", "c2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(children_listing(&[("222", "page", "current")], None)),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/1/direct-children",
+            children_listing(&[], Some("/wiki/api/v2/pages/1/direct-children?cursor=c2")),
+        )
+        .await;
+
+        let children = listing_api(&server).get_children("1").await.unwrap();
+
+        assert_eq!(children.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_children_fails_when_a_next_link_repeats() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/1/direct-children",
+            children_listing(
+                &[("2", "page", "current")],
+                Some("/wiki/api/v2/pages/1/direct-children?cursor=again"),
+            ),
+        )
+        .await;
+
+        let err = listing_api(&server).get_children("1").await.unwrap_err();
+
+        assert!(err.to_string().contains("Incomplete listing"), "{err}");
+        assert_eq!(requested_paths(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn get_children_keeps_current_content_of_every_type() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/pages/1/direct-children",
+            children_listing(
+                &[
+                    ("2", "page", "current"),
+                    ("3", "folder", "current"),
+                    ("4", "page", "draft"),
+                    ("5", "whiteboard", "current"),
+                    ("6", "page", "archived"),
+                ],
+                None,
+            ),
+        )
+        .await;
+
+        let children = listing_api(&server).get_children("1").await.unwrap();
+
+        let found: Vec<_> = children
+            .iter()
+            .map(|c| (c.id.as_str(), c.content_type.as_str()))
+            .collect();
+        assert_eq!(found, [("2", "page"), ("3", "folder"), ("5", "whiteboard")]);
+    }
+
+    #[tokio::test]
+    async fn get_children_accepts_the_id_of_a_folder() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/folders/9/direct-children",
+            children_listing(&[("2", "page", "current")], None),
+        )
+        .await;
+
+        let children = listing_api(&server).get_children("9").await.unwrap();
+
+        assert_eq!(children.len(), 1);
+        assert_eq!(
+            requested_paths(&server).await,
+            [
+                "/wiki/api/v2/pages/9/direct-children",
+                "/wiki/api/v2/folders/9/direct-children",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_children_of_unknown_content_reports_not_found() {
         let server = wiremock::MockServer::start().await;
 
+        let err = listing_api(&server).get_children("9").await.unwrap_err();
+
+        assert!(err.to_string().contains("404"), "{err}");
+        assert_eq!(requested_paths(&server).await.len(), TREE_COLLECTIONS.len());
+    }
+
+    #[tokio::test]
+    async fn get_children_does_not_try_other_types_after_another_error() {
+        let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
-            ))
-            .and(wiremock::matchers::query_param_is_missing("start"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{"id": "111", "title": "First", "status": "current"}],
-                    "_links": {
-                        "next": "/wiki/rest/api/content/12345/child/page?limit=50&start=50"
-                    }
-                })),
-            )
-            .expect(1)
+            .respond_with(wiremock::ResponseTemplate::new(403))
             .mount(&server)
             .await;
 
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/child/page",
+        let err = listing_api(&server).get_children("9").await.unwrap_err();
+
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(requested_paths(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_children_of_an_unsupported_type_fails_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+
+        let err = listing_api(&server)
+            .get_children_of("9", "hologram")
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("hologram"), "{err}");
+        assert!(requested_paths(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_space_roots_includes_content_without_a_parent() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/spaces",
+            serde_json::json!({"results": [{"id": "55"}]}),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/spaces/55/pages",
+            serde_json::json!({"results": [{"id": "1", "title": "Home"}]}),
+        )
+        .await;
+        // The v1 search links onwards without the `/wiki` context.
+        wiremock::Mock::given(wiremock::matchers::query_param("cursor", "c2"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [
+                    {"id": "4", "type": "database", "title": "D", "status": "current",
+                     "ancestors": []}
+                ]}),
             ))
-            .and(wiremock::matchers::query_param("start", "50"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{"id": "222", "title": "Second", "status": "current"}]
-                })),
-            )
-            .expect(1)
+            .with_priority(1)
             .mount(&server)
             .await;
+        mount_get(
+            &server,
+            "/wiki/rest/api/content/search",
+            serde_json::json!({
+                "results": [
+                    {"id": "2", "type": "folder", "title": "Root folder", "status": "current",
+                     "ancestors": []},
+                    {"id": "3", "type": "folder", "title": "Nested", "status": "current",
+                     "ancestors": [{"id": "1"}]},
+                    {"id": "5", "type": "folder", "title": "Unknown", "status": "current"}
+                ],
+                "_links": {"next": "/rest/api/content/search?cursor=c2"}
+            }),
+        )
+        .await;
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        let children = api.get_children("12345").await.unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].status, "current");
-        assert_eq!(children[0].parent_id.as_deref(), Some("12345"));
+        let roots = listing_api(&server).get_space_roots("EN\"G").await.unwrap();
+
+        let found: Vec<_> = roots
+            .iter()
+            .map(|c| (c.id.as_str(), c.content_type.as_str()))
+            .collect();
+        assert_eq!(found, [("1", "page"), ("2", "folder"), ("4", "database")]);
+        let requests = server.received_requests().await.unwrap();
+        let search: Vec<_> = requests[2].url.query_pairs().into_owned().collect();
+        assert_eq!(
+            search[0],
+            (
+                "cql".to_string(),
+                "space=\"EN\\\"G\" and type in (folder,whiteboard,database,embed)".to_string()
+            )
+        );
+        assert_eq!(search[1], ("expand".to_string(), "ancestors".to_string()));
     }
 
     #[tokio::test]
@@ -4183,7 +4509,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/99999/child/page",
+                "/wiki/api/v2/pages/99999/direct-children",
             ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .expect(1)
