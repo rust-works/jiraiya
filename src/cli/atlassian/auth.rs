@@ -56,10 +56,10 @@ impl LoginCommand {
         let credentials = match self.auth_mode {
             AuthMode::Basic => AtlassianAuth::Basic {
                 email: prompt("Email: ")?,
-                api_token: prompt_line("API token: ")?.into(),
+                api_token: prompt_secret("API token: ")?.into(),
             },
             AuthMode::Bearer => AtlassianAuth::Bearer {
-                token: prompt_line("Personal Access Token: ")?.into(),
+                token: prompt_secret("Personal Access Token: ")?.into(),
             },
         };
         let path = Settings::get_settings_path()?;
@@ -208,6 +208,55 @@ fn prompt_line(message: &str) -> Result<String> {
     io::stdout().flush().context("Failed to flush stdout")?;
 
     read_prompt_input(&mut io::stdin().lock())
+}
+
+/// Prompts for a secret, preserving its bytes except its line terminator, and
+/// does not show it as it is typed when standard input is a terminal.
+fn prompt_secret(message: &str) -> Result<String> {
+    print!("{message}");
+    io::stdout().flush().context("Failed to flush stdout")?;
+
+    #[cfg(unix)]
+    let _hidden = HiddenInput::start();
+    read_prompt_input(&mut io::stdin().lock())
+}
+
+/// Turns off the terminal's echo of standard input until dropped, when
+/// standard input is a terminal.
+#[cfg(unix)]
+struct HiddenInput {
+    original: nix::sys::termios::Termios,
+}
+
+#[cfg(unix)]
+impl HiddenInput {
+    fn start() -> Option<Self> {
+        use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg};
+        use std::io::IsTerminal;
+
+        let stdin = io::stdin();
+        if !stdin.is_terminal() {
+            return None;
+        }
+        let original = tcgetattr(&stdin).ok()?;
+        let mut hidden = original.clone();
+        hidden.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&stdin, SetArg::TCSANOW, &hidden).ok()?;
+        Some(Self { original })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        let _ = nix::sys::termios::tcsetattr(
+            io::stdin(),
+            nix::sys::termios::SetArg::TCSANOW,
+            &self.original,
+        );
+        // The Enter that ended the secret was not echoed either.
+        println!();
+    }
 }
 
 /// Reads one input line; the injected reader allows the secret boundary to be tested.
