@@ -101,6 +101,31 @@ python3 scripts/changelog.py check-pr --base origin/main
 
 See [changelog.d/README.md](changelog.d/README.md) for the details.
 
+## Linux glibc floor
+
+The Linux release binaries link dynamically against the glibc of the image that
+builds them, so a host whose glibc is older than a binary needs cannot start it:
+the dynamic loader fails before any jiraiya code runs. The oldest supported
+version is **glibc 2.35**. A binary may need less than that; the floor is a
+limit, not a measurement.
+
+- The floor is set in two places in `.github/workflows/release.yml`:
+  `GLIBC_FLOOR`, and the `ubuntu-22.04` and `ubuntu-22.04-arm` images of the two
+  Linux legs. Never build them on a moving label such as `ubuntu-latest`.
+- After the build, `scripts/check_glibc_floor.py` reads each binary's
+  version-needs table (`readelf -V`) and fails the leg if the highest non-weak
+  `GLIBC_x.y` is above the floor, so that binary is not uploaded.
+- Raising the floor drops hosts. Change `GLIBC_FLOOR` and the runner images
+  together, and update the version stated in `README.md` and here;
+  `scripts/test_check_glibc_floor.py` fails if they differ. GitHub retires old
+  images, so a retirement forces this choice.
+
+To see what a Linux binary needs:
+
+```bash
+python3 scripts/check_glibc_floor.py --floor 2.35 jiraiya
+```
+
 ## Coding standards
 
 - Format with `cargo fmt` and keep clippy clean with `-D warnings`.
