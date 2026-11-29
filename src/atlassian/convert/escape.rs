@@ -457,9 +457,11 @@ pub(super) fn link_destination(
         && (url.contains('`') || !brackets_balance(url));
     let mut out = String::with_capacity(url.len());
     let mut after_space = false;
-    for ch in url.chars() {
+    for (at, ch) in url.chars().enumerate() {
         let escape = match ch {
             '\\' => true,
+            // `<url>` would be read as the URL inside the brackets.
+            '<' => at == 0,
             '(' | ')' => parens,
             '*' => asterisks,
             '_' => underscores,
@@ -480,8 +482,27 @@ pub(super) fn link_destination(
 
 /// Splits what is between the parentheses of a link or image, as written, into
 /// the destination and the title of `url "title"` or `url 'title'`.  Without a
-/// title all of it is the destination.
+/// title all of it is the destination.  A destination written in angle
+/// brackets, `<url>`, is returned without them, as in CommonMark.
 pub(super) fn split_destination(written: &str) -> (&str, Option<&str>) {
+    let (destination, title) = split_title(written);
+    (strip_angle_brackets(destination), title)
+}
+
+/// The URL inside `<url>`, or `destination` itself when it is not so written.
+fn strip_angle_brackets(destination: &str) -> &str {
+    let trimmed = destination.trim();
+    trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .filter(|inner| {
+            !inner.contains(['<', '>', '\n']) && !is_escaped(trimmed, trimmed.len() - 1)
+        })
+        .unwrap_or(destination)
+}
+
+/// [`split_destination`] before angle brackets are removed.
+fn split_title(written: &str) -> (&str, Option<&str>) {
     let whole = (written, None);
     let trimmed = written.trim_end();
     let Some(quote) = trimmed.chars().last().filter(|&c| matches!(c, '"' | '\'')) else {
