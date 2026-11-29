@@ -236,12 +236,13 @@ jiraiya jira search --assignee "Alice Smith" --limit 0 -o json
 
 `--project`, `--assignee` and `--status` are combined with `AND` and sent as
 literal values. `--jql` is sent as written, and cannot be combined with them:
-put those conditions in the query. At least one of the four is required. The
-table shows key, status, assignee and summary. When the limit cuts the results
-short, `total` in YAML or JSON output is Jira's approximate count of every
-match, and the table says how many it shows of how many; otherwise `total` is
-the number of issues returned. For board and sprint listings `total` is the
-count Jira reports.
+put those conditions in the query. At least one of the four is required. [`jira
+project statuses`](#projects) lists a project's status names. The table shows
+key, status, assignee and summary. When the limit cuts the results short,
+`total` in YAML or JSON output is Jira's approximate count of every match, and
+the table says how many it shows of how many; otherwise `total` is the number of
+issues returned. For board and sprint listings `total` is the count Jira
+reports.
 
 ### Creating issues
 
@@ -283,6 +284,7 @@ jiraiya jira transition execute PROJ-123 Done \
 ```
 
 `--resolution` and `--set-field` are resolved against the transition's screen.
+[`jira resolution list`](#priorities-and-resolutions) lists the resolution names.
 `--comment` takes JFM Markdown. It travels with the transition when the screen
 accepts a comment, which satisfies a screen that requires one; otherwise it is
 added as a separate comment after the transition.
@@ -313,13 +315,42 @@ jiraiya jira delete PROJ-123             # asks first
 
 ```bash
 jiraiya jira project list
+jiraiya jira project read PROJ
+jiraiya jira project issue-types PROJ
+jiraiya jira project statuses PROJ
 jiraiya jira project create-meta --project PROJ --issue-type Task
 ```
 
-`create-meta` lists the fields on the create screen of a project and issue type:
-whether each is required, its ID, type, name and allowed values. Use
-`-o yaml` or `-o json` for the full records. Run it before `jira create` when a
-project requires custom fields.
+- `read` shows a project's ID, name, type, style (`classic` for
+  company-managed, `next-gen` for team-managed), lead, description and issue
+  types.
+- `issue-types` lists the issue types you may create in the project: the names
+  `jira create --type`, the `issue_type:` frontmatter and `create-meta
+  --issue-type` take. It needs the create issues permission, so a type you
+  cannot create is not listed; `read` lists every type of the project.
+- `statuses` lists each issue type's statuses with their IDs and status
+  category (`new`, `indeterminate` or `done`): the names JQL `status = "..."`
+  takes.
+- `create-meta` lists the fields on the create screen of a project and issue
+  type: whether each is required, its ID, type, name and allowed values. Run it
+  before `jira create` when a project requires custom fields. The issue type is
+  matched by name, without regard to case when no name matches exactly; one the
+  project does not have fails and lists the ones it has.
+
+Use `-o yaml` or `-o json` for the full records.
+
+### Priorities and resolutions
+
+```bash
+jiraiya jira priority list
+jiraiya jira priority list --project PROJ     # only the priorities PROJ uses
+jiraiya jira resolution list
+```
+
+Each lists ID, name and whether it is the default; `-o yaml` adds the
+description. Priority names are what `--set-field "Priority=..."` and the
+`priority:` frontmatter take; resolution names are what `transition execute
+--resolution` takes.
 
 ### Fields
 

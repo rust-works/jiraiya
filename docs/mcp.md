@@ -133,23 +133,25 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                      |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                   |
 
-### Jira: everything else (45 tools)
+### Jira: everything else (50 tools)
 
-| Family      | Tools                                                                                                                                                                          |
-|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Delete      | `jira_delete`                                                                                                                                                                  |
-| Projects    | `jira_project_list`, `jira_project_create_meta` (required and allowed fields for a project and issue type)                                                                     |
-| Fields      | `jira_field_list`, `jira_field_options`                                                                                                                                        |
-| Boards      | `jira_board_list`, `jira_board_issues`                                                                                                                                         |
-| Sprints     | `jira_sprint_list`, `jira_sprint_issues`, `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                  |
-| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete` |
-| Labels      | `jira_label_add`, `jira_label_remove` (incremental; other labels are left alone)                                                                                               |
-| History     | `jira_changelog`                                                                                                                                                               |
-| Attachments | `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                       |
-| Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                 |
-| Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete`                                                                                          |
-| Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                       |
-| Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                               |
+| Family      | Tools                                                                                                                                                                                                                           |
+|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Delete      | `jira_delete`                                                                                                                                                                                                                   |
+| Projects    | `jira_project_list`, `jira_project_read`, `jira_project_issue_types` (the types you may create), `jira_project_statuses` (by issue type), `jira_project_create_meta` (required and allowed fields for a project and issue type) |
+| Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                  |
+| Resolutions | `jira_resolution_list`                                                                                                                                                                                                          |
+| Fields      | `jira_field_list`, `jira_field_options`                                                                                                                                                                                         |
+| Boards      | `jira_board_list`, `jira_board_issues`                                                                                                                                                                                          |
+| Sprints     | `jira_sprint_list`, `jira_sprint_issues`, `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                                                   |
+| Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                  |
+| Labels      | `jira_label_add`, `jira_label_remove` (incremental; other labels are left alone)                                                                                                                                                |
+| History     | `jira_changelog`                                                                                                                                                                                                                |
+| Attachments | `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                        |
+| Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                  |
+| Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete`                                                                                                                                           |
+| Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                        |
+| Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                |
 
 ### Confluence (40 tools)
 
