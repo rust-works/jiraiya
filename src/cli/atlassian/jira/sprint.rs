@@ -1,16 +1,19 @@
 //! CLI commands for JIRA agile sprints.
 
+use std::io::Write;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::AgileSprintList;
+use crate::atlassian::jira_types::{AgileSprint, AgileSprintList};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::search::{
     print_issue_table, resolve_selected_fields, selected_ids,
 };
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
 
 /// Manages JIRA agile sprints.
 #[derive(Parser)]
@@ -25,6 +28,8 @@ pub struct SprintCommand {
 pub enum SprintSubcommands {
     /// Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool).
     List(ListCommand),
+    /// Shows one sprint (mirrors the `jira_sprint_read` MCP tool).
+    Read(ReadCommand),
     /// Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool).
     Issues(IssuesCommand),
     /// Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool).
@@ -42,6 +47,7 @@ impl SprintCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             SprintSubcommands::List(cmd) => cmd.execute().await,
+            SprintSubcommands::Read(cmd) => cmd.execute().await,
             SprintSubcommands::Issues(cmd) => cmd.execute().await,
             SprintSubcommands::Add(cmd) => cmd.execute().await,
             SprintSubcommands::Create(cmd) => cmd.execute().await,
@@ -81,6 +87,32 @@ impl ListCommand {
             self.state.as_deref(),
             self.limit,
             &self.output,
+        )
+        .await
+    }
+}
+
+/// Shows one sprint.
+#[derive(Parser)]
+pub struct ReadCommand {
+    /// Sprint ID.
+    #[arg(long)]
+    pub sprint_id: u64,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ReadCommand {
+    /// Fetches and displays the sprint.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_read_sprint(
+            &client,
+            self.sprint_id,
+            &self.output,
+            &mut std::io::stdout(),
         )
         .await
     }
@@ -310,6 +342,36 @@ async fn run_list_sprints(
         return Ok(());
     }
     print_sprints(&result);
+    Ok(())
+}
+
+/// Fetches and displays one sprint.
+async fn run_read_sprint(
+    client: &AtlassianClient,
+    sprint_id: u64,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let sprint = client.get_sprint(sprint_id).await?;
+    if write_output(&sprint, output, out)? {
+        return Ok(());
+    }
+    write_sprint(&sprint, out)
+}
+
+/// Writes one sprint as labelled lines.
+fn write_sprint(sprint: &AgileSprint, out: &mut dyn Write) -> Result<()> {
+    writeln!(out, "Sprint {}: {}", sprint.id, sprint.name)?;
+    writeln!(out, "State: {}", sprint.state)?;
+    writeln!(
+        out,
+        "Start: {}",
+        sprint.start_date.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "End:   {}", sprint.end_date.as_deref().unwrap_or("-"))?;
+    if let Some(goal) = sprint.goal.as_deref().filter(|g| !g.is_empty()) {
+        writeln!(out, "Goal:  {goal}")?;
+    }
     Ok(())
 }
 
@@ -798,6 +860,85 @@ mod tests {
 
     fn mock_client(base_url: &str) -> AtlassianClient {
         AtlassianClient::new(base_url, "user@test.com", "token").unwrap()
+    }
+
+    async fn mount_sprint(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/37"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 37, "state": "active", "name": "Sprint 37",
+                    "startDate": "2027-01-04T00:00:00.000Z",
+                    "goal": "Ship checkout"
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_read_sprint_prints_the_sprint() {
+        let server = wiremock::MockServer::start().await;
+        mount_sprint(&server).await;
+
+        let mut out = Vec::new();
+        run_read_sprint(
+            &mock_client(&server.uri()),
+            37,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Sprint 37: Sprint 37\n\
+             State: active\n\
+             Start: 2027-01-04T00:00:00.000Z\n\
+             End:   -\n\
+             Goal:  Ship checkout\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_read_sprint_writes_json() {
+        let server = wiremock::MockServer::start().await;
+        mount_sprint(&server).await;
+
+        let mut out = Vec::new();
+        run_read_sprint(
+            &mock_client(&server.uri()),
+            37,
+            &OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["id"], 37);
+        assert_eq!(json["goal"], "Ship checkout");
+    }
+
+    #[tokio::test]
+    async fn run_read_sprint_reports_a_missing_sprint() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/9"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let mut out = Vec::new();
+        let err = run_read_sprint(
+            &mock_client(&server.uri()),
+            9,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("404"));
     }
 
     #[tokio::test]

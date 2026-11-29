@@ -1,6 +1,7 @@
 //! JIRA CLI subcommands.
 
 pub(crate) mod attachment;
+pub(crate) mod backlog;
 pub(crate) mod board;
 pub(crate) mod bulk;
 pub(crate) mod changelog;
@@ -16,6 +17,7 @@ pub(crate) mod link;
 pub(crate) mod move_issue;
 pub(crate) mod priority;
 pub(crate) mod project;
+pub(crate) mod rank;
 pub(crate) mod read;
 pub(crate) mod resolution;
 pub(crate) mod search;
@@ -79,6 +81,10 @@ pub enum JiraSubcommands {
     Board(board::BoardCommand),
     /// Manages JIRA agile sprints.
     Sprint(sprint::SprintCommand),
+    /// Manages the JIRA Software backlog.
+    Backlog(backlog::BacklogCommand),
+    /// Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool).
+    Rank(rank::RankCommand),
     /// Manages JIRA issue links.
     Link(link::LinkCommand),
     /// Adds or removes labels on a JIRA issue incrementally.
@@ -128,6 +134,8 @@ impl JiraCommand {
             JiraSubcommands::Field(cmd) => cmd.execute().await,
             JiraSubcommands::Board(cmd) => cmd.execute().await,
             JiraSubcommands::Sprint(cmd) => cmd.execute().await,
+            JiraSubcommands::Backlog(cmd) => cmd.execute().await,
+            JiraSubcommands::Rank(cmd) => cmd.execute().await,
             JiraSubcommands::Link(cmd) => cmd.execute().await,
             JiraSubcommands::Label(cmd) => cmd.execute().await,
             JiraSubcommands::Changelog(cmd) => cmd.execute().await,

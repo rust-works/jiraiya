@@ -1312,6 +1312,8 @@ Commands:
   field       Manages JIRA field definitions and options
   board       Manages JIRA agile boards
   sprint      Manages JIRA agile sprints
+  backlog     Manages the JIRA Software backlog
+  rank        Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
   link        Manages JIRA issue links
   label       Adds or removes labels on a JIRA issue incrementally
   changelog   Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, which reads one issue per call)
@@ -1434,6 +1436,39 @@ Options:
 
 ================================================================================
 
+jiraiya jira backlog - Manages the JIRA Software backlog
+
+Manages the JIRA Software backlog
+
+Usage: backlog <COMMAND>
+
+Commands:
+  add   Moves issues to the backlog, out of their sprints (mirrors the `jira_backlog_add` MCP tool)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira backlog add - Moves issues to the backlog, out of their sprints (mirrors the `jira_backlog_add` MCP tool)
+
+Moves issues to the backlog, out of their sprints (mirrors the `jira_backlog_add` MCP tool)
+
+Usage: add [OPTIONS] --issues <ISSUES>
+
+Options:
+      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2")
+      --board-id <BOARD_ID>  Moves the issues to this board's backlog (they must be on the board)
+      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`)
+      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`)
+  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira board - Manages JIRA agile boards
 
 Manages JIRA agile boards
@@ -1441,12 +1476,62 @@ Manages JIRA agile boards
 Usage: board <COMMAND>
 
 Commands:
-  list    Lists agile boards (mirrors the `jira_board_list` MCP tool)
-  issues  Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
-  help    Print this message or the help of the given subcommand(s)
+  list     Lists agile boards (mirrors the `jira_board_list` MCP tool)
+  issues   Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
+  backlog  Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
+  config   Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+  add      Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira board add - Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
+
+Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool)
+
+Usage: add [OPTIONS] --board-id <BOARD_ID> --issues <ISSUES>
+
+Options:
+      --board-id <BOARD_ID>  Board ID
+      --issues <ISSUES>      Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2")
+      --before <KEY>         Ranks the moved issues immediately before this issue (needs `--board-id`)
+      --after <KEY>          Ranks the moved issues immediately after this issue (needs `--board-id`)
+  -o, --output <OUTPUT>      Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board backlog - Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
+
+Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool)
+
+Usage: backlog [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID
+      --jql <JQL>            JQL filter for issues. An ORDER BY replaces the rank order
+      --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira board config - Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+
+Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool)
+
+Usage: config [OPTIONS] --board-id <BOARD_ID>
+
+Options:
+      --board-id <BOARD_ID>  Board ID
+  -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                 Print help (see more with '--help')
 
 
 ================================================================================
@@ -2323,6 +2408,22 @@ Options:
 
 ================================================================================
 
+jiraiya jira rank - Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
+
+Ranks issues before or after another issue (mirrors the `jira_issue_rank` MCP tool)
+
+Usage: rank [OPTIONS] --issues <ISSUES>
+
+Options:
+      --issues <ISSUES>  Comma-separated issue keys or IDs, in the order they should end up (e.g., "PROJ-1,PROJ-2")
+      --before <KEY>     Ranks the issues immediately before this issue
+      --after <KEY>      Ranks the issues immediately after this issue
+  -o, --output <OUTPUT>  Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira read - Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool)
 
 Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool)
@@ -2399,6 +2500,7 @@ Usage: sprint <COMMAND>
 
 Commands:
   list    Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool)
+  read    Shows one sprint (mirrors the `jira_sprint_read` MCP tool)
   issues  Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool)
   add     Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
   create  Creates a new sprint (mirrors the `jira_sprint_create` MCP tool)
@@ -2487,6 +2589,20 @@ Options:
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira sprint read - Shows one sprint (mirrors the `jira_sprint_read` MCP tool)
+
+Shows one sprint (mirrors the `jira_sprint_read` MCP tool)
+
+Usage: read [OPTIONS] --sprint-id <SPRINT_ID>
+
+Options:
+      --sprint-id <SPRINT_ID>  Sprint ID
+  -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                   Print help (see more with '--help')
 
 
 ================================================================================
