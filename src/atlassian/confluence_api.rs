@@ -2604,36 +2604,39 @@ impl ConfluenceApi {
         let created_to = bound(&query.created_to, BoundEnd::To, "created-to date")?;
         let completed_from = bound(&query.completed_from, BoundEnd::From, "completed-from date")?;
         let completed_to = bound(&query.completed_to, BoundEnd::To, "completed-to date")?;
+        let assignee = nonblank(&query.assignee, "assignee")?;
+        let created_by = nonblank(&query.created_by, "created-by account")?;
+        let completed_by = nonblank(&query.completed_by, "completed-by account")?;
+        let space = nonblank(&query.space, "space key")?;
+        let page_id = nonblank(&query.page_id, "page ID")?;
+        let blog_post_id = nonblank(&query.blog_post_id, "blog post ID")?;
 
-        let people = [&query.assignee, &query.created_by, &query.completed_by];
-        let me = if people.iter().any(|who| who.as_deref().is_some_and(is_me)) {
+        let people = [assignee, created_by, completed_by];
+        let me = if people.iter().any(|who| who.is_some_and(is_me)) {
             Some(self.current_account_id().await?)
         } else {
             None
         };
-        let person = |who: &Option<String>| -> Option<String> {
-            who.as_deref().map(|who| match &me {
+        let person = |who: Option<&str>| -> Option<String> {
+            who.map(|who| match &me {
                 Some(me) if is_me(who) => me.clone(),
-                _ => who.trim().to_string(),
+                _ => who.to_string(),
             })
         };
 
-        let space_id = match query.space.as_deref() {
-            Some(key) => Some(self.resolve_space_id(key.trim()).await?),
+        let space_id = match space {
+            Some(key) => Some(self.resolve_space_id(key).await?),
             None => None,
         };
 
         Ok(TaskFilter {
             status: query.status,
-            assigned_to: person(&query.assignee),
-            created_by: person(&query.created_by),
-            completed_by: person(&query.completed_by),
+            assigned_to: person(assignee),
+            created_by: person(created_by),
+            completed_by: person(completed_by),
             space_id,
-            page_id: query.page_id.as_deref().map(|id| id.trim().to_string()),
-            blog_post_id: query
-                .blog_post_id
-                .as_deref()
-                .map(|id| id.trim().to_string()),
+            page_id: page_id.map(str::to_string),
+            blog_post_id: blog_post_id.map(str::to_string),
             due_from,
             due_to,
             created_from,
@@ -2744,6 +2747,9 @@ impl ConfluenceApi {
     /// Completes or reopens a task, sending the update only when the task's
     /// status differs, since each update adds a version to the containing
     /// page.
+    ///
+    /// The check and the update are separate requests, so `changed: false`
+    /// describes the task as read: someone else may change it in between.
     pub async fn set_task_status(
         &self,
         task_id: &str,
@@ -2766,7 +2772,16 @@ impl ConfluenceApi {
 
 /// Whether a person filter names the authenticated user.
 fn is_me(who: &str) -> bool {
-    who.trim().eq_ignore_ascii_case("me")
+    who.eq_ignore_ascii_case("me")
+}
+
+/// A filter value without surrounding space; a blank one is an error rather
+/// than a filter that matches nothing, or, for a space key, the wrong space.
+fn nonblank<'a>(value: &'a Option<String>, what: &str) -> Result<Option<&'a str>> {
+    match value.as_deref().map(str::trim) {
+        Some("") => anyhow::bail!("The {what} filter is empty"),
+        other => Ok(other),
+    }
 }
 
 /// Rejects a label name that names no label.
@@ -9729,6 +9744,39 @@ mod tests {
             format!("{err:#}").contains("Invalid completed-to date"),
             "{err:#}"
         );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_task_query_rejects_blank_values_before_any_request() {
+        let (server, api) = task_api().await;
+        let cases = [
+            (
+                TaskQuery {
+                    space: Some(" ".into()),
+                    ..TaskQuery::default()
+                },
+                "space key",
+            ),
+            (
+                TaskQuery {
+                    assignee: Some(String::new()),
+                    ..TaskQuery::default()
+                },
+                "assignee",
+            ),
+            (
+                TaskQuery {
+                    page_id: Some("\t".into()),
+                    ..TaskQuery::default()
+                },
+                "page ID",
+            ),
+        ];
+        for (query, what) in cases {
+            let err = api.resolve_task_query(&query).await.unwrap_err();
+            assert_eq!(err.to_string(), format!("The {what} filter is empty"));
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
