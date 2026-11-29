@@ -38,6 +38,11 @@ Release archives (`jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`,
 [release](https://github.com/rust-works/jiraiya/releases) and contain both
 `jiraiya` and `jiraiya-mcp`.
 
+The Linux binaries are linked dynamically against glibc and are supported on
+**glibc 2.35 or newer** (Ubuntu 22.04 and Debian 12 qualify). The release build
+fails if a binary needs a newer glibc than that. On an unsupported host, build
+from source with `cargo install` as above.
+
 `jiraiya completions <shell>` prints a completion script for `bash`, `zsh`,
 `fish`, `powershell` or `elvish`:
 

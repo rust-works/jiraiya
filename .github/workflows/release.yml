@@ -10,6 +10,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The oldest glibc the Linux release binaries are allowed to need. They link
+  # dynamically against the glibc of the image that builds them, so that image
+  # decides the oldest host they run on: 2.35 is Ubuntu 22.04. The Linux legs
+  # fail if a binary needs more, so a runner-image change is a failed build and
+  # not an archive that downloads fine and dies in the loader. Raise it on
+  # purpose, and update the floor stated in README.md and CONTRIBUTING.md.
+  GLIBC_FLOOR: '2.35'
 
 jobs:
   create-release:
@@ -44,10 +51,9 @@ jobs:
       matrix:
         build: [linux, linux-arm64, macos, win-msvc]
         include:
-        # The Linux legs build on a pinned image rather than a moving label such
-        # as `ubuntu-latest`: the binaries link dynamically against the image's
-        # glibc, so the image decides the oldest host they run on (Ubuntu 22.04
-        # → glibc 2.35).
+        # The Linux legs build on the image that sets GLIBC_FLOOR, never on a
+        # moving label such as `ubuntu-latest`, which would raise the floor
+        # unannounced when GitHub moves it to the next Ubuntu.
         - build: linux
           os: ubuntu-22.04
           rust: stable
@@ -90,6 +96,13 @@ jobs:
       run: |
         strip "target/${{ matrix.target }}/release/jiraiya"
         strip "target/${{ matrix.target }}/release/jiraiya-mcp"
+
+    - name: Check the glibc floor (linux only)
+      if: startsWith(matrix.build, 'linux')
+      run: |
+        python3 scripts/check_glibc_floor.py --floor "$GLIBC_FLOOR" \
+          "target/${{ matrix.target }}/release/jiraiya" \
+          "target/${{ matrix.target }}/release/jiraiya-mcp"
 
     - name: Build archive
       shell: bash
