@@ -194,9 +194,9 @@ jiraiya confluence compare run 12345678 --from previous --to latest
 jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout plan"
 ```
 
-Other `confluence` subcommands: `edit`, `delete`, `move`, `copy`, `label`,
-`attachment`, `children`, `history`, `user`, `space`, `watcher` and
-`restriction`.
+Other `confluence` subcommands: `edit`, `delete`, `publish`, `restore`, `move`,
+`copy`, `label`, `attachment`, `children`, `history`, `user`, `space`, `watcher`
+and `restriction`.
 
 `confluence download` backs a file up under `.backups/` before replacing it
 (`--on-conflict skip` or `overwrite` change that), and `--resume` fetches only
