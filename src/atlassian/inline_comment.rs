@@ -420,6 +420,12 @@ impl AnchorWalk {
         if node.node_type == "hardBreak" {
             self.new_piece = true;
         }
+        // Code cannot bear the mark, so a selection that runs past a code block
+        // is not torn by it.
+        if is_code_block(node) {
+            self.new_piece = true;
+            return;
+        }
         if let Some(content) = &node.content {
             self.new_piece = true;
             for child in content {
@@ -923,6 +929,21 @@ mod tests {
         assert_eq!(
             classified(vec![vec![annotated("now here", "aaa")]], "nowhere"),
             DriftStatus::Drifted
+        );
+    }
+
+    /// Confluence lets a selection run past a code block, which it leaves
+    /// unmarked.
+    #[test]
+    fn classify_accepts_an_anchor_running_past_a_code_block() {
+        let mut d = doc(vec![
+            vec![annotated("one.", "aaa")],
+            vec![annotated("two", "aaa")],
+        ]);
+        d.content.insert(1, AdfNode::code_block(None, "code"));
+        assert_eq!(
+            classify(&anchored_text(&d, "aaa"), "one.two"),
+            DriftStatus::Ok
         );
     }
 
