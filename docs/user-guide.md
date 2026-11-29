@@ -517,8 +517,8 @@ jiraiya jira rank --issues PROJ-4,PROJ-5 --after PROJ-2
   keeping the given order. Jira can move or rank some issues of a request and
   not others: the command lists each issue that failed, with Jira's reason, and
   exits with status 1. If a later request fails outright, the error says how
-  many issues earlier requests had already moved. `-o json` (or `yaml`,
-  `jsonl`) prints the result for every issue.
+  many issues earlier requests had already moved and names those they had
+  not. `-o json` (or `yaml`, `jsonl`) prints the result for every issue.
 
 ### Links
 

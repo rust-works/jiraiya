@@ -26,13 +26,18 @@ pub struct RankCommand {
     #[arg(
         long,
         value_name = "KEY",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         conflicts_with = "after",
         required_unless_present = "after"
     )]
     pub before: Option<String>,
 
     /// Ranks the issues immediately after this issue.
-    #[arg(long, value_name = "KEY")]
+    #[arg(
+        long,
+        value_name = "KEY",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     pub after: Option<String>,
 
     /// Output format for the per-issue results.
@@ -66,13 +71,19 @@ pub struct RankArgs {
     #[arg(
         long,
         value_name = "KEY",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         conflicts_with = "after",
         requires = "board_id"
     )]
     pub before: Option<String>,
 
     /// Ranks the moved issues immediately after this issue (needs `--board-id`).
-    #[arg(long, value_name = "KEY", requires = "board_id")]
+    #[arg(
+        long,
+        value_name = "KEY",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+        requires = "board_id"
+    )]
     pub after: Option<String>,
 }
 
@@ -307,6 +318,7 @@ mod tests {
         assert!(
             Cli::try_parse_from(["x", "--issues", "A", "--before", "B", "--after", "C"]).is_err()
         );
+        assert!(Cli::try_parse_from(["x", "--issues", "A", "--before", ""]).is_err());
         let cli = Cli::try_parse_from(["x", "--issues", "A", "--after", "C"]).unwrap();
         assert_eq!(cli.rank.after.as_deref(), Some("C"));
     }

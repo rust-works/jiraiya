@@ -357,21 +357,40 @@ fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<
         return Ok(());
     }
 
+    // Widths count characters, as `{:<width$}` pads by characters.
     let limit = |value: Option<u64>| value.map_or_else(|| "-".to_string(), |v| v.to_string());
-    let name_width = config
-        .columns
-        .iter()
-        .map(|c| c.name.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
+    let width = |header: &str, cells: &mut dyn Iterator<Item = usize>| {
+        cells.max().unwrap_or(0).max(header.len())
+    };
+    let name_width = width(
+        "COLUMN",
+        &mut config.columns.iter().map(|c| c.name.chars().count()),
+    );
+    let min_width = width(
+        "MIN",
+        &mut config.columns.iter().map(|c| limit(c.min).len()),
+    );
+    let max_width = width(
+        "MAX",
+        &mut config.columns.iter().map(|c| limit(c.max).len()),
+    );
     writeln!(out)?;
-    writeln!(out, "{:<name_width$}  MIN  MAX  STATUSES", "COLUMN")?;
-    writeln!(out, "{}  ---  ---  --------", "-".repeat(name_width))?;
+    writeln!(
+        out,
+        "{:<name_width$}  {:<min_width$}  {:<max_width$}  STATUSES",
+        "COLUMN", "MIN", "MAX"
+    )?;
+    writeln!(
+        out,
+        "{}  {}  {}  --------",
+        "-".repeat(name_width),
+        "-".repeat(min_width),
+        "-".repeat(max_width)
+    )?;
     for column in &config.columns {
         writeln!(
             out,
-            "{:<name_width$}  {:<3}  {:<3}  {}",
+            "{:<name_width$}  {:<min_width$}  {:<max_width$}  {}",
             column.name,
             limit(column.min),
             limit(column.max),
@@ -443,7 +462,7 @@ fn print_boards(result: &AgileBoardList) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::{AgileBoard, JiraIssue, JiraSearchResult};
+    use crate::atlassian::jira_types::{AgileBoard, AgileBoardColumn, JiraIssue, JiraSearchResult};
 
     fn sample_board(id: u64, name: &str, board_type: &str, project: Option<&str>) -> AgileBoard {
         AgileBoard {
@@ -858,6 +877,37 @@ mod tests {
         let yaml = String::from_utf8(out).unwrap();
         assert!(yaml.contains("rank_field_id: 10019"), "{yaml}");
         assert!(yaml.contains("status_ids:"), "{yaml}");
+    }
+
+    #[test]
+    fn write_board_config_sizes_columns_by_characters_and_limits() {
+        let config = AgileBoardConfig {
+            id: 5,
+            name: "Wide".into(),
+            board_type: None,
+            location: None,
+            filter_id: None,
+            sub_query: None,
+            columns: vec![AgileBoardColumn {
+                name: "Готово".into(),
+                status_ids: vec!["1".into()],
+                min: None,
+                max: Some(1000),
+            }],
+            constraint_type: None,
+            estimation: None,
+            rank_field_id: None,
+        };
+        let mut out = Vec::new();
+        write_board_config(&config, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Board 5: Wide\n\
+             \n\
+             COLUMN  MIN  MAX   STATUSES\n\
+             ------  ---  ----  --------\n\
+             Готово  -    1000  1\n"
+        );
     }
 
     #[test]

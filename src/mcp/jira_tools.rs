@@ -471,7 +471,13 @@ fn optional_rank_position(
     before: Option<String>,
     after: Option<String>,
 ) -> Result<Option<RankPosition>> {
-    match (before, after) {
+    let anchor = |name: &str, value: Option<String>| -> Result<Option<String>> {
+        match value.map(|v| v.trim().to_string()) {
+            Some(v) if v.is_empty() => Err(anyhow!("`{name}` names no issue.")),
+            other => Ok(other),
+        }
+    };
+    match (anchor("before", before)?, anchor("after", after)?) {
         (Some(_), Some(_)) => Err(anyhow!("Give `before` or `after`, not both.")),
         (Some(anchor), None) => Ok(Some(RankPosition::Before(anchor))),
         (None, Some(anchor)) => Ok(Some(RankPosition::After(anchor))),
@@ -3851,6 +3857,10 @@ mod tests {
         .await
         .unwrap_err();
         assert!(both.to_string().contains("not both"));
+        let blank = backlog_add_yaml(&client, &["PROJ-1".into()], Some(1), Some(" ".into()), None)
+            .await
+            .unwrap_err();
+        assert!(blank.to_string().contains("`before` names no issue"));
     }
 
     #[tokio::test]

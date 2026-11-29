@@ -241,12 +241,16 @@ fn json_id(id: &serde_json::Value) -> String {
     }
 }
 
-/// Converts one entry of a 207 answer to a move or rank request.
+/// Converts one entry of a 207 answer to a move or rank request. An entry
+/// with no status succeeded unless it carries errors.
 fn agile_issue_result(entry: AgileIssueStatusEntry) -> AgileIssueResult {
-    let ok = (200..300).contains(&entry.status);
+    let ok = match entry.status {
+        Some(status) => (200..300).contains(&status),
+        None => entry.errors.is_empty(),
+    };
     let mut errors = entry.errors;
-    if !ok && errors.is_empty() {
-        errors.push(format!("HTTP {}", entry.status));
+    if let (false, true, Some(status)) = (ok, errors.is_empty(), entry.status) {
+        errors.push(format!("HTTP {status}"));
     }
     AgileIssueResult {
         issue: entry
@@ -256,6 +260,23 @@ fn agile_issue_result(entry: AgileIssueStatusEntry) -> AgileIssueResult {
         ok,
         errors,
     }
+}
+
+/// The context for a move or rank request that failed after earlier requests
+/// succeeded: how many issues those already `done`, and which they did not.
+fn partial_batch_summary(results: &[AgileIssueResult], total: usize, done: &str) -> String {
+    let succeeded = results.iter().filter(|r| r.ok).count();
+    let mut summary =
+        format!("{succeeded} of {total} issues were already {done} before this request failed");
+    let failed: Vec<&str> = results
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| r.issue.as_str())
+        .collect();
+    if !failed.is_empty() {
+        summary.push_str(&format!(", and these were not: {}", failed.join(", ")));
+    }
+    summary
 }
 
 /// JIRA's standard error envelope returned by REST API v3 on validation
@@ -5663,8 +5684,10 @@ mod tests {
                 "/rest/agile/1.0/board/5/configuration",
             ))
             .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": 5, "name": "Bare"})),
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 5, "name": "Bare",
+                    "location": {"type": "project", "id": 10010}
+                })),
             )
             .mount(&server)
             .await;
@@ -5674,6 +5697,7 @@ mod tests {
         assert!(config.columns.is_empty());
         assert!(config.estimation.is_none());
         assert!(config.rank_field_id.is_none());
+        assert_eq!(config.location.and_then(|l| l.id).as_deref(), Some("10010"));
     }
 
     #[tokio::test]
@@ -5894,7 +5918,7 @@ mod tests {
         let result = agile_issue_result(AgileIssueStatusEntry {
             issue_key: Some("PROJ-1".into()),
             issue_id: None,
-            status: 400,
+            status: Some(400),
             errors: vec![],
         });
         assert!(!result.ok);
@@ -5929,6 +5953,99 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("400"), "{message}");
+    }
+
+    #[test]
+    fn agile_issue_result_without_a_status_follows_the_errors() {
+        let entry = |errors: Vec<String>| AgileIssueStatusEntry {
+            issue_key: Some("PROJ-1".into()),
+            issue_id: None,
+            status: None,
+            errors,
+        };
+        assert!(agile_issue_result(entry(vec![])).ok);
+        let failed = agile_issue_result(entry(vec!["No".into()]));
+        assert!(!failed.ok);
+        assert_eq!(failed.errors, ["No"]);
+    }
+
+    #[tokio::test]
+    async fn rank_issues_after_chains_after_the_last_issue_jira_placed() {
+        let server = wiremock::MockServer::start().await;
+        let mut entries: Vec<serde_json::Value> = (1..=50)
+            .map(|n| serde_json::json!({"issueKey": format!("PROJ-{n}"), "status": 200}))
+            .collect();
+        entries[49] = serde_json::json!({"issueKey": "PROJ-50", "status": 503, "errors": ["busy"]});
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"rankAfterIssue": "PROJ-500"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207)
+                    .set_body_json(serde_json::json!({"entries": entries})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"rankAfterIssue": "PROJ-49"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .rank_issues(&refs, &RankPosition::After("PROJ-500".into()))
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (59, 1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_names_what_earlier_requests_did_not_do() {
+        let server = wiremock::MockServer::start().await;
+        let mut entries: Vec<serde_json::Value> = (1..=50)
+            .map(|n| serde_json::json!({"issueKey": format!("PROJ-{n}"), "status": 200}))
+            .collect();
+        entries[2] = serde_json::json!({"issueKey": "PROJ-3", "status": 400, "errors": ["No"]});
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/backlog/7/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207)
+                    .set_body_json(serde_json::json!({"entries": entries})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/backlog/7/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("down"))
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let message = format!(
+            "{:#}",
+            client
+                .move_issues_to_board_backlog(7, &refs, None)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            message.contains(
+                "49 of 60 issues were already moved to the board's backlog before this request \
+                 failed, and these were not: PROJ-3"
+            ),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -11627,11 +11744,12 @@ impl AtlassianClient {
     /// Jira answers 204 when every issue of a request succeeded and 207 with
     /// a status per issue when only some did. Any other answer fails the call;
     /// the error then says how many issues earlier requests had already
-    /// `done`, since those are not undone.
+    /// `done`, since those are not undone, and names any they had not.
     ///
     /// Ranking keeps the given order across requests: every batch ranked
     /// before an issue lands just after the batch before it, and a batch
-    /// ranked after an issue goes after the last issue of the previous batch.
+    /// ranked after an issue goes after the last issue the batches before it
+    /// placed (or after the requested issue, while none has been placed).
     async fn agile_issue_batches(
         &self,
         method: Method,
@@ -11641,7 +11759,7 @@ impl AtlassianClient {
         done: &str,
     ) -> Result<AgileIssueResults> {
         let mut results = Vec::with_capacity(issues.len());
-        let mut after_anchor: Option<&str> = None;
+        let mut after_anchor: Option<String> = None;
         for batch in issues.chunks(AGILE_ISSUE_BATCH) {
             let mut body = serde_json::json!({ "issues": batch });
             match position {
@@ -11650,7 +11768,7 @@ impl AtlassianClient {
                 }
                 Some(RankPosition::After(anchor)) => {
                     body["rankAfterIssue"] =
-                        serde_json::Value::from(after_anchor.unwrap_or(anchor.as_str()));
+                        serde_json::Value::from(after_anchor.as_deref().unwrap_or(anchor.as_str()));
                 }
                 None => {}
             }
@@ -11674,13 +11792,10 @@ impl AtlassianClient {
                 Ok(entries) => entries,
                 Err(error) if results.is_empty() => return Err(error),
                 Err(error) => {
-                    return Err(error.context(format!(
-                        "{} of {} issues were already {done} before this request failed",
-                        results.len(),
-                        issues.len()
-                    )))
+                    return Err(error.context(partial_batch_summary(&results, issues.len(), done)))
                 }
             };
+            let batch_start = results.len();
             match entries {
                 None => results.extend(batch.iter().map(|issue| AgileIssueResult {
                     issue: (*issue).to_string(),
@@ -11689,7 +11804,11 @@ impl AtlassianClient {
                 })),
                 Some(entries) => results.extend(entries.into_iter().map(agile_issue_result)),
             }
-            after_anchor = batch.last().copied();
+            // Chain after the last issue of this batch that Jira placed; one it
+            // did not place is still wherever it was.
+            if let Some(placed) = results[batch_start..].iter().rev().find(|r| r.ok) {
+                after_anchor = Some(placed.issue.clone());
+            }
         }
         let succeeded = results.iter().filter(|r| r.ok).count() as u32;
         let failed = results.len() as u32 - succeeded;
