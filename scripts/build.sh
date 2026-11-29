@@ -24,6 +24,6 @@ cargo clippy --all-targets --all-features -- -D warnings
 echo "✅ Clippy checks passed!"
 
 echo "🧪 Running tests..."
-cargo test
+cargo test --all-features
 
 echo "✅ All checks passed! 🎉"

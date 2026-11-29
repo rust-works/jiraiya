@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["jira", "confluence", "atlassian", "mcp", "markdown"]
 categories = ["development-tools", "command-line-utilities"]
 rust-version = "1.92.0"
-exclude = ["scratch/", "changelog.d/"]
+exclude = ["scratch/", "changelog.d/", ".claude/", ".github/", ".omni-dev/", "scripts/"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "color"] }

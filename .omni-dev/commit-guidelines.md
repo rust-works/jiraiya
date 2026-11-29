@@ -1,4 +1,4 @@
-# omni-dev Commit Guidelines
+# jiraiya Commit Guidelines
 
 This project follows conventional commit format with specific requirements.
 
@@ -60,11 +60,13 @@ ecosystem default scopes `cargo`, `core`, `lib` and `test` are also
 accepted.
 
 Shared infrastructure with no subsystem owner — `src/lib.rs`, `src/utils.rs` /
-`src/utils/**`, `src/test_support.rs`, `src/bin/**`, `src/templates/**`, and
-loose `src/*.rs` helpers with no natural home (e.g. `build_info.rs`,
-`github_metrics.rs`) — uses the ecosystem `lib` scope rather than a dedicated
-one. `omni-dev config scopes lint` encodes the same files as the `allow:`
-list in `scopes.yaml`.
+`src/utils/**`, `src/test_support.rs` and `src/build_info.rs` — uses the `lib`
+scope rather than a dedicated one.
+
+Jira- or Confluence-only changes use `jira` or `confluence`; changes to the
+shared Atlassian layer (client, auth, ADF/JFM conversion, the document format)
+use `atlassian`; the ADF schema snapshot, its codegen and the drift check use
+`adf`.
 
 For multi-scope commits, the scopes are correct when each listed scope
 matches at least one modified file. Do not flag scopes as incorrect
@@ -123,54 +125,51 @@ For breaking changes:
 
 ### Simple change
 ```
-fix(git): handle detached HEAD in branch analysis
+fix(jira): keep the sprint field when writing an issue
 ```
 
 ### Feature with body
 ```
-feat(claude): implement contextual prompting for commit analysis
+feat(confluence): add a page move command
 
-Adds context-aware system prompts that incorporate project scopes,
-branch analysis, and file-level architectural understanding to
-produce higher-quality commit message suggestions.
+Adds `jiraiya confluence move` to move a page under a new parent, in the
+same space or across spaces, with a `--dry-run` preview.
 
-- Add CommitContext with project, branch, and file context
-- Implement scope-aware prompt generation
-- Extract file purpose and architectural layer classification
+- Add ConfluenceApi::move_page over the v1 content move endpoint
+- Wire the command into the confluence CLI tree
+- Cover the request shape with a wiremock test
 
 Closes #85
 ```
 
 ### Documentation
 ```
-docs(docs): add ADR for context intelligence design
+docs(docs): add ADR for the MCP dry-run mode
 ```
 
 ```
-docs(docs): add architecture overview document
+docs(docs): document the JFM panel directive
 ```
 
 ### Multiple scopes
 ```
-feat(cli,claude): add twiddle contextual options
+feat(cli,mcp): add a confluence_move_page tool alongside the CLI command
 ```
 
 ```
-feat(git,data): integrate branch analysis with commit context
+fix(atlassian,jira): round-trip status lozenges in issue descriptions
 
-Wires branch detection into the commit analysis pipeline and
-exposes branch context through the data structures.
+Lozenges were written as plain text, so a read-edit-write cycle dropped
+their colour.
 
-- Add BranchContext with work type detection
-- Integrate branch parsing into GitRepository
-- Surface branch context in YAML output
+- Map the ADF status node to a JFM directive and back
+- Pin the round trip with a fixture issue
 ```
 
 ### Breaking change
 ```
-feat(cli)!: change commit check output format
+feat(cli)!: change jira search output format
 
-BREAKING CHANGE: The check command now returns structured YAML
-instead of plain text. Update scripts that parse the output
-to use the new format.
+BREAKING CHANGE: `jiraiya jira search` now emits YAML by default
+instead of a table. Pass `--format table` to keep the old output.
 ```

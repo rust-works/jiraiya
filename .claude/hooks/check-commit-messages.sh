@@ -21,7 +21,7 @@ head="$(git rev-parse --verify HEAD 2>/dev/null)" || exit 0
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 git_dir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 0
 
-# Mirror utils::ai_scratch: AI_SCRATCH may be direct or git-root:relative;
+# Mirror omni-dev's AI_SCRATCH handling: it may be direct or git-root:relative;
 # otherwise TMPDIR (or /tmp) is used. Namespace by checkout, not shared repo.
 scratch="${AI_SCRATCH-${TMPDIR-/tmp}}"
 case "$scratch" in

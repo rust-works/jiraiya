@@ -2,8 +2,8 @@ name: ADF Schema Drift Check
 
 on:
   schedule:
-    # Mondays at 12:00 UTC. Within issue #731's "within a week of an upstream
-    # release" acceptance window.
+    # Mondays at 12:00 UTC, so drift is reported within a week of an upstream
+    # release.
     - cron: "0 12 * * 1"
   workflow_dispatch: {}
 

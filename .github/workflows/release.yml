@@ -3,24 +3,13 @@ name: Release
 on:
   push:
     tags:
-      # Crate releases only. The '!vscode-*' exclusion keeps the extension's own
-      # `vscode-v*` tags (handled by vscode-extension-release.yml) from also
-      # matching 'v*' and misfiring a crate release + cargo publish.
       - 'v*'
-      - '!vscode-*'
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
-  # The oldest glibc the Linux release binaries are allowed to need (#2178). The
-  # binaries link dynamically against the glibc of the image that builds them,
-  # so that image decides the oldest host they run on: 2.35 is Ubuntu 22.04. The
-  # Linux legs fail if a binary needs more, so a runner-image change is a failed
-  # build and not an archive that downloads fine and dies in the loader. Raise
-  # it on purpose, and update the floor stated in README.md and docs/RELEASE.md.
-  GLIBC_FLOOR: '2.35'
 
 jobs:
   create-release:
@@ -55,32 +44,33 @@ jobs:
       matrix:
         build: [linux, linux-arm64, macos, win-msvc]
         include:
-        # The Linux legs build on the image that sets GLIBC_FLOOR, never on a
-        # moving label such as `ubuntu-latest`, which would raise the floor
-        # unannounced when GitHub moves it to the next Ubuntu.
+        # The Linux legs build on a pinned image rather than a moving label such
+        # as `ubuntu-latest`: the binaries link dynamically against the image's
+        # glibc, so the image decides the oldest host they run on (Ubuntu 22.04
+        # → glibc 2.35).
         - build: linux
           os: ubuntu-22.04
           rust: stable
           target: x86_64-unknown-linux-gnu
-          archive-name: omni-dev-linux.tar.gz
+          archive-name: jiraiya-linux.tar.gz
         # Built natively on GitHub's hosted ARM64 runner (free for public
         # repos) rather than cross-compiled, so the C dependencies need no
-        # cross linker or sysroot. `omni-dev-linux.tar.gz` stays x86_64.
+        # cross linker or sysroot. `jiraiya-linux.tar.gz` stays x86_64.
         - build: linux-arm64
           os: ubuntu-22.04-arm
           rust: stable
           target: aarch64-unknown-linux-gnu
-          archive-name: omni-dev-linux-arm64.tar.gz
+          archive-name: jiraiya-linux-arm64.tar.gz
         - build: macos
           os: macos-latest
           rust: stable
           target: aarch64-apple-darwin
-          archive-name: omni-dev-macos-arm64.tar.gz
+          archive-name: jiraiya-macos-arm64.tar.gz
         - build: win-msvc
           os: windows-latest
           rust: stable
           target: x86_64-pc-windows-msvc
-          archive-name: omni-dev-windows.zip
+          archive-name: jiraiya-windows.zip
     runs-on: ${{ matrix.os }}
     steps:
     - name: Checkout repository
@@ -93,20 +83,13 @@ jobs:
         target: ${{ matrix.target }}
 
     - name: Build release binaries
-      run: cargo build --verbose --release --target ${{ matrix.target }} --features mcp --bin omni-dev --bin omni-dev-mcp
+      run: cargo build --verbose --release --target ${{ matrix.target }} --features mcp --bin jiraiya --bin jiraiya-mcp
 
     - name: Strip release binaries (everything but windows)
       if: matrix.build != 'win-msvc'
       run: |
-        strip "target/${{ matrix.target }}/release/omni-dev"
-        strip "target/${{ matrix.target }}/release/omni-dev-mcp"
-
-    - name: Check the glibc floor (linux only)
-      if: startsWith(matrix.build, 'linux')
-      run: |
-        python3 scripts/check_glibc_floor.py --floor "$GLIBC_FLOOR" \
-          "target/${{ matrix.target }}/release/omni-dev" \
-          "target/${{ matrix.target }}/release/omni-dev-mcp"
+        strip "target/${{ matrix.target }}/release/jiraiya"
+        strip "target/${{ matrix.target }}/release/jiraiya-mcp"
 
     - name: Build archive
       shell: bash
@@ -114,13 +97,13 @@ jobs:
         mkdir archive
         cp LICENSE README.md archive/
         if [ "${{ matrix.build }}" = "win-msvc" ]; then
-          cp "target/${{ matrix.target }}/release/omni-dev.exe" archive/
-          cp "target/${{ matrix.target }}/release/omni-dev-mcp.exe" archive/
+          cp "target/${{ matrix.target }}/release/jiraiya.exe" archive/
+          cp "target/${{ matrix.target }}/release/jiraiya-mcp.exe" archive/
           cd archive
           7z a "${{ matrix.archive-name }}" *
         else
-          cp "target/${{ matrix.target }}/release/omni-dev" archive/
-          cp "target/${{ matrix.target }}/release/omni-dev-mcp" archive/
+          cp "target/${{ matrix.target }}/release/jiraiya" archive/
+          cp "target/${{ matrix.target }}/release/jiraiya-mcp" archive/
           cd archive
           tar czf "${{ matrix.archive-name }}" *
         fi

@@ -12,7 +12,6 @@ from pathlib import Path
 import changelog as cl
 
 CRATE = cl.COMPONENTS['crate']
-VSCODE = cl.COMPONENTS['vscode']
 
 CRATE_CHANGELOG = """\
 # Changelog
@@ -36,28 +35,14 @@ A preamble line.
 [0.1.0]: https://github.com/o/r/releases/tag/v0.1.0
 """
 
-VSCODE_CHANGELOG = """\
-# Changelog
-
-## [Unreleased]
-
-## [0.1.0] - 2026-01-01
-
-### Added
-- **One**.
-"""
-
-
 class TempRoot:
-    """A scratch repository root with both changelogs and the fragment directories."""
+    """A scratch repository root with the changelog and the fragment directory."""
 
-    def __init__(self, crate=CRATE_CHANGELOG, vscode=VSCODE_CHANGELOG):
+    def __init__(self, crate=CRATE_CHANGELOG):
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         self.write(CRATE.changelog, crate)
-        self.write(VSCODE.changelog, vscode)
         self.write(f'{CRATE.fragments}/README.md', 'not a fragment\n')
-        self.write(f'{VSCODE.fragments}/README.md', 'not a fragment\n')
 
     def write(self, rel, text):
         path = self.root / rel
@@ -152,36 +137,30 @@ class LoadTests(unittest.TestCase):
     def tearDown(self):
         self.t.close()
 
-    def test_the_crate_directory_skips_its_readme_and_the_extension_subdirectory(self):
+    def test_the_crate_directory_skips_its_readme(self):
         self.t.write('changelog.d/5.fixed.md', '- crate\n')
-        self.t.write('changelog.d/vscode/6.fixed.md', '- extension\n')
         crate, errors = cl.load_fragments(self.t.root, CRATE)
         self.assertEqual(errors, [])
         self.assertEqual([f.body for f in crate], ['- crate'])
-        vscode, errors = cl.load_fragments(self.t.root, VSCODE)
-        self.assertEqual(errors, [])
-        self.assertEqual([f.body for f in vscode], ['- extension'])
 
     def test_errors_name_the_path(self):
         self.t.write('changelog.d/1.chnaged.md', '- x\n')
-        self.t.write('changelog.d/vscode/2.fixed.md', 'no bullet\n')
+        self.t.write('changelog.d/2.fixed.md', 'no bullet\n')
         (self.t.root / 'changelog.d/other').mkdir()
         _, crate_errors = cl.load_fragments(self.t.root, CRATE)
-        _, vscode_errors = cl.load_fragments(self.t.root, VSCODE)
-        self.assertEqual(len(crate_errors), 2)
+        self.assertEqual(len(crate_errors), 3)
         self.assertTrue(crate_errors[0].startswith('changelog.d/1.chnaged.md: unknown type'))
-        self.assertTrue(crate_errors[1].startswith('changelog.d/other: not a regular file'))
-        self.assertTrue(vscode_errors[0].startswith('changelog.d/vscode/2.fixed.md: an entry'))
+        self.assertTrue(crate_errors[1].startswith('changelog.d/2.fixed.md: an entry'))
+        self.assertTrue(crate_errors[2].startswith('changelog.d/other: not a regular file'))
 
     def test_dotfiles_are_ignored(self):
         self.t.write('changelog.d/.DS_Store', 'junk')
-        self.t.write('changelog.d/vscode/.gitkeep', '')
-        for component in (CRATE, VSCODE):
-            self.assertEqual(cl.load_fragments(self.t.root, component), ([], []))
+        self.t.write('changelog.d/.gitkeep', '')
+        self.assertEqual(cl.load_fragments(self.t.root, CRATE), ([], []))
 
-    def test_a_subdirectory_of_the_extension_directory_is_an_error(self):
-        (self.t.root / 'changelog.d/vscode/vscode').mkdir()
-        _, errors = cl.load_fragments(self.t.root, VSCODE)
+    def test_a_subdirectory_is_an_error(self):
+        (self.t.root / 'changelog.d/nested').mkdir()
+        _, errors = cl.load_fragments(self.t.root, CRATE)
         self.assertEqual(len(errors), 1)
 
     def test_order_is_issue_number_then_slug_then_suffix(self):
@@ -195,12 +174,12 @@ class LoadTests(unittest.TestCase):
         self.t.write('changelog.d/1.fixed.md', '- ok\n')
         status, out, _ = run(['check', '--root', str(self.t.root)])
         self.assertEqual((status, out.strip()), (0, '1 fragment(s) valid'))
-        self.t.write('changelog.d/vscode/2.fixd.md', '- typo\n')
+        self.t.write('changelog.d/2.fixd.md', '- typo\n')
         status, _, err = run(['check', '--root', str(self.t.root)])
         self.assertEqual(status, 1)
-        self.assertIn("changelog.d/vscode/2.fixd.md: unknown type 'fixd'", err)
+        self.assertIn("changelog.d/2.fixd.md: unknown type 'fixd'", err)
         status, _, _ = run(['check', '--root', str(self.t.root), '--component', 'crate'])
-        self.assertEqual(status, 0)
+        self.assertEqual(status, 1)
 
 
 class CollectTests(unittest.TestCase):
@@ -265,7 +244,7 @@ A preamble line.
 [0.1.0]: https://github.com/o/r/releases/tag/v0.1.0
 """)
         self.assertEqual(sorted(p.name for p in (self.t.root / 'changelog.d').iterdir()),
-                         ['README.md', 'vscode'])
+                         ['README.md'])
 
     def test_sections_follow_keep_a_changelog_order_then_ci_and_docs(self):
         for frag_type, _ in reversed(cl.TYPES):
@@ -294,29 +273,6 @@ A preamble line.
         self.assertIn('## [Unreleased]\n\n## [0.3.0] - 2026-02-03\n\n### Fixed\n- **Old**.\n\n## [0.2.0]',
                       self.t.read('CHANGELOG.md'))
 
-    def test_the_extension_changelog_has_no_links_to_update(self):
-        self.t.write('changelog.d/vscode/12.fixed.md', '- **Ext fix** (#12).\n')
-        self.t.write('changelog.d/13.fixed.md', '- **Crate fix** (#13).\n')
-        status, _, err = self.collect('vscode', '0.2.0')
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.t.read('editors/vscode/CHANGELOG.md'), """\
-# Changelog
-
-## [Unreleased]
-
-## [0.2.0] - 2026-02-03
-
-### Fixed
-- **Ext fix** (#12).
-
-## [0.1.0] - 2026-01-01
-
-### Added
-- **One**.
-""")
-        self.assertFalse((self.t.root / 'changelog.d/vscode/12.fixed.md').exists())
-        self.assertTrue((self.t.root / 'changelog.d/13.fixed.md').exists(), 'the crate fragment is untouched')
-
     def test_a_first_release_links_to_its_tag(self):
         self.t.write('CHANGELOG.md', '# C\n\n## [Unreleased]\n\n[Unreleased]: https://g/o/r/compare/v0.0.0...HEAD\n')
         self.t.write('changelog.d/1.added.md', '- first\n')
@@ -325,6 +281,22 @@ A preamble line.
         self.assertEqual(self.t.read('CHANGELOG.md'), '# C\n\n## [Unreleased]\n\n## [0.1.0] - 2026-02-03\n\n'
                          '### Added\n- first\n\n[Unreleased]: https://g/o/r/compare/v0.1.0...HEAD\n'
                          '[0.1.0]: https://g/o/r/releases/tag/v0.1.0\n')
+
+    def test_a_first_release_from_a_commits_footer_links_to_its_tag(self):
+        self.t.write('CHANGELOG.md', '# C\n\n## [Unreleased]\n\n[Unreleased]: https://g/o/r/commits/main\n')
+        self.t.write('changelog.d/+first.added.md', '- first\n')
+        status, _, err = self.collect(version='0.1.0')
+        self.assertEqual(status, 0, err)
+        self.assertEqual(self.t.read('CHANGELOG.md'), '# C\n\n## [Unreleased]\n\n## [0.1.0] - 2026-02-03\n\n'
+                         '### Added\n- first\n\n[Unreleased]: https://g/o/r/compare/v0.1.0...HEAD\n'
+                         '[0.1.0]: https://g/o/r/releases/tag/v0.1.0\n')
+
+    def test_component_defaults_to_the_crate(self):
+        self.t.write('changelog.d/1.added.md', '- x\n')
+        status, _, err = run(['collect', '--root', str(self.t.root), '--version', '0.3.0',
+                              '--date', '2026-02-03'])
+        self.assertEqual(status, 0, err)
+        self.assertIn('## [0.3.0] - 2026-02-03', self.t.read('CHANGELOG.md'))
 
     def test_dry_run_prints_the_section_and_changes_nothing(self):
         self.t.write('CHANGELOG.md', CRATE_CHANGELOG.replace(
@@ -372,25 +344,6 @@ A preamble line.
         self.assertEqual(path.stat().st_mode & 0o777, 0o644)
 
 
-class ExtensionVisibilityTests(unittest.TestCase):
-    def test_shipped_paths_are_user_visible(self):
-        for path in ('editors/vscode/src/extension.ts', 'editors/vscode/package.json',
-                     'editors/vscode/media/icon.svg'):
-            self.assertTrue(cl.is_user_visible(path), path)
-
-    def test_build_test_and_document_paths_are_not(self):
-        for path in ('editors/vscode/CHANGELOG.md', 'editors/vscode/README.md', 'editors/vscode/package-lock.json',
-                     'editors/vscode/tsconfig.json', 'editors/vscode/esbuild.mjs', 'editors/vscode/.vscodeignore',
-                     'editors/vscode/src/tree.test.ts', 'editors/vscode/test/x.ts', 'src/main.rs',
-                     'changelog.d/vscode/1.fixed.md'):
-            self.assertFalse(cl.is_user_visible(path), path)
-
-    def test_manifest_dev_keys_do_not_ship(self):
-        self.assertFalse(cl.manifest_ships('{"version": "1", "scripts": {}}', '{"version": "2", "scripts": {"a": 1}}'))
-        self.assertTrue(cl.manifest_ships('{"contributes": {}}', '{"contributes": {"x": 1}}'))
-        self.assertTrue(cl.manifest_ships('{', '{}'))
-
-
 class WaiverTests(unittest.TestCase):
     def test_trailers_in_the_last_paragraph_only(self):
         self.assertEqual(cl.waivers(['subject\n\nChangelog: none docs only']), {'none'})
@@ -406,8 +359,6 @@ class CheckPrTests(unittest.TestCase):
 
     def setUp(self):
         self.t = TempRoot()
-        self.t.write('editors/vscode/package.json', '{"version": "0.1.0", "contributes": {}}\n')
-        self.t.write('editors/vscode/src/extension.ts', 'export {};\n')
         self.t.write('src/main.rs', 'fn main() {}\n')
         self.git('init', '-q', '-b', 'main')
         self.git('config', 'user.email', 't@example.com')
@@ -501,9 +452,9 @@ class CheckPrTests(unittest.TestCase):
         self.assertFails(self.check(), 'CHANGELOG.md is edited directly')
 
     def test_editing_a_changelog_directly_with_changelog_none_still_fails(self):
-        self.t.write('editors/vscode/CHANGELOG.md', VSCODE_CHANGELOG.replace('- **One**.', '- **One!**.'))
+        self.t.write('CHANGELOG.md', CRATE_CHANGELOG.replace('**Two** (#2).', '**Two!** (#2).'))
         self.commit('docs: x\n\nChangelog: none docs')
-        self.assertFails(self.check(), 'editors/vscode/CHANGELOG.md is edited directly')
+        self.assertFails(self.check(), 'CHANGELOG.md is edited directly')
 
     def test_amend_released_waives_a_direct_edit(self):
         self.t.write('CHANGELOG.md', CRATE_CHANGELOG.replace('**Two** (#2).', '**Two, corrected** (#2).'))
@@ -526,8 +477,8 @@ class CheckPrTests(unittest.TestCase):
         self.assertPasses(result)
         self.assertIn('fragment requirement waived: release pull request', result.notes)
 
-    def release(self, version='0.3.0', component='crate'):
-        status, _, err = run(['collect', '--root', str(self.t.root), '--component', component,
+    def release(self, version='0.3.0'):
+        status, _, err = run(['collect', '--root', str(self.t.root), '--component', 'crate',
                               '--version', version, '--date', '2026-02-03'])
         self.assertEqual(status, 0, err)
 
@@ -549,46 +500,10 @@ class CheckPrTests(unittest.TestCase):
                 result = cl.check_pr(self.t.root, 'main', 'HEAD', queue=queue)
                 self.assertFails(result, 'leaves 1 fragment(s) unconsumed (changelog.d/43.fixed.md)')
 
-    def test_a_crate_release_ignores_extension_fragments(self):
-        self.t.write('changelog.d/vscode/44.fixed.md', '- ext\n')
-        self.t.write('changelog.d/42.added.md', '- x\n')
-        self.commit('feat: x')
-        self.git('checkout', '-q', '-B', 'main')
-        self.git('checkout', '-q', '-b', 'release')
-        self.release()
-        self.commit('chore(release): prepare release v0.3.0')
-        self.assertPasses(self.check())
-
-    def test_a_crate_release_does_not_waive_the_extension_fragment(self):
-        self.t.write('changelog.d/42.added.md', '- x\n')
-        self.commit('feat: x')
-        self.git('checkout', '-q', '-B', 'main')
-        self.git('checkout', '-q', '-b', 'release')
-        self.release()
-        self.t.write('editors/vscode/src/extension.ts', 'export const x = 1;\n')
-        self.commit('chore(release): prepare release v0.3.0')
-        self.assertFails(self.check(), 'changes the VS Code extension')
-
-    def test_an_extension_release_waives_the_extension_fragment(self):
-        self.t.write('changelog.d/vscode/42.fixed.md', '- x\n')
-        self.commit('fix(vscode): x')
-        self.git('checkout', '-q', '-B', 'main')
-        self.git('checkout', '-q', '-b', 'release')
-        self.release('0.2.0', 'vscode')
-        self.t.write('editors/vscode/package.json', '{"version": "0.2.0", "contributes": {}}\n')
-        self.commit('chore(release): prepare vscode extension release v0.2.0')
-        self.assertPasses(self.check())
-
     def test_amend_released_does_not_cover_unreleased(self):
         self.t.write('CHANGELOG.md', CRATE_CHANGELOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n- hand\n'))
         self.commit('feat: x\n\nChangelog: amend-released not really')
         self.assertFails(self.check(), 'changes `## [Unreleased]` by hand')
-
-    def test_amend_released_does_not_waive_the_extension_fragment(self):
-        self.t.write('CHANGELOG.md', CRATE_CHANGELOG.replace('**Two** (#2).', '**Two, corrected** (#2).'))
-        self.t.write('editors/vscode/src/extension.ts', 'export const x = 1;\n')
-        self.commit('fix: x\n\nChangelog: amend-released wrong claim')
-        self.assertFails(self.check(), 'changes the VS Code extension')
 
     def test_the_queue_skips_the_fragment_requirement_but_not_a_direct_edit(self):
         self.t.write('src/main.rs', 'fn main() { }\n')
@@ -598,46 +513,10 @@ class CheckPrTests(unittest.TestCase):
         self.commit('feat: y')
         self.assertFails(cl.check_pr(self.t.root, 'main', 'HEAD', queue=True), 'CHANGELOG.md is edited directly')
 
-    def test_a_non_ascii_extension_path_is_seen(self):
-        self.t.write('editors/vscode/media/icône.svg', '<svg/>\n')
-        self.t.write('changelog.d/42.fixed.md', '- crate note\n')
-        self.commit('feat(vscode): icon')
-        self.assertFails(self.check(), 'editors/vscode/media/icône.svg')
-
     def test_a_release_title_alone_does_not_waive(self):
         self.t.write('src/main.rs', 'fn main() { }\n')
         self.commit('chore(release): prepare release v0.3.0')
         self.assertFails(self.check(), 'adds no changelog fragment')
-
-    def test_an_extension_change_needs_an_extension_fragment(self):
-        self.t.write('editors/vscode/src/extension.ts', 'export const x = 1;\n')
-        self.t.write('changelog.d/42.fixed.md', '- crate note\n')
-        self.commit('feat(vscode): x')
-        self.assertFails(self.check(), 'changes the VS Code extension (editors/vscode/src/extension.ts)')
-
-    def test_an_extension_fragment_alone_satisfies_both_rules(self):
-        self.t.write('editors/vscode/src/extension.ts', 'export const x = 1;\n')
-        self.t.write('changelog.d/vscode/42.fixed.md', '- ext note\n')
-        self.commit('feat(vscode): x')
-        self.assertPasses(self.check())
-
-    def test_an_extension_change_with_changelog_none_passes(self):
-        self.t.write('editors/vscode/src/extension.ts', 'export const x = 1;\n')
-        self.commit('refactor(vscode): x\n\nChangelog: none no behaviour change')
-        self.assertPasses(self.check())
-
-    def test_extension_tests_and_dev_manifest_keys_need_no_extension_fragment(self):
-        self.t.write('editors/vscode/src/extension.test.ts', 'test\n')
-        self.t.write('editors/vscode/package.json', '{"version": "0.2.0", "contributes": {}}\n')
-        self.t.write('changelog.d/42.fixed.md', '- crate note\n')
-        self.commit('test(vscode): x')
-        self.assertPasses(self.check())
-
-    def test_a_shipping_manifest_change_needs_an_extension_fragment(self):
-        self.t.write('editors/vscode/package.json', '{"version": "0.1.0", "contributes": {"x": 1}}\n')
-        self.t.write('changelog.d/42.fixed.md', '- crate note\n')
-        self.commit('feat(vscode): x')
-        self.assertFails(self.check(), 'editors/vscode/package.json')
 
     def test_judged_from_the_merge_base(self):
         self.t.write('changelog.d/42.added.md', '- x\n')
@@ -673,7 +552,7 @@ class RepositoryTests(unittest.TestCase):
         count, errors = cl.validate_all(cl.ROOT, list(cl.COMPONENTS.values()))
         self.assertEqual(errors, [])
 
-    def test_both_changelogs_can_be_released(self):
+    def test_every_changelog_can_be_released(self):
         for component in cl.COMPONENTS.values():
             with self.subTest(component=component.name):
                 fragments, _ = cl.load_fragments(cl.ROOT, component)

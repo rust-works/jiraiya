@@ -70,10 +70,10 @@ Include reproduction steps for complex scenarios.
 ### Test Commands
 ```bash
 # Core test suite
-cargo test
+cargo test --all-features
 
 # Code quality checks
-cargo clippy -- -D warnings
+cargo clippy --all-features --all-targets -- -D warnings
 cargo fmt --check
 
 # Build validation
@@ -110,7 +110,7 @@ Highlight security, performance, or architecture concerns.
 - [ ] I have performed a self-review of my own code
 - [ ] I have commented my code, particularly in hard-to-understand areas
 - [ ] I have made corresponding changes to the documentation
-- [ ] I have added a changelog fragment (`changelog.d/<issue>.<type>.md`, plus `changelog.d/vscode/` for a user-visible extension change) or a `Changelog: none <reason>` commit trailer, and have not edited `CHANGELOG.md` directly ([changelog.d/README.md](../changelog.d/README.md))
+- [ ] I have added a changelog fragment (`changelog.d/<issue>.<type>.md`) or a `Changelog: none <reason>` commit trailer, and have not edited `CHANGELOG.md` directly ([changelog.d/README.md](../changelog.d/README.md))
 - [ ] My changes generate no new warnings
 - [ ] I have added tests that prove my fix is effective or that my feature works
 - [ ] New and existing unit tests pass locally with my changes
@@ -155,10 +155,8 @@ Include any special deployment considerations.
 Environment variables, database migrations, configuration changes.
 -->
 - [ ] No special deployment requirements
-- [ ] Database migration required
 - [ ] Environment variable changes required
 - [ ] Configuration file updates required
-- [ ] Service restart required
 
 ## Additional Notes
 <!-- 

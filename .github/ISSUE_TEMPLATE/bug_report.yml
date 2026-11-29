@@ -24,10 +24,8 @@ body:
       label: Steps to Reproduce
       description: Please provide detailed steps to reproduce the issue
       placeholder: |
-        1. Run command '...'
-        2. Click on '....'
-        3. Scroll down to '....'
-        4. See error
+        1. Run command 'jiraiya ...'
+        2. See error
     validations:
       required: true
       
@@ -53,7 +51,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: What version of omni-dev are you running?
+      description: What version of jiraiya are you running? (`jiraiya --version`)
       options:
         - 0.1.0 (Default)
         - main branch
@@ -69,8 +67,9 @@ body:
         Please provide information about your environment:
       value: |
         - OS: [e.g. Ubuntu 20.04, macOS 13.0, Windows 11]
-        - Rust version: [e.g. 1.70.0]
-        - omni-dev version: [e.g. 0.1.0]
+        - Rust version (if built from source): [e.g. 1.92.0]
+        - jiraiya version: [e.g. 0.1.0]
+        - Atlassian deployment: [e.g. Jira Cloud, Confluence Cloud]
       render: markdown
     validations:
       required: true

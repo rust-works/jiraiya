@@ -62,17 +62,17 @@ Add description here.
 ✅ **ALWAYS do this instead:**
 ```markdown
 ## Description
-This PR adds draft PR support with `--draft` and `--ready` CLI flags. The default behavior creates draft PRs, but users can override this via command-line flags or the `OMNI_DEV_DEFAULT_DRAFT_PR` configuration setting.
+This PR adds a `--dry-run` flag to `jiraiya confluence write`. With it, the command converts the JFM input to ADF and prints the diff against the live page instead of publishing it, so users can check a write before it changes the page. Without the flag the behaviour is unchanged.
 
 ## Changes Made
 **Core Changes:**
-- Added `--draft` and `--ready` flags to `CreatePrCommand` in `src/cli/git.rs`
-- Implemented `should_create_as_draft()` method with priority-based configuration resolution
-- Updated `create_github_pr()` to pass `--draft` flag to GitHub CLI when appropriate
+- Added the `--dry-run` flag to the Confluence `write` command in `src/cli/atlassian/confluence/write.rs`
+- Reused the existing ADF diff renderer from `src/atlassian/diff.rs` for the preview
+- Skipped the `PUT` to the content endpoint when `--dry-run` is set
 
 **Documentation:**
-- Updated help text to document new flags
-- Added configuration example to README
+- Updated help text to document the new flag
+- Added a dry-run example to README
 ```
 
 ### AI Generation Checklist

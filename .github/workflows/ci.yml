@@ -3,14 +3,8 @@ name: CI
 on:
   push:
     branches: [ main ]
-    # Crate release tags only. GitHub's `*` matches everything except `/`, so a
-    # bare `v*` also matches the extension's own `vscode-v*` tags — pushing one
-    # would fire the full crate CI, whose Coverage job then 404s on the in-flight
-    # crate release's binary (#1289). The `!vscode-*` exclusion mirrors #1288's
-    # release.yml fix; those tags stay owned by vscode-extension-release.yml.
     tags:
       - 'v*'
-      - '!vscode-*'
   pull_request:
     branches: [ main ]
   # Merge queue entries. The queue builds a `gh-readonly-queue/main/...` branch
@@ -28,14 +22,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Path-split gate (#609). Docs/skills-only PRs skip the heavy jobs while still
+  # Path-split gate. Docs/skills-only PRs skip the heavy jobs while still
   # publishing every required status context, so they merge in seconds without
   # deadlocking branch protection. A single gate is the source of truth for the
-  # split — no twin `ci-skip.yml` whose stub names must be hand-mirrored against
-  # this matrix (which would silently rot when the matrix or protection set
-  # changes). Non-PR events (main pushes, release tags, merge queue entries)
-  # always take the full path. `src/templates/*.md` are include_str!-compiled and unit-tested
-  # (ADR-0030), so the doc set scopes `*.md` to the repo root only — never
+  # split. Non-PR events (main pushes, release tags, merge queue entries) always
+  # take the full path. `src/templates/*.md` are include_str!-compiled and
+  # unit-tested, so the doc set scopes `*.md` to the repo root only — never
   # `**/*.md` — and anything not explicitly a doc runs full CI (fail-safe).
   gate:
     name: Gate
@@ -71,9 +63,8 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     strategy:
-      # A single flaky/failing leg must not cancel the other five: one red leg
-      # (e.g. a transient test flake) would otherwise hide whether the rest are
-      # healthy, which reads as a wholly broken run on a release. See #1348.
+      # A single flaky/failing leg must not cancel the others: one red leg would
+      # otherwise hide whether the rest are healthy.
       fail-fast: false
       matrix:
         rust:
@@ -81,8 +72,8 @@ jobs:
           - beta
           - nightly
         features:
-          - ""
-          - "mcp"
+          - default
+          - all
     steps:
     - uses: actions/checkout@v7
       if: needs.gate.outputs.code == 'true'
@@ -96,10 +87,10 @@ jobs:
     - name: Run tests
       if: needs.gate.outputs.code == 'true'
       run: |
-        if [ -z "${{ matrix.features }}" ]; then
-          cargo test --verbose
+        if [ "${{ matrix.features }}" = "all" ]; then
+          cargo test --all-features --verbose
         else
-          cargo test --features "${{ matrix.features }}" --verbose
+          cargo test --verbose
         fi
 
   mcp-build:
@@ -111,8 +102,8 @@ jobs:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
     - uses: Swatinem/rust-cache@v2
-    - name: Build omni-dev-mcp (release)
-      run: cargo build --release --features mcp --bin omni-dev-mcp
+    - name: Build jiraiya-mcp (release)
+      run: cargo build --release --features mcp --bin jiraiya-mcp
 
   windows-build:
     name: Windows Build
@@ -120,14 +111,14 @@ jobs:
     if: needs.gate.outputs.code == 'true'
     runs-on: windows-latest
     # Mirrors the release.yml win-msvc binary build so platform-portability
-    # regressions (e.g. the Unix-only daemon, #1041) are caught on every PR
-    # rather than only when a release tag is pushed.
+    # regressions are caught on every PR rather than only when a release tag is
+    # pushed.
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
     - uses: Swatinem/rust-cache@v2
     - name: Build binaries (release, mcp)
-      run: cargo build --release --features mcp --bin omni-dev --bin omni-dev-mcp
+      run: cargo build --release --features mcp --bin jiraiya --bin jiraiya-mcp
 
   fmt:
     name: Rustfmt
@@ -151,8 +142,8 @@ jobs:
     strategy:
       matrix:
         features:
-          - ""
-          - "mcp"
+          - default
+          - all
     steps:
     - uses: actions/checkout@v7
       if: needs.gate.outputs.code == 'true'
@@ -165,10 +156,10 @@ jobs:
     - name: Run clippy
       if: needs.gate.outputs.code == 'true'
       run: |
-        if [ -z "${{ matrix.features }}" ]; then
-          cargo clippy --all-targets -- -D warnings
+        if [ "${{ matrix.features }}" = "all" ]; then
+          cargo clippy --all-features --all-targets -- -D warnings
         else
-          cargo clippy --all-targets --features "${{ matrix.features }}" -- -D warnings
+          cargo clippy --all-targets -- -D warnings
         fi
 
   docs:
@@ -184,15 +175,14 @@ jobs:
       if: needs.gate.outputs.code == 'true'
     - name: Build docs
       if: needs.gate.outputs.code == 'true'
-      run: cargo doc --no-deps --document-private-items
+      run: cargo doc --no-deps --document-private-items --all-features
 
   coverage:
     name: Coverage
     needs: gate
-    # Skip on tag pushes (#1289). The action installs patchcov independently
-    # of omni-dev releases. Coverage is meaningful
-    # on PRs (diff comment) and main pushes (baseline publish); a tag has no PR
-    # and its commit was already validated on main, so skipping loses nothing.
+    # Skip on tag pushes: a tag has no PR and its commit was already validated
+    # on main, so skipping loses nothing. Coverage is meaningful on PRs (diff
+    # comment) and main pushes (baseline publish).
     if: needs.gate.outputs.code == 'true' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -203,16 +193,12 @@ jobs:
       with:
         fetch-depth: 0          # full history so `git merge-base` can resolve the PR's fork point
     # The coverage pipeline — cargo-llvm-cov run, merge-base baseline (download
-    # + git-worktree recompute fallback), `patchcov diff` sticky PR
-    # comment, summary + artifacts, baseline publish on main, and the line gate
-    # — is packaged in action-works/patchcov-action (patchcov-based, #2200, #2206).
-    # worktree-system-deps installs the ALSA headers only on the merge-base
-    # recompute path, for fork points that predate the cpal/voice removal
-    # (#980); a no-op once the merge-base is itself cpal-free.
+    # + git-worktree recompute fallback), `patchcov diff` sticky PR comment,
+    # summary + artifacts, baseline publish on main, and the line gate — is
+    # packaged in action-works/patchcov-action.
     - uses: action-works/patchcov-action@v2.0
       with:
         fail-under-lines: 30
-        worktree-system-deps: libasound2-dev
 
   audit:
     name: Security Audit

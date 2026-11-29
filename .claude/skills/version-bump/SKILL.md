@@ -28,6 +28,8 @@ Bump MAJOR when you make incompatible API changes:
 - Renamed public APIs
 - Changed default behavior that breaks existing usage
 - Removed CLI flags or changed their meaning
+- Renamed or removed MCP tools, or changed their parameters incompatibly
+- Changed the JFM syntax so existing documents read or write differently
 - Changed configuration file format incompatibly
 
 ### MINOR (0.X.0) - New Features
@@ -75,7 +77,7 @@ For versions < 1.0.0 (like this project):
 
 1. Review all changes since last release:
    ```bash
-   git log --oneline $(git describe --tags --abbrev=0)..HEAD
+   git log --oneline $(git describe --tags --abbrev=0 --match 'v[0-9]*')..HEAD
    ```
 
 2. Check for breaking changes:
@@ -93,6 +95,6 @@ For versions < 1.0.0 (like this project):
 
 When bumping version, update:
 
-1. **Cargo.toml** - `version = "X.Y.Z"`
+1. **Cargo.toml** - `version = "X.Y.Z"` (and `Cargo.lock`, via `cargo check`)
 2. **CHANGELOG.md** - Run `python3 scripts/changelog.py collect --component crate --version X.Y.Z`, which adds the `## [X.Y.Z] - YYYY-MM-DD` section from the `changelog.d/` fragments
 3. **Version links** - `collect` updates the comparison URLs at the bottom of CHANGELOG.md; check them

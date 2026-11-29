@@ -1,0 +1,1 @@
+- **Initial release**: the Jira, Confluence and JFM commands and the MCP server (`jiraiya-mcp`), extracted from [omni-dev](https://github.com/rust-works/omni-dev) into a standalone crate.

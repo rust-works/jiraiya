@@ -2,12 +2,12 @@
   "permissions": {
     "allow": [
       "Bash(.claude/hooks/check-snapshots.sh)",
-      "Bash(target/debug/omni-dev:*)",
-      "Bash(target/release/omni-dev:*)",
-      "Bash(target/debug/deps/omni_dev-*:*)",
-      "Bash(target/debug/deps/omni_dev:*)",
-      "Bash(target/release/deps/omni_dev-*:*)",
-      "Bash(target/release/deps/omni_dev:*)",
+      "Bash(target/debug/jiraiya:*)",
+      "Bash(target/release/jiraiya:*)",
+      "Bash(target/debug/deps/jiraiya-*:*)",
+      "Bash(target/debug/deps/jiraiya:*)",
+      "Bash(target/release/deps/jiraiya-*:*)",
+      "Bash(target/release/deps/jiraiya:*)",
       "Bash(git diff *)",
       "Bash(ls -la /Users/jky/.claude/plans/ 2>/dev/null | head -5)",
       "Bash(pdftotext *)",

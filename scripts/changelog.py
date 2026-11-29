@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Changelog fragments: validate them, check a pull request carries one, assemble a release.
 
-Every pull request used to add its bullet at the top of `## [Unreleased]`, so
-any two in flight conflicted on the same hunk, and a branch forked before a
-release could have git apply its bullet inside the section the release had
-just closed (#2129).  Each pull request now adds its own file instead (#2213),
-and this script renders the files into the release section at release time.
+If every pull request added its bullet at the top of `## [Unreleased]`, any
+two in flight would conflict on the same hunk, and a branch forked before a
+release could have git apply its bullet inside the section the release had just
+closed.  Each pull request adds its own file instead, and this script renders
+the files into the release section at release time.
 
     changelog.d/<id>.<type>[.<n>].md           the crate, CHANGELOG.md
-    changelog.d/vscode/<id>.<type>[.<n>].md    the extension, editors/vscode/CHANGELOG.md
 
   <id>    an issue number (`2213`), or `+<slug>` (`+fix-typo`) for a pull request with none
   <type>  added | changed | deprecated | removed | fixed | security | ci | docs
@@ -20,16 +19,15 @@ with any continuation or nested-bullet lines indented.
 Subcommands:
 
   check      validate every fragment's name, type and body
-  check-pr   also require the pull request to add or edit a fragment (and an
-             extension fragment for a user-visible `editors/vscode/` change),
-             and to leave the changelogs themselves alone, unless waived
-  collect    render one component's fragments into `## [X.Y.Z] - DATE`, carry
+  check-pr   also require the pull request to add or edit a fragment, and to
+             leave the changelog itself alone, unless waived
+  collect    render the fragments into `## [X.Y.Z] - DATE`, carry
              whatever is under `## [Unreleased]` into it verbatim, update the
              compare links and delete the consumed fragments (`--dry-run` previews)
 
 Waivers are commit trailers: `Changelog: none <reason>` for a change with no
 user-visible effect, `Changelog: amend-released <reason>` to correct published
-notes in a changelog directly.  Standard library only; see changelog.d/README.md.
+notes in the changelog directly.  Standard library only; see changelog.d/README.md.
 
 Exit status: 0 clean, 1 findings, 2 usage or git error.
 """
@@ -38,8 +36,6 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import fnmatch
-import json
 import os
 import re
 import subprocess
@@ -60,17 +56,18 @@ class Component:
     fragments: str
     tag_prefix: str
     # Whether the changelog keeps a `[Unreleased]: .../compare/...` link footer that
-    # a release must update.  The extension's changelog has none.
+    # a release must update.
     links: bool
 
 
+# One component today; the table keeps a second changelog (a companion package with
+# its own release tags) a one-line addition.
 COMPONENTS = {
     'crate': Component('crate', 'CHANGELOG.md', 'changelog.d', 'v', links=True),
-    'vscode': Component('vscode', 'editors/vscode/CHANGELOG.md', 'changelog.d/vscode', 'vscode-v', links=False),
 }
 
 # (type, section heading), in the order a rendered release lists them: Keep a
-# Changelog's six, then the two sections omni-dev adds after them.
+# Changelog's six, then the two sections this project adds after them.
 TYPES = [
     ('added', 'Added'),
     ('changed', 'Changed'),
@@ -83,10 +80,9 @@ TYPES = [
 ]
 TYPE_NAMES = dict(TYPES)
 
-# Entries in a fragment directory that are not fragments.  The crate's directory
-# holds the extension's as a subdirectory.
+# Entries in a fragment directory that are not fragments.
 NOT_FRAGMENTS = {'README.md'}
-SUBDIRECTORIES = {'crate': {'vscode'}, 'vscode': set()}
+SUBDIRECTORIES: dict[str, set[str]] = {'crate': set()}
 
 FRAGMENT_RE = re.compile(
     r'^(?P<id>[1-9][0-9]*|\+[a-z0-9][a-z0-9-]*)'
@@ -100,20 +96,6 @@ RELEASE_HEADING_RE = re.compile(r'^## \[(?P<version>[0-9][^\]]*)\]', re.MULTILIN
 # A line the changelog's own structure is found by: a heading or a link definition.
 STRUCTURAL_LINE_RE = re.compile(r'^(?:#|\[[^\]]+\]: )')
 TRAILER_RE = re.compile(r'^Changelog:[ \t]*(?P<kind>none|amend-released)(?:[ \t].*)?$', re.IGNORECASE)
-
-EXTENSION_DIR = 'editors/vscode'
-EXTENSION_MANIFEST = f'{EXTENSION_DIR}/package.json'
-# Top-level names in the extension directory that never ship behaviour: documents,
-# the lockfile, and build or lint configuration.
-EXTENSION_NOT_USER_VISIBLE = (
-    'CHANGELOG.md', 'README.md', 'LICENSE*', 'package-lock.json',
-    'tsconfig*.json', 'esbuild*', '*.config.*', '.*',
-)
-# Manifest keys that change how the extension is built, not what it does.
-MANIFEST_DEV_KEYS = ('devDependencies', 'scripts', 'version')
-TEST_FILE = re.compile(r'\.(test|spec)\.[cm]?[jt]sx?$')
-TEST_DIRS = frozenset({'test', 'tests', '__tests__'})
-
 
 class ChangelogError(Exception):
     """A problem the user must fix; printed without a traceback."""
@@ -283,15 +265,17 @@ def build_release(changelog_text: str, fragments: list[Fragment], version: str, 
 
 def update_links(tail: str, version: str, component: Component) -> str:
     """Point `[Unreleased]` at the new tag and add the new version's compare link."""
+    # Before the first release there is no tag to compare from, so the footer may
+    # point at the branch's history instead (`[Unreleased]: <repo>/commits/main`).
     link_re = re.compile(
-        r'^\[Unreleased\]: (?P<base>\S+?)/compare/' + re.escape(component.tag_prefix)
-        + r'[^\s]+\.\.\.HEAD[ \t]*$', re.MULTILINE)
+        r'^\[Unreleased\]: (?P<base>\S+?)/(?:compare/' + re.escape(component.tag_prefix)
+        + r'[^\s]+\.\.\.HEAD|commits/[^\s/]+)[ \t]*$', re.MULTILINE)
     m = link_re.search(tail)
     if not m:
         if component.links:
             raise ChangelogError(
                 f"{component.changelog} has no '[Unreleased]: .../compare/{component.tag_prefix}X...HEAD' "
-                'link to update')
+                "(or, before the first release, '[Unreleased]: .../commits/<branch>') link to update")
         return tail
     previous = RELEASE_HEADING_RE.search(tail)
     base, tag = m['base'], component.tag_prefix
@@ -319,38 +303,6 @@ def write_atomically(path: Path, text: str) -> None:
 
 
 # --- check-pr ------------------------------------------------------------------
-
-def is_user_visible(path: str) -> bool:
-    """Whether a changed path can alter what a user of the extension gets.
-
-    Everything under the extension directory is, except tests, documents, the
-    lockfile, build and lint configuration and dotfiles.  Defaulting to "yes"
-    means a new shipped directory is caught rather than silently missed.
-    """
-    prefix = EXTENSION_DIR + '/'
-    if not path.startswith(prefix):
-        return False
-    parts = path[len(prefix):].split('/')
-    if any(part.startswith('.') for part in parts):
-        return False
-    if len(parts) == 1 and any(fnmatch.fnmatchcase(parts[0], pattern) for pattern in EXTENSION_NOT_USER_VISIBLE):
-        return False
-    return not (TEST_FILE.search(parts[-1]) or TEST_DIRS.intersection(parts[:-1]))
-
-
-def manifest_ships(before: str | None, after: str | None) -> bool:
-    """Whether a `package.json` change alters more than the extension's build.
-
-    Dev dependencies, scripts and the version do not reach a user, so a bump of any
-    of them needs no entry.  A manifest that cannot be read counts as shipping.
-    """
-    try:
-        trimmed = [{k: v for k, v in json.loads(text or '{}').items() if k not in MANIFEST_DEV_KEYS}
-                   for text in (before, after)]
-    except (ValueError, AttributeError):
-        return True
-    return trimmed[0] != trimmed[1]
-
 
 def waivers(messages: list[str]) -> set[str]:
     """The `Changelog: none` / `Changelog: amend-released` trailers of commit messages.
@@ -521,22 +473,6 @@ def check_pr(repo: Path, base: str, head: str, author: str = '', queue: bool = F
             '`Changelog: none <reason>` trailer to a commit.')
     elif waived:
         notes.append(f'fragment requirement waived: {waived}')
-
-    visible = [c.path for c in changed if is_user_visible(c.path)]
-    if EXTENSION_MANIFEST in visible and not manifest_ships(
-            read_at(repo, since, EXTENSION_MANIFEST), read_at(repo, head, EXTENSION_MANIFEST)):
-        visible.remove(EXTENSION_MANIFEST)
-    # Only the extension's own release, a bot or `Changelog: none` waives its fragment.
-    extension_waived = ('extension release' if 'vscode' in released else None) or bot or none
-    if visible and 'vscode' not in present:
-        if extension_waived:
-            notes.append(f'extension fragment waived: {extension_waived}')
-        else:
-            shown = ', '.join(sorted(visible)[:3]) + (f' and {len(visible) - 3} more' if len(visible) > 3 else '')
-            errors.append(
-                f'this pull request changes the VS Code extension ({shown}) but adds no fragment under '
-                f'{COMPONENTS["vscode"].fragments}/. If the change is not user-visible after all, add a '
-                '`Changelog: none <reason>` trailer to a commit.')
     return PrCheck(since, notes, errors)
 
 
@@ -626,9 +562,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(sp, component_required=False):
         sp.add_argument('--root', default=str(ROOT), help='repository root (default: this checkout)')
-        sp.add_argument('--component', choices=sorted(COMPONENTS), required=component_required,
-                        help='crate (CHANGELOG.md) or vscode (editors/vscode/CHANGELOG.md)'
-                             + ('' if component_required else '; default: both'))
+        sp.add_argument('--component', choices=sorted(COMPONENTS),
+                        default='crate' if component_required else None,
+                        help='the changelog to act on: crate (CHANGELOG.md)'
+                             + ('; default: crate' if component_required else '; default: all'))
 
     sp = sub.add_parser('check', help='validate every fragment')
     common(sp)
@@ -643,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help='judge a merge-queue entry: the changelog rules only, not the fragment requirements')
     sp.set_defaults(func=cmd_check_pr)
 
-    sp = sub.add_parser('collect', help='render one component\'s fragments into a release section')
+    sp = sub.add_parser('collect', help='render the fragments into a release section')
     common(sp, component_required=True)
     sp.add_argument('--version', required=True)
     sp.add_argument('--date', default='', help='YYYY-MM-DD (default: today)')
