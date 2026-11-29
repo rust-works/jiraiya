@@ -11,8 +11,11 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
-use crate::atlassian::document::{content_item_to_document, issue_to_jfm_document, JfmDocument};
-use crate::atlassian::jira_types::FieldSelection;
+use crate::atlassian::document::{
+    content_item_to_document, issue_to_jfm_document, JfmDocument, JfmFrontmatter,
+};
+use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
+use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 
 use super::format::ContentFormat;
 
@@ -147,6 +150,11 @@ pub fn print_dry_run(id: &str, adf: &AdfDocument, title: &str, source: Option<&s
     if !title.is_empty() {
         println!("  Title: {title}");
     }
+    print_adf_and_validation(adf, source)
+}
+
+/// Prints `adf` and its validation result, failing on any violation.
+fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<()> {
     println!(
         "\nADF output:\n{}",
         serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
@@ -332,7 +340,117 @@ pub fn print_jira_dry_run_with_custom_fields(
     Ok(())
 }
 
-/// Interactive fetch-edit-push cycle.
+/// Renders the field changes and description effect of a JIRA document write.
+fn describe_jira_plan(plan: &FieldPlan, writes_description: bool) -> String {
+    let mut out = String::new();
+    if plan.changes.is_empty() {
+        out.push_str("Field changes: none\n");
+    } else {
+        out.push_str("Field changes:\n");
+        for change in plan.changes.values() {
+            out.push_str(&format!("  {change}\n"));
+        }
+    }
+    out.push_str(if writes_description {
+        "Description: (will overwrite)\n"
+    } else {
+        "Description: (unchanged)\n"
+    });
+    out
+}
+
+/// Reports what a document asked for that will not be written.
+pub fn print_write_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+/// Prints the dry run of a JIRA document write: the planned field changes,
+/// the converted description and its validation result.
+pub fn print_jira_document_dry_run(
+    key: &str,
+    plan: &FieldPlan,
+    adf: &AdfDocument,
+    source: &str,
+) -> Result<()> {
+    println!("Dry run for {key}:\n");
+    print!("{}", describe_jira_plan(plan, true));
+    print_write_warnings(&plan.warnings);
+    print_adf_and_validation(adf, Some(source))
+}
+
+/// Confirms and pushes the description and planned fields of a JIRA document.
+pub async fn run_write_jira_document(
+    key: &str,
+    description_adf: Option<&ValidatedAdfDocument>,
+    plan: &FieldPlan,
+    force: bool,
+    client: &AtlassianClient,
+) -> Result<()> {
+    print_write_warnings(&plan.warnings);
+    if description_adf.is_none() && plan.fields.is_empty() {
+        println!("No writable changes for {key}; nothing was sent.");
+        return Ok(());
+    }
+
+    if !force {
+        println!("About to update {key}:");
+        print!("{}", describe_jira_plan(plan, description_adf.is_some()));
+        print!("\nApply changes? [y/N] ");
+        io::stdout().flush()?;
+
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    client
+        .update_issue_with_custom_fields(key, description_adf, None, &plan.fields)
+        .await?;
+    println!("Updated {key} successfully.");
+    for change in plan.changes.values() {
+        println!("  {change}");
+    }
+
+    Ok(())
+}
+
+/// Prints the dry run of a JIRA document write when the issue cannot be read:
+/// the values the document and flags ask for, without saying which of them
+/// differ from the issue.
+pub fn print_jira_offline_dry_run(
+    key: &str,
+    adf: &AdfDocument,
+    document: &JiraDocument,
+    assignee: Option<&str>,
+    reporter: Option<&str>,
+    overrides: &std::collections::BTreeMap<String, serde_norway::Value>,
+) -> Result<()> {
+    println!("Dry run for {key}:");
+    let frontmatter = serde_norway::to_string(&JfmFrontmatter::Jira(document.frontmatter.clone()))
+        .context("Failed to serialize frontmatter")?;
+    println!("\nDocument frontmatter:\n{frontmatter}");
+    for section in &document.sections {
+        println!("Custom field section: {} ({})", section.name, section.id);
+    }
+    for (flag, value) in [("--assignee", assignee), ("--reporter", reporter)] {
+        if let Some(value) = value {
+            println!("{flag}: {value:?}");
+        }
+    }
+    for (name, value) in overrides {
+        let rendered =
+            serde_norway::to_string(value).context("Failed to serialize scalar as YAML")?;
+        println!("--set-field {name}: {}", rendered.trim());
+    }
+    print_adf_and_validation(adf, Some(&document.body))
+}
+
+/// Interactive fetch-edit-push cycle for content with a title and a body.
 pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> Result<()> {
     use tracing::debug;
 
@@ -345,60 +463,145 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
     let doc = content_item_to_document(&item, instance_url)?;
     let original_content = doc.render()?;
 
-    // 3. Write to temp file
+    // 3. Let the user edit it
+    let Some(final_content) = edit_in_temp_file(id, &original_content, &mut read_stdin_line)?
+    else {
+        return Ok(());
+    };
+
+    let final_doc = JfmDocument::parse(&final_content)?;
+    debug!(
+        "Parsed JFM document, body length: {} bytes",
+        final_doc.body.len()
+    );
+
+    let adf = markdown_to_adf(&final_doc.body)?;
+    debug!(
+        "Converted to ADF with {} top-level nodes",
+        adf.content.len()
+    );
+    if tracing::enabled!(tracing::Level::TRACE) {
+        let adf_json = serde_json::to_string_pretty(&adf)
+            .unwrap_or_else(|e| format!("<serialization error: {e}>"));
+        tracing::trace!("ADF payload:\n{adf_json}");
+    }
+    let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&final_doc.body))?;
+
+    let title_changed = final_doc.frontmatter.title() != original_title;
+    let title_update = if title_changed {
+        Some(final_doc.frontmatter.title())
+    } else {
+        None
+    };
+
+    api.update_content(id, &validated, title_update).await?;
+    println!("Updated {id} successfully.");
+    Ok(())
+}
+
+/// Interactive fetch-edit-push cycle for a JIRA issue. Applies every writable
+/// frontmatter field the user changed, and the description if the body changed.
+pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &str) -> Result<()> {
+    println!("Fetching {key}...");
+    let issue = client.get_issue(key).await?;
+    let original_content = issue_to_jfm_document(&issue, instance_url)?.render()?;
+
+    let Some(final_content) = edit_in_temp_file(key, &original_content, &mut read_stdin_line)?
+    else {
+        return Ok(());
+    };
+
+    apply_jira_edit(key, client, &issue, &original_content, &final_content).await
+}
+
+/// Writes the difference between the document the editor was given and the one
+/// it returned.
+async fn apply_jira_edit(
+    key: &str,
+    client: &AtlassianClient,
+    original: &JiraIssue,
+    original_content: &str,
+    final_content: &str,
+) -> Result<()> {
+    let before = JiraDocument::parse(original_content)?;
+    let after = JiraDocument::parse(final_content)?;
+
+    // An untouched body is not sent: converting it back could only lose detail.
+    let description = if after.body.trim_end() == before.body.trim_end() {
+        None
+    } else {
+        let adf = markdown_to_adf(&after.body)?;
+        Some(ValidatedAdfDocument::try_new_with_source(
+            adf,
+            Some(&after.body),
+        )?)
+    };
+
+    // Compare with the issue as the user saw it, so that a change someone else
+    // made while the editor was open is not reverted. Custom fields were not
+    // part of that view, so any the user added are compared with the current ones.
+    let mut baseline = original.clone();
+    if after.has_custom_values() {
+        baseline.custom_fields = client
+            .get_issue_with_fields(key, after.field_selection())
+            .await?
+            .custom_fields;
+    }
+
+    let plan = plan_document_fields(
+        client,
+        key,
+        &after,
+        &baseline,
+        &std::collections::BTreeMap::new(),
+        &mut None,
+    )
+    .await?;
+
+    run_write_jira_document(key, description.as_ref(), &plan, true, client).await
+}
+
+/// Reads one menu answer. Stdin is not held locked between answers because
+/// [`open_editor`] reads it too.
+fn read_stdin_line(buffer: &mut String) -> io::Result<usize> {
+    io::stdin().read_line(buffer)
+}
+
+/// Writes `original` to a temporary file and runs the accept/show/edit/quit
+/// menu over it. Returns the final content when the user accepts a change, and
+/// `None` when there is nothing to apply.
+fn edit_in_temp_file(
+    id: &str,
+    original: &str,
+    read_line: &mut dyn FnMut(&mut String) -> io::Result<usize>,
+) -> Result<Option<String>> {
     let temp_dir = tempfile::tempdir()?;
     let temp_file = temp_dir.path().join(format!("{id}.md"));
-    fs::write(&temp_file, &original_content)?;
+    fs::write(&temp_file, original)?;
 
     println!("Saved to: {}", temp_file.display());
 
-    // 4. Interactive loop
     loop {
         print!("\n[A]ccept, [S]how, [E]dit, or [Q]uit? [a/s/e/q] ");
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        let mut answer = String::new();
+        if read_line(&mut answer)? == 0 {
+            println!("Cancelled.");
+            return Ok(None);
+        }
 
-        match input.trim().to_lowercase().as_str() {
+        match answer.trim().to_lowercase().as_str() {
             "a" | "accept" => {
                 let final_content =
                     fs::read_to_string(&temp_file).context("Failed to read temp file")?;
 
-                if final_content == original_content {
+                if final_content == original {
                     println!("No changes detected.");
-                    return Ok(());
+                    return Ok(None);
                 }
 
-                let final_doc = JfmDocument::parse(&final_content)?;
-                debug!(
-                    "Parsed JFM document, body length: {} bytes",
-                    final_doc.body.len()
-                );
-
-                let adf = markdown_to_adf(&final_doc.body)?;
-                debug!(
-                    "Converted to ADF with {} top-level nodes",
-                    adf.content.len()
-                );
-                if tracing::enabled!(tracing::Level::TRACE) {
-                    let adf_json = serde_json::to_string_pretty(&adf)
-                        .unwrap_or_else(|e| format!("<serialization error: {e}>"));
-                    tracing::trace!("ADF payload:\n{adf_json}");
-                }
-                let validated =
-                    ValidatedAdfDocument::try_new_with_source(adf, Some(&final_doc.body))?;
-
-                let title_changed = final_doc.frontmatter.title() != original_title;
-                let title_update = if title_changed {
-                    Some(final_doc.frontmatter.title())
-                } else {
-                    None
-                };
-
-                api.update_content(id, &validated, title_update).await?;
-                println!("Updated {id} successfully.");
-                return Ok(());
+                return Ok(Some(final_content));
             }
             "s" | "show" => {
                 let content = fs::read_to_string(&temp_file).context("Failed to read temp file")?;
@@ -409,7 +612,7 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
             }
             "q" | "quit" => {
                 println!("Cancelled.");
-                return Ok(());
+                return Ok(None);
             }
             _ => {
                 println!(
@@ -1413,5 +1616,93 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    // ── jira edit (issue #14) ──────────────────────────────────────
+
+    fn edit_issue() -> JiraIssue {
+        JiraIssue {
+            key: "PROJ-1".to_string(),
+            summary: "Title".to_string(),
+            description_adf: Some(serde_json::json!({
+                "version": 1,
+                "type": "doc",
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Body"}]}]
+            })),
+            status: Some("To Do".to_string()),
+            issue_type: Some("Task".to_string()),
+            assignee: None,
+            priority: Some("Medium".to_string()),
+            labels: vec!["old".to_string()],
+            custom_fields: Vec::new(),
+        }
+    }
+
+    /// Runs `apply_jira_edit` after replacing `from` with `to` in the document,
+    /// returning the field payloads of any PUT.
+    async fn edited(from: &str, to: &str) -> Vec<serde_json::Value> {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = edit_issue();
+        let original = issue_to_jfm_document(&issue, "https://example.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(original.contains(from), "{original}");
+        let changed = original.replace(from, to);
+        apply_jira_edit("PROJ-1", &client, &issue, &original, &changed)
+            .await
+            .unwrap();
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let body: serde_json::Value = r.body_json().unwrap();
+                body["fields"].clone()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn jira_edit_sends_only_the_changed_field() {
+        assert_eq!(
+            edited("- old", "- new").await,
+            [serde_json::json!({"labels": ["new"]})]
+        );
+        assert_eq!(
+            edited("priority: Medium", "priority: High").await,
+            [serde_json::json!({"priority": {"name": "High"}})]
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_edit_sends_a_changed_body_alone() {
+        let sent = edited("\nBody", "\nNew body").await;
+        let names: Vec<_> = sent[0].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["description"]);
+    }
+
+    #[tokio::test]
+    async fn jira_edit_of_a_read_only_field_sends_nothing() {
+        assert!(edited("status: To Do", "status: Done").await.is_empty());
+    }
+
+    #[test]
+    fn edit_menu_quit_eof_and_unchanged_accept_apply_nothing() {
+        for input in ["q\n", "", "what\ns\na\n"] {
+            let mut input_bytes = input.as_bytes();
+            let result = edit_in_temp_file("PROJ-1", "content\n", &mut |line| {
+                io::BufRead::read_line(&mut input_bytes, line)
+            })
+            .unwrap();
+            assert!(result.is_none(), "{input:?}");
+        }
     }
 }

@@ -3,8 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::jira_api::JiraApi;
-use crate::cli::atlassian::helpers::{create_client, run_edit};
+use crate::cli::atlassian::helpers::{create_client, run_jira_edit};
 
 /// Interactive fetch-edit-push cycle for a JIRA issue.
 #[derive(Parser)]
@@ -17,9 +16,8 @@ impl EditCommand {
     /// Fetches the issue, opens in editor, and pushes changes.
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
-        let api = JiraApi::new(client);
 
-        run_edit(&self.key, &api, &instance_url).await
+        run_jira_edit(&self.key, &client, &instance_url).await
     }
 }
 

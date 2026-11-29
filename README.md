@@ -132,7 +132,8 @@ Run `jiraiya help-all` for every command and flag.
 jiraiya jira read PROJ-123
 jiraiya jira read PROJ-123 --format adf --out-file issue.json
 
-# Push an edited description back (asks for confirmation first)
+# Push an edited document back: the description, plus every frontmatter field
+# you changed (asks for confirmation first)
 jiraiya jira write PROJ-123 issue.md
 jiraiya jira write PROJ-123 issue.md --dry-run
 

@@ -1,0 +1,1047 @@
+//! Plans the field changes a JFM document asks to make to an existing JIRA
+//! issue.
+//!
+//! `jira write`, `jira edit` and the `jira_write` MCP tool all go through
+//! [`plan_document_fields`], so a document means the same thing on each of
+//! them: every writable frontmatter field that differs from the issue is sent,
+//! and a difference that cannot be written is rejected or reported as a
+//! warning. Nothing is dropped silently.
+//!
+//! The description is not planned here. Callers convert [`JiraDocument::body`]
+//! themselves, so it can be validated before any request is made.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+
+use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::convert::adf_to_markdown;
+use crate::atlassian::custom_fields::resolve_custom_fields;
+use crate::atlassian::document::{
+    extract_custom_field_scalar, is_adf_document, split_frontmatter, CustomFieldSection,
+    JfmDocument, JfmFrontmatter, JiraFrontmatter,
+};
+use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
+
+/// Frontmatter keys a `type: jira` document may carry.
+const FRONTMATTER_KEYS: [&str; 11] = [
+    "type",
+    "instance",
+    "key",
+    "project",
+    "summary",
+    "status",
+    "issue_type",
+    "assignee",
+    "priority",
+    "labels",
+    "custom_fields",
+];
+
+/// Longest rendering of a field value in a [`FieldChange`].
+const PREVIEW_CHARS: usize = 80;
+
+/// A JFM document addressed at an existing issue.
+#[derive(Debug, Clone)]
+pub struct JiraDocument {
+    /// Typed frontmatter.
+    pub frontmatter: JiraFrontmatter,
+
+    /// Frontmatter keys the document spells out. An omitted field is left
+    /// alone, while a field present but empty asks for a change.
+    present: BTreeSet<String>,
+
+    /// Markdown of the description, without the custom field sections.
+    pub body: String,
+
+    /// Rich-text custom field sections that follow the description.
+    pub sections: Vec<CustomFieldSection>,
+}
+
+impl JiraDocument {
+    /// Parses a `type: jira` JFM document, rejecting frontmatter keys that no
+    /// write would apply.
+    pub fn parse(input: &str) -> Result<Self> {
+        let (yaml, _) = split_frontmatter(input)?;
+        let mut mapping: serde_norway::Mapping = match yaml {
+            Some(yaml) => serde_norway::from_str(yaml).unwrap_or_default(),
+            None => serde_norway::Mapping::new(),
+        };
+
+        let unknown: Vec<String> = mapping
+            .keys()
+            .map(|k| match k.as_str() {
+                Some(s) => s.to_string(),
+                None => render_value(k),
+            })
+            .filter(|k| !FRONTMATTER_KEYS.contains(&k.as_str()))
+            .collect();
+
+        // A bare `labels:` is how an editor leaves an emptied list; the typed
+        // frontmatter only accepts a sequence there.
+        let mut emptied = false;
+        for (key, empty) in [
+            ("labels", serde_norway::Value::Sequence(Vec::new())),
+            (
+                "custom_fields",
+                serde_norway::Value::Mapping(serde_norway::Mapping::new()),
+            ),
+        ] {
+            if let Some(value) = mapping.get_mut(key) {
+                if value.is_null() {
+                    *value = empty;
+                    emptied = true;
+                }
+            }
+        }
+
+        let doc = if emptied {
+            let (_, body) = split_frontmatter(input)?;
+            let frontmatter =
+                serde_norway::from_value(serde_norway::Value::Mapping(mapping.clone()))
+                    .context("Failed to parse JFM frontmatter YAML")?;
+            JfmDocument { frontmatter, body }
+        } else {
+            JfmDocument::parse(input)?
+        };
+
+        let (body, sections) = doc.split_custom_sections();
+        let JfmFrontmatter::Jira(frontmatter) = doc.frontmatter else {
+            bail!(
+                "Expected a `type: jira` document, got `type: {}`",
+                doc.frontmatter.doc_type()
+            );
+        };
+
+        if !unknown.is_empty() {
+            bail!(
+                "Unknown JIRA frontmatter key(s): {}. Supported keys are {}; put any other \
+                 field under `custom_fields:`",
+                unknown.join(", "),
+                FRONTMATTER_KEYS.join(", ")
+            );
+        }
+
+        let present = mapping
+            .keys()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect();
+
+        Ok(Self {
+            frontmatter,
+            present,
+            body,
+            sections,
+        })
+    }
+
+    /// The fields to fetch so that this document can be compared with the
+    /// issue it targets.
+    pub fn field_selection(&self) -> FieldSelection {
+        if self.has_custom_values() {
+            FieldSelection::All
+        } else {
+            FieldSelection::Standard
+        }
+    }
+
+    /// Whether the document carries any custom field value or section.
+    pub fn has_custom_values(&self) -> bool {
+        !self.frontmatter.custom_fields.is_empty() || !self.sections.is_empty()
+    }
+
+    /// Whether the frontmatter spells out `key`.
+    fn has(&self, key: &str) -> bool {
+        self.present.contains(key)
+    }
+
+    /// Fails when the document names an issue other than the one targeted.
+    /// `current_key` covers an issue that has moved to a new key.
+    fn check_key(&self, target: &str, current_key: &str) -> Result<()> {
+        let key = self.frontmatter.key.trim();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case(target)
+            || key.eq_ignore_ascii_case(current_key)
+        {
+            return Ok(());
+        }
+        bail!(
+            "The document is for issue {key} but the write targets {target}. Write it to {key}, \
+             or change or remove its `key:` line to apply it to {target}"
+        )
+    }
+}
+
+/// One field a write changes, rendered for previews and confirmation prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldChange {
+    /// Field name as the document or caller spelled it.
+    pub field: String,
+    /// Current value.
+    pub from: String,
+    /// Value that will be written.
+    pub to: String,
+}
+
+impl std::fmt::Display for FieldChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} -> {}", self.field, self.from, self.to)
+    }
+}
+
+/// The field part of a write: the payload, a readable account of it, and
+/// everything the document asked for that will not happen.
+#[derive(Debug, Clone, Default)]
+pub struct FieldPlan {
+    /// API values keyed by field ID.
+    pub fields: BTreeMap<String, serde_json::Value>,
+    /// Changes keyed by field ID.
+    pub changes: BTreeMap<String, FieldChange>,
+    /// Requested changes that will not be applied.
+    pub warnings: Vec<String>,
+}
+
+impl FieldPlan {
+    fn set(&mut self, id: &str, name: &str, value: serde_json::Value, from: String, to: String) {
+        self.fields.insert(id.to_string(), value);
+        self.changes.insert(
+            id.to_string(),
+            FieldChange {
+                field: name.to_string(),
+                from,
+                to,
+            },
+        );
+    }
+
+    /// Notes that a document value lost to an explicit flag or parameter.
+    fn overridden(&mut self, name: &str) {
+        self.warnings.push(format!(
+            "the document's `{name}` was not applied: an explicitly supplied value overrides it"
+        ));
+    }
+}
+
+/// Compares `document` with `current`, the issue as it stands, and returns the
+/// fields to send.
+///
+/// `explicit` holds values the caller supplied outside the document (flags or
+/// tool parameters), already in API shape. They are always sent and take
+/// precedence over the document. `editmeta` is fetched into the slot only when
+/// a custom field has to be resolved; callers that already hold it pass it in.
+pub async fn plan_document_fields(
+    client: &AtlassianClient,
+    key: &str,
+    document: &JiraDocument,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    editmeta: &mut Option<EditMeta>,
+) -> Result<FieldPlan> {
+    document.check_key(key, &current.key)?;
+
+    let mut plan = FieldPlan::default();
+    plan_standard_fields(client, document, current, explicit, &mut plan).await?;
+
+    if document.has_custom_values() {
+        plan_custom_fields(
+            client, key, document, current, explicit, editmeta, &mut plan,
+        )
+        .await?;
+    }
+
+    for (id, value) in explicit {
+        if plan.fields.contains_key(id) {
+            plan.overridden(id);
+        }
+        let from = preview_current(current, id);
+        plan.set(id, id, value.clone(), from, preview_json(value));
+    }
+
+    Ok(plan)
+}
+
+/// Plans the fields that have their own frontmatter key.
+async fn plan_standard_fields(
+    client: &AtlassianClient,
+    document: &JiraDocument,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    plan: &mut FieldPlan,
+) -> Result<()> {
+    let wanted = &document.frontmatter;
+
+    if wanted.summary != current.summary {
+        if wanted.summary.trim().is_empty() {
+            plan.warnings.push(format!(
+                "`summary` cannot be empty; kept {}",
+                preview_str(&current.summary)
+            ));
+        } else {
+            plan.set(
+                "summary",
+                "summary",
+                serde_json::json!(wanted.summary),
+                preview_str(&current.summary),
+                preview_str(&wanted.summary),
+            );
+        }
+    }
+
+    for (id, name, requested, existing) in [
+        (
+            "issuetype",
+            "issue_type",
+            &wanted.issue_type,
+            &current.issue_type,
+        ),
+        ("priority", "priority", &wanted.priority, &current.priority),
+    ] {
+        if !document.has(name) {
+            continue;
+        }
+        let requested = requested.as_deref().unwrap_or_default().trim();
+        let existing = existing.as_deref().unwrap_or_default();
+        if requested.eq_ignore_ascii_case(existing) {
+            continue;
+        }
+        if requested.is_empty() {
+            plan.warnings.push(format!(
+                "`{name}` cannot be cleared from a document; kept {}",
+                preview_str(existing)
+            ));
+            continue;
+        }
+        plan.set(
+            id,
+            name,
+            serde_json::json!({ "name": requested }),
+            preview_optional(existing),
+            preview_str(requested),
+        );
+    }
+
+    if document.has("assignee") {
+        let requested = wanted.assignee.as_deref().unwrap_or_default().trim();
+        let existing = current.assignee.as_deref().unwrap_or_default();
+        if requested != existing {
+            if explicit.contains_key("assignee") {
+                plan.overridden("assignee");
+            } else if requested.is_empty() {
+                plan.set(
+                    "assignee",
+                    "assignee",
+                    serde_json::Value::Null,
+                    preview_optional(existing),
+                    preview_optional(""),
+                );
+            } else {
+                let account_id = resolve_assignee(client, requested).await?;
+                plan.set(
+                    "assignee",
+                    "assignee",
+                    serde_json::json!({ "accountId": account_id }),
+                    preview_optional(existing),
+                    preview_str(requested),
+                );
+            }
+        }
+    }
+
+    if document.has("labels") {
+        let requested: BTreeSet<&str> = wanted.labels.iter().map(String::as_str).collect();
+        let existing: BTreeSet<&str> = current.labels.iter().map(String::as_str).collect();
+        if requested != existing {
+            let to = serde_json::json!(wanted.labels);
+            plan.set(
+                "labels",
+                "labels",
+                to.clone(),
+                preview_json(&serde_json::json!(current.labels)),
+                preview_json(&to),
+            );
+        }
+    }
+
+    if let Some(status) = wanted.status.as_deref().filter(|s| !s.trim().is_empty()) {
+        let existing = current.status.as_deref().unwrap_or_default();
+        if !status.trim().eq_ignore_ascii_case(existing) {
+            plan.warnings.push(format!(
+                "`status` is read-only here and stays {}; use `jira transition` to move the \
+                 issue to {}",
+                preview_optional(existing),
+                preview_str(status)
+            ));
+        }
+    }
+
+    if let Some(project) = wanted.project.as_deref().filter(|p| !p.trim().is_empty()) {
+        let existing = current.key.rsplit_once('-').map_or("", |(p, _)| p);
+        if !project.trim().eq_ignore_ascii_case(existing) {
+            plan.warnings.push(format!(
+                "`project` is read-only here; a write cannot move {} to project {}",
+                current.key,
+                preview_str(project)
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Finds the one active user a frontmatter `assignee` names.
+async fn resolve_assignee(client: &AtlassianClient, assignee: &str) -> Result<String> {
+    let found = client
+        .search_jira_users(assignee, 50)
+        .await
+        .with_context(|| format!("Failed to look up assignee `{assignee}`"))?;
+    let wanted = assignee.to_lowercase();
+    let same = |value: Option<&str>| value.is_some_and(|v| v.to_lowercase() == wanted);
+    let matches: Vec<_> = found
+        .users
+        .iter()
+        .filter(|u| u.active)
+        .filter(|u| {
+            same(u.display_name.as_deref())
+                || same(u.email_address.as_deref())
+                || u.account_id == assignee
+        })
+        .collect();
+    match matches.as_slice() {
+        [user] => Ok(user.account_id.clone()),
+        _ => bail!(
+            "assignee `{assignee}` matches {} active users, so it cannot be applied. Find the \
+             account ID with `jira user search` (`jira_user_search`) and pass it as \
+             `jira write --assignee` (the `assignee` parameter)",
+            matches.len()
+        ),
+    }
+}
+
+/// Plans the `custom_fields:` map and the rich-text body sections.
+async fn plan_custom_fields(
+    client: &AtlassianClient,
+    key: &str,
+    document: &JiraDocument,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    editmeta: &mut Option<EditMeta>,
+    plan: &mut FieldPlan,
+) -> Result<()> {
+    // Only values that differ from the issue are resolved, so a document read
+    // with its custom fields writes back even though some are read-only.
+    let mut scalars = Vec::new();
+    for (name, value) in &document.frontmatter.custom_fields {
+        let existing = current_values(current, name);
+        if !existing.iter().any(|raw| same_value(value, raw)) {
+            scalars.push((name, value, existing));
+        }
+    }
+    let mut sections = Vec::new();
+    for section in &document.sections {
+        let mut existing = current_values(current, &section.id);
+        if existing.is_empty() {
+            existing = current_values(current, &section.name);
+        }
+        let unchanged = existing
+            .iter()
+            .any(|raw| same_value(&serde_norway::Value::String(section.body.clone()), raw));
+        if !unchanged {
+            sections.push((section, existing));
+        }
+    }
+    if scalars.is_empty() && sections.is_empty() {
+        return Ok(());
+    }
+
+    let editmeta = match editmeta {
+        Some(meta) => meta,
+        None => editmeta.insert(client.get_editmeta(key).await?),
+    };
+    for (name, value, existing) in scalars {
+        let ids = matching_ids(editmeta, name);
+        if ids.is_empty() && !existing.is_empty() {
+            plan.warnings.push(read_only_warning(name));
+            continue;
+        }
+        if let [id] = ids.as_slice() {
+            if explicit.contains_key(*id) {
+                plan.overridden(name);
+                continue;
+            }
+            if plan.fields.contains_key(*id) {
+                return Err(conflict(name, id));
+            }
+        }
+        // `null` empties a field whatever its type; the resolver only knows
+        // how to build values.
+        let clearable = match ids.as_slice() {
+            [id] if value.is_null() => editmeta
+                .fields
+                .get(*id)
+                .filter(|f| !f.is_adf_rich_text())
+                .map(|f| (*id, f.schema.kind == "array")),
+            _ => None,
+        };
+        let (id, payload) = if let Some((id, is_array)) = clearable {
+            let empty = if is_array {
+                serde_json::json!([])
+            } else {
+                serde_json::Value::Null
+            };
+            (id.to_string(), empty)
+        } else {
+            let one = BTreeMap::from([(name.clone(), value.clone())]);
+            single(resolve_custom_fields(&one, &[], editmeta)?, name)?
+        };
+        if id == "description" {
+            bail!("`{name}` is the description; edit the document body, not `custom_fields`");
+        }
+        if plan.fields.contains_key(&id) {
+            return Err(conflict(name, &id));
+        }
+        let from = existing
+            .first()
+            .map_or_else(|| preview_optional(""), preview_raw);
+        plan.set(&id, name, payload, from, render_value(value));
+    }
+
+    for (section, existing) in sections {
+        let known_to_editmeta = editmeta.fields.contains_key(&section.id)
+            || !matching_ids(editmeta, &section.name).is_empty();
+        if !known_to_editmeta && !existing.is_empty() {
+            plan.warnings.push(read_only_warning(&section.name));
+            continue;
+        }
+        let one = std::slice::from_ref(section);
+        let (id, payload) = single(
+            resolve_custom_fields(&BTreeMap::new(), one, editmeta)?,
+            &section.name,
+        )?;
+        if explicit.contains_key(&id) {
+            plan.overridden(&section.name);
+            continue;
+        }
+        if plan.fields.contains_key(&id) {
+            bail!(
+                "The body section for `{}` and another document entry both change field \
+                 `{id}`; keep one of them",
+                section.name
+            );
+        }
+        plan.set(
+            &id,
+            &section.name,
+            payload,
+            "(rich text)".to_string(),
+            "(rewritten from the body section)".to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+fn conflict(name: &str, id: &str) -> anyhow::Error {
+    anyhow!(
+        "`custom_fields` entry `{name}` and another frontmatter entry both change field \
+         `{id}`; keep one of them"
+    )
+}
+
+fn read_only_warning(name: &str) -> String {
+    format!("`{name}` is not editable on this issue; the document's new value was not written")
+}
+
+/// The single entry of a one-field resolution.
+fn single(
+    resolved: BTreeMap<String, serde_json::Value>,
+    name: &str,
+) -> Result<(String, serde_json::Value)> {
+    resolved
+        .into_iter()
+        .next()
+        .with_context(|| format!("Field `{name}` resolved to nothing"))
+}
+
+/// Editable field IDs that `name` refers to, preferring an exact ID.
+fn matching_ids<'a>(editmeta: &'a EditMeta, name: &str) -> Vec<&'a str> {
+    if let Some((id, _)) = editmeta.fields.get_key_value(name) {
+        return vec![id.as_str()];
+    }
+    editmeta
+        .fields
+        .iter()
+        .filter(|(_, f)| f.name == name)
+        .map(|(id, _)| id.as_str())
+        .collect()
+}
+
+/// Raw current values of every field `name` (an ID or a display name) refers
+/// to. Empty when the issue holds no such value.
+fn current_values(issue: &JiraIssue, name: &str) -> Vec<serde_json::Value> {
+    let by_id: Vec<_> = issue
+        .custom_fields
+        .iter()
+        .filter(|f| f.id == name)
+        .map(|f| f.value.clone())
+        .collect();
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    if let Some(value) = standard_value(issue, name) {
+        return vec![value];
+    }
+    issue
+        .custom_fields
+        .iter()
+        .filter(|f| f.name == name)
+        .map(|f| f.value.clone())
+        .collect()
+}
+
+/// The current value of a standard field, which [`JiraIssue`] keeps outside
+/// `custom_fields`.
+fn standard_value(issue: &JiraIssue, name: &str) -> Option<serde_json::Value> {
+    let named = |value: &Option<String>| value.as_ref().map(|v| serde_json::json!(v));
+    match name.to_ascii_lowercase().as_str() {
+        "summary" => Some(serde_json::json!(issue.summary)),
+        "labels" => Some(serde_json::json!(issue.labels)),
+        "priority" => named(&issue.priority),
+        "assignee" => named(&issue.assignee),
+        "status" => named(&issue.status),
+        "issuetype" | "issue type" => named(&issue.issue_type),
+        "description" => issue.description_adf.clone(),
+        _ => None,
+    }
+}
+
+/// Whether a document value is what a read of `raw` would have produced.
+fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
+    if is_adf_document(raw) {
+        if let Some(markdown) = wanted.as_str() {
+            return serde_json::from_value::<AdfDocument>(raw.clone())
+                .ok()
+                .and_then(|doc| adf_to_markdown(&doc).ok())
+                .is_some_and(|current| current.trim_matches('\n') == markdown.trim_matches('\n'));
+        }
+    }
+    match extract_custom_field_scalar(raw) {
+        Some(current) => yaml_equal(wanted, &current),
+        None => wanted.is_null() || wanted.as_sequence().is_some_and(Vec::is_empty),
+    }
+}
+
+/// YAML equality that does not distinguish `8` from `8.0`.
+fn yaml_equal(a: &serde_norway::Value, b: &serde_norway::Value) -> bool {
+    use serde_norway::Value as Y;
+    match (a, b) {
+        (Y::Number(x), Y::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (Y::Sequence(x), Y::Sequence(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| yaml_equal(x, y))
+        }
+        (Y::Mapping(x), Y::Mapping(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| yaml_equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+fn truncate(text: String) -> String {
+    if text.chars().count() <= PREVIEW_CHARS {
+        return text;
+    }
+    let head: String = text.chars().take(PREVIEW_CHARS).collect();
+    format!("{head}...")
+}
+
+fn preview_json(value: &serde_json::Value) -> String {
+    if value.is_null() {
+        return "(none)".to_string();
+    }
+    if is_adf_document(value) {
+        return "(rich text)".to_string();
+    }
+    truncate(value.to_string())
+}
+
+fn preview_str(value: &str) -> String {
+    preview_json(&serde_json::Value::String(value.to_string()))
+}
+
+fn preview_optional(value: &str) -> String {
+    if value.is_empty() {
+        "(none)".to_string()
+    } else {
+        preview_str(value)
+    }
+}
+
+/// Renders a raw API value the way a read would show it.
+fn preview_raw(raw: &serde_json::Value) -> String {
+    if is_adf_document(raw) {
+        return preview_json(raw);
+    }
+    extract_custom_field_scalar(raw).map_or_else(|| "(none)".to_string(), |v| render_value(&v))
+}
+
+fn preview_current(issue: &JiraIssue, id: &str) -> String {
+    current_values(issue, id)
+        .first()
+        .map_or_else(|| "(not read)".to_string(), preview_raw)
+}
+
+/// One-line rendering of a document value.
+fn render_value(value: &serde_norway::Value) -> String {
+    serde_json::to_value(value).map_or_else(|_| "(unprintable)".to_string(), |v| preview_json(&v))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::jira_types::JiraCustomField;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(url: &str) -> AtlassianClient {
+        AtlassianClient::new(url, "user@test.com", "token").unwrap()
+    }
+
+    fn adf(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+        })
+    }
+
+    fn issue() -> JiraIssue {
+        JiraIssue {
+            key: "PROJ-1".to_string(),
+            summary: "Old summary".to_string(),
+            description_adf: Some(adf("Body")),
+            status: Some("To Do".to_string()),
+            issue_type: Some("Task".to_string()),
+            assignee: Some("Alice Example".to_string()),
+            priority: Some("Medium".to_string()),
+            labels: vec!["alpha".to_string(), "beta".to_string()],
+            custom_fields: vec![
+                custom("customfield_1", "Points", serde_json::json!(8.0)),
+                custom(
+                    "customfield_2",
+                    "Severity",
+                    serde_json::json!({"self": "u", "value": "Low", "id": "1"}),
+                ),
+                custom("customfield_3", "Notes", adf("Some notes")),
+                custom("created", "Created", serde_json::json!("2026-01-01")),
+            ],
+        }
+    }
+
+    fn custom(id: &str, name: &str, value: serde_json::Value) -> JiraCustomField {
+        JiraCustomField {
+            id: id.to_string(),
+            name: name.to_string(),
+            value,
+        }
+    }
+
+    fn editmeta_body() -> serde_json::Value {
+        let textarea = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
+        serde_json::json!({"fields": {
+            "customfield_1": {"name": "Points", "schema": {"type": "number"}},
+            "customfield_2": {"name": "Severity", "schema": {"type": "option"},
+                "allowedValues": [{"value": "Low"}, {"value": "High"}]},
+            "customfield_3": {"name": "Notes",
+                "schema": {"type": "string", "custom": textarea}},
+            "priority": {"name": "Priority", "schema": {"type": "priority"}}
+        }})
+    }
+
+    async fn mount_editmeta(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta_body()))
+            .mount(server)
+            .await;
+    }
+
+    fn document(frontmatter: &str, body: &str) -> JiraDocument {
+        JiraDocument::parse(&format!(
+            "---\ntype: jira\ninstance: https://example.atlassian.net\n{frontmatter}---\n\n{body}"
+        ))
+        .unwrap()
+    }
+
+    async fn plan(server: &MockServer, doc: &JiraDocument) -> Result<FieldPlan> {
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            doc,
+            &issue(),
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+    }
+
+    const UNCHANGED: &str = "key: PROJ-1\nsummary: Old summary\nstatus: To Do\nissue_type: Task\n\
+        assignee: Alice Example\npriority: Medium\nlabels:\n- beta\n- alpha\n";
+
+    #[tokio::test]
+    async fn an_unedited_document_changes_nothing_and_needs_no_request() {
+        let server = MockServer::start().await;
+        let doc = document(
+            &format!(
+                "{UNCHANGED}custom_fields:\n  Points: 8\n  Severity: Low\n  Created: '2026-01-01'\n"
+            ),
+            "Body\n\n---\n<!-- field: Notes (customfield_3) -->\n\nSome notes\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_writable_standard_field_is_planned() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .and(query_param("query", "Bob Example"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "bob-id", "displayName": "Bob Example", "active": true},
+                {"accountId": "old-id", "displayName": "Bob Example", "active": false},
+                {"accountId": "bobby", "displayName": "Bob Example Jr", "active": true}
+            ])))
+            .mount(&server)
+            .await;
+        let doc = document(
+            "key: PROJ-1\nsummary: New summary\nissue_type: Bug\nassignee: Bob Example\n\
+             priority: High\nlabels:\n- gamma\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "summary": "New summary",
+                "issuetype": {"name": "Bug"},
+                "assignee": {"accountId": "bob-id"},
+                "priority": {"name": "High"},
+                "labels": ["gamma"]
+            })
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(
+            plan.changes["labels"].to_string(),
+            r#"labels: ["alpha","beta"] -> ["gamma"]"#
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_fields_are_left_alone() {
+        let server = MockServer::start().await;
+        let doc = document("summary: Old summary\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+    }
+
+    #[tokio::test]
+    async fn emptied_fields_clear_labels_and_assignee() {
+        let server = MockServer::start().await;
+        for labels in ["labels: []\n", "labels:\n"] {
+            let doc = document(
+                &format!("summary: Old summary\nassignee: ''\n{labels}"),
+                "Body\n",
+            );
+            let plan = plan(&server, &doc).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&plan.fields).unwrap(),
+                serde_json::json!({"assignee": null, "labels": []})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unwritable_standard_changes_are_reported() {
+        let server = MockServer::start().await;
+        let doc = document(
+            "summary: ''\nstatus: Done\nproject: OTHER\npriority: ''\nissue_type:\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        let warnings = plan.warnings.join("\n");
+        for name in ["summary", "status", "project", "priority", "issue_type"] {
+            assert!(warnings.contains(&format!("`{name}`")), "{warnings}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_assignee_that_matches_no_single_user_is_rejected() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nassignee: Nobody\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(err.to_string().contains("matches 0 active users"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_document_for_another_issue_is_rejected() {
+        let server = MockServer::start().await;
+        let doc = document("key: PROJ-2\nsummary: Old summary\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(err.to_string().contains("is for issue PROJ-2"), "{err}");
+    }
+
+    #[test]
+    fn a_moved_issue_accepts_either_key() {
+        let doc = document("key: NEW-9\nsummary: S\n", "");
+        doc.check_key("OLD-1", "NEW-9").unwrap();
+        doc.check_key("new-9", "NEW-9").unwrap();
+        assert!(doc.check_key("OLD-1", "OTHER-2").is_err());
+    }
+
+    #[test]
+    fn unknown_frontmatter_keys_are_rejected() {
+        let err = JiraDocument::parse(
+            "---\ntype: jira\ninstance: x\nsummary: S\nlables:\n- a\nduedate: 2026-01-01\n---\n",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("lables, duedate"), "{message}");
+        assert!(message.contains("custom_fields"), "{message}");
+    }
+
+    #[test]
+    fn a_confluence_document_is_rejected() {
+        let err = JiraDocument::parse(
+            "---\ntype: confluence\ninstance: x\ntitle: T\nspace_key: ENG\n---\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("type: jira"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_survive() {
+        assert!(JiraDocument::parse("no frontmatter").is_err());
+        assert!(JiraDocument::parse("---\n: [\n---\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn changed_custom_values_and_sections_are_resolved() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Points: 13\n  Severity: High\n",
+            "Body\n\n---\n<!-- field: Notes (customfield_3) -->\n\nNew notes\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "customfield_1": 13,
+                "customfield_2": {"value": "High"},
+                "customfield_3": adf("New notes")
+            })
+        );
+        assert_eq!(
+            plan.changes["customfield_2"].to_string(),
+            r#"Severity: "Low" -> "High""#
+        );
+    }
+
+    #[tokio::test]
+    async fn null_clears_an_editable_custom_field() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Severity:\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(plan.fields["customfield_2"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_changed_read_only_field_is_reported_not_sent() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Created: '2030-01-01'\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert!(plan.fields.is_empty());
+        assert!(plan.warnings[0].contains("`Created` is not editable"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_custom_field_is_rejected() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Nonsense: 1\n",
+            "Body\n",
+        );
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(err.to_string().contains("Unknown custom field"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn conflicting_entries_for_one_field_are_rejected() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\npriority: High\ncustom_fields:\n  priority: Low\n",
+            "Body\n",
+        );
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(err.to_string().contains("keep one"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn explicit_values_override_the_document_and_say_so() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\nassignee: Nobody\nlabels:\n- doc\ncustom_fields:\n  Points: 1\n",
+            "Body\n",
+        );
+        let explicit = BTreeMap::from([
+            (
+                "assignee".to_string(),
+                serde_json::json!({"accountId": "a"}),
+            ),
+            ("labels".to_string(), serde_json::json!(["flag"])),
+            ("customfield_1".to_string(), serde_json::json!(2)),
+        ]);
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &doc,
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.fields, explicit);
+        assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn long_values_are_truncated_in_previews() {
+        let preview = preview_str(&"x".repeat(500));
+        assert!(preview.ends_with("..."));
+        assert!(preview.len() < 100);
+    }
+}

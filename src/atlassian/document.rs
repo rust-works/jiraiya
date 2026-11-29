@@ -404,7 +404,7 @@ fn parse_field_tag_line(body: &str, start: usize) -> Option<(String, String, usi
 
 /// Returns `true` if `value` has the shape of an Atlassian Document Format
 /// document (`{"type":"doc","version":_,"content":[...]}`).
-fn is_adf_document(value: &serde_json::Value) -> bool {
+pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
@@ -423,7 +423,9 @@ fn is_adf_document(value: &serde_json::Value) -> bool {
 /// - Primitives (bool/number/string) pass through unchanged.
 /// - Unknown objects pass through as a structured YAML mapping.
 /// - Null returns `None`.
-fn extract_custom_field_scalar(value: &serde_json::Value) -> Option<serde_norway::Value> {
+pub(crate) fn extract_custom_field_scalar(
+    value: &serde_json::Value,
+) -> Option<serde_norway::Value> {
     use serde_json::Value as J;
     match value {
         J::Null => None,

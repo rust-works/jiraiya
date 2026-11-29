@@ -122,7 +122,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed).                                                                                  |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                  |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                         |
-| `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`.                                                                                              |
+| `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                              |
 | `jira_edit`            | Set fields by display name or id (labels, selects, story points, rich-text fields, parent), coercing values to the API shape. Mirrors `jiraiya jira write --set-field`. |
 | `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` for screens that need input. `list: true` lists transitions instead.                    |
 | `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                         |

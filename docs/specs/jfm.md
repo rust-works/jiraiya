@@ -61,7 +61,7 @@ Page body content here.
 | `key`        | No       | JIRA issue key (e.g., `PROJ-123`). Absent when creating a new issue.      |
 | `project`    | No       | Project key (e.g., `PROJ`). Used for issue creation when `key` is absent. |
 | `summary`    | Yes      | Issue title/summary                                                       |
-| `status`     | No       | Issue status (read-only from JIRA)                                        |
+| `status`     | No       | Issue status (read-only; change it with a transition)                     |
 | `issue_type` | No       | Issue type (Bug, Story, Task, etc.)                                       |
 | `assignee`   | No       | Assigned user display name                                                |
 | `priority`   | No       | Issue priority level                                                      |
@@ -88,6 +88,39 @@ Page body content here.
 > and `read` populates it), but **`jira create` is lenient**: it treats every
 > frontmatter field — `instance` included — as optional, filling any gaps from
 > CLI flags, and even accepts a body with no frontmatter block at all.
+
+### Writing a JIRA Document Back
+
+`jira write`, `jira edit` and the `jira_write` MCP tool apply a whole document,
+not only its body. The issue is read, and each frontmatter value that differs
+from it is sent in the same request as the description.
+
+| Frontmatter                     | On write                                                                    |
+|---------------------------------|-----------------------------------------------------------------------------|
+| body                            | Becomes the description (`jira edit` sends it only when you changed it)     |
+| `summary`                       | Applied. An empty summary is reported and the current one kept              |
+| `labels`                        | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all   |
+| `priority`, `issue_type`        | Applied by name. They cannot be cleared; Jira may refuse an issue type      |
+| `assignee`                      | A display name matching exactly one active user; `''` unassigns             |
+| `custom_fields`, body sections  | Changed values are resolved against the edit screen; `null` clears a field  |
+| `status`, `project`             | Read-only: a changed value produces a warning                               |
+| `key`                           | Must name the target issue, or be removed; another issue's key is rejected  |
+| `instance`, `type`              | Not written (`type` must be `jira`)                                         |
+| any other key                   | Rejected; put other fields under `custom_fields:`                           |
+
+A key that is **omitted** leaves the field alone, so deleting a line never
+clears anything. A changed `custom_fields` value for a field that is not on the
+edit screen produces a warning, and an unknown field name is an error.
+
+Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
+`assignee`, `reporter` and `fields` parameters) take precedence over the
+document, with a warning. A dry run lists the field changes and warnings. When
+the CLI has no credentials, `jira write --dry-run` only validates the document
+and prints its values.
+
+`jira write` compares with the issue as it is now, so writing a document that
+was read some time ago restores its older values; `jira edit` compares with
+what the editor was given.
 
 ### Creating from Frontmatter
 

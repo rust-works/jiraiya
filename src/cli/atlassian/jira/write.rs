@@ -3,35 +3,31 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, merge_set_field_overrides, parse_set_field, resolve_custom_fields,
 };
-use crate::atlassian::document::{CustomFieldSection, JfmDocument};
 use crate::atlassian::jira_api::JiraApi;
+use crate::atlassian::jira_types::EditMeta;
+use crate::atlassian::jira_write::{plan_document_fields, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    create_client, prepare_write, print_jira_dry_run_with_custom_fields, read_input, run_write,
-    run_write_jira_with_resolved_fields,
+    create_client, prepare_write, print_jira_document_dry_run,
+    print_jira_dry_run_with_custom_fields, print_jira_offline_dry_run, read_input, run_write,
+    run_write_jira_document, run_write_jira_with_resolved_fields,
 };
 
-/// The resolved write body: `(adf, title, custom-field scalars, custom-field
-/// sections, JFM source)`. The last element is the JFM markdown body the ADF
-/// was converted from, carried so a validation failure can be reported with
-/// its 1-based line:column (issue #1087). `None` for ADF-format or
-/// body-skipped paths.
-type ResolvedWriteBody = (
-    Option<AdfDocument>,
-    String,
-    std::collections::BTreeMap<String, serde_norway::Value>,
-    Vec<CustomFieldSection>,
-    Option<String>,
-);
+/// `--set-field` values keyed by the field name or ID they were given for.
+type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
 
 /// Pushes content to a JIRA issue.
+///
+/// With a JFM document, the body becomes the description and every writable
+/// frontmatter field that differs from the issue (summary, labels, priority,
+/// issue_type, assignee, custom_fields) is applied too. Read-only fields such
+/// as status are reported, and unknown frontmatter keys are rejected.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// JIRA issue key (e.g., PROJ-123).
@@ -76,7 +72,8 @@ pub struct WriteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Shows what would change without writing.
+    /// Shows what would change without writing. Reads the issue to compare it
+    /// with the document.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -121,89 +118,142 @@ impl WriteCommand {
             );
         }
 
-        // Read body / title / frontmatter scalars / custom-field sections.
-        // Skip body parsing when --no-content is explicit, OR when the user
-        // supplied no file *and* one of the field-update flags is set
+        // Read the body. Skip it when --no-content is explicit, OR when the
+        // user supplied no file *and* one of the field-update flags is set
         // (assignee/reporter/--set-field) — that combination signals a
         // "fields-only" update and should not block on stdin.
         let skip_body = self.no_content || (self.file.is_none() && other_fields_present);
-        // `body_source` is the JFM markdown body the ADF was converted from,
-        // carried alongside so a validation failure reports its 1-based
-        // line:column (issue #1087). `None` for ADF-format or body-skipped
-        // paths.
-        let (body_adf, title, frontmatter_scalars, sections, body_source): ResolvedWriteBody =
-            if skip_body {
-                (
-                    None,
-                    String::new(),
-                    std::collections::BTreeMap::new(),
-                    vec![],
-                    None,
-                )
-            } else if matches!(self.format, ContentFormat::Adf) {
-                let (adf, title, _source) = prepare_write(self.file.as_deref(), &self.format)?;
-                (
-                    Some(adf),
-                    title,
-                    std::collections::BTreeMap::new(),
-                    vec![],
-                    None,
-                )
-            } else {
-                let input = read_input(self.file.as_deref())?;
-                let doc = JfmDocument::parse(&input)?;
-                let (body_md, sections) = doc.split_custom_sections();
-                let frontmatter_scalars = doc
-                    .frontmatter
-                    .jira_custom_fields()
-                    .cloned()
-                    .unwrap_or_default();
-                let body_adf = markdown_to_adf(&body_md)?;
-                let title = doc.frontmatter.title().to_string();
-                (
-                    Some(body_adf),
-                    title,
-                    frontmatter_scalars,
-                    sections,
-                    Some(body_md),
-                )
-            };
+        let scalars = merge_set_field_overrides(std::collections::BTreeMap::new(), overrides);
 
-        let scalars = merge_set_field_overrides(frontmatter_scalars, overrides);
+        if !skip_body && matches!(self.format, ContentFormat::Jfm) {
+            let input = read_input(self.file.as_deref())?;
+            let document = JiraDocument::parse(&input)?;
+            return self.write_document(&document, &scalars, make_client).await;
+        }
+
+        let body_adf = if skip_body {
+            None
+        } else {
+            let (adf, _title, _source) = prepare_write(self.file.as_deref(), &self.format)?;
+            Some(adf)
+        };
 
         if self.dry_run {
             return print_jira_dry_run_with_custom_fields(
                 &self.key,
                 body_adf.as_ref(),
-                &title,
+                "",
                 self.assignee.as_deref(),
                 self.reporter.as_deref(),
                 &scalars,
-                &sections,
+                &[],
             );
         }
 
         let client = make_client()?;
 
-        // Fast path: simple description+title update with no other field changes.
-        if !user_fields_present && scalars.is_empty() && sections.is_empty() {
+        // Fast path: a raw ADF description with no other field changes.
+        if !other_fields_present {
             // SAFETY: `body_adf` is always Some here because the
             // skip_body && !other_fields_present case was rejected above.
             let Some(body_adf) = body_adf else {
                 unreachable!("skip_body without other fields was rejected above");
             };
-            let validated =
-                ValidatedAdfDocument::try_new_with_source(body_adf, body_source.as_deref())?;
+            let validated = ValidatedAdfDocument::try_new(body_adf)?;
             let api = JiraApi::new(client);
-            return run_write(&self.key, &validated, &title, self.force, &api).await;
+            return run_write(&self.key, &validated, "", self.force, &api).await;
         }
 
-        // Resolve frontmatter / set-field custom fields via editmeta.
-        let mut resolved = if !scalars.is_empty() || !sections.is_empty() {
-            let editmeta = client.get_editmeta(&self.key).await?;
-            resolve_custom_fields(&scalars, &sections, &editmeta)?
+        let resolved = self.explicit_fields(&client, &scalars, &mut None).await?;
+
+        let validated_body = body_adf.map(ValidatedAdfDocument::try_new).transpose()?;
+        run_write_jira_with_resolved_fields(
+            &self.key,
+            validated_body.as_ref(),
+            "",
+            self.force,
+            &resolved,
+            &client,
+        )
+        .await
+    }
+
+    /// Writes a JFM document: its body as the description, plus every writable
+    /// frontmatter field that differs from the issue.
+    async fn write_document<F>(
+        &self,
+        document: &JiraDocument,
+        scalars: &Scalars,
+        make_client: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let adf = markdown_to_adf(&document.body)?;
+
+        let client = if self.dry_run {
+            match make_client() {
+                Ok(client) => client,
+                // A dry run stays usable as an offline check of the document;
+                // it just cannot say which values differ from the issue.
+                Err(err) => {
+                    eprintln!(
+                        "warning: the current issue was not read ({err:#}); showing the \
+                         document's values rather than the changes"
+                    );
+                    return print_jira_offline_dry_run(
+                        &self.key,
+                        &adf,
+                        document,
+                        self.assignee.as_deref(),
+                        self.reporter.as_deref(),
+                        scalars,
+                    );
+                }
+            }
         } else {
+            // Validate before the first request is made.
+            ValidatedAdfDocument::try_new_with_source(adf.clone(), Some(&document.body))?;
+            make_client()?
+        };
+
+        let current = client
+            .get_issue_with_fields(&self.key, document.field_selection())
+            .await?;
+        let mut editmeta = None;
+        let explicit = self
+            .explicit_fields(&client, scalars, &mut editmeta)
+            .await?;
+        let plan = plan_document_fields(
+            &client,
+            &self.key,
+            document,
+            &current,
+            &explicit,
+            &mut editmeta,
+        )
+        .await?;
+
+        if self.dry_run {
+            return print_jira_document_dry_run(&self.key, &plan, &adf, &document.body);
+        }
+
+        let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&document.body))?;
+        run_write_jira_document(&self.key, Some(&validated), &plan, self.force, &client).await
+    }
+
+    /// Resolves `--set-field`, `--assignee` and `--reporter` to API values.
+    async fn explicit_fields(
+        &self,
+        client: &AtlassianClient,
+        scalars: &Scalars,
+        editmeta: &mut Option<EditMeta>,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+        let mut resolved = if scalars.is_empty() {
             std::collections::BTreeMap::new()
+        } else {
+            let meta = editmeta.insert(client.get_editmeta(&self.key).await?);
+            resolve_custom_fields(scalars, &[], meta)?
         };
 
         // Layer typed user-field knobs on top, rejecting collisions with
@@ -214,19 +264,7 @@ impl WriteCommand {
             self.reporter.as_deref(),
             "`--set-field` of the same name",
         )?;
-
-        let validated_body = body_adf
-            .map(|adf| ValidatedAdfDocument::try_new_with_source(adf, body_source.as_deref()))
-            .transpose()?;
-        run_write_jira_with_resolved_fields(
-            &self.key,
-            validated_body.as_ref(),
-            &title,
-            self.force,
-            &resolved,
-            &client,
-        )
-        .await
+        Ok(resolved)
     }
 
     #[cfg(test)]
@@ -276,8 +314,9 @@ mod tests {
         c.force = false;
         c.dry_run = true;
 
+        // Without credentials the dry run still previews the document.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(c.execute());
+        let result = rt.block_on(c.dispatch(no_credentials));
         assert!(result.is_ok());
     }
 
@@ -326,7 +365,11 @@ mod tests {
         c.dry_run = true;
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        assert!(rt.block_on(c.execute()).is_ok());
+        assert!(rt.block_on(c.dispatch(no_credentials)).is_ok());
+    }
+
+    fn no_credentials() -> Result<AtlassianClient> {
+        anyhow::bail!("no credentials configured")
     }
 
     #[test]
@@ -465,11 +508,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_jfm_body_no_parent_no_fields_uses_run_write() {
+    async fn execute_jfm_unchanged_frontmatter_sends_description_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_jfm_file(&dir, "Body");
 
         let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "T").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -479,6 +523,182 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.file = Some(path);
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+
+        assert_eq!(sent_field_names(&server).await, ["description"]);
+    }
+
+    // ── document frontmatter (issue #14) ──────────────────────────────
+
+    /// Mounts the issue a document is compared against.
+    async fn mount_issue(server: &wiremock::MockServer, summary: &str) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": summary,
+                        "status": {"name": "To Do"},
+                        "priority": {"name": "Medium"},
+                        "labels": ["old"]
+                    }
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Names of the fields in the one PUT the server received.
+    async fn sent_field_names(server: &wiremock::MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        let puts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .collect();
+        assert_eq!(puts.len(), 1);
+        let body: serde_json::Value = puts[0].body_json().unwrap();
+        body["fields"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn write_document(dir: &tempfile::TempDir, frontmatter: &str) -> String {
+        let p = dir.path().join("issue.md");
+        let content = format!(
+            "---\ntype: jira\ninstance: https://org.atlassian.net\n{frontmatter}---\n\nBody\n"
+        );
+        fs::write(&p, content).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
+    const EDITED: &str =
+        "key: PROJ-1\nsummary: New\nstatus: Done\npriority: High\nlabels:\n- new\n";
+
+    #[tokio::test]
+    async fn execute_applies_edited_frontmatter_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_document(&dir, EDITED);
+
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "Old").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "summary": "New",
+                    "priority": {"name": "High"},
+                    "labels": ["new"],
+                    "description": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "Body"}]
+                        }]
+                    }
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_reads_the_issue_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_document(&dir, EDITED);
+
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "Old").await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        c.dry_run = true;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::GET));
+        assert!(!requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_invalid_adf_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_jfm_file(
+            &dir,
+            ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::",
+        );
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "T").await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        c.dry_run = true;
+        let err = c
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ADF validation failed"));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_a_document_for_another_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_document(&dir, "key: PROJ-2\nsummary: T\n");
+
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "T").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        let err = c
+            .execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("PROJ-2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn assignee_flag_overrides_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_document(&dir, "summary: T\nassignee: Somebody Else\n");
+
+        let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "T").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"assignee": {"accountId": "abc123"}}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path);
+        c.assignee = Some("abc123".to_string());
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -579,6 +799,7 @@ mod tests {
         let path = write_jfm_file(&dir, "Body line");
 
         let server = wiremock::MockServer::start().await;
+        mount_issue(&server, "T").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .respond_with(wiremock::ResponseTemplate::new(204))
