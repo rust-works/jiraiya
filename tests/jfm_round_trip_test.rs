@@ -9,6 +9,7 @@
 
 use jiraiya::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use jiraiya::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
+use jiraiya::atlassian::adf_validated::body_to_validated_adf;
 use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use serde_json::json;
 
@@ -1889,4 +1890,412 @@ fn empty_attribute_values_survive() {
         report.check("inline", &document(vec![AdfNode::paragraph(content)]));
     }
     report.assert_clean();
+}
+
+// ── Lists beside lists, and leading rules ───────────────────────────
+
+/// `first` followed by `second` twice.
+fn three(first: &AdfNode, second: &AdfNode) -> [AdfNode; 3] {
+    [first.clone(), second.clone(), second.clone()]
+}
+
+/// Two lists side by side stay two, whether or not a blank line comes between
+/// them where they are written (issue #74).
+#[test]
+fn adjacent_lists_stay_apart_everywhere() {
+    let item = |text: &str| AdfNode::list_item(vec![text_paragraph(text)]);
+    let lists = || {
+        let mut lists = vec![
+            AdfNode::bullet_list(vec![item("b")]),
+            AdfNode::task_list(vec![AdfNode::task_item("TODO", vec![AdfNode::text("t")])]),
+        ];
+        for order in [None, Some(0), Some(1), Some(2), Some(5)] {
+            lists.push(AdfNode::ordered_list(vec![item("o")], order));
+        }
+        lists
+    };
+    let mut report = Report::default();
+    for first in lists() {
+        for second in lists() {
+            let pair = three(&first, &second);
+            for (name, place) in block_contexts() {
+                // A context holds one block, so the pair goes in a blockquote
+                // and in a list item here.
+                let quoted = AdfNode::blockquote(pair.to_vec());
+                let listed = AdfNode::bullet_list(vec![AdfNode::list_item(pair.to_vec())]);
+                let mut after_text = vec![text_paragraph("p")];
+                after_text.extend(pair.clone());
+                let listed_after = AdfNode::bullet_list(vec![AdfNode::list_item(after_text)]);
+                for node in [quoted, listed, listed_after] {
+                    let doc = document(place(node));
+                    if validate_nesting(&doc) {
+                        report.check(name, &doc);
+                    }
+                }
+            }
+            report.check("top level", &document(pair.to_vec()));
+        }
+    }
+    report.assert_clean();
+}
+
+#[test]
+fn adjacent_nested_task_lists_stay_apart() {
+    let task = |text: &str| AdfNode::task_item("TODO", vec![AdfNode::text(text)]);
+    let nested = |text: &str| AdfNode::task_list(vec![task(text)]);
+    let mut report = Report::default();
+    for content in [
+        vec![task("top"), nested("a"), nested("b")],
+        vec![
+            task("top"),
+            nested("a"),
+            nested("b"),
+            task("next"),
+            nested("c"),
+        ],
+        vec![
+            task("top"),
+            AdfNode::task_list(vec![task("a"), nested("deeper"), nested("deeper too")]),
+            nested("b"),
+        ],
+    ] {
+        report.check("task list", &document(vec![AdfNode::task_list(content)]));
+    }
+    report.assert_clean();
+}
+
+/// A table directly under a paragraph stays a table (issue #74).
+#[test]
+fn a_table_under_a_paragraph_survives_everywhere() {
+    let table = pipe_table(vec![AdfNode::text("x")]);
+    let content = vec![text_paragraph("p"), table.clone(), text_paragraph("q")];
+    let mut report = Report::default();
+    for doc in [
+        document(vec![AdfNode::blockquote(content.clone())]),
+        document(vec![AdfNode::bullet_list(vec![AdfNode::list_item(
+            content,
+        )])]),
+        document(vec![AdfNode::paragraph(vec![
+            AdfNode::text("a"),
+            AdfNode::hard_break(),
+            AdfNode::text("| b |"),
+            AdfNode::hard_break(),
+            AdfNode::text("|---|"),
+        ])]),
+    ] {
+        report.check("document", &doc);
+    }
+    for (name, place) in block_contexts() {
+        let doc = document(place(table.clone()));
+        // Tables are not allowed everywhere, in list items for one.
+        if validate_nesting(&doc) {
+            report.check(name, &doc);
+        }
+    }
+    report.assert_clean();
+}
+
+/// Blocks that look like frontmatter when written with `---` are not lost
+/// (issue #74).
+#[test]
+fn a_document_starting_with_a_rule_is_not_frontmatter() {
+    let line = |text: &str| {
+        // What a paragraph of this text is written as has to stay a paragraph.
+        AdfNode::paragraph(vec![AdfNode::text(text)])
+    };
+    let empty_list = AdfNode::bullet_list(Vec::new());
+    let mut identified = AdfNode::rule();
+    identified.attrs = Some(json!({"localId": "r-1"}));
+    for text in [
+        "type: jira",
+        "type: confluence",
+        "type: 'jira'",
+        "instance: https://example.atlassian.net",
+        "summary: x",
+    ] {
+        for doc in [
+            document(vec![
+                AdfNode::rule(),
+                line(text),
+                AdfNode::rule(),
+                line("body"),
+            ]),
+            document(vec![AdfNode::rule(), line(text)]),
+            document(vec![identified.clone(), line(text), AdfNode::rule()]),
+        ] {
+            assert_eq!(round_trip_difference(&doc), None);
+            let jfm = adf_to_markdown(&doc).unwrap();
+            // What a surface that takes a body alone would send.
+            let sent = body_to_validated_adf(&jfm).unwrap();
+            assert_eq!(sent.content, doc.content, "{jfm:?}");
+        }
+        // Blank lines ahead of the rule do not count.
+        let doc = document(vec![empty_list.clone(), AdfNode::rule(), line(text)]);
+        let jfm = adf_to_markdown(&doc).unwrap();
+        assert_eq!(jfm.trim_start().lines().next(), Some("***"), "{jfm:?}");
+    }
+}
+
+// ── What JFM has no syntax for ──────────────────────────────────────
+
+/// A link keeps what Jira stores beside its destination, and text keeps marks
+/// JFM does not write (issue #74).
+#[test]
+fn text_marks_without_syntax_survive_everywhere() {
+    let link = |attrs: serde_json::Value| mark(json!({"type": "link", "attrs": attrs}));
+    let marks = [
+        link(json!({"href": "https://example.com", "title": "a ] [ title"})),
+        link(json!({"href": "https://example.com", "title": ""})),
+        link(
+            json!({"href": "https://example.com", "id": "i", "collection": "c",
+            "occurrenceKey": "k"}),
+        ),
+        mark(json!({"type": "dataConsumer", "attrs": {"sources": ["a[", "{b}"]}})),
+        mark(json!({"type": "fragment", "attrs": {"localId": "f", "name": "`n` | *x*"}})),
+        mark(json!({"type": "unsupportedMark", "attrs": {"originalValue": {"type": "x"}}})),
+    ];
+    let mut report = Report::default();
+    for unwritable in marks {
+        for extra in [None, Some(AdfMark::strong()), Some(AdfMark::underline())] {
+            let marks: Vec<AdfMark> = extra.into_iter().chain([unwritable.clone()]).collect();
+            let node = AdfNode::text_with_marks("a|b ] `c` *d* http://x", marks);
+            let around = AdfNode::text_with_marks("n", vec![AdfMark::em()]);
+            check_inline(&mut report, &[around.clone(), node.clone(), around]);
+            check_inline(&mut report, &[AdfNode::text(":"), node.clone()]);
+            report.check(
+                "pipe table",
+                &document(vec![pipe_table(vec![node.clone()])]),
+            );
+            // A paragraph written between brackets.
+            let spaced = vec![AdfNode::text(" "), node];
+            report.check("spaced", &document(vec![AdfNode::paragraph(spaced)]));
+        }
+    }
+    report.assert_clean();
+}
+
+/// A `hardBreak`'s id and a mention without text come back as they were
+/// (issue #74).
+#[test]
+fn line_break_ids_and_mentions_without_text_survive_everywhere() {
+    let nodes = [
+        json!({"type": "hardBreak", "attrs": {"localId": "hb-1"}}),
+        json!({"type": "hardBreak", "attrs": {"localId": "hb-1", "text": "\n"}}),
+        json!({"type": "mention", "attrs": {"id": "abc"}}),
+        json!({"type": "mention", "attrs": {"id": "abc", "text": ""}}),
+        json!({"type": "mention", "attrs": {"id": "abc", "localId": "m-1",
+            "accessLevel": ""}}),
+    ];
+    let mut report = Report::default();
+    for value in nodes {
+        let inline = node(value);
+        let content = [AdfNode::text("a"), inline.clone(), AdfNode::text("b")];
+        check_inline(&mut report, &content);
+        check_inline(&mut report, &[AdfNode::text("a"), inline]);
+    }
+    report.assert_clean();
+}
+
+/// Text ending `!` before a link keeps its `!`, which would otherwise make an
+/// image of the link (issue #74).
+#[test]
+fn an_exclamation_mark_before_a_link_survives_everywhere() {
+    let url = "https://example.com";
+    let link = |text: &str| AdfNode::text_with_marks(text, vec![AdfMark::link(url)]);
+    let bold = |text: &str| AdfNode::text_with_marks(text, vec![AdfMark::strong()]);
+    let mut report = Report::default();
+    for text in [
+        "!",
+        "wow!",
+        "!!",
+        "\\!",
+        "![",
+        "![a](b)",
+        "x ![a](https://example.com)",
+    ] {
+        for next in [link("a"), link(url), link("!"), bold("[a](b)")] {
+            let content = [AdfNode::text(text), next.clone()];
+            check_inline(&mut report, &content);
+            check_inline(&mut report, &[bold(text), next.clone()]);
+            report.check("pipe table", &document(vec![pipe_table(content.to_vec())]));
+            let spaced = vec![AdfNode::text(" "), AdfNode::text(text), next];
+            report.check(
+                "spaced",
+                &document(vec![AdfNode::paragraph(join_runs(spaced))]),
+            );
+        }
+    }
+    report.assert_clean();
+}
+
+// ── Hand-written JFM ────────────────────────────────────────────────
+
+/// The ADF that `jfm` stands for.
+fn read(jfm: &str) -> serde_json::Value {
+    serde_json::to_value(markdown_to_adf(jfm).unwrap().content).unwrap()
+}
+
+/// A line in a layout, table or row that no child holds is not dropped
+/// (issue #74).
+#[test]
+fn stray_lines_in_layouts_and_tables_are_errors() {
+    let column = ":::column{width=50}\na\n:::\n";
+    let row = ":::tr\n:::td\na\n:::\n:::\n";
+    for (jfm, container) in [
+        (
+            format!("::::layout\nstray\n{column}{column}::::\n"),
+            "layout",
+        ),
+        (
+            format!("::::layout\n{column}stray\n{column}::::\n"),
+            "layout",
+        ),
+        (
+            format!("::::layout\n{column}{column}stray\n::::\n"),
+            "layout",
+        ),
+        (
+            format!("::::layout\n```\nstray\n```\n{column}{column}::::\n"),
+            "layout",
+        ),
+        (
+            format!("::::layout\n:::panel{{type=info}}\nstray\n:::\n{column}::::\n"),
+            "layout",
+        ),
+        (
+            format!("::::layout\n{column}{{align=center}}\n::::\n"),
+            "layout",
+        ),
+        (format!("::::table\nstray\n{row}::::\n"), "table"),
+        (format!("::::table\n{row}stray\n::::\n"), "table"),
+        (format!("::::table\n{row}| a |\n::::\n"), "table"),
+        (format!("::::table\n```\nstray\n```\n{row}::::\n"), "table"),
+        ("::::table\n:::td\nstray\n:::\n::::\n".to_string(), "table"),
+        (
+            "::::table\n:::tr\nstray\n:::td\na\n:::\n:::\n::::\n".to_string(),
+            "tr",
+        ),
+        (
+            "::::table\n:::tr\n:::td\na\n:::\nstray\n:::\n::::\n".to_string(),
+            "tr",
+        ),
+        (
+            "::::table\n:::tr\n```\nstray\n```\n:::\n::::\n".to_string(),
+            "tr",
+        ),
+        (
+            "::::table\n:::tr\n:::panel\nstray\n:::\n:::\n::::\n".to_string(),
+            "tr",
+        ),
+        // A row that was never closed.
+        (
+            format!("::::table\n:::tr\n:::td\na\n:::\n{row}::::\n"),
+            "tr",
+        ),
+        // Inside another container.
+        ("- ::::layout\n  stray\n  ::::\n".to_string(), "layout"),
+    ] {
+        let err = markdown_to_adf(&jfm).unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!("`:::{container}` holds only ")),
+            "{jfm:?}: {err}"
+        );
+    }
+    // Blank lines, indentation and closing fences with nothing to close hold
+    // nothing to lose.
+    let loose = format!("::::layout\n\n  \n{column}:::\n\n{column}\n::::\n");
+    assert_eq!(
+        read(&loose),
+        read(&format!("::::layout\n{column}{column}::::\n"))
+    );
+    let loose = format!("::::table\n\n{row}:::\n\n:::tr\n\n:::td\nb\n:::\n\n:::\n::::\n");
+    assert_eq!(read(&loose)[0]["content"].as_array().unwrap().len(), 2);
+}
+
+/// A column that was never closed, and holds nothing, is still a column.
+#[test]
+fn an_empty_unclosed_column_is_kept() {
+    let jfm = "::::layout\n:::column{width=33}\n:::column{width=66}\nb\n:::\n::::\n";
+    let doc = markdown_to_adf(jfm).unwrap();
+    assert_eq!(doc.content[0].content.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+fn an_image_among_text_is_a_link() {
+    let url = "https://example.com/a.png";
+    let link = |text: &str| {
+        json!({"type": "text", "text": text,
+        "marks": [{"type": "link", "attrs": {"href": url}}]})
+    };
+    let text = |text: &str| json!({"type": "text", "text": text});
+    for (jfm, content) in [
+        (
+            format!("see ![a]({url}) there"),
+            json!([text("see "), link("a"), text(" there")]),
+        ),
+        (
+            format!("![a]({url}) there"),
+            json!([link("a"), text(" there")]),
+        ),
+        (format!("see ![]({url})"), json!([text("see "), link(url)])),
+        (format!("!![a]({url})"), json!([text("!"), link("a")])),
+        (format!("\\![a]({url})"), json!([text("!"), link("a")])),
+        (
+            format!("see ! [a]({url})"),
+            json!([text("see ! "), link("a")]),
+        ),
+        (
+            "see ![a] there".to_string(),
+            json!([text("see ![a] there")]),
+        ),
+        ("hello!".to_string(), json!([text("hello!")])),
+    ] {
+        assert_eq!(read(&jfm)[0]["content"], content, "{jfm:?}");
+    }
+    // A file attachment cannot be a link, and stays as it was written.
+    let attachment = read("see ![a](){type=file id=x}");
+    assert!(attachment[0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains('!'));
+}
+
+#[test]
+fn a_table_ends_a_paragraph() {
+    let blocks = read("intro\n| a |\n|---|\n| 1 |\nafter\n");
+    assert_eq!(
+        blocks[0]["content"],
+        json!([{"type": "text", "text": "intro"}])
+    );
+    assert_eq!(blocks[1]["type"], "table");
+    assert_eq!(blocks[1]["content"].as_array().unwrap().len(), 2);
+    // Without a separator row that has dashes, the lines are text.
+    for jfm in [
+        "intro\n| a |\n| b |\n",
+        "intro\n| a |\n|   |\n",
+        "intro\n|---|\n",
+    ] {
+        let blocks = read(jfm);
+        assert_eq!(blocks.as_array().unwrap().len(), 1, "{jfm:?}: {blocks}");
+        assert_eq!(blocks[0]["type"], "paragraph", "{jfm:?}");
+    }
+    // A line indented after a hard break is still the paragraph's.
+    let blocks = read("intro\\\n  | a |\n  |---|\n");
+    assert_eq!(blocks[0]["type"], "paragraph");
+}
+
+#[test]
+fn a_mention_has_the_text_it_is_given() {
+    for (jfm, attrs) in [
+        (":mention[]{id=a}", json!({"id": "a"})),
+        (":mention[]{id=a text=\"\"}", json!({"id": "a", "text": ""})),
+        (":mention[]{id=a text=Al}", json!({"id": "a", "text": "Al"})),
+        (":mention[Al]{id=a}", json!({"id": "a", "text": "Al"})),
+        (
+            ":mention[Al]{id=a text=Bo}",
+            json!({"id": "a", "text": "Al"}),
+        ),
+    ] {
+        assert_eq!(read(jfm)[0]["content"][0]["attrs"], attrs, "{jfm:?}");
+    }
 }

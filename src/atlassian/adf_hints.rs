@@ -111,7 +111,7 @@ fn arity_hint(parent: &str, expected: &Quantifier, actual: usize) -> Option<&'st
 fn missing_attr_hint(node_type: &str, attr_name: &str) -> Option<&'static str> {
     match (node_type, attr_name) {
         ("panel", "panelType") => {
-            Some("set panelType to one of: info, note, warning, success, error, custom")
+            Some("set panelType to one of: info, note, tip, warning, success, error, custom")
         }
         ("heading", "level") => Some("set level to an integer in 1..=6"),
         ("taskItem", "state") => Some("set state to TODO or DONE"),
@@ -134,13 +134,16 @@ fn invalid_attr_hint(
 ) -> Option<&'static str> {
     match (node_type, attr_name, problem) {
         ("panel", "panelType", AttrProblem::NotInEnum { .. }) => {
-            Some("valid panelType values are: info, note, warning, success, error, custom")
+            Some("valid panelType values are: info, note, tip, warning, success, error, custom")
         }
         ("heading", "level", AttrProblem::OutOfRange { .. }) => {
             Some("heading.level must be an integer in 1..=6")
         }
         ("media", "type", AttrProblem::NotInEnum { .. }) => {
             Some("media.type must be one of: file, link, external")
+        }
+        ("expand" | "nestedExpand", "parameters", _) => {
+            Some("remove the expand's `params` (the node's top-level `parameters`)")
         }
         ("layoutColumn", "width", _) => {
             Some("layoutColumn.width must be a number in 0..=100 (percentage)")
@@ -461,7 +464,7 @@ mod tests {
                 actual: "purple".to_string(),
             },
         );
-        assert!(hint_for(&v).unwrap().contains("info, note, warning"));
+        assert!(hint_for(&v).unwrap().contains("info, note, tip, warning"));
     }
 
     #[test]

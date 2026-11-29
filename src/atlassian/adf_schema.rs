@@ -1025,6 +1025,7 @@ fn walk_children(
             path,
             out,
         );
+        crate::atlassian::adf_attr_schema::validate_node_fields(child, path, out);
 
         // Validate this child's marks (per PR #733-marks slice). The
         // `parent_type` is the node enclosing `child` — it determines the
