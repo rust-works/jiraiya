@@ -2358,24 +2358,18 @@ mod tests {
         // resolve the human field name to an ID, then the create POST carries
         // the resolved `customfield_*`.
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "key": "PROJ",
-                    "issuetypes": [{
-                        "name": "Task",
-                        "fields": {
-                            "customfield_10010": {
-                                "name": "Story Points",
-                                "schema": { "type": "number" }
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_10010": {
+                    "name": "Story Points",
+                    "schema": { "type": "number" }
+                }
+            }),
+        )
+        .await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))
             .and(wiremock::matchers::body_partial_json(
@@ -2483,28 +2477,21 @@ mod tests {
         // option field) before the create POST.
         let server = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .and(query_param("projectKeys", "PROJ"))
-            .and(query_param("issuetypeNames", "Epic"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "customfield_10001": {
-                                "name": "Planned / Unplanned Work",
-                                "schema": {
-                                    "type": "option",
-                                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
-                                }
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Epic",
+            serde_json::json!({
+                "customfield_10001": {
+                    "name": "Planned / Unplanned Work",
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                    }
+                }
+            }),
+        )
+        .await;
 
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))
@@ -2552,25 +2539,18 @@ mod tests {
         // `custom_fields` and shaped as `{"key": ...}` in the create POST.
         let server = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .and(query_param("projectKeys", "PROJ"))
-            .and(query_param("issuetypeNames", "Story"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "parent": {
-                                "name": "Parent",
-                                "schema": {"type": "issuelink", "system": "parent"}
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Story",
+            serde_json::json!({
+                "parent": {
+                    "name": "Parent",
+                    "schema": {"type": "issuelink", "system": "parent"}
+                }
+            }),
+        )
+        .await;
 
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))
@@ -5346,28 +5326,21 @@ mod tests {
         // but performs no create POST — only the GET mock is mounted, so a POST
         // would surface a wiremock unmatched-request panic.
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .and(query_param("projectKeys", "PROJ"))
-            .and(query_param("issuetypeNames", "Epic"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "customfield_10001": {
-                                "name": "Planned / Unplanned Work",
-                                "schema": {
-                                    "type": "option",
-                                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
-                                }
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Epic",
+            serde_json::json!({
+                "customfield_10001": {
+                    "name": "Planned / Unplanned Work",
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                    }
+                }
+            }),
+        )
+        .await;
 
         let client = mock_client(&server.uri());
         let mut fields = std::collections::BTreeMap::new();

@@ -493,25 +493,19 @@ mod tests {
     #[tokio::test]
     async fn run_create_meta_table_output() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{
-                        "issuetypes": [{
-                            "fields": {
-                                "summary": {
-                                    "name": "Summary",
-                                    "required": true,
-                                    "schema": {"type": "string"}
-                                }
-                            }
-                        }]
-                    }]
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {
+                    "name": "Summary",
+                    "required": true,
+                    "schema": {"type": "string"}
+                }
+            }),
+        )
+        .await;
 
         let client = mock_client(&server.uri());
         assert!(
@@ -524,13 +518,7 @@ mod tests {
     #[tokio::test]
     async fn run_create_meta_json_output() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"projects": []})),
-            )
-            .mount(&server)
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
             .await;
 
         let client = mock_client(&server.uri());
@@ -545,25 +533,19 @@ mod tests {
     async fn run_create_meta_jsonl_output() {
         // Exercises the `JsonlSerialize for CreateMeta` path (one line per field).
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{
-                        "issuetypes": [{
-                            "fields": {
-                                "summary": {
-                                    "name": "Summary",
-                                    "required": true,
-                                    "schema": {"type": "string"}
-                                }
-                            }
-                        }]
-                    }]
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {
+                    "name": "Summary",
+                    "required": true,
+                    "schema": {"type": "string"}
+                }
+            }),
+        )
+        .await;
 
         let client = mock_client(&server.uri());
         assert!(
@@ -577,7 +559,9 @@ mod tests {
     async fn run_create_meta_api_error() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
             .mount(&server)
             .await;
@@ -616,13 +600,7 @@ mod tests {
     #[tokio::test]
     async fn create_meta_command_execute_with_dispatches_through_client() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"projects": []})),
-            )
-            .mount(&server)
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
             .await;
 
         let cmd = CreateMetaCommand {

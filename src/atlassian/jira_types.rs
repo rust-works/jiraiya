@@ -456,6 +456,100 @@ pub struct JiraProjectList {
     pub total: u32,
 }
 
+/// One project's details, from `GET /rest/api/3/project/{projectIdOrKey}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraProjectDetails {
+    /// Project ID.
+    pub id: String,
+    /// Project key (e.g., "PROJ").
+    pub key: String,
+    /// Project name.
+    pub name: String,
+    /// Project description, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Project type key (e.g., "software", "business").
+    pub project_type: Option<String>,
+    /// `classic` for a company-managed project, `next-gen` for a team-managed one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// Project lead display name.
+    pub lead: Option<String>,
+    /// The project's issue types.
+    pub issue_types: Vec<JiraIssueType>,
+}
+
+/// An issue type, as listed for a project.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraIssueType {
+    /// Issue type ID.
+    pub id: String,
+    /// Issue type name (e.g., "Task").
+    pub name: String,
+    /// Whether issues of this type are subtasks.
+    pub subtask: bool,
+    /// Level in the issue hierarchy: `1` for epics, `0` for standard types,
+    /// `-1` for subtasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hierarchy_level: Option<i32>,
+    /// Issue type description, when it is not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The statuses one issue type of a project can be in, from
+/// `GET /rest/api/3/project/{projectIdOrKey}/statuses`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraIssueTypeStatuses {
+    /// Issue type ID.
+    pub issue_type_id: String,
+    /// Issue type name.
+    pub issue_type: String,
+    /// Whether issues of this type are subtasks.
+    pub subtask: bool,
+    /// The statuses of the issue type's workflow.
+    pub statuses: Vec<JiraStatus>,
+}
+
+/// A workflow status.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraStatus {
+    /// Status ID.
+    pub id: String,
+    /// Status name (e.g., "In Progress").
+    pub name: String,
+    /// Status category key: `new`, `indeterminate` or `done`.
+    pub category: Option<String>,
+}
+
+/// An issue priority, from `GET /rest/api/3/priority/search`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraPriority {
+    /// Priority ID.
+    pub id: String,
+    /// Priority name (e.g., "High").
+    pub name: String,
+    /// Priority description, when it is not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether this is the default priority.
+    pub is_default: bool,
+}
+
+/// An issue resolution, from `GET /rest/api/3/resolution/search`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraResolution {
+    /// Resolution ID.
+    pub id: String,
+    /// Resolution name (e.g., "Done").
+    pub name: String,
+    /// Resolution description, when it is not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether this is the default resolution.
+    pub is_default: bool,
+}
+
 /// Plugin type URI for the rich-text "textarea" custom field. Used to
 /// distinguish ADF-required custom fields from scalar ones.
 pub(crate) const TEXTAREA_CUSTOM_TYPE: &str =
@@ -1073,45 +1167,66 @@ impl From<Option<JiraEditMetaSchemaRaw>> for EditMetaSchema {
     }
 }
 
+/// One page of `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes`.
+///
+/// Paged by `startAt` and `total`; there is no `isLast`.
 #[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaResponse {
+pub(crate) struct JiraCreateMetaIssueTypesPage {
+    #[serde(rename = "issueTypes", default)]
+    pub(crate) issue_types: Vec<JiraIssueTypeEntry>,
     #[serde(default)]
-    pub(crate) projects: Vec<JiraCreateMetaProject>,
+    pub(crate) total: Option<u32>,
 }
 
+/// An issue type as the createmeta, project and status endpoints return it.
 #[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaProject {
+pub(crate) struct JiraIssueTypeEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
     #[serde(default)]
-    pub(crate) issuetypes: Vec<JiraCreateMetaIssueType>,
+    pub(crate) subtask: bool,
+    #[serde(rename = "hierarchyLevel", default)]
+    pub(crate) hierarchy_level: Option<i32>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaIssueType {
-    #[serde(default)]
-    pub(crate) fields: std::collections::BTreeMap<String, JiraEditMetaField>,
+impl JiraIssueTypeEntry {
+    /// The public issue type, with an empty description dropped.
+    pub(crate) fn into_issue_type(self) -> JiraIssueType {
+        JiraIssueType {
+            id: self.id,
+            name: self.name,
+            subtask: self.subtask,
+            hierarchy_level: self.hierarchy_level,
+            description: self.description.filter(|d| !d.trim().is_empty()),
+        }
+    }
 }
 
-/// Full createmeta response, parsed for the richer `create-meta` introspection
+/// One page of `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}`:
+/// the create-screen fields, each carrying its own `fieldId`. `T` is the raw
+/// field shape the caller wants (lean or full). Paged by `startAt` and `total`.
+#[derive(Deserialize)]
+pub(crate) struct JiraCreateMetaFieldsPage<T> {
+    #[serde(default = "Vec::new")]
+    pub(crate) fields: Vec<JiraCreateMetaFieldEntry<T>>,
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
+}
+
+/// One create-screen field: its ID beside the rest of its metadata.
+#[derive(Deserialize)]
+pub(crate) struct JiraCreateMetaFieldEntry<T> {
+    #[serde(rename = "fieldId")]
+    pub(crate) field_id: String,
+    #[serde(flatten)]
+    pub(crate) field: T,
+}
+
+/// A create-screen field parsed for the richer `create-meta` introspection
 /// (keeps `required`, `allowedValues`, and `defaultValue`, which the lean
-/// `JiraCreateMeta*` path above discards).
-#[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaFullResponse {
-    #[serde(default)]
-    pub(crate) projects: Vec<JiraCreateMetaFullProject>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaFullProject {
-    #[serde(default)]
-    pub(crate) issuetypes: Vec<JiraCreateMetaFullIssueType>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct JiraCreateMetaFullIssueType {
-    #[serde(default)]
-    pub(crate) fields: std::collections::BTreeMap<String, JiraCreateMetaFieldRaw>,
-}
-
+/// [`JiraEditMetaField`] discards).
 #[derive(Deserialize)]
 pub(crate) struct JiraCreateMetaFieldRaw {
     #[serde(default)]
@@ -1575,6 +1690,58 @@ pub(crate) struct JiraProjectEntry {
 pub(crate) struct JiraProjectLead {
     #[serde(rename = "displayName")]
     pub(crate) display_name: Option<String>,
+}
+
+/// `GET /rest/api/3/project/{projectIdOrKey}`.
+#[derive(Deserialize)]
+pub(crate) struct JiraProjectDetailsEntry {
+    pub(crate) id: String,
+    pub(crate) key: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(rename = "projectTypeKey", default)]
+    pub(crate) project_type_key: Option<String>,
+    #[serde(default)]
+    pub(crate) style: Option<String>,
+    #[serde(default)]
+    pub(crate) lead: Option<JiraProjectLead>,
+    #[serde(rename = "issueTypes", default)]
+    pub(crate) issue_types: Vec<JiraIssueTypeEntry>,
+}
+
+/// One issue type of `GET /rest/api/3/project/{projectIdOrKey}/statuses`.
+#[derive(Deserialize)]
+pub(crate) struct JiraProjectStatusesEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) subtask: bool,
+    #[serde(default)]
+    pub(crate) statuses: Vec<JiraTransitionToEntry>,
+}
+
+/// One page of `GET /rest/api/3/priority/search` or
+/// `GET /rest/api/3/resolution/search`.
+#[derive(Deserialize)]
+pub(crate) struct JiraListValuesPage {
+    #[serde(default)]
+    pub(crate) values: Vec<JiraListValueEntry>,
+    #[serde(rename = "isLast", default)]
+    pub(crate) is_last: Option<bool>,
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
+}
+
+/// A priority or a resolution: both have the same shape.
+#[derive(Deserialize)]
+pub(crate) struct JiraListValueEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
+    #[serde(rename = "isDefault", default)]
+    pub(crate) is_default: bool,
 }
 
 #[derive(Deserialize)]

@@ -882,23 +882,22 @@ mod tests {
             }
             serde_json::json!({"name": name, "schema": schema})
         };
-        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{"issuetypes": [{"fields": {
-                        "summary": field("Summary", "string", None),
-                        "description": field("Description", "string", None),
-                        "priority": field("Priority", "priority", None),
-                        "labels": field("Labels", "array", Some("string")),
-                        "duedate": field("Due date", "date", None),
-                        "attachment": field("Attachment", "array", Some("attachment")),
-                        "reporter": field("Reporter", "user", None),
-                        "customfield_1": field("Team notes", "string", None),
-                    }}]}]
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": field("Summary", "string", None),
+                "description": field("Description", "string", None),
+                "priority": field("Priority", "priority", None),
+                "labels": field("Labels", "array", Some("string")),
+                "duedate": field("Due date", "date", None),
+                "attachment": field("Attachment", "array", Some("attachment")),
+                "reporter": field("Reporter", "user", None),
+                "customfield_1": field("Team notes", "string", None),
+            }),
+        )
+        .await;
         let site: Vec<_> = [
             ("created", "Created"),
             ("comment", "Comment"),
