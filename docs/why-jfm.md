@@ -1,6 +1,6 @@
 # Why JFM? The Advantage over Raw ADF
 
-omni-dev reads, edits, and writes JIRA issues and Confluence pages as
+jiraiya reads, edits, and writes JIRA issues and Confluence pages as
 **JFM** — JIRA-Flavored Markdown, a Markdown dialect that round-trips
 losslessly with Atlassian Document Format (ADF). This page explains why
 that layer exists and what it buys you over working with raw ADF JSON
@@ -35,7 +35,7 @@ Markdown document while a **deterministic converter** owns the ADF.
 ### 1. A deterministic, lossless round-trip
 
 JFM ↔ ADF conversion is performed by a deterministic converter, not by the
-language model. omni-dev reads a page as JFM, you (or an agent) edit the
+language model. jiraiya reads a page as JFM, you (or an agent) edit the
 Markdown, and the converter rebuilds the ADF. Every node it understands —
 the full vendored `@atlaskit/adf-schema` node set — round-trips, and any
 node it does not recognise is preserved verbatim through an
@@ -75,7 +75,7 @@ about than a wall of nested JSON.
 
 ### 5. Pre-flight schema validation
 
-Before any write, omni-dev validates the resulting ADF against a
+Before any write, jiraiya validates the resulting ADF against a
 data-driven content-model schema — node nesting and arity — and rejects an
 invalid document with an actionable error rather than letting the API fail
 opaquely (see [ADR-0023](adrs/adr-0023.md) and
@@ -83,7 +83,7 @@ opaquely (see [ADR-0023](adrs/adr-0023.md) and
 
 ### 6. Offline conversion, no credentials
 
-`omni-dev atlassian convert to-adf` / `from-adf` (and the
+`jiraiya convert to-adf` / `from-adf` (and the
 `atlassian_convert` MCP tool) convert in either direction with no network
 and no Atlassian credentials — useful for authoring, testing, and CI.
 
@@ -111,4 +111,5 @@ cheaper and clearer while it is at it.
   ADF interchange.
 - [ADR-0029](adrs/adr-0029.md) — the JFM ↔ ADF converter strategy.
 - The "How omni-dev Compares" tables in the
-  [README](../README.md#-how-omni-dev-compares).
+  [omni-dev README](https://github.com/rust-works/omni-dev#-how-omni-dev-compares),
+  written before the Jira and Confluence code moved here.

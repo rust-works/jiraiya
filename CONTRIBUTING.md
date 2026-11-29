@@ -1,176 +1,145 @@
-# Contributing to omni-dev
+# Contributing to jiraiya
 
-Thank you for your interest in contributing to omni-dev! We welcome contributions from the community and appreciate your help in making this project better.
+Thank you for your interest in contributing to jiraiya.
 
-## Getting Started
+## Getting started
 
-### Development Environment Setup
+1. **Install Rust** (1.92 or newer) with [rustup](https://rustup.rs/), plus
+   the formatter and linter:
 
-1. **Install Rust**: Make sure you have Rust installed. We recommend using [rustup](https://rustup.rs/):
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   rustup component add rustfmt clippy
    ```
 
-2. **Clone the repository**:
+2. **Clone the repository:**
+
    ```bash
-   git clone https://github.com/rust-works/omni-dev.git
-   cd omni-dev
+   git clone https://github.com/rust-works/jiraiya.git
+   cd jiraiya
    ```
 
-3. **Install additional tools**:
+3. **Build and test.** Pass `--all-features` so the `mcp` feature, and with it
+   the `jiraiya-mcp` binary and its tests, is included:
+
    ```bash
-   # For formatting
-   rustup component add rustfmt
-   
-   # For linting
-   rustup component add clippy
+   cargo build --all-features
+   cargo test --all-features
    ```
 
-4. **Build and test**:
-   ```bash
-   cargo build
-   cargo test
-   ```
+## Development workflow
 
-5. **(Optional) Trust the project hooks**: if you use the Codex CLI, this
-   repo ships `.codex/hooks.json` (rustfmt-on-edit, snapshot-drift-on-stop —
-   the same gates Claude Code gets from `.claude/settings.json`). Codex
-   skips an untrusted hook silently, so approve it once via `/hooks` after
-   opening the repo. Trust is keyed by the hook file's absolute path, so
-   **each new worktree needs its own approval**.
+### Before you start
 
-## Development Workflow
+- Check the [existing issues](https://github.com/rust-works/jiraiya/issues)
+  to see whether your idea is already being worked on.
+- For a large change, open an issue first to discuss it.
 
-### Before You Start
+### Making changes
 
-- Check the [existing issues](https://github.com/rust-works/omni-dev/issues) to see if your idea is already being worked on
-- For major changes, please open an issue first to discuss the proposed changes
-- Make sure tests pass locally before submitting a PR
+1. Create a branch:
 
-### Worktree convention
-
-Create new git worktrees in the `.work/` directory of the project (e.g.
-`git worktree add .work/<branch-name> <branch-name>`). `.work/` is
-gitignored and keeps worktrees scoped to the project rather than scattered
-across sibling directories.
-
-### Making Changes
-
-1. **Create a new branch** for your feature or bug fix:
    ```bash
    git checkout -b feature/your-feature-name
-   # or
-   git checkout -b fix/your-bug-fix
    ```
 
-2. **Make your changes** following our coding standards (see below)
+2. Make your change, following the [style guide](docs/STYLE_GUIDE.md), and
+   add tests for new behaviour.
 
-3. **Add tests** for new functionality
+3. Run the checks CI runs:
 
-4. **Run the test suite**:
-   ```bash
-   cargo test
-   ```
-
-5. **Run clippy** for linting:
-   ```bash
-   cargo clippy -- -D warnings
-   ```
-
-6. **Format your code**:
    ```bash
    cargo fmt
+   cargo clippy --all-features --all-targets -- -D warnings
+   cargo test --all-features
    ```
 
-7. **Commit your changes** following [conventional commit format](.omni-dev/commit-guidelines.md):
+   `./scripts/build.sh` runs the build, format check, clippy and tests in one
+   go.
+
+4. If you changed the CLI surface (a subcommand, flag or help text), review
+   the golden snapshot of `jiraiya help-all` in
+   `tests/snapshots/integration_test__help_all_output.snap`. A test fails when
+   it drifts; after checking the diff is what you intended, accept it with
+   `cargo insta accept` (from `cargo install cargo-insta`).
+
+5. Add a changelog fragment (see [Changelog](#changelog)).
+
+6. Commit using [Conventional Commits](https://www.conventionalcommits.org/):
+
    ```bash
-   git commit -m "feat(cli): add your feature description"
+   git commit -m "feat(jira): add your feature description"
    ```
-   This is enforced in CI by `.github/workflows/commit-lint.yml`. Check locally first:
+
+   The project's types and scopes are listed in
+   [.omni-dev/commit-guidelines.md](.omni-dev/commit-guidelines.md). The
+   `commit-lint` workflow checks every commit on a pull request. If you have
+   [omni-dev](https://github.com/rust-works/omni-dev) installed you can run the
+   same check locally:
+
    ```bash
    omni-dev git commit message lint origin/main..HEAD
    ```
 
-8. **Push to your fork** and create a pull request
+7. Push to your fork and open a pull request.
 
-## Coding Standards
+## Changelog
 
-### Code Style
+Do not edit `CHANGELOG.md` in a pull request. Add a fragment instead:
+`changelog.d/<issue>.<type>.md`, where `<type>` is one of `added`, `changed`,
+`deprecated`, `removed`, `fixed`, `security`, `ci` or `docs`, and the body is
+the bullet exactly as it should read in the changelog. The release assembles
+the fragments with `scripts/changelog.py collect`.
 
-- Follow standard Rust formatting (use `cargo fmt`)
-- Use meaningful variable and function names
-- Add documentation comments (`///`) for public APIs
-- Follow Rust naming conventions (snake_case for functions and variables, PascalCase for types)
+The `Changelog` workflow fails a pull request that adds no fragment. A change
+with no user-visible effect carries a `Changelog: none <reason>` commit
+trailer instead. Check locally with:
 
-### Code Quality
+```bash
+python3 scripts/changelog.py check-pr --base origin/main
+```
 
-- Write comprehensive tests for new functionality
-- Ensure all tests pass (`cargo test`)
-- Address all clippy warnings (`cargo clippy`)
-- Maintain backwards compatibility when possible
+See [changelog.d/README.md](changelog.d/README.md) for the details.
 
-### Documentation
+## Coding standards
 
-- Update the README.md if your changes affect usage
-- Add doc comments for new public APIs
-- Add a changelog fragment, not a bullet in `CHANGELOG.md`: `changelog.d/<issue>.<type>.md` for the crate, and `changelog.d/vscode/<issue>.<type>.md` for a user-visible change to the VS Code extension (see [changelog.d/README.md](changelog.d/README.md)). The release assembles the changelogs from them. The Changelog Check workflow requires one; a change with no user-visible effect carries a `Changelog: none <reason>` commit trailer instead, see [Changelog Check](docs/RELEASE.md#changelog-check)
+- Format with `cargo fmt` and keep clippy clean with `-D warnings`.
+- Add doc comments (`///`) to public items.
+- Use `anyhow::Context` to add context to errors.
+- Read credentials only through `crate::utils::secret_env` so they get the
+  `_FILE` and `_COMMAND` companions (see
+  [docs/secret-commands.md](docs/secret-commands.md)).
+- Keep each CLI subcommand and its MCP tool in step: the tool's description
+  names the subcommand it mirrors and the subcommand's help names the tool
+  ([STYLE-0029](docs/STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist)).
+- Update the README and the files under `docs/` when your change affects
+  usage.
 
-## Pull Request Process
+For extending the ADF schema with a new node type, see
+[docs/contributing/extending-the-adf-schema.md](docs/contributing/extending-the-adf-schema.md).
+Design decisions are recorded in [docs/adrs/](docs/adrs/README.md).
 
-1. **Fill out the PR template** with details about your changes
-2. **Ensure all CI checks pass** (tests, clippy, formatting)
-3. **Request review** from maintainers
-4. **Address review feedback** promptly
-5. **Squash commits** if requested before merging
+## Pull requests
 
-## Types of Contributions
+1. Fill out the pull request template.
+2. Make sure all CI checks pass.
+3. Respond to review feedback.
 
-### Bug Reports
+## Bug reports and feature requests
 
-When filing bug reports, please include:
-- A clear description of the problem
-- Steps to reproduce the issue
-- Expected vs actual behavior
-- Your environment (OS, Rust version, etc.)
-- Minimal code example if applicable
-
-### Feature Requests
-
-For feature requests, please:
-- Describe the use case and motivation
-- Explain the proposed solution
-- Consider backwards compatibility
-- Be open to discussion about implementation
-
-### Documentation
-
-Documentation improvements are always welcome:
-- Fix typos or unclear explanations
-- Add examples for complex features
-- Improve API documentation
-- Update outdated information
-
-## Extension recipes
-
-For the three extension points most likely to come up — adding an MCP tool,
-adding an AI backend, or extending the ADF schema with a new node type —
-see [docs/contributing/](docs/contributing/) for short, worked recipes.
+Use the issue templates. For a bug, include the command you ran, what you
+expected, what happened, your OS and jiraiya version (`jiraiya --version`),
+and whether you use Atlassian Cloud or Server/Data Center. The
+[request log](docs/log.md) (`jiraiya log --id <invocation_id> -o full`) is
+often useful; it never contains credentials, but check it for content you do
+not want to share before pasting it.
 
 ## Code of Conduct
 
-This project adheres to a [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
-
-## Getting Help
-
-If you need help or have questions:
-- Check the [documentation](https://docs.rs/omni-dev)
-- Search [existing issues](https://github.com/rust-works/omni-dev/issues)
-- Start a [discussion](https://github.com/rust-works/omni-dev/discussions)
-
-## Recognition
-
-Contributors will be recognized in our README.md and release notes. Thank you for helping make omni-dev better!
+This project follows a [Code of Conduct](CODE_OF_CONDUCT.md). By
+participating you are expected to uphold it.
 
 ## License
 
-By contributing to omni-dev, you agree that your contributions will be licensed under the BSD 3-Clause License.
+By contributing to jiraiya, you agree that your contributions will be
+licensed under the BSD 3-Clause License.

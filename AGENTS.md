@@ -2,32 +2,43 @@
 
 ## Project Structure & Module Organization
 
-`src/lib.rs` exposes the Rust library; `src/main.rs` runs the `omni-dev` CLI. Feature-specific modules live under `src/` (for example, `src/atlassian/`, `src/git/`, and `src/daemon/`). The optional MCP binary is `src/mcp_server.rs` and requires the `mcp` feature. Integration tests are in `tests/`; unit tests usually sit beside their implementation. Snapshots live in `tests/snapshots/` and module-local `snapshots/` directories. The VS Code extension is in `editors/vscode/`, the site in `website/`, reference assets in `assets/`, and architecture notes and contributor recipes in `docs/`.
+`src/lib.rs` exposes the Rust library; `src/main.rs` runs the `jiraiya` CLI. The Jira and
+Confluence engine lives in `src/atlassian/`, the commands in `src/cli/atlassian/`, and the MCP
+server in `src/mcp/` (binary `src/mcp_server.rs`, which requires the `mcp` feature). Integration
+tests are in `tests/`; unit tests usually sit beside their implementation. Snapshots live in
+`tests/snapshots/` and module-local `snapshots/` directories. The ADF schema snapshot is in
+`assets/adf-schema/`, and design notes, the JFM specification and decision records are in
+`docs/`. See `CLAUDE.md` for a fuller map.
 
 ## Build, Test, and Development Commands
 
 Use Rust 1.92 or newer. From the repository root:
 
-- `cargo build` builds the default CLI and library.
+- `cargo build --all-features` builds the CLI, the MCP server and the library.
 - `cargo run -- --help` runs the CLI locally.
-- `cargo test` runs Rust unit and integration tests; `cargo test --features mcp` also checks the MCP feature.
-- `cargo fmt --all -- --check` checks formatting; `cargo clippy --all-targets -- -D warnings` checks lint warnings.
-- `./scripts/build.sh` runs the local build, formatting, Clippy, and test checks together.
-
-For extension changes, run `npm ci`, `npm run typecheck`, and `npm test` from `editors/vscode/`.
+- `cargo test --all-features` runs the unit and integration tests, including the MCP ones.
+- `cargo fmt --all -- --check` checks formatting;
+  `cargo clippy --all-features --all-targets -- -D warnings` checks lint warnings.
+- `./scripts/build.sh` runs the build, formatting, Clippy and test checks together.
 
 ## Coding Style & Naming Conventions
 
-Follow `rustfmt.toml` (Rust 2021, 100-column width) and `.editorconfig`: four-space indentation for Rust and TOML, two spaces for Markdown, YAML, JSON, and shell. Use `snake_case` for Rust modules, functions, and variables; `PascalCase` for types. Document public APIs with `///`. Keep unsafe code out of ordinary modules; the crate denies it by default.
+Follow `rustfmt.toml` (Rust 2021, 100-column width). Use `snake_case` for Rust modules,
+functions and variables, and `PascalCase` for types. Document public APIs with `///`. The
+crate denies `unsafe` code. Read credentials only through `crate::utils::secret_env`.
 
 ## Testing Guidelines
 
-Add focused `#[test]` or `#[tokio::test]` cases near changed Rust code and integration tests in `tests/` for CLI behavior. Name tests for the behavior or regression they cover. The suite uses `insta` snapshots and `proptest` where suitable; review snapshot changes before committing. Network-dependent tests are gated separately with `RUSTFLAGS='--cfg online_tests' cargo test`.
+Add focused `#[test]` or `#[tokio::test]` cases near changed code, and integration tests in
+`tests/` for CLI behaviour. Name tests for the behaviour or regression they cover. HTTP is
+tested against `wiremock`; review `insta` snapshot changes before accepting them.
 
 ## Commit & Pull Request Guidelines
 
-Use scoped conventional commits, such as `feat(atlassian): add sprint listing` or `fix(cli): reject invalid input`. Valid types and scopes are listed in `.omni-dev/commit-guidelines.md` and `.omni-dev/scopes.yaml`; CI checks commit messages. In PRs, use `.github/pull_request_template.md`: explain the change and why, link the issue, report tests and coverage, and include screenshots for UI changes. Update user-facing docs, and add a changelog fragment for notable changes, never edit `CHANGELOG.md` itself: `changelog.d/<issue>.<type>.md` for the crate, and `changelog.d/vscode/<issue>.<type>.md` for a user-visible `editors/vscode/` change (see `changelog.d/README.md`). The Changelog Check workflow (`scripts/changelog.py check-pr`) enforces both, and `docs/RELEASE.md#changelog-check` lists the opt-out commit trailers.
-
-## Worktree Practice
-
-Create new worktrees outside this checkout at `$HOME/wrk/work-trees/omni-dev/<branch>/`. When working in a worktree, target commands and edits at its explicit path, verify `git status --porcelain` there after the first edit, and confirm the branch before committing.
+Use scoped conventional commits, such as `feat(jira): add sprint listing` or
+`fix(cli): reject invalid input`. Valid types and scopes are listed in
+`.omni-dev/commit-guidelines.md` and `.omni-dev/scopes.yaml`; CI checks commit messages. In
+PRs, use `.github/pull_request_template.md`: explain the change and why, link the issue and
+report the tests. Update user-facing docs, and add a changelog fragment
+(`changelog.d/<issue>.<type>.md`, see `changelog.d/README.md`) rather than editing
+`CHANGELOG.md`.

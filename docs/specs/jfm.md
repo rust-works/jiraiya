@@ -82,7 +82,7 @@ Page body content here.
 
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
-> `omni-dev atlassian jira create --instance <URL>` (when given), otherwise from
+> `jiraiya jira create --instance <URL>` (when given), otherwise from
 > the `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. It is
 > required by the canonical format above (the read → edit → write round-trip,
 > and `read` populates it), but **`jira create` is lenient**: it treats every
@@ -95,7 +95,7 @@ The create surfaces resolve their target from the document frontmatter, so the
 *read → edit → create* round-trip works: read an existing issue/page, edit the
 body and/or frontmatter, and send the whole document back as a create.
 
-- **CLI:** `omni-dev atlassian {jira,confluence} create <file>` reads the
+- **CLI:** `jiraiya {jira,confluence} create <file>` reads the
   frontmatter directly. For JIRA the project is taken from `project:`, or
   derived from the prefix of `key:` (e.g. `PROJ` from `PROJ-123`).
 - **MCP:** the `jira_create` / `confluence_create` tools take an optional
@@ -308,7 +308,7 @@ locally with a clear diagnosis instead of producing an opaque HTTP 500:
 - `adf_validated::ValidatedAdfDocument::try_new` is the only constructor for
   the `ValidatedAdfDocument` newtype that the Confluence and JIRA write APIs
   accept, making "I forgot to validate" a compile error.
-- `omni-dev confluence write` and `omni-dev confluence create` (and their
+- `jiraiya confluence write` and `jiraiya confluence create` (and their
   MCP tool equivalents) print every violation via the dry-run helper before
   any network call.
 - On HTTP 500 from a Confluence write that did pass local validation, the
@@ -779,7 +779,7 @@ markdown parser would otherwise reinterpret the content.
 - **Method**: HTTP Basic Auth (base64-encoded `email:api_token`)
 - **Credential sources** (checked in order):
   1. Environment variables
-  2. `~/.omni-dev/settings.json` `env` map
+  2. `~/.jiraiya/settings.json` `env` map
 - **Required keys**:
   - `ATLASSIAN_INSTANCE_URL`
   - `ATLASSIAN_EMAIL`
