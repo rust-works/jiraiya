@@ -17,7 +17,11 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 
 mod escape;
 
-use escape::{guard_lines, InlineBuf, Place};
+use escape::{
+    brackets_need_escape, escape_directive_text, guard_lines, link_destination,
+    shield_quoted_values, unescape_destination, unescape_directive_text,
+    url_safe_in_bracket_content, InlineBuf, Place,
+};
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
 
@@ -1290,7 +1294,12 @@ impl<'a> MarkdownParser<'a> {
                 node
             }
             "embed" => {
-                let url = d.content.as_deref().unwrap_or("");
+                // As for cards, a `url` attribute takes the place of a URL the
+                // brackets cannot hold.
+                let url = match d.attrs.as_ref().and_then(|a| a.get("url")) {
+                    Some(u) => u,
+                    None => d.content.as_deref().unwrap_or(""),
+                };
                 let layout = d.attrs.as_ref().and_then(|a| a.get("layout"));
                 let original_height = d
                     .attrs
@@ -1948,34 +1957,6 @@ fn escape_bare_urls(text: &str) -> String {
     result
 }
 
-/// Returns `true` if the string can be embedded in a `:card[...]` (or similar
-/// bracketed inline directive) without breaking the depth-based bracket matcher
-/// used by [`try_parse_inline_directive`].
-///
-/// The parser scans the content enclosed in `[...]` treating `[` as +1 and `]`
-/// as −1 on depth, closing when depth returns to zero.  A value is safe if
-/// every prefix has `count('[') >= count(']') − 1` (i.e., the running depth
-/// never dips below zero before the end) and it contains no newline.
-fn url_safe_in_bracket_content(s: &str) -> bool {
-    if s.contains('\n') {
-        return false;
-    }
-    let mut depth: i32 = 1;
-    for ch in s.chars() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
-}
-
 /// Escapes emoji shortcode patterns (`:name:`) in plain text so they are not
 /// parsed as emoji nodes during round-trip.  Only the leading colon is
 /// backslash-escaped, which is enough to prevent the parser from matching the
@@ -2146,7 +2127,8 @@ fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
         return None;
     }
 
-    let (alt, url) = parse_image_syntax(line)?;
+    let (alt, destination) = parse_image_syntax(line)?;
+    let url = &*unescape_destination(destination);
     let alt_opt = if alt.is_empty() { None } else { Some(alt) };
 
     let paren_open = line.find("](")? + 1; // index of '('
@@ -2384,8 +2366,9 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 }
             }
             '[' => {
-                if let Some((end, link_text, href)) = try_parse_link(text, i) {
+                if let Some((end, link_text, destination)) = try_parse_link(text, i) {
                     flush_plain(text, plain_start, i, &mut nodes);
+                    let href = &*unescape_destination(destination);
                     if link_text.starts_with("http://") || link_text.starts_with("https://") {
                         // URL-as-link-text: emit as text with link mark,
                         // not via parse_inline which would produce an inlineCard.
@@ -2422,10 +2405,9 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
             }
             ':' => {
                 // Try generic inline directive (:card[url], :status[text]{attrs}, etc.)
-                if let Some(node) = try_dispatch_inline_directive(text, i, depth) {
+                if let Some((parsed, end)) = try_dispatch_inline_directive(text, i, depth) {
                     flush_plain(text, plain_start, i, &mut nodes);
-                    let end = node.1;
-                    nodes.push(node.0);
+                    nodes.extend(parsed);
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
@@ -2899,29 +2881,23 @@ fn try_parse_bracketed_span(text: &str, i: usize, depth: usize) -> Option<(usize
     }
 
     let inner = parse_inline_impl(span_text, false, depth + 1);
-    let result: Vec<AdfNode> = inner
-        .into_iter()
-        .map(|mut node| {
-            // Prepend bracket marks before inner marks to preserve original
-            // ADF mark ordering (e.g., [underline, strong] not [strong, underline]).
-            let mut combined = marks.clone();
-            if let Some(ref existing) = node.marks {
-                combined.extend(existing.iter().cloned());
-            }
-            node.marks = Some(combined);
-            node
-        })
-        .collect();
 
-    Some((attrs_end, result))
+    Some((attrs_end, with_outer_marks(inner, &marks)))
 }
 
 /// Dispatches an inline directive to the appropriate ADF node constructor.
-/// Returns `(AdfNode, end_pos)` on success.  `depth` is the caller's inline
-/// recursion depth (see [`parse_inline_impl`]).
-fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option<(AdfNode, usize)> {
+/// Returns `(nodes, end_pos)` on success: one node, except for a `:span` whose
+/// content holds several.  `depth` is the caller's inline recursion depth (see
+/// [`parse_inline_impl`]).
+fn try_dispatch_inline_directive(
+    text: &str,
+    pos: usize,
+    depth: usize,
+) -> Option<(Vec<AdfNode>, usize)> {
     let d = try_parse_inline_directive(text, pos)?;
     let content = d.content.as_deref().unwrap_or("");
+    // The content of a directive that takes it as text, not as markdown.
+    let plain = || unescape_directive_text(content);
 
     let node = match d.name.as_str() {
         "card" => {
@@ -2944,7 +2920,7 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
                 .as_ref()
                 .and_then(|a| a.get("color"))
                 .unwrap_or("neutral");
-            let mut node = AdfNode::status(content, color);
+            let mut node = AdfNode::status(&plain(), color);
             // Pass through style and localId if present
             if let Some(ref attrs) = d.attrs {
                 if let Some(ref mut node_attrs) = node.attrs {
@@ -2963,14 +2939,14 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
                 .attrs
                 .as_ref()
                 .and_then(|a| a.get("timestamp"))
-                .map_or_else(|| iso_date_to_epoch_ms(content), ToString::to_string);
+                .map_or_else(|| iso_date_to_epoch_ms(&plain()), ToString::to_string);
             let mut node = AdfNode::date(&timestamp);
             pass_through_local_id(&d.attrs, &mut node);
             node
         }
         "mention" => {
             let id = d.attrs.as_ref().and_then(|a| a.get("id")).unwrap_or("");
-            let mut node = AdfNode::mention(id, content);
+            let mut node = AdfNode::mention(id, &plain());
             // Pass through optional userType and accessLevel
             if let Some(ref attrs) = d.attrs {
                 if let (Some(ref mut node_attrs), true) = (
@@ -3010,24 +2986,11 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
                 return None; // nothing to mark: leave it as written
             } else {
                 // Parse inner content to handle nested syntax (e.g., links).
-                // Prepend span marks before inner marks to preserve ordering.
                 let inner = parse_inline_impl(content, false, depth + 1);
-                let mut nodes: Vec<AdfNode> = inner
-                    .into_iter()
-                    .map(|mut node| {
-                        let mut combined = marks.clone();
-                        if let Some(ref existing) = node.marks {
-                            combined.extend(existing.iter().cloned());
-                        }
-                        node.marks = Some(combined);
-                        node
-                    })
-                    .collect();
-                // Return the first marked node (typical case is a single node).
-                nodes.remove(0)
+                return Some((with_outer_marks(inner, &marks), d.end_pos));
             }
         }
-        "placeholder" => AdfNode::placeholder(content),
+        "placeholder" => AdfNode::placeholder(&plain()),
         "media-inline" => {
             let mut json_attrs = serde_json::Map::new();
             if let Some(ref attrs) = d.attrs {
@@ -3060,7 +3023,7 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
         "extension" => {
             let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
             let ext_key = d.attrs.as_ref().and_then(|a| a.get("key")).unwrap_or("");
-            AdfNode::inline_extension(ext_type, ext_key, Some(content))
+            AdfNode::inline_extension(ext_type, ext_key, Some(&plain()))
         }
         "adf-unsupported" => {
             // Round-trips an unsupported inline node emitted by
@@ -3076,7 +3039,21 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
         _ => return None, // unknown directive — fall through to plain text
     };
 
-    Some((node, d.end_pos))
+    Some((vec![node], d.end_pos))
+}
+
+/// Gives each of `nodes` the marks of the construct around them, ahead of its
+/// own so that the original ADF mark order is kept.
+fn with_outer_marks(nodes: Vec<AdfNode>, outer: &[AdfMark]) -> Vec<AdfNode> {
+    nodes
+        .into_iter()
+        .map(|mut node| {
+            let mut combined = outer.to_vec();
+            combined.extend(node.marks.take().into_iter().flatten());
+            node.marks = Some(combined);
+            node
+        })
+        .collect()
 }
 
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
@@ -3175,8 +3152,13 @@ fn build_emoji_node(attrs: &Attrs, short_name: &str) -> AdfNode {
 /// the start of `s`, or `None` if no match is found.
 fn find_closing_paren(s: &str, open: usize) -> Option<usize> {
     let mut depth: usize = 0;
-    for (j, ch) in s[open..].char_indices() {
+    let mut chars = s[open..].char_indices();
+    while let Some((j, ch)) = chars.next() {
         match ch {
+            // An escaped character is part of the destination.
+            '\\' => {
+                chars.next();
+            }
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -3190,7 +3172,8 @@ fn find_closing_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Tries to parse [text](url) starting at position `i`.
+/// Tries to parse [text](url) starting at position `i`.  The destination is
+/// returned as written; see [`unescape_destination`].
 ///
 /// Uses bracket depth counting to find the matching `]`, so that `[` characters
 /// inside the text (e.g. `[Task] some text ([Link](url))`) don't cause a false
@@ -3324,7 +3307,10 @@ fn extract_trailing_local_id(text: &str) -> (&str, Option<String>, Option<String
             return (text, None, None);
         }
         let attr_str = &trimmed[brace_pos..];
-        if let Some((_, attrs)) = parse_attrs(attr_str, 0) {
+        // The block has to be what the line ends with, not braces further
+        // back, such as in a code span (issue #8).
+        let ends_line = |&(end, _): &(usize, Attrs)| end == attr_str.len();
+        if let Some((_, attrs)) = parse_attrs(attr_str, 0).filter(ends_line) {
             let local_id = attrs.get("localId").map(str::to_string);
             let para_local_id = attrs.get("paraLocalId").map(str::to_string);
             if local_id.is_some() || para_local_id.is_some() {
@@ -3588,8 +3574,9 @@ fn render_block_node_separated(
                 let mut buf = String::new();
                 render_inline_content(node, &mut buf, opts);
                 if paragraph_needs_directive_form(&buf) {
-                    let bracketed = inline_buf(node.content.iter().flatten(), opts);
-                    let bracketed = bracketed.finish_in_brackets();
+                    let mut bracketed = InlineBuf::bracketed();
+                    render_inline_nodes(node.content.iter().flatten(), &mut bracketed, opts);
+                    let bracketed = bracketed.finish();
                     output.push_str(&format!("::paragraph[{bracketed}]{dir_attrs}\n"));
                 } else {
                     // Escape whatever would make the block parser read a line
@@ -3780,8 +3767,14 @@ fn render_block_node_separated(
                     .get("url")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                output.push_str(&format!("::embed[{url}]"));
                 let mut attr_parts = Vec::new();
+                if url_safe_in_bracket_content(url) {
+                    output.push_str(&format!("::embed[{url}]"));
+                } else {
+                    output.push_str("::embed[]");
+                    let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+                    attr_parts.push(format!("url=\"{escaped}\""));
+                }
                 if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
                     attr_parts.push(format!("layout={layout}"));
                 }
@@ -4745,7 +4738,7 @@ fn render_media(
                 .get("url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            output.push_str(&format!("![{alt}]({url})"));
+            output.push_str(&format!("![{alt}]({})", link_destination(url, &[], false)));
 
             // Emit {layout=... width=... widthType=... mode=... localId=...} if non-default attrs present
             {
@@ -4789,10 +4782,40 @@ fn render_inline_content(node: &AdfNode, output: &mut String, opts: &RenderOptio
 /// Renders a run of inline nodes into a buffer still to be escaped as a whole.
 fn inline_buf<'a>(nodes: impl IntoIterator<Item = &'a AdfNode>, opts: &RenderOptions) -> InlineBuf {
     let mut buf = InlineBuf::default();
-    for node in nodes {
-        render_inline_node(node, &mut buf, opts);
-    }
+    render_inline_nodes(nodes, &mut buf, opts);
     buf
+}
+
+/// Renders a run of inline nodes into `buf`.
+fn render_inline_nodes<'a>(
+    nodes: impl IntoIterator<Item = &'a AdfNode>,
+    buf: &mut InlineBuf,
+    opts: &RenderOptions,
+) {
+    let mut nodes = nodes.into_iter().peekable();
+    while let Some(node) = nodes.next() {
+        // Two code spans with nothing between them would read as one span with
+        // the wrong delimiters.  Text nodes whose marks match are one run of
+        // text to Atlassian, so such code is written as one span.
+        if !is_inline_code(node) {
+            render_inline_node(node, buf, opts);
+            continue;
+        }
+        let mut joined = node.clone();
+        while let Some(next) =
+            nodes.next_if(|next| is_inline_code(next) && next.marks == node.marks)
+        {
+            if let (Some(text), Some(more)) = (joined.text.as_mut(), next.text.as_deref()) {
+                text.push_str(more);
+            }
+        }
+        render_inline_node(&joined, buf, opts);
+    }
+}
+
+/// Whether `node` is text carrying a `code` mark.
+fn is_inline_code(node: &AdfNode) -> bool {
+    node.node_type == "text" && node.marks.iter().flatten().any(|m| m.mark_type == "code")
 }
 
 /// Writes inline content, indenting the lines that follow a hardBreak.
@@ -4837,9 +4860,14 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             let marks = node.marks.as_deref().unwrap_or(&[]);
             let has_code = marks.iter().any(|m| m.mark_type == "code");
             // A carriage return at the end of a line is read as part of the
-            // line break and no escape stands for it, and a code span cannot
-            // hold a line break: keep such a node whole.
-            if text.ends_with('\r') || (has_code && text.contains('\n')) {
+            // line break and no escape stands for it, and neither a code span
+            // nor a link destination can hold a line break: keep such a node
+            // whole.
+            // A link destination is written on one line, too.
+            let multiline_link = marks
+                .iter()
+                .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']));
+            if text.ends_with('\r') || (has_code && text.contains('\n')) || multiline_link {
                 let mut unsupported = String::new();
                 render_unsupported_inline(node, &mut unsupported);
                 output.syntax(&unsupported);
@@ -4901,6 +4929,11 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
                 .iter()
                 .filter(|m| m.mark_type == "annotation")
                 .collect();
+
+            // Inside brackets, an attribute value's own must not be counted.
+            if output.is_bracketed() || !annotations.is_empty() {
+                body = shield_quoted_values(&body).into_owned();
+            }
 
             if annotations.is_empty() {
                 output.syntax(&body);
@@ -5002,6 +5035,7 @@ fn render_non_text_inline_body(
                     attr_parts.push(format!("style={style}"));
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
+                let text = escape_directive_text(text);
                 output.push_str(&format!(":status[{text}]{{{}}}", attr_parts.join(" ")));
             }
         }
@@ -5012,6 +5046,7 @@ fn render_non_text_inline_body(
                     let display = epoch_ms_to_iso_date(timestamp);
                     let mut attr_parts = vec![format!("timestamp={timestamp}")];
                     maybe_push_local_id(attrs, &mut attr_parts, opts);
+                    let display = escape_directive_text(&display);
                     output.push_str(&format!(":date[{display}]{{{}}}", attr_parts.join(" ")));
                 }
             }
@@ -5034,6 +5069,7 @@ fn render_non_text_inline_body(
                     attr_parts.push(format!("accessLevel={al}"));
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
+                let text = escape_directive_text(text);
                 output.push_str(&format!(":mention[{text}]{{{}}}", attr_parts.join(" ")));
             }
         }
@@ -5043,6 +5079,7 @@ fn render_non_text_inline_body(
                     .get("text")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
+                let text = escape_directive_text(text);
                 output.push_str(&format!(":placeholder[{text}]"));
             }
         }
@@ -5056,7 +5093,7 @@ fn render_non_text_inline_body(
                     .get("extensionKey")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let fallback = node.text.as_deref().unwrap_or("");
+                let fallback = escape_directive_text(node.text.as_deref().unwrap_or(""));
                 output.push_str(&format!(
                     ":extension[{fallback}]{{type={ext_type} key={ext_key}}}"
                 ));
@@ -5111,7 +5148,7 @@ fn render_non_text_inline_body(
 fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     if marks.iter().any(|m| m.mark_type == "code") {
         let mut code = String::new();
-        render_code_marked_text(text, marks, &mut code);
+        render_code_marked_text(text, marks, output.is_bracketed(), &mut code);
         output.syntax(&code);
         return;
     }
@@ -5151,14 +5188,17 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     let escaped = escape_backticks(&escaped);
     let escaped = escape_tilde_runs(&escaped, marks.iter().any(|m| m.mark_type == "strike"));
     // Always escape bare URLs so they are not re-parsed as `inlineCard`
-    // nodes on round-trip.  When the text carries a link mark, also escape
-    // `[` and `]` so they do not terminate the enclosing `[…]` link syntax
-    // (issue #493).  Escaping bare URLs inside link text additionally
+    // nodes on round-trip.  Escaping bare URLs inside link text additionally
     // prevents `\[`/`\]` escapes from leaking through the URL-as-link-text
     // fast path and from corrupting an auto-detected bare URL inside the
     // link display text (issue #551).
     let escaped = escape_bare_urls(&escaped);
-    let escaped = if has_link {
+    // Brackets of the text must not end the `[…]` of a link (issue #493), nor
+    // that of a bracketed or `:span` wrapper (issue #8).
+    let bracketed = marks
+        .iter()
+        .any(|m| is_span_attr_mark(&m.mark_type) || is_bracketed_span_mark(&m.mark_type));
+    let escaped = if has_link || (bracketed && brackets_need_escape(text)) {
         escape_link_brackets(&escaped)
     } else {
         escaped
@@ -5186,8 +5226,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
                 i += 1;
             }
             "link" => {
-                let href = link_href(&marks[i]);
-                wrappers.push(("[".to_string(), format!("]({href})")));
+                push_link_wrapper(&marks[i], &mut wrappers, output.is_bracketed());
                 i += 1;
             }
             "textColor" | "backgroundColor" | "subsup" => {
@@ -5220,6 +5259,13 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     }
 }
 
+/// Pushes the `[…](href)` wrapper of a link mark, writing the destination so
+/// that the wrappers already around it cannot end inside it.
+fn push_link_wrapper(link: &AdfMark, wrappers: &mut Vec<(String, String)>, in_brackets: bool) {
+    let destination = link_destination(link_href(link), wrappers, in_brackets);
+    wrappers.push(("[".to_string(), format!("]({destination})")));
+}
+
 /// Renders a text node with a `code` mark.  Code content is emitted verbatim
 /// inside backticks, optionally wrapped by a link and/or by `:span`/bracketed-
 /// span carrying span-attr (`textColor`, `backgroundColor`, `subsup`) and
@@ -5227,27 +5273,17 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
 /// formatting is applied because markdown code spans do not support nested
 /// emphasis (issue #554: previously textColor/bg/subsup/underline were
 /// silently dropped when combined with a code mark).
-fn render_code_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
-    let link_mark = marks.iter().find(|m| m.mark_type == "link");
-
-    let mut code_str = String::new();
-    if let Some(link_mark) = link_mark {
-        let href = link_href(link_mark);
-        code_str.push('[');
-        render_inline_code(text, &mut code_str);
-        code_str.push_str("](");
-        code_str.push_str(href);
-        code_str.push(')');
-    } else {
-        render_inline_code(text, &mut code_str);
-    }
-
-    // Build wrappers (outermost first) for span-attr and bracketed-span runs,
-    // walking marks in order so the round-trip preserves mark ordering.
+fn render_code_marked_text(text: &str, marks: &[AdfMark], in_brackets: bool, output: &mut String) {
+    // Build wrappers (outermost first) for link, span-attr and bracketed-span
+    // marks, walking marks in order so the round-trip preserves mark ordering.
     let mut wrappers: Vec<(String, String)> = Vec::new();
     let mut i = 0;
     while i < marks.len() {
         match marks[i].mark_type.as_str() {
+            "link" => {
+                push_link_wrapper(&marks[i], &mut wrappers, in_brackets);
+                i += 1;
+            }
             "textColor" | "backgroundColor" | "subsup" => {
                 let start = i;
                 while i < marks.len() && is_span_attr_mark(&marks[i].mark_type) {
@@ -5268,13 +5304,13 @@ fn render_code_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
         }
     }
 
-    // Apply wrappers from innermost (last) to outermost (first).
-    let mut result = code_str;
-    for (open, close) in wrappers.iter().rev() {
-        result.insert_str(0, open);
-        result.push_str(close);
+    for (open, _) in &wrappers {
+        output.push_str(open);
     }
-    output.push_str(&result);
+    render_inline_code(text, output);
+    for (_, close) in wrappers.iter().rev() {
+        output.push_str(close);
+    }
 }
 
 /// Collects `:span` attribute fragments (color, bg, sub/sup) for a single mark.
@@ -6022,6 +6058,129 @@ mod tests {
     fn empty_colour_span_is_left_as_text() {
         let doc = markdown_to_adf(":span[]{color=#ff0000}").unwrap();
         assert_eq!(adf_to_plain_text(&doc), ":span[]{color=#ff0000}");
+    }
+
+    // ── issue #8: spans, directive text and destinations ────────────
+
+    #[test]
+    fn brackets_in_spans_are_escaped() {
+        let comment = || AdfMark::annotation("id-1", "inlineComment");
+        for (text, mark, md) in [
+            (
+                "item 12] in the list",
+                comment(),
+                r#"[item 12\] in the list]{annotation-id="id-1" annotation-type=inlineComment}"#,
+            ),
+            (
+                "[0, 1)",
+                comment(),
+                r#"[\[0, 1)]{annotation-id="id-1" annotation-type=inlineComment}"#,
+            ),
+            ("1] item", AdfMark::underline(), r"[1\] item]{underline}"),
+            (
+                "a[0",
+                AdfMark::text_color("#ff0000"),
+                r":span[a\[0]{color=#ff0000}",
+            ),
+            // Brackets that pair up are left alone.
+            ("[WIP] x", AdfMark::underline(), r"[[WIP] x]{underline}"),
+            ("[a](b)", AdfMark::underline(), r"[\[a\](b)]{underline}"),
+        ] {
+            let content = vec![AdfNode::text_with_marks(text, vec![mark])];
+            assert_eq!(paragraph_jfm(content), format!("{md}\n"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn adjacent_comments_with_brackets_keep_their_anchors() {
+        let anchor = |text: &str, id: &str| {
+            AdfNode::text_with_marks(text, vec![AdfMark::annotation(id, "inlineComment")])
+        };
+        paragraph_jfm(vec![
+            anchor("[0, 1)", "a"),
+            AdfNode::text(" and "),
+            anchor("item 12] in the list", "b"),
+        ]);
+    }
+
+    #[test]
+    fn directive_text_is_escaped() {
+        for (node, md) in [
+            (
+                AdfNode::status("A] B", "green"),
+                r":status[A\] B]{color=green}",
+            ),
+            (
+                AdfNode::status("[A] B", "green"),
+                r":status[[A] B]{color=green}",
+            ),
+            (AdfNode::placeholder("a\\b ["), r":placeholder[a\\b \[]"),
+            (
+                AdfNode::mention("id-1", "@a`b"),
+                r":mention[@a\`b]{id=id-1}",
+            ),
+        ] {
+            assert_eq!(paragraph_jfm(vec![node]), format!("{md}\n"));
+        }
+        // A backslash that escapes nothing is text, as it always was.
+        let doc = markdown_to_adf(r":status[C:\temp]{color=blue}").unwrap();
+        let status = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(status.attrs.as_ref().unwrap()["text"], r"C:\temp");
+    }
+
+    #[test]
+    fn link_destinations_are_escaped_only_when_needed() {
+        for (href, md) in [
+            ("https://example.com/a_(b)", "https://example.com/a_(b)"),
+            ("https://example.com/a)b", r"https://example.com/a\)b"),
+            ("https://example.com/a(b", r"https://example.com/a\(b"),
+            ("x]y*z_`", "x]y*z_`"),
+        ] {
+            let content = vec![AdfNode::text_with_marks("x", vec![AdfMark::link(href)])];
+            assert_eq!(paragraph_jfm(content), format!("[x]({md})\n"), "{href:?}");
+        }
+        let marks = vec![AdfMark::em(), AdfMark::link("a*b")];
+        let content = vec![AdfNode::text_with_marks("x", marks)];
+        assert_eq!(paragraph_jfm(content), "*[x](a\\*b)*\n");
+    }
+
+    #[test]
+    fn card_url_the_brackets_cannot_hold_goes_in_an_attribute() {
+        let mut card = AdfNode::inline_card("https://example.com/a[b");
+        assert_eq!(
+            paragraph_jfm(vec![card.clone()]),
+            ":card[]{url=\"https://example.com/a[b\"}\n"
+        );
+        // Inside a comment's brackets, the value's own are escaped.
+        card.marks = Some(vec![AdfMark::annotation("id-1", "inlineComment")]);
+        assert_eq!(
+            paragraph_jfm(vec![card]),
+            "[:card[]{url=\"https://example.com/a\\[b\"}]\
+             {annotation-id=\"id-1\" annotation-type=inlineComment}\n"
+        );
+    }
+
+    #[test]
+    fn adjacent_like_code_spans_are_written_as_one() {
+        let code = |text: &str| AdfNode::text_with_marks(text, vec![AdfMark::code()]);
+        let mut doc = AdfDocument::new();
+        doc.content = vec![AdfNode::paragraph(vec![code("a"), code("`b")])];
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(md, "``a`b``\n");
+        assert_eq!(
+            markdown_to_adf(&md).unwrap().content[0],
+            AdfNode::paragraph(vec![code("a`b")])
+        );
+    }
+
+    #[test]
+    fn span_keeps_all_of_its_content() {
+        let doc = markdown_to_adf(":span[a **b** c]{color=#ff0000}").unwrap();
+        assert_eq!(adf_to_plain_text(&doc), "a b c");
+        let nodes = doc.content[0].content.as_ref().unwrap();
+        assert!(nodes
+            .iter()
+            .all(|n| n.marks.iter().flatten().any(|m| m.mark_type == "textColor")));
     }
 
     #[test]

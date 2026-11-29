@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use jiraiya::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
+use jiraiya::atlassian::adf_schema::validate_document;
 use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 use serde_json::json;
 
@@ -882,6 +883,348 @@ fn random_punctuation_survives() {
                 &document(vec![AdfNode::paragraph(content), text_paragraph("after")]),
             );
         }
+    }
+    report.assert_clean();
+}
+
+// ── Spans, links and directive text ─────────────────────────────────
+
+/// Text that can end, or seem to be, the construct it is written inside.
+const SPAN_TEXTS: &[&str] = &[
+    "word",
+    " ",
+    " x ",
+    "é",
+    "[0, 1)",
+    "item 12] in the list",
+    "1] item",
+    "A] B",
+    "[",
+    "]",
+    "[]",
+    "][",
+    "[[",
+    "]]",
+    "[x]",
+    "[a](b)",
+    "](",
+    "]{",
+    "(",
+    ")",
+    "a)b",
+    "{x}",
+    "{",
+    "}",
+    "[x]{underline}",
+    "`",
+    "``",
+    "a`b",
+    "[`]`",
+    "\\",
+    "\\]",
+    "\\[",
+    "\\\\",
+    "\\n",
+    "\n",
+    "*",
+    "**",
+    "_",
+    "__",
+    "a_b",
+    "~",
+    "~~",
+    "|",
+    "!",
+    "![",
+    "\"",
+    "'",
+    ":",
+    ":x:",
+    "::",
+    ":::",
+    ":status[x]",
+    ":span[",
+    "http://example.com/a_(b)",
+    "https://x]y",
+    "# x",
+    "- x",
+    "1. x",
+    "> x",
+    "---",
+    "{localId=a}",
+    " {localId=a}",
+];
+
+/// Link destinations with the characters a destination, or what surrounds it,
+/// gives a meaning to.
+const URLS: &[&str] = &[
+    "https://example.com",
+    "https://example.com/a_(b)",
+    "https://example.com/a)b",
+    "https://example.com/a(b",
+    "https://example.com/)(",
+    "a)",
+    "(",
+    "x*y",
+    "x**y*",
+    "a_b",
+    "_a_",
+    "x~~y",
+    "a~",
+    "x]y",
+    "x[y",
+    "http://x/[id]",
+    "a](b",
+    "a]{underline}",
+    "a`b",
+    "``",
+    "a\\b",
+    "a\\)b",
+    "a\\",
+    "a\\\\b",
+    "a b",
+    "<x>",
+    "a|b",
+    "q?a=1&b=[2]",
+    "{x}",
+    "x {localId=1}",
+    "a\"b'c",
+    "http://x/:y:",
+    "#a",
+    "!",
+];
+
+fn tricky_text(rng: &mut Rng) -> String {
+    let count = 1 + rng.below(3);
+    (0..count).map(|_| *rng.pick(SPAN_TEXTS)).collect()
+}
+
+/// A random set of marks that can share a text node, in a random order.
+fn random_marks(rng: &mut Rng) -> Vec<AdfMark> {
+    let mut available: Vec<AdfMark> = vec![
+        AdfMark::strong(),
+        AdfMark::em(),
+        AdfMark::strike(),
+        AdfMark::underline(),
+        AdfMark::subsup(if rng.below(2) == 0 { "sub" } else { "sup" }),
+        AdfMark::text_color("#ff5630"),
+        AdfMark::background_color("#deebff"),
+        AdfMark::link(rng.pick(URLS)),
+        AdfMark::annotation("id-1", "inlineComment"),
+        AdfMark::annotation("id-2", "inlineComment"),
+    ];
+    let count = rng.below(5);
+    (0..count)
+        .map(|_| {
+            let at = rng.below(available.len());
+            available.swap_remove(at)
+        })
+        .collect()
+}
+
+/// A text node with random marks.  Inline code goes with links and annotations
+/// only, and JFM reads its mark as the innermost.
+fn random_text_node(rng: &mut Rng) -> AdfNode {
+    let text = tricky_text(rng);
+    let mut marks = random_marks(rng);
+    if rng.below(6) == 0 && !text.contains(['\n', '\r']) {
+        marks.retain(|m| m.mark_type == "link" || m.mark_type == "annotation");
+        marks.push(AdfMark::code());
+    }
+    AdfNode::text_with_marks(&text, marks)
+}
+
+/// A non-text inline node whose text or address is awkward, which may carry a
+/// comment.
+fn random_inline_node(rng: &mut Rng) -> AdfNode {
+    let text = tricky_text(rng);
+    let mut node = match rng.below(6) {
+        0 => AdfNode::status(&text, "green"),
+        1 => AdfNode::mention("id-1", &text),
+        2 => AdfNode::placeholder(&text),
+        3 => AdfNode::inline_card(rng.pick(URLS)),
+        4 => AdfNode::date("1700000000000"),
+        _ => AdfNode::emoji(":smile:"),
+    };
+    if rng.below(2) == 0 {
+        node.marks = Some(vec![AdfMark::annotation("id-3", "inlineComment")]);
+    }
+    node
+}
+
+/// Up to five inline nodes.
+fn random_run(rng: &mut Rng) -> Vec<AdfNode> {
+    let count = 1 + rng.below(5);
+    join_runs(
+        (0..count)
+            .map(|_| match rng.below(8) {
+                0 => random_inline_node(rng),
+                1 => AdfNode::hard_break(),
+                _ => random_text_node(rng),
+            })
+            .collect(),
+    )
+}
+
+/// Joins plain texts, and like code spans, that sit side by side: Atlassian
+/// stores each pair as one.
+fn join_runs(nodes: Vec<AdfNode>) -> Vec<AdfNode> {
+    let mut run: Vec<AdfNode> = Vec::new();
+    for node in nodes {
+        let one_run = |a: &AdfNode, b: &AdfNode| {
+            let is_code = |n: &AdfNode| n.marks.iter().flatten().any(|m| m.mark_type == "code");
+            a.node_type == "text"
+                && b.node_type == "text"
+                && a.marks == b.marks
+                && (a.marks.is_none() || is_code(a))
+        };
+        match run.last_mut() {
+            Some(last) if one_run(last, &node) => {
+                let more = node.text.unwrap();
+                last.text.as_mut().unwrap().push_str(&more);
+            }
+            _ => run.push(node),
+        }
+    }
+    run
+}
+
+#[test]
+fn adjacent_and_overlapping_spans_survive() {
+    const ROUNDS: usize = if cfg!(debug_assertions) {
+        20_000
+    } else {
+        200_000
+    };
+    let mut report = Report::default();
+    let mut rng = Rng(0x6c62_272e_07bb_0142);
+    let places = line_places();
+    for _ in 0..ROUNDS {
+        let mut run = random_run(&mut rng);
+        let choice = rng.below(places.len() + 4);
+        match places.get(choice) {
+            // Headings take no code, and captions and tasks are covered too.
+            Some((name, place)) => {
+                if *name == "heading" {
+                    run.retain(|n| !n.marks.iter().flatten().any(|m| m.mark_type == "code"));
+                    run = join_runs(run);
+                }
+                if !run.is_empty() {
+                    report.check(name, &document(place(run)));
+                }
+            }
+            None if choice == places.len() => {
+                run.retain(|n| n.node_type != "hardBreak");
+                run = join_runs(run);
+                if !run.is_empty() {
+                    report.check(
+                        "pipe table",
+                        &document(vec![pipe_table(run), text_paragraph("after")]),
+                    );
+                }
+            }
+            None => report.check(
+                "paragraph",
+                &document(vec![AdfNode::paragraph(run), text_paragraph("after")]),
+            ),
+        }
+    }
+    report.assert_clean();
+}
+
+/// Every awkward text under every wrapper and in every directive.
+#[test]
+fn awkward_text_survives_in_every_span_and_directive() {
+    let wrappers = [
+        AdfMark::underline(),
+        AdfMark::annotation("id-1", "inlineComment"),
+        AdfMark::text_color("#ff5630"),
+        AdfMark::background_color("#deebff"),
+        AdfMark::subsup("sup"),
+        AdfMark::link("https://example.com"),
+        AdfMark::strong(),
+        AdfMark::em(),
+        AdfMark::strike(),
+    ];
+    let mut report = Report::default();
+    for first in SPAN_TEXTS {
+        for second in SPAN_TEXTS {
+            let text = format!("{first}{second}");
+            for mark in &wrappers {
+                let node = AdfNode::text_with_marks(&text, vec![mark.clone()]);
+                // With a neighbour of the same kind on both sides.
+                let around = AdfNode::text_with_marks("n", vec![mark.clone()]);
+                let content = vec![around.clone(), node, around];
+                report.check("paragraph", &document(vec![AdfNode::paragraph(content)]));
+            }
+            for mut node in [
+                AdfNode::status(&text, "green"),
+                AdfNode::mention("id-1", &text),
+                AdfNode::placeholder(&text),
+            ] {
+                let content = vec![node.clone(), AdfNode::text(" x] ")];
+                report.check("directive", &document(vec![AdfNode::paragraph(content)]));
+                node.marks = Some(vec![AdfMark::annotation("id-3", "inlineComment")]);
+                let content = vec![AdfNode::text("[ "), node];
+                report.check("commented", &document(vec![AdfNode::paragraph(content)]));
+            }
+        }
+    }
+    report.assert_clean();
+}
+
+/// Every awkward address wherever an address is written.
+#[test]
+fn awkward_urls_survive() {
+    let mut report = Report::default();
+    let outer = [
+        None,
+        Some(AdfMark::strong()),
+        Some(AdfMark::em()),
+        Some(AdfMark::strike()),
+        Some(AdfMark::underline()),
+        Some(AdfMark::annotation("id-1", "inlineComment")),
+        Some(AdfMark::text_color("#ff5630")),
+    ];
+    for url in URLS {
+        for first in &outer {
+            for second in &outer {
+                for text in ["a", "[", "a_*~"] {
+                    let link = AdfMark::link(url);
+                    let marks: Vec<AdfMark> = first
+                        .iter()
+                        .chain([&link])
+                        .chain(second.iter().filter(|m| Some(*m) != first.as_ref()))
+                        .cloned()
+                        .collect();
+                    let content = vec![
+                        AdfNode::text("[x "),
+                        AdfNode::text_with_marks(text, marks),
+                        AdfNode::text(" y](z) `* _ ~~"),
+                    ];
+                    check_inline(&mut report, &content);
+                }
+            }
+        }
+        for node in [
+            AdfNode::block_card(url),
+            AdfNode::embed_card(url, Some("center"), None, None),
+            AdfNode::media_single(url, None),
+        ] {
+            for (name, place) in block_contexts() {
+                // An image on the line after a list item's paragraph is read
+                // into the paragraph, whatever its address.
+                if node.node_type == "mediaSingle" && name == "list item, first, then more" {
+                    continue;
+                }
+                let doc = document(place(node.clone()));
+                // Cards are not allowed everywhere, in list items for one.
+                if validate_document(&doc).is_empty() {
+                    report.check(name, &doc);
+                }
+            }
+        }
+        check_inline(&mut report, &[AdfNode::inline_card(url)]);
     }
     report.assert_clean();
 }
