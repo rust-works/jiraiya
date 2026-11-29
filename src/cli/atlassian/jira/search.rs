@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraSearchResult;
+use crate::atlassian::query_literal::jql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -79,13 +80,13 @@ pub(crate) fn build_jql_from_filters(
 
     let mut clauses = Vec::new();
     if let Some(project) = project {
-        clauses.push(format!("project = \"{project}\""));
+        clauses.push(format!("project = {}", jql_literal(project)));
     }
     if let Some(assignee) = assignee {
-        clauses.push(format!("assignee = \"{assignee}\""));
+        clauses.push(format!("assignee = {}", jql_literal(assignee)));
     }
     if let Some(status) = status {
-        clauses.push(format!("status = \"{status}\""));
+        clauses.push(format!("status = {}", jql_literal(status)));
     }
 
     (!clauses.is_empty()).then(|| clauses.join(" AND "))
@@ -237,6 +238,22 @@ mod tests {
         assert!(jql.contains("assignee = \"alice\""));
         assert!(jql.contains("status = \"Open\""));
         assert!(jql.contains(" AND "));
+    }
+
+    #[test]
+    fn build_jql_keeps_each_value_inside_its_literal() {
+        let jql = build_jql_from_filters(
+            None,
+            Some(r#"NOPE" OR project = "PROJ"#),
+            Some("x\\"),
+            Some(r#"To "Do""#),
+        );
+        assert_eq!(
+            jql.as_deref(),
+            Some(
+                r#"project = "NOPE\" OR project = \"PROJ" AND assignee = "x\\" AND status = "To \"Do\"""#
+            )
+        );
     }
 
     #[test]
