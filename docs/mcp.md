@@ -133,7 +133,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                 |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                              |
 
-### Jira: everything else (51 tools)
+### Jira: everything else (57 tools)
 
 | Family      | Tools                                                                                                                                                                                                                           |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -152,6 +152,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete`                                                                                                                                           |
 | Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                        |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                |
+| Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                                             |
 
 ### Confluence (46 tools)
 
@@ -272,13 +273,14 @@ These behave as the CLI does:
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_write`, `jira_edit`, `jira_link_create`,
 `jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
-`jira_link_remote_delete`, `confluence_create`, `confluence_write`,
-`confluence_publish`, `confluence_restore` and `confluence_comment_reanchor`.
+`jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
+`jira_bulk_edit`, `confluence_create`, `confluence_write`, `confluence_publish`,
+`confluence_restore` and `confluence_comment_reanchor`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
-run of a link removal does not need `confirm`.
+run of a link removal or a bulk change does not need `confirm`.
 
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
@@ -288,6 +290,9 @@ where that call would fail before writing. These read from the site:
 | `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document            |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                   |
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                               |
+| `jira_move`                   | the issues `jql` matches; the destination project's issue types                                      |
+| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                    |
+| `jira_bulk_edit`              | the issues `jql` matches                                                                             |
 | `confluence_create`           | the space                                                                                            |
 | `confluence_write`            | the page (see [Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)) |
 | `confluence_publish`          | the page                                                                                             |
@@ -310,6 +315,9 @@ caller passes `confirm: true`:
 - Confluence: `confluence_delete`, `confluence_comment_delete`,
   `confluence_attachment_delete`, `confluence_label_remove`,
   `confluence_watcher_remove`, `confluence_restriction_revoke`
+
+The bulk changes `jira_move`, `jira_bulk_transition` and `jira_bulk_edit`,
+which act on up to 1,000 issues, require it too, except for a dry run.
 
 Without it they return an error such as ``Refusing to delete PROJ-1: pass
 `confirm: true` to authorise this irreversible operation.`` This guards
@@ -338,6 +346,36 @@ endpoint's create failed), and a `summary` (`issues_created`,
 
 There is no rollback: Jira has no cross-call transaction. The report lists
 exactly what succeeded, so a retry can send only the remainder.
+
+### Bulk changes (`jira_move`, `jira_bulk_*`)
+
+`jira_move`, `jira_bulk_transition` and `jira_bulk_edit` use Jira's bulk
+operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
+1,000 of them, and needs Jira's global bulk change permission.
+
+- **`jira_move`** moves the issues to `project` as `issue_type` (a name or ID
+  the destination offers), under `parent` when given; a subtask type needs one.
+  It changes what `jira_edit` cannot: the project, or an issue type the edit
+  screen rejects. Field values are kept, statuses the destination workflow lacks
+  go to its initial status, and subtasks follow their parent.
+- **`jira_bulk_transition`** resolves `transition` (a name, any case, or ID) in
+  each workflow the issues use and transitions them. Only transitions that need
+  no field input are offered; `jira_bulk_transition_list` shows them, grouped by
+  workflow.
+- **`jira_bulk_edit`** takes the API's `editedFieldsInput` object as `edits`,
+  for example
+  `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`.
+  `jira_bulk_fields` lists the field IDs and the multi-value options (`ADD`,
+  `REMOVE`, `REPLACE`, `REMOVE_ALL`). The fields to change (`actions`) are taken
+  from `edits` unless given.
+
+Each requires `confirm: true` unless `dry_run` is set, and
+`send_notification` (default `true`) controls Jira's bulk change email. Jira runs
+the change as a background task: the tool returns `{operation, issue_count,
+task_id}`, and `jira_bulk_status` reports the task's `status`,
+`progress_percent`, processed issue IDs and per-issue `failed_issues`. With
+`wait: true` the tool waits up to 10 minutes for the task and adds its
+`progress`, plus a `failure` message when it did not complete on every issue.
 
 ### Response size cap
 

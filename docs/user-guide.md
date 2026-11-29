@@ -69,6 +69,10 @@ These commands ask for confirmation:
 | `jira label remove`       |                                 |
 | `jira watcher remove`     |                                 |
 | `jira attachment delete`  |                                 |
+| `jira move`               |                                 |
+| `jira bulk transition`    |                                 |
+| `jira bulk edit`          |                                 |
+| `jira bulk create`        |                                 |
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -83,7 +87,10 @@ Delete PROJ-123 (Fix login)? [y/N]
   `--force`. A dry run of `jira delete` or `confluence delete` reads the item to
   name it, and dry runs of `jira write`, `confluence write` and
   `confluence comment reanchor` read from the site where there is something to
-  check. The other commands in the table preview without calling the API.
+  check. So do dry runs of `jira move`, `jira bulk transition` and
+  `jira bulk edit`, which run `--jql` and read the issue types or transitions
+  they resolve names against. The other commands in the table preview without
+  calling the API.
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
@@ -322,6 +329,66 @@ jiraiya jira comment delete PROJ-123 10010
 jiraiya jira delete PROJ-123 --dry-run
 jiraiya jira delete PROJ-123             # asks first
 ```
+
+### Moving issues and bulk changes
+
+These commands use Jira's bulk operations, which need the global bulk change
+permission. Each takes issue keys, or `--jql` for the issues a query matches,
+1 to 1,000 of them.
+
+```bash
+# Move to another project or issue type (a name or ID the destination offers)
+jiraiya jira move PROJ-1 PROJ-2 --project NEW --type Task
+jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
+jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
+
+# Transition many issues; the name is resolved in each workflow
+jiraiya jira bulk transitions --jql "sprint in openSprints()"
+jiraiya jira bulk transition --jql "sprint in openSprints() AND status = Review" --transition Done
+
+# Edit fields on many issues
+jiraiya jira bulk fields PROJ-1 PROJ-2
+jiraiya jira bulk edit PROJ-1 PROJ-2 --edits labels.yaml --no-notify
+
+# Follow a task
+jiraiya jira bulk status 45752
+
+# Create issues and the links between them
+jiraiya jira bulk create batch.yaml
+```
+
+- `jira move` changes what `jira write` cannot: the project, or an issue type
+  the edit screen rejects. Field values are kept, statuses the destination
+  workflow lacks go to its initial status, and subtasks follow their parent.
+  `--parent` is required for a subtask type.
+- `jira bulk transition` offers only transitions that need no field input;
+  `jira bulk transitions` lists them, one group per workflow.
+- `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object, as
+  JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
+  options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`). The fields to change are
+  taken from the file; `--action FIELD_ID` names them instead. To add a label:
+
+  ```yaml
+  labelsFields:
+    - fieldId: labels
+      bulkEditMultiSelectFieldOption: ADD
+      labels:
+        - name: triaged
+  ```
+
+- Move, transition and edit [ask first](#commands-that-ask-first), naming the
+  issues; `--dry-run` prints the request instead of sending it. Jira emails a
+  bulk change notification unless `--no-notify` is given.
+- Jira runs the change as a background task. The command prints its ID for
+  `jira bulk status`, which shows the status, progress and the issues that
+  failed. With `--wait` the command waits up to 10 minutes for the task and
+  prints its result, exiting non-zero unless it completed on every issue.
+- `jira bulk create` takes the same YAML or JSON as the MCP tool
+  [`jira_bulk_create`](mcp.md#bulk-create-jira_bulk_create): `issues`
+  (`project`, `summary`, and optional `description` in JFM, `issue_type` and
+  `alias`), `links` (`link_type`, `inward`, `outward`, each an alias or a key)
+  and `fail_fast`. It creates them one request at a time, prints a YAML report,
+  and exits non-zero if anything failed.
 
 ### Projects
 
