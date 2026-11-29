@@ -20,10 +20,11 @@ use crate::atlassian::create::{create_resolved_jira_issue, prepend_warnings, res
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
 };
-use crate::atlassian::document::{issue_to_jfm_document, CustomFieldSection, JfmDocument};
+use crate::atlassian::document::{issue_to_jfm_document, CustomFieldSection};
 use crate::atlassian::jira_types::{
     EditMeta, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
+use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::create_client;
@@ -942,6 +943,10 @@ async fn run_jira_edit(
 /// `assignee`, `reporter`, and arbitrary `fields` may be supplied; absent
 /// inputs leave the corresponding JIRA values untouched. At least one of
 /// these must be supplied.
+///
+/// A JFM `content` carrying frontmatter is applied as a whole document: its
+/// body becomes the description and each writable frontmatter field that
+/// differs from the issue is sent too. The typed parameters take precedence.
 #[allow(clippy::too_many_arguments)]
 async fn run_jira_write(
     client: &AtlassianClient,
@@ -954,13 +959,16 @@ async fn run_jira_write(
     extra_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
     dry_run: bool,
 ) -> Result<String> {
+    let mut document: Option<JiraDocument> = None;
     let adf: Option<ValidatedAdfDocument> = match content {
         Some(c) => {
             let validated: ValidatedAdfDocument = match format {
                 ReadFormat::Jfm => {
-                    if c.starts_with("---\n") {
-                        let doc = JfmDocument::parse(c)?;
-                        markdown_to_validated_adf(&doc.body)?
+                    if c.starts_with("---\n") || c.starts_with("---\r\n") {
+                        let doc = JiraDocument::parse(c)?;
+                        let adf = markdown_to_validated_adf(&doc.body)?;
+                        document = Some(doc);
+                        adf
                     } else {
                         markdown_to_validated_adf(c)?
                     }
@@ -1015,6 +1023,20 @@ async fn run_jira_write(
         );
     }
 
+    // With a document, the fields to send are its differences from the issue
+    // plus the explicit values gathered above.
+    let plan = if let Some(document) = &document {
+        let current = client
+            .get_issue_with_fields(key, document.field_selection())
+            .await?;
+        let planned =
+            plan_document_fields(client, key, document, &current, &merged, &mut None).await?;
+        merged = planned.fields.clone();
+        Some(planned)
+    } else {
+        None
+    };
+
     if dry_run {
         // Mirror the wire body built by `update_issue_with_custom_fields`.
         let mut fields = serde_json::Map::new();
@@ -1027,17 +1049,45 @@ async fn run_jira_write(
         for (id, value) in &merged {
             fields.insert(id.clone(), value.clone());
         }
-        return dry_run_request_yaml(
+        let mut preview = dry_run_request_yaml(
             "PUT",
             format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
             Some(serde_json::json!({ "fields": fields })),
-        );
+        )?;
+        if let Some(plan) = &plan {
+            preview.push_str(&yaml_result(&JiraWritePreview::from(plan))?);
+        }
+        return Ok(preview);
     }
 
     client
         .update_issue_with_custom_fields(key, adf.as_ref(), None, &merged)
         .await?;
-    Ok(format!("Updated {key}.\n"))
+    let mut report = format!("Updated {key}.\n");
+    if let Some(plan) = &plan {
+        report.push_str(&yaml_result(&JiraWritePreview::from(plan))?);
+    }
+    Ok(report)
+}
+
+/// What a document write changes and what it leaves out, appended to the
+/// `jira_write` result.
+#[derive(Debug, Serialize)]
+struct JiraWritePreview {
+    /// One line per changed field; the description is always rewritten.
+    changes: Vec<String>,
+    /// Requested changes that were not applied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+impl From<&FieldPlan> for JiraWritePreview {
+    fn from(plan: &FieldPlan) -> Self {
+        Self {
+            changes: plan.changes.values().map(ToString::to_string).collect(),
+            warnings: plan.warnings.clone(),
+        }
+    }
 }
 
 /// Lists or executes a transition on an issue. When `list` is true (or
@@ -1393,7 +1443,14 @@ impl JiraiyaServer {
                        description unchanged. Supply the description as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both; prefer the \
                        path form when the body is already on disk. JFM is GitHub-style markdown — \
-                       see resource `jiraiya://specs/jfm` for syntax. To set the parent for hierarchy \
+                       see resource `jiraiya://specs/jfm` for syntax. When the JFM content has \
+                       YAML frontmatter (e.g. edited `jira_read` output), the writable fields that \
+                       differ from the issue are applied too: `summary`, `labels`, `priority`, \
+                       `issue_type`, `assignee` (a display name matching exactly one active user), \
+                       `custom_fields` and custom field body sections. The result lists the \
+                       `changes`, with `warnings` for requested changes that were not applied \
+                       (e.g. `status`); unknown frontmatter keys, or a `key` naming another \
+                       issue, are rejected. To set the parent for hierarchy \
                        (Epic → Story, Story → Sub-task) use the `jira_link_parent` tool — \
                        the canonical hierarchy surface. `assignee`/`reporter` \
                        accept an `accountId` (use the empty string `\"\"` to clear, `\"-1\"` for \
@@ -2607,19 +2664,53 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn run_jira_write_jfm_from_frontmatter_strips_it() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
+    /// Mounts the issue a document write is compared against, and its
+    /// editmeta.
+    async fn mount_write_target(server: &MockServer) {
+        Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1"))
-            .respond_with(ResponseTemplate::new(204))
-            .mount(&server)
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "T",
+                    "status": {"name": "To Do"},
+                    "labels": ["old"],
+                    "customfield_1": 3.0
+                },
+                "names": {"customfield_1": "Points"}
+            })))
+            .mount(server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_1": {"name": "Points", "schema": {"type": "number"}},
+                    "customfield_2": {"name": "Notes", "schema": {
+                        "type": "string",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea"
+                    }}
+                }
+            })))
+            .mount(server)
+            .await;
+    }
 
-        let client = mock_client(&server.uri());
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
+    fn adf_paragraph(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+        })
+    }
+
+    const EDITED_DOCUMENT: &str = "---\ntype: jira\ninstance: https://org.atlassian.net\n\
+        key: PROJ-1\nsummary: New\nstatus: Done\nlabels:\n- new\ncustom_fields:\n  Points: 5\n---\n\n\
+        Body\n\n---\n<!-- field: Notes (customfield_2) -->\n\nA note\n";
+
+    async fn write_content(server: &MockServer, content: &str, dry_run: bool) -> Result<String> {
         run_jira_write(
-            &client,
+            &mock_client(&server.uri()),
             &mock_cache(),
             "PROJ-1",
             Some(content),
@@ -2627,10 +2718,120 @@ mod tests {
             None,
             None,
             None,
+            dry_run,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_unchanged_frontmatter_sends_description_only() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"description": adf_paragraph("Body")}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
+        let report = write_content(&server, content, false).await.unwrap();
+        assert!(report.starts_with("Updated PROJ-1.\n"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_applies_frontmatter_fields_and_sections() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "summary": "New",
+                    "labels": ["new"],
+                    "customfield_1": 5,
+                    "customfield_2": adf_paragraph("A note"),
+                    "description": adf_paragraph("Body")
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let report = write_content(&server, EDITED_DOCUMENT, false)
+            .await
+            .unwrap();
+        assert!(report.contains("changes:"), "{report}");
+        assert!(report.contains("warnings:"), "{report}");
+        assert!(report.contains("`status` is read-only"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_dry_run_shows_field_changes() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+
+        let preview = write_content(&server, EDITED_DOCUMENT, true).await.unwrap();
+        let yaml: serde_norway::Value = serde_norway::from_str(&preview).unwrap();
+        assert_eq!(yaml["body"]["fields"]["summary"].as_str(), Some("New"));
+        assert!(preview.contains(r"Points: 3.0 -> 5"), "{preview}");
+        assert!(yaml["warnings"].as_sequence().is_some(), "{preview}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::GET));
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_rejects_a_document_for_another_issue() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+
+        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-2\nsummary: T\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let err = write_content(&server, content, dry_run).await.unwrap_err();
+            assert!(err.to_string().contains("PROJ-2"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_typed_parameters_override_the_document() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"labels": ["param"], "assignee": {"accountId": "abc"}}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let extras = std::collections::BTreeMap::from([(
+            "labels".to_string(),
+            serde_json::json!(["param"]),
+        )]);
+        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nsummary: T\nassignee: Someone\nlabels:\n- doc\n---\n\nBody\n";
+        let report = run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            Some(content),
+            ReadFormat::Jfm,
+            Some("abc"),
+            None,
+            Some(&extras),
             false,
         )
         .await
         .unwrap();
+        assert!(report.contains("`labels` was not applied"), "{report}");
+        assert!(report.contains("`assignee` was not applied"), "{report}");
     }
 
     #[tokio::test]
