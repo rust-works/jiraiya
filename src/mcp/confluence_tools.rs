@@ -2503,13 +2503,13 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<ConfluenceCommentReplyParams>,
     ) -> Result<CallToolResult, McpError> {
+        let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
         let content = require_content_input(
             params.content.as_deref(),
             params.content_path.as_deref(),
             "content",
         )
         .map_err(tool_error)?;
-        let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let yaml = reply_comment_result(&api, &params.comment_id, kind, &content)

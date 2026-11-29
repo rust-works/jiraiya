@@ -636,9 +636,10 @@ pub struct CommentReply {
     /// from `requested_parent_id`; a footer reply nests under the comment
     /// named.
     pub parent_id: String,
-    /// The target's resolution status, e.g. `resolved`, when it starts an
-    /// inline thread. A reply leaves a resolved thread resolved.
-    pub parent_resolution_status: Option<String>,
+    /// The resolution status, e.g. `resolved`, of the inline thread the reply
+    /// joined; `None` for a footer reply. A reply leaves a resolved thread
+    /// resolved.
+    pub thread_resolution_status: Option<String>,
 }
 
 #[derive(Serialize)]

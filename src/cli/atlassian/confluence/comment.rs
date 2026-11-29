@@ -745,7 +745,7 @@ pub(crate) fn reply_notes(reply: &CommentReply, reopen: &str) -> Vec<String> {
             reply.requested_parent_id, reply.parent_id
         ));
     }
-    if reply.parent_resolution_status.as_deref() == Some("resolved") {
+    if reply.thread_resolution_status.as_deref() == Some("resolved") {
         notes.push(format!(
             "The thread stays resolved; {reopen} on comment {} reopens it.",
             reply.parent_id
@@ -2317,7 +2317,7 @@ mod tests {
             kind: CommentKind::Inline,
             requested_parent_id: "555".to_string(),
             parent_id: "555".to_string(),
-            parent_resolution_status: Some("open".to_string()),
+            thread_resolution_status: Some("open".to_string()),
         }
     }
 
@@ -2333,7 +2333,7 @@ mod tests {
     fn describe_reply_says_which_thread_a_reply_to_a_reply_joined() {
         let reply = CommentReply {
             requested_parent_id: "777".to_string(),
-            parent_resolution_status: None,
+            thread_resolution_status: None,
             ..sample_reply()
         };
         assert_eq!(
@@ -2346,7 +2346,7 @@ mod tests {
     #[test]
     fn describe_reply_says_a_resolved_thread_stays_resolved() {
         let reply = CommentReply {
-            parent_resolution_status: Some("resolved".to_string()),
+            thread_resolution_status: Some("resolved".to_string()),
             ..sample_reply()
         };
         assert_eq!(
@@ -2416,6 +2416,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No inline comment 555"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("whether it is a footer comment instead"),
+            "{err}"
+        );
         assert!(output.is_empty());
     }
 }
