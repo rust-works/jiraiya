@@ -712,12 +712,30 @@ pub struct AgileBoardConfigLocation {
     /// Project key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Project or user ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Project or user ID (Jira sends it as a string or a number).
+    #[serde(
+        default,
+        deserialize_with = "string_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<String>,
     /// Project or user name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// Reads an optional ID that Jira sends as a string or as a number.
+fn string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::String(s)) => Some(s),
+            Some(serde_json::Value::Null) | None => None,
+            Some(other) => Some(other.to_string()),
+        },
+    )
 }
 
 /// One column of a board.
@@ -1710,7 +1728,7 @@ pub(crate) struct AgileIssueStatusEntry {
     #[serde(rename = "issueId", default)]
     pub(crate) issue_id: Option<serde_json::Value>,
     #[serde(default)]
-    pub(crate) status: u16,
+    pub(crate) status: Option<u16>,
     #[serde(default)]
     pub(crate) errors: Vec<String>,
 }
