@@ -158,15 +158,19 @@ impl EditSession {
                     self.file.display()
                 ));
             }
-            println!("Cancelled.");
             // Quitting discards the edits on purpose; running out of input does
-            // not say what the user wanted.
+            // not say what the user wanted, so edits that were not applied are
+            // kept and the session fails, as at the other prompts.
             if departure == Departure::EndOfInput
                 && self.read().map_or(true, |content| content != self.original)
             {
-                println!("The edited document is kept in {}", self.file.display());
-                return Ok(());
+                return Err(anyhow!(
+                    "Input ended before the changes were applied. The edited document is kept \
+                     in {}",
+                    self.file.display()
+                ));
             }
+            println!("Cancelled.");
         }
         self.discard();
         Ok(())
@@ -319,9 +323,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_of_input_applies_nothing_and_keeps_edits() {
+    async fn end_of_input_applies_nothing_keeps_edits_and_fails() {
+        // Issue #88: this ended with exit status 0.
         let run = drive("e\n", &["changed\n"], &[]).await;
-        run.result.as_ref().unwrap();
+        let message = run.result.as_ref().unwrap_err().to_string();
+        assert!(message.contains("Input ended"), "{message}");
+        assert!(
+            message.contains(&run.file.display().to_string()),
+            "{message}"
+        );
         assert!(run.applied.is_empty());
         assert_eq!(run.kept().as_deref(), Some("changed\n"));
     }

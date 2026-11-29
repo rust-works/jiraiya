@@ -109,7 +109,7 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 ### What login and logout change
 
 `auth login` prompts for the instance URL and then the email and API token, or
-the PAT. The token is shown as you type or paste it. Login writes to the active
+the PAT. The token is not shown as you type or paste it. Login writes to the active
 profile's `env` map (the base `env` map without a profile), creating the file if
 needed, and does not contact the site.
 
@@ -238,9 +238,9 @@ accepting again cannot succeed: quit and start a new edit.
 
 The file is deleted once its content has been applied, when you quit without a
 failed change, and when nothing was edited. It is kept, and its path printed, if
-you leave after a change failed (the command then exits with an error) or if
-input ends while it holds unapplied edits. End of input never applies
-anything.
+you leave after a change failed or if input ends while it holds unapplied
+edits; in both cases the command exits with an error. End of input never
+applies anything.
 
 ## Request log
 
