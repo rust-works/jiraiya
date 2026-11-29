@@ -259,7 +259,7 @@ pub fn plan_page_write(
 
     let mut plan = PageWritePlan {
         title: None,
-        status: PageStatus::of_page(page_id, status)?,
+        status: PageStatus::of_content(target, page_id, status)?,
         base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
@@ -406,12 +406,18 @@ fn check_metadata(
             .map(str::trim)
             .filter(|id| !id.is_empty());
         if wanted != parent_id.as_deref() {
-            refused.push(format!(
-                "`parent_id` is {} but the {noun}'s parent is {}; a write does not move pages (use \
-                 `jiraiya confluence move` or the `confluence_move` tool)",
-                wanted.unwrap_or("empty"),
-                parent_id.as_deref().unwrap_or("empty")
-            ));
+            refused.push(match content_type {
+                ConfluenceContentType::Page => format!(
+                    "`parent_id` is {} but the page's parent is {}; a write does not move pages \
+                     (use `jiraiya confluence move` or the `confluence_move` tool)",
+                    wanted.unwrap_or("empty"),
+                    parent_id.as_deref().unwrap_or("empty")
+                ),
+                ConfluenceContentType::BlogPost => format!(
+                    "`parent_id` is {} but a blog post has no parent page; remove the line",
+                    wanted.unwrap_or("empty")
+                ),
+            });
         }
     }
 
@@ -997,5 +1003,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("but blog post 12345 is at version 3"), "{err}");
+    }
+
+    #[test]
+    fn a_blog_post_has_no_parent_to_change() {
+        let document = BLOG_DOCUMENT.replace("version: 3", "version: 3\nparent_id: '5'");
+        let err = plan_against(&document, &blog_post(), OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a blog post has no parent page"), "{err}");
+        assert!(!err.contains("confluence move"), "{err}");
+    }
+
+    #[test]
+    fn a_trashed_blog_post_is_named_as_one() {
+        let mut trashed = blog_post();
+        if let ContentMetadata::Confluence { status, .. } = &mut trashed.metadata {
+            *status = Some("trashed".to_string());
+        }
+        let err = plan_against(BLOG_DOCUMENT, &trashed, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Blog post 12345 is trashed"), "{err}");
+        assert!(err.contains("only current and draft blog posts"), "{err}");
     }
 }
