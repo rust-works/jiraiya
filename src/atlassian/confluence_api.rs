@@ -1339,10 +1339,10 @@ impl ConfluenceApi {
             .get_comment_version_and_body(comment_id, CommentKind::Inline)
             .await?;
         if let Some(parent) = parent {
-            let verb = if resolved { "resolve" } else { "reopen" };
+            let done = if resolved { "resolved" } else { "reopened" };
             anyhow::bail!(
                 "Comment {comment_id} is a reply, and only the comment that starts a thread can \
-                 be {verb}d. Use comment {parent}"
+                 be {done}. Use comment {parent}"
             );
         }
 
@@ -5190,12 +5190,13 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        for resolved in [true, false] {
+        for (resolved, done) in [(true, "resolved"), (false, "reopened")] {
             let err = api
                 .set_inline_comment_resolved("2", resolved)
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("Use comment 1"), "{err}");
+            let expected = format!("can be {done}. Use comment 1");
+            assert!(err.to_string().contains(&expected), "{err}");
         }
         let requests = server.received_requests().await.unwrap();
         assert!(requests
