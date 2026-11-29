@@ -975,6 +975,55 @@ impl ConfluenceApi {
             .collect())
     }
 
+    /// The folder, whiteboard, database or other container of pages called
+    /// `content_id`, for an ID that `not_a_page` says is no page's. `None` if
+    /// that error is not "not found", or nothing has the ID.
+    pub async fn find_container(
+        &self,
+        content_id: &str,
+        not_a_page: &anyhow::Error,
+    ) -> Result<Option<ChildPage>> {
+        if !is_not_found(not_a_page) {
+            return Ok(None);
+        }
+        for (content_type, collection) in TREE_COLLECTIONS {
+            if content_type == PAGE_CONTENT_TYPE {
+                continue;
+            }
+            let url = format!(
+                "{}/wiki/api/v2/{collection}/{}",
+                self.client.instance_url(),
+                path_segment("content ID", content_id)?
+            );
+            let response = self
+                .client
+                .get_json(&url)
+                .await
+                .with_context(|| format!("Failed to fetch Confluence {content_type}"))?;
+            let response = match AtlassianClient::ensure_success(response).await {
+                Err(error) if is_not_found(&error) => continue,
+                response => response?,
+            };
+            let found: ConfluenceChildEntry = response
+                .json()
+                .await
+                .with_context(|| format!("Failed to parse the {content_type} response"))?;
+            // A trashed or archived container is not downloaded.
+            if !is_current(found.status.as_deref()) {
+                return Ok(None);
+            }
+            return Ok(Some(ChildPage {
+                id: found.id,
+                content_type: content_type.to_string(),
+                title: found.title,
+                status: found.status.unwrap_or_default(),
+                parent_id: found.parent_id,
+                space_key: None,
+            }));
+        }
+        Ok(None)
+    }
+
     /// Lists the top of a space's content tree: the pages with no parent, and
     /// the folders, whiteboards, databases and embeds with none.
     pub async fn get_space_roots(&self, space_key: &str) -> Result<Vec<ChildPage>> {

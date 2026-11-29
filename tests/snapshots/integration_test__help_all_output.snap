@@ -181,7 +181,8 @@ Arguments:
   <ATTACHMENT_ID>  Attachment ID (from `attachment list`)
 
 Options:
-      --out-file <PATH>  Destination path. If omitted, the file is written to the attachment's filename in the current directory. If this names an existing directory, the file is written inside it under the attachment's filename
+      --out-file <PATH>  Destination path. If omitted, the file is written to the attachment's filename in the current directory. If this names an existing directory, the file is written inside it under the attachment's filename. An existing file is not replaced without `--overwrite`
+      --overwrite        Replaces the destination file if it already exists
   -h, --help             Print help
 
 
@@ -590,7 +591,7 @@ Recursively downloads a Confluence page tree (mirrors the `confluence_download` 
 Usage: download [OPTIONS] <ID|--space <SPACE>>
 
 Arguments:
-  [ID]  Root Confluence page ID to start from
+  [ID]  Root Confluence page or folder ID to start from
 
 Options:
       --space <SPACE>                Space key — downloads every top-level page in the space
@@ -599,9 +600,9 @@ Options:
       --concurrency <CONCURRENCY>    Maximum concurrent downloads, at least 1 [default: 8]
       --max-depth <MAX_DEPTH>        Maximum tree depth (0 = unlimited) [default: 0]
       --title-filter <TITLE_FILTER>  Only download pages whose title contains this substring (case-insensitive). Children of non-matching pages are still traversed
-      --resume                       Use manifest for ID-aware resume (skip already-downloaded pages)
+      --resume                       Use manifest for ID-aware resume: skip pages whose files are already downloaded, and restore any that have been deleted
       --include-attachments          Also download each page's attachment binaries into an `attachments/` subdirectory beside its content file
-      --on-conflict <ON_CONFLICT>    What to do when a file already exists [default: backup] [possible values: backup, skip, overwrite]
+      --on-conflict <ON_CONFLICT>    What to do when a page or attachment file already exists [default: backup] [possible values: backup, skip, overwrite]
   -h, --help                         Print help (see more with '--help')
 
 
@@ -1167,8 +1168,9 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123)
 
 Options:
-      --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory) [default: .]
+      --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory). Nothing is downloaded if a file is already there, unless `--overwrite` is passed. Attachments sharing a name each get their ID in the file name [default: .]
       --filter <FILTER>          Filter filenames by substring (case-insensitive)
+      --overwrite                Replaces files that already exist
   -h, --help                     Print help
 
 
@@ -1184,7 +1186,8 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123)
 
 Options:
-      --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory) [default: .]
+      --output-dir <OUTPUT_DIR>  Output directory (defaults to current directory). Nothing is downloaded if a file is already there, unless `--overwrite` is passed. Images sharing a name each get their ID in the file name [default: .]
+      --overwrite                Replaces files that already exist
   -h, --help                     Print help
 
 
