@@ -1,6 +1,5 @@
 ---
 source: tests/integration_test.rs
-assertion_line: 18
 expression: help_output
 ---
 jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
@@ -218,7 +217,7 @@ Arguments:
   <FILE>           Path to the local file whose contents become the new version
 
 Options:
-      --filename <FILENAME>  Override the filename used in Confluence (defaults to the local basename)
+      --filename <FILENAME>  Renames the attachment. Without it the attachment keeps its current name
       --comment <COMMENT>    Optional version comment recorded with the new version
       --minor-edit           Marks the new version as a minor edit
   -h, --help                 Print help

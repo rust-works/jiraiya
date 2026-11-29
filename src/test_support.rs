@@ -5,6 +5,34 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// Mocks the two reads that precede an attachment update: attachment `id`
+/// belongs to page `page_id`, is called `title`, and is the only one there.
+pub(crate) async fn mount_attachment_on_page(
+    server: &wiremock::MockServer,
+    id: &str,
+    page_id: &str,
+    title: &str,
+) {
+    let attachment = serde_json::json!({"id": id, "title": title, "pageId": page_id});
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/attachments/{id}"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&attachment))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/pages/{page_id}/attachments"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": [attachment]})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Process-wide mutex serialising every test in the crate that mutates the
 /// global `HOME` environment variable, or any credential env var whose
 /// resolution depends on it (`dirs::home_dir()` /

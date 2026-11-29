@@ -779,8 +779,25 @@ pub(crate) struct ConfluenceAttachmentEntry {
     pub(crate) version: Option<ConfluenceAttachmentVersion>,
     #[serde(rename = "pageId", default)]
     pub(crate) page_id: Option<String>,
+    #[serde(rename = "blogPostId", default)]
+    pub(crate) blog_post_id: Option<String>,
+    #[serde(rename = "customContentId", default)]
+    pub(crate) custom_content_id: Option<String>,
     #[serde(rename = "fileId", default)]
     pub(crate) file_id: Option<String>,
+}
+
+impl ConfluenceAttachmentEntry {
+    /// The content holding the attachment, as its v2 collection name and ID.
+    pub(crate) fn owner(&self) -> Option<(&'static str, &str)> {
+        [
+            ("pages", &self.page_id),
+            ("blogposts", &self.blog_post_id),
+            ("custom-content", &self.custom_content_id),
+        ]
+        .into_iter()
+        .find_map(|(collection, id)| id.as_deref().map(|id| (collection, id)))
+    }
 }
 
 #[derive(Deserialize)]

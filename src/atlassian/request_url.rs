@@ -627,7 +627,7 @@ mod builder_tests {
         sends!(
             s,
             api.update_attachment(RAW, RAW, file.path(), None, None, false),
-            format!("POST {content}/child/attachment/{ENC}/data")
+            format!("GET /wiki/api/v2/attachments/{ENC}")
         );
         sends!(
             s,
@@ -806,6 +806,51 @@ mod builder_tests {
             rejects!(s, bad, api.delete_page_comment(bad, CommentKind::Inline));
             rejects!(s, bad, api.set_inline_comment_resolved(bad, true));
         }
+    }
+
+    /// The name check and the upload that follow an attachment lookup use the
+    /// same IDs.
+    #[tokio::test]
+    async fn confluence_attachment_update_encodes_every_request() {
+        let s = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/attachments/{ENC}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": RAW, "title": "a", "pageId": RAW })),
+            )
+            .mount(&s)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&s)
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+
+        let _ = ConfluenceApi::new(client(&s))
+            .update_attachment(RAW, RAW, file.path(), None, None, false)
+            .await;
+
+        let sent: Vec<String> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                format!("GET /wiki/api/v2/attachments/{ENC}"),
+                format!("GET /wiki/api/v2/pages/{ENC}/attachments"),
+                format!("POST /wiki/rest/api/content/{ENC}/child/attachment/{ENC}/data"),
+            ]
+        );
     }
 
     /// The second step of a read-then-write comment update uses the same URL.

@@ -61,7 +61,7 @@ pub struct UpdateCommand {
     /// Path to the local file whose contents become the new version.
     pub file: PathBuf,
 
-    /// Override the filename used in Confluence (defaults to the local basename).
+    /// Renames the attachment. Without it the attachment keeps its current name.
     #[arg(long)]
     pub filename: Option<String>,
 
@@ -784,6 +784,8 @@ mod tests {
             )
             .mount(&server)
             .await;
+
+        crate::test_support::mount_attachment_on_page(&server, "att-1", "12345", "x.txt").await;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.txt");

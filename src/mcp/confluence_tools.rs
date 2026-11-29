@@ -544,8 +544,9 @@ pub struct ConfluenceAttachmentUpdateParams {
     /// Local filesystem path whose contents become the new version. Streamed
     /// from disk (never fully buffered in memory).
     pub file_path: String,
-    /// Override the filename used in Confluence (defaults to the local
-    /// basename).
+    /// Renames the attachment. Without it the attachment keeps its current
+    /// name, whatever the local file is called. A name already used by another
+    /// attachment on the page is refused.
     #[serde(default)]
     pub filename: Option<String>,
     /// Optional version comment recorded with the new version.
@@ -2314,9 +2315,12 @@ impl JiraiyaServer {
         description = "Upload a new binary version of an EXISTING Confluence attachment (by \
                        `page_id` + `attachment_id` from `confluence_attachment_list`), bumping \
                        its version instead of creating a second attachment. `file_path` is a path \
-                       on the MCP server's filesystem (streamed from disk). Optional `filename` / \
-                       `comment` / `minor_edit` as with upload. Returns YAML describing the \
-                       updated attachment. Mirrors `jiraiya confluence attachment \
+                       on the MCP server's filesystem (streamed from disk). The attachment keeps \
+                       its name unless `filename` renames it. Fails without uploading if the \
+                       attachment is not on `page_id`, or another attachment there has its current \
+                       or new name. \
+                       Optional `comment` / `minor_edit` as with upload. Returns YAML describing \
+                       the updated attachment. Mirrors `jiraiya confluence attachment \
                        update`."
     )]
     pub async fn confluence_attachment_update(
@@ -5905,6 +5909,8 @@ mod tests {
         let path = dir.path().join("x.txt");
         tokio::fs::write(&path, b"new bytes").await.unwrap();
 
+        crate::test_support::mount_attachment_on_page(&server, "att-1", "12345", "x.txt").await;
+
         let yaml = update_attachment_result(
             &phase2d_mock_api(&server),
             "12345",
@@ -7012,6 +7018,7 @@ mod tests {
             )
             .mount(&srv)
             .await;
+        crate::test_support::mount_attachment_on_page(&srv, "att-1", "12345", "x.txt").await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.txt");
         std::fs::write(&path, b"new bytes").unwrap();
