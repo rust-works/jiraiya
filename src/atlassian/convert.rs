@@ -17,6 +17,7 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 
 mod cards;
 mod escape;
+mod extensions;
 mod media;
 
 use escape::{
@@ -3076,11 +3077,7 @@ fn try_dispatch_inline_directive(
         }
         // One whose `data` cannot be read is left as the text it is.
         "media-inline" => media::parse_media_inline(d.attrs.as_ref())?,
-        "extension" => {
-            let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
-            let ext_key = d.attrs.as_ref().and_then(|a| a.get("key")).unwrap_or("");
-            AdfNode::inline_extension(ext_type, ext_key, Some(&plain()))
-        }
+        "extension" => extensions::parse_inline_extension(&d),
         "adf-unsupported" => {
             // Round-trips an unsupported inline node emitted by
             // `render_non_text_inline_body`: the full node JSON rides in the
@@ -4368,6 +4365,7 @@ fn is_inline_node_type(node_type: &str) -> bool {
         "text"
             | "hardBreak"
             | "inlineCard"
+            | "inlineExtension"
             | "emoji"
             | "mention"
             | "status"
@@ -5198,21 +5196,8 @@ fn render_non_text_inline_body(
             }
         }
         "inlineExtension" => {
-            if let Some(ref attrs) = node.attrs {
-                let ext_type = attrs
-                    .get("extensionType")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let ext_key = attrs
-                    .get("extensionKey")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let fallback = escape_directive_text(node.text.as_deref().unwrap_or(""));
-                output.push_str(&format!(
-                    ":extension[{fallback}]{{{} {}}}",
-                    format_kv("type", ext_type),
-                    format_kv("key", ext_key)
-                ));
+            if !extensions::render_inline_extension(node, output, opts) {
+                render_unsupported_inline(node, output);
             }
         }
         "mediaInline" => {
@@ -16781,6 +16766,86 @@ mod tests {
             "com.app"
         );
         assert_eq!(content[1].attrs.as_ref().unwrap()["extensionKey"], "widget");
+    }
+
+    /// Issue #13: reading an inline macro keeps every attribute, and what is
+    /// written back is what the API takes.
+    #[test]
+    fn inline_macro_survives_with_every_attribute() {
+        for attrs in [
+            serde_json::json!({"extensionType": "com.atlassian.confluence.macro.core",
+                "extensionKey": "anchor", "localId": "a-1",
+                "parameters": {"macroParams": {"": {"value": "top"}}}}),
+            serde_json::json!({"extensionType": "t", "extensionKey": "k", "text": "[x] `y`",
+                "parameters": {"unbalanced": "]( ] `"}}),
+            serde_json::json!({"extensionType": "t", "extensionKey": "k", "text": ""}),
+            serde_json::json!({"extensionType": "t", "extensionKey": "k"}),
+        ] {
+            let md = assert_survives(serde_json::json!([{"type": "paragraph", "content": [
+                {"type": "text", "text": "a "},
+                {"type": "inlineExtension", "attrs": attrs},
+                {"type": "text", "text": " b"}]}]));
+            assert!(md.contains(":extension["), "{md}");
+        }
+    }
+
+    #[test]
+    fn inline_macro_from_jfm_has_no_text_or_content_of_its_own() {
+        let doc = markdown_to_adf(
+            ":extension[Anchor]{type=com.atlassian.confluence.macro.core key=anchor \
+             params='{\"macroParams\":{\"\":{\"value\":\"top\"}}}' localId=a-1}",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&doc.content[0].content.as_ref().unwrap()[0]).unwrap(),
+            serde_json::json!({"type": "inlineExtension", "attrs": {
+                "extensionType": "com.atlassian.confluence.macro.core", "extensionKey": "anchor",
+                "text": "Anchor", "localId": "a-1",
+                "parameters": {"macroParams": {"": {"value": "top"}}}}})
+        );
+    }
+
+    #[test]
+    fn inline_macro_with_text_beside_its_attributes_is_written_with_it_inside() {
+        let doc: AdfDocument = serde_json::from_value(serde_json::json!({"version": 1,
+            "type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "inlineExtension", "text": "old",
+                    "attrs": {"extensionType": "t", "extensionKey": "k"}}]}]}))
+        .unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(md, ":extension[old]{type=t key=k}\n");
+        let node = markdown_to_adf(&md).unwrap().content[0]
+            .content
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        assert!(node.text.is_none());
+        assert_eq!(node.attrs.unwrap()["text"], "old");
+    }
+
+    #[test]
+    fn inline_macro_without_what_it_needs_is_rejected() {
+        for jfm in [
+            ":extension[]{key=k}",
+            ":extension[]{type=t}",
+            ":extension[]{type=t key=k params='{broken'}",
+        ] {
+            let doc = markdown_to_adf(jfm).unwrap();
+            assert!(
+                !crate::atlassian::adf_schema::validate_document(&doc).is_empty(),
+                "{jfm}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_macro_starting_a_task_item_stays_inline() {
+        assert_survives(
+            serde_json::json!([{"type": "taskList", "attrs": {"localId": "l"},
+            "content": [{"type": "taskItem", "attrs": {"localId": "t", "state": "TODO"},
+                "content": [{"type": "inlineExtension",
+                    "attrs": {"extensionType": "t", "extensionKey": "k"}}]}]}]),
+        );
     }
 
     #[test]

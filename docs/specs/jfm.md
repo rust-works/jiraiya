@@ -339,7 +339,7 @@ ADF v1.
 | `inlineCard`      | `:card[url]{localId=...}`                            |
 | `placeholder`     | `:placeholder[text]{localId=...}`                    |
 | `mediaInline`     | `:media-inline[]{type=... id=... collection=...}`    |
-| `inlineExtension` | `:extension[fallback]{type=... key=...}`             |
+| `inlineExtension` | `:extension[text]{type=... key=... params=...}`      |
 
 ### Supported Marks
 
@@ -647,6 +647,22 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   `:span[red and **bold**]{color=#ff0000}`
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
+
+#### Inline Macros
+
+An `inlineExtension` is `:extension[text]{type=... key=...}`:
+
+```markdown
+See :extension[]{type=com.atlassian.confluence.macro.core key=anchor params='{"macroParams":{"":{"value":"top"}}}'} here.
+```
+
+- `type` and `key` are its `extensionType` and `extensionKey`, and are required
+- The bracketed content is its `text` attribute, and may be empty
+- `params` holds its `parameters` as JSON, single- or double-quoted. A value
+  that is not a JSON object is rejected when the document is validated
+- `localId` is optional
+- It can be written anywhere inline content can, including a table cell, a task
+  item and a decision item
 
 ### Link Destinations
 

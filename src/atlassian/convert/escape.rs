@@ -359,23 +359,26 @@ pub(super) fn shield_quoted_values<'a>(jfm: &'a str, chars: &[char]) -> Cow<'a, 
     }
     let mut out = String::with_capacity(jfm.len());
     out.push_str(&jfm[..attrs]);
-    let mut quoted = false;
+    // The quote that opened the value being copied, if any.
+    let mut quoted = None;
     let mut rest = jfm[attrs..].chars();
     let mut previous = ' ';
     while let Some(ch) = rest.next() {
-        if quoted {
+        if let Some(quote) = quoted {
             match ch {
                 '\\' => {
                     out.push(ch);
                     out.extend(rest.next());
                     continue;
                 }
-                '"' => quoted = false,
-                c if chars.contains(&c) => out.push('\\'),
+                c if c == quote => quoted = None,
+                // A single-quoted value has no escape for these, and is
+                // written only where it needs none.
+                c if quote == '"' && chars.contains(&c) => out.push('\\'),
                 _ => {}
             }
-        } else if ch == '"' && previous == '=' {
-            quoted = true;
+        } else if matches!(ch, '"' | '\'') && previous == '=' {
+            quoted = Some(ch);
         }
         out.push(ch);
         previous = ch;

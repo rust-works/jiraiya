@@ -393,6 +393,19 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
             ],
         },
     ),
+    // inlineExtension — definitions/inlineExtension_node
+    (
+        "inlineExtension",
+        AttrSchema {
+            fields: &[
+                ("extensionType", AttrType::String, AttrPresence::Required),
+                ("extensionKey", AttrType::String, AttrPresence::Required),
+                ("parameters", AttrType::Object, AttrPresence::Optional),
+                ("text", AttrType::String, AttrPresence::Optional),
+                ("localId", AttrType::String, AttrPresence::Optional),
+            ],
+        },
+    ),
     // layoutColumn — definitions/layoutColumn_node
     // upstream: { width: number 0..=100 }
     (
