@@ -3,6 +3,7 @@
 //! Provides HTTP access to JIRA Cloud REST API v3 for reading and
 //! writing issues. Most operations use Cloud APIs; auth probes also support self-hosted APIs.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -44,7 +45,7 @@ use crate::atlassian::jira_types::{
     JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
     JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
 };
-use crate::atlassian::request_url::{path_segment, query_list, query_value};
+use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
 use crate::utils::http::{connect_timeout, read_timeout, retry_429};
 
@@ -3229,6 +3230,201 @@ mod tests {
         assert_eq!(result.total, 2);
         assert_eq!(result.users[0].account_id.as_deref(), Some("page1"));
         assert_eq!(result.users[1].account_id.as_deref(), Some("page2"));
+    }
+
+    // ── Confluence search pagination ──────────────────────────────
+
+    /// A content-search response holding `ids`, linking to `next`.
+    fn content_page(ids: &[&str], next: Option<&str>) -> serde_json::Value {
+        let results: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "title": id}))
+            .collect();
+        match next {
+            Some(next) => serde_json::json!({"results": results, "_links": {"next": next}}),
+            None => serde_json::json!({"results": results}),
+        }
+    }
+
+    /// A user-search response holding `ids`, applying page size `limit`.
+    fn user_page(ids: &[&str], limit: u32) -> serde_json::Value {
+        let results: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"user": {"accountId": id, "displayName": id}}))
+            .collect();
+        serde_json::json!({"results": results, "limit": limit})
+    }
+
+    /// The `path?query` of every request the server received.
+    async fn requested(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}?{}", r.url.path(), r.url.query().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Mounts a response for requests carrying `name=value`.
+    async fn mount_when(
+        server: &wiremock::MockServer,
+        name: &str,
+        value: &str,
+        body: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::query_param(name, value))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the response for any other request.
+    async fn mount_otherwise(server: &wiremock::MockServer, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    fn test_client(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    #[tokio::test]
+    async fn search_confluence_follows_the_next_link() {
+        for limit in [0, 150] {
+            let server = wiremock::MockServer::start().await;
+            // The v1 link is relative to the `/wiki` context.
+            mount_when(&server, "cursor", "c2=", content_page(&["3", "4"], None)).await;
+            mount_otherwise(
+                &server,
+                content_page(
+                    &["1", "2"],
+                    Some("/rest/api/content/search?cursor=c2%3D&limit=100&start=2"),
+                ),
+            )
+            .await;
+
+            let result = test_client(&server)
+                .search_confluence("type=page", limit)
+                .await
+                .unwrap();
+
+            let ids: Vec<_> = result.results.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, ["1", "2", "3", "4"]);
+            assert_eq!(result.total, 4);
+            assert_eq!(
+                requested(&server).await,
+                [
+                    "/wiki/rest/api/content/search?cql=type%3Dpage&limit=100&expand=space",
+                    "/wiki/rest/api/content/search?cursor=c2%3D&limit=100&start=2",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_confluence_stops_at_the_limit() {
+        for (limit, requests) in [(1, 1), (2, 1), (3, 2)] {
+            let server = wiremock::MockServer::start().await;
+            mount_when(
+                &server,
+                "cursor",
+                "c2",
+                content_page(&["3", "4"], Some("/rest/api/content/search?cursor=c3")),
+            )
+            .await;
+            mount_otherwise(
+                &server,
+                content_page(&["1", "2"], Some("/rest/api/content/search?cursor=c2")),
+            )
+            .await;
+
+            let result = test_client(&server)
+                .search_confluence("type=page", limit)
+                .await
+                .unwrap();
+
+            assert_eq!(result.results.len(), limit as usize);
+            assert_eq!(requested(&server).await.len(), requests, "limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_confluence_ends_when_a_page_adds_nothing() {
+        let server = wiremock::MockServer::start().await;
+        // Every request gets the same rows and another link.
+        mount_otherwise(
+            &server,
+            content_page(&["1", "2"], Some("/rest/api/content/search?cursor=again")),
+        )
+        .await;
+
+        let result = test_client(&server)
+            .search_confluence("type=page", 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 2);
+        assert_eq!(requested(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_users_follows_a_next_link_without_the_context() {
+        let server = wiremock::MockServer::start().await;
+        mount_when(&server, "cursor", "c2", user_page(&["b"], 100)).await;
+        let mut first = user_page(&["a"], 100);
+        first["_links"] = serde_json::json!({"next": "/rest/api/search/user?cursor=c2"});
+        mount_otherwise(&server, first).await;
+
+        let result = test_client(&server)
+            .search_confluence_users("x", 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 2);
+        assert_eq!(
+            requested(&server).await[1],
+            "/wiki/rest/api/search/user?cursor=c2"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_confluence_users_continues_after_a_full_page_without_a_link() {
+        let server = wiremock::MockServer::start().await;
+        // The server caps pages at two, below the requested size.
+        mount_when(&server, "start", "2", user_page(&["c", "d"], 2)).await;
+        mount_when(&server, "start", "4", user_page(&["e"], 2)).await;
+        mount_otherwise(&server, user_page(&["a", "b"], 2)).await;
+
+        let result = test_client(&server)
+            .search_confluence_users("x", 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 5);
+        let starts: Vec<_> = requested(&server)
+            .await
+            .iter()
+            .map(|r| r.rsplit('&').next().unwrap().to_string())
+            .collect();
+        assert_eq!(starts, ["start=0", "start=2", "start=4"]);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_users_ends_when_the_offset_is_ignored() {
+        let server = wiremock::MockServer::start().await;
+        mount_otherwise(&server, user_page(&["a", "b"], 2)).await;
+
+        let result = test_client(&server)
+            .search_confluence_users("x", 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 2);
+        assert_eq!(requested(&server).await.len(), 2);
     }
 
     #[tokio::test]
@@ -7934,35 +8130,38 @@ impl AtlassianClient {
     }
 
     /// Searches Confluence pages using CQL with auto-pagination.
+    ///
+    /// `limit` controls total results: 0 means unlimited. Pages are followed
+    /// through the response's `_links.next` cursor, which is the only way this
+    /// endpoint advances: it ignores a `start` offset.
     pub async fn search_confluence(
         &self,
         cql: &str,
         limit: u32,
     ) -> Result<ConfluenceSearchResults> {
-        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
-        let mut start: u32 = 0;
+        let mut seen = HashSet::new();
+
+        let base = format!("{}/wiki/rest/api/content/search", self.instance_url);
+        let page_size = if limit == 0 {
+            PAGE_SIZE
+        } else {
+            limit.min(PAGE_SIZE)
+        };
+        let mut url = reqwest::Url::parse_with_params(
+            &base,
+            &[
+                ("cql", cql),
+                ("limit", &page_size.to_string()),
+                ("expand", "space"),
+            ],
+        )
+        .context("Failed to build Confluence search URL")?
+        .to_string();
 
         loop {
-            let remaining = effective_limit.saturating_sub(all_results.len() as u32);
-            if remaining == 0 {
-                break;
-            }
-            let page_size = remaining.min(PAGE_SIZE);
-
-            let base = format!("{}/wiki/rest/api/content/search", self.instance_url);
-            let url = reqwest::Url::parse_with_params(
-                &base,
-                &[
-                    ("cql", cql),
-                    ("limit", &page_size.to_string()),
-                    ("start", &start.to_string()),
-                    ("expand", "space"),
-                ],
-            )
-            .context("Failed to build Confluence search URL")?;
-
-            let response = self.get_json(url.as_str()).await?;
+            let response = self.get_json(&url).await?;
 
             let resp: ConfluenceContentSearchResponse = Self::parse_json(
                 Self::ensure_success(response).await?,
@@ -7970,8 +8169,14 @@ impl AtlassianClient {
             )
             .await?;
 
-            let page_count = resp.results.len() as u32;
+            let before = all_results.len();
             for r in resp.results {
+                if all_results.len() >= effective_limit {
+                    break;
+                }
+                if !seen.insert(r.id.clone()) {
+                    continue;
+                }
                 // `expand=space` returns the space inline; an unexpanded
                 // result only links to it.
                 let space_key = r
@@ -7990,11 +8195,15 @@ impl AtlassianClient {
                 });
             }
 
-            let has_next = resp.links.and_then(|l| l.next).is_some();
-            if !has_next || page_count == 0 {
-                break;
+            // Every request has to add a result, so a link that leads back to
+            // rows already seen cannot keep the search running.
+            let advanced = all_results.len() > before;
+            match resp.links.and_then(|l| l.next) {
+                Some(next) if advanced && all_results.len() < effective_limit => {
+                    url = confluence_next_url(&self.instance_url, &next);
+                }
+                _ => break,
             }
-            start += page_count;
         }
 
         let total = all_results.len() as u32;
@@ -8077,36 +8286,47 @@ impl AtlassianClient {
     }
 
     /// Searches Confluence users by display name or email.
+    ///
+    /// `limit` controls total results: 0 means unlimited. A `_links.next` link
+    /// is followed when the response has one; without it, a full page is
+    /// followed by a request starting after it.
     pub async fn search_confluence_users(
         &self,
         query: &str,
         limit: u32,
     ) -> Result<ConfluenceUserSearchResults> {
-        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
+        let mut seen = HashSet::new();
         let mut start: u32 = 0;
+        let mut next: Option<String> = None;
 
         let cql = format!("user.fullname~\"{query}\"");
 
         loop {
-            let remaining = effective_limit.saturating_sub(all_results.len() as u32);
+            let remaining = effective_limit.saturating_sub(all_results.len());
             if remaining == 0 {
                 break;
             }
-            let page_size = remaining.min(PAGE_SIZE);
+            let page_size = u32::try_from(remaining).map_or(PAGE_SIZE, |r| r.min(PAGE_SIZE));
 
-            let base = format!("{}/wiki/rest/api/search/user", self.instance_url);
-            let url = reqwest::Url::parse_with_params(
-                &base,
-                &[
-                    ("cql", cql.as_str()),
-                    ("limit", &page_size.to_string()),
-                    ("start", &start.to_string()),
-                ],
-            )
-            .context("Failed to build Confluence user search URL")?;
+            let url = if let Some(next) = next.take() {
+                confluence_next_url(&self.instance_url, &next)
+            } else {
+                let base = format!("{}/wiki/rest/api/search/user", self.instance_url);
+                reqwest::Url::parse_with_params(
+                    &base,
+                    &[
+                        ("cql", cql.as_str()),
+                        ("limit", &page_size.to_string()),
+                        ("start", &start.to_string()),
+                    ],
+                )
+                .context("Failed to build Confluence user search URL")?
+                .to_string()
+            };
 
-            let response = self.get_json(url.as_str()).await?;
+            let response = self.get_json(&url).await?;
 
             let resp: ConfluenceUserSearchResponse = Self::parse_json(
                 Self::ensure_success(response).await?,
@@ -8115,11 +8335,24 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.results.len() as u32;
+            let full_page = resp.limit.map_or(page_size, |l| l.min(page_size));
+            let before = all_results.len();
             for r in resp.results {
                 let Some(user) = r.user else {
                     continue;
                 };
+                if all_results.len() >= effective_limit {
+                    break;
+                }
                 let display_name = user.display_name.or(user.public_name).unwrap_or_default();
+                // Some users have no account ID; they are told apart by the rest.
+                let identity = match &user.account_id {
+                    Some(id) => (Some(id.clone()), None),
+                    None => (None, Some((display_name.clone(), user.email.clone()))),
+                };
+                if !seen.insert(identity) {
+                    continue;
+                }
                 all_results.push(ConfluenceUserSearchResult {
                     account_id: user.account_id,
                     display_name,
@@ -8127,11 +8360,15 @@ impl AtlassianClient {
                 });
             }
 
-            let has_next = resp.links.and_then(|l| l.next).is_some();
-            if !has_next || page_count == 0 {
+            // Every request has to add a user, as in `search_confluence`.
+            if all_results.len() == before {
                 break;
             }
             start += page_count;
+            next = resp.links.and_then(|l| l.next);
+            if next.is_none() && page_count < full_page {
+                break;
+            }
         }
 
         let total = all_results.len() as u32;

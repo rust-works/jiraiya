@@ -51,6 +51,29 @@ pub(crate) fn query_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String
         .join(",")
 }
 
+/// Resolves a Confluence `_links.next` value to the URL of the next page.
+///
+/// The v1 API reports it relative to the `/wiki` context
+/// (`/rest/api/…`), the v2 API with the context included (`/wiki/api/v2/…`).
+/// The result is always on `instance_url`: an absolute link keeps only its path
+/// and query, so credentials are never sent to another host.
+pub(crate) fn confluence_next_url(instance_url: &str, next: &str) -> String {
+    let absolute = next
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "http" | "https"));
+    let path = match absolute {
+        Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
+        None => next,
+    };
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let base = instance_url.trim_end_matches('/');
+    if path == "wiki" || path.starts_with("wiki/") {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/wiki/{path}")
+    }
+}
+
 /// Percent-encodes every byte outside the RFC 3986 unreserved set.
 fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -121,6 +144,41 @@ mod tests {
             reqwest::Url::parse(&format!("https://example.atlassian.net/a?v={encoded}")).unwrap();
         let pairs: Vec<_> = url.query_pairs().into_owned().collect();
         assert_eq!(pairs, vec![("v".to_string(), value.to_string())]);
+    }
+
+    #[test]
+    fn confluence_next_url_adds_the_context_only_when_missing() {
+        let base = "https://example.atlassian.net";
+        for (next, expected) in [
+            (
+                "/rest/api/content/search?cursor=a%3D&limit=3",
+                "/wiki/rest/api/content/search?cursor=a%3D&limit=3",
+            ),
+            (
+                "/wiki/api/v2/spaces?cursor=a",
+                "/wiki/api/v2/spaces?cursor=a",
+            ),
+            ("rest/api/x", "/wiki/rest/api/x"),
+            ("/wikipedia/x", "/wiki/wikipedia/x"),
+            (
+                "https://elsewhere.example.com/wiki/rest/api/x?c=1",
+                "/wiki/rest/api/x?c=1",
+            ),
+            (
+                "http://elsewhere.example.com/rest/api/x",
+                "/wiki/rest/api/x",
+            ),
+            (
+                "/rest/api/x?url=https://example.com/y",
+                "/wiki/rest/api/x?url=https://example.com/y",
+            ),
+        ] {
+            assert_eq!(
+                confluence_next_url(&format!("{base}/"), next),
+                format!("{base}{expected}"),
+                "{next}"
+            );
+        }
     }
 
     #[test]
