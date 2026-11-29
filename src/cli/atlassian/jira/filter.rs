@@ -382,12 +382,12 @@ fn print_filters(list: &JiraFilterList) {
         println!("No filters found.");
         return;
     }
-    let id_width = column_width(list.filters.iter().map(|f| f.id.len()), "ID");
-    let name_width = column_width(list.filters.iter().map(|f| f.name.len()), "NAME");
+    let id_width = column_width(list.filters.iter().map(|f| f.id.chars().count()), "ID");
+    let name_width = column_width(list.filters.iter().map(|f| f.name.chars().count()), "NAME");
     let owner_width = column_width(
         list.filters
             .iter()
-            .map(|f| f.owner.as_deref().unwrap_or("-").len()),
+            .map(|f| f.owner.as_deref().unwrap_or("-").chars().count()),
         "OWNER",
     );
     println!(
@@ -406,7 +406,8 @@ fn print_filters(list: &JiraFilterList) {
     }
 }
 
-/// The width of a column holding `lengths` under `header`.
+/// The width, in characters, of a column holding `lengths` under `header`.
+/// `format!` pads by characters, so the lengths count characters too.
 fn column_width(lengths: impl Iterator<Item = usize>, header: &str) -> usize {
     lengths.max().unwrap_or(0).max(header.len())
 }
@@ -538,6 +539,16 @@ mod tests {
             filters: vec![sample_filter(), bare],
             total: 2,
         });
+    }
+
+    #[test]
+    fn column_width_counts_characters() {
+        let names = ["Fehler – offen", "Zoë"];
+        assert_eq!(
+            column_width(names.iter().map(|n| n.chars().count()), "NAME"),
+            14
+        );
+        assert_eq!(column_width(std::iter::empty(), "OWNER"), 5);
     }
 
     #[test]

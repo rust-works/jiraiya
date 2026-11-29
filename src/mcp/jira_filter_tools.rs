@@ -173,16 +173,23 @@ pub(crate) async fn filter_update_yaml(
     serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
 }
 
+/// Refuses an unconfirmed delete. The handler checks this before reading
+/// credentials, so the refusal is what a caller sees either way.
+fn ensure_delete_confirmed(filter_id: &str, confirm: bool) -> Result<()> {
+    if confirm {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "Refusing to delete filter {filter_id}: pass `confirm: true` to authorise this irreversible operation."
+    ))
+}
+
 pub(crate) async fn filter_delete_yaml(
     client: &AtlassianClient,
     filter_id: &str,
     confirm: bool,
 ) -> Result<String> {
-    if !confirm {
-        return Err(anyhow!(
-            "Refusing to delete filter {filter_id}: pass `confirm: true` to authorise this irreversible operation."
-        ));
-    }
+    ensure_delete_confirmed(filter_id, confirm)?;
     client.delete_filter(filter_id).await?;
     serde_norway::to_string(&serde_json::json!({"status": "ok"}))
         .context("Failed to serialize status as YAML")
@@ -293,6 +300,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<FilterDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
+            ensure_delete_confirmed(&params.filter_id, params.confirm)?;
             let (client, _) = create_client()?;
             filter_delete_yaml(&client, &params.filter_id, params.confirm).await
         })
@@ -660,6 +668,20 @@ mod tests {
         for r in results {
             assert!(!r.unwrap().is_error.unwrap_or(false));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unconfirmed_delete_is_refused_before_reading_credentials() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let err = JiraiyaServer::new()
+            .jira_filter_delete(Parameters(FilterDeleteParams {
+                filter_id: "10000".to_string(),
+                confirm: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("pass `confirm: true`"), "{err:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
