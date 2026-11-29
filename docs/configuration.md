@@ -139,6 +139,18 @@ an editor command. The value may include arguments, e.g. `code --wait`. These
 two variables are read from the process environment only, not from
 `settings.json`.
 
+Both commands print the path of the temporary file and then ask to accept, show,
+edit or quit. If an accepted change cannot be applied (an invalid document, or a
+request the server rejects), the error is shown and the menu returns, so the
+file can be edited and accepted again. After a Confluence version conflict,
+accepting again cannot succeed: quit and start a new edit.
+
+The file is deleted once its content has been applied, when you quit without a
+failed change, and when nothing was edited. It is kept, and its path printed, if
+you leave after a change failed (the command then exits with an error) or if
+input ends while it holds unapplied edits. End of input never applies
+anything.
+
 ## Request log
 
 The request log is controlled by these variables, read from the process

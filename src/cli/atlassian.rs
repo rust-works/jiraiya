@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod confluence;
 pub mod convert;
+pub(crate) mod edit_session;
 pub(crate) mod format;
 pub(crate) mod helpers;
 pub mod jira;

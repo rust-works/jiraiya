@@ -21,6 +21,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 
+use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
 use super::format::ContentFormat;
 
 /// Fetches content and outputs it in the specified format.
@@ -463,6 +464,24 @@ pub fn print_jira_offline_dry_run(
 /// Interactive fetch-edit-push cycle for a Confluence page. Applies the title
 /// and body, and rejects frontmatter changes a write cannot make.
 pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> Result<()> {
+    run_edit_with(
+        id,
+        api,
+        instance_url,
+        &mut read_stdin_line,
+        &mut open_editor,
+    )
+    .await
+}
+
+/// [`run_edit`] with the terminal injected.
+async fn run_edit_with(
+    id: &str,
+    api: &dyn AtlassianApi,
+    instance_url: &str,
+    read_line: &mut ReadLine<'_>,
+    editor: &mut OpenEditor<'_>,
+) -> Result<()> {
     // 1. Fetch the content
     println!("Fetching {id}...");
     let item = api.get_content(id).await?;
@@ -475,13 +494,16 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
     let doc = content_item_to_document(&item, instance_url)?;
     let original_content = doc.render()?;
 
-    // 3. Let the user edit it
-    let Some(final_content) = edit_in_temp_file(id, &original_content, &mut read_stdin_line)?
-    else {
-        return Ok(());
-    };
-
-    apply_page_edit(id, api, instance_url, &item, &final_content).await
+    // 3. Let the user edit it, and push what they accept
+    let item = &item;
+    edit_and_apply(
+        id,
+        original_content,
+        read_line,
+        editor,
+        |edited| async move { apply_page_edit(id, api, instance_url, item, &edited).await },
+    )
+    .await
 }
 
 /// Writes the page document the editor returned, checked against `original`,
@@ -530,12 +552,15 @@ pub async fn run_jira_edit(key: &str, client: &AtlassianClient, instance_url: &s
     let issue = client.get_issue(key).await?;
     let original_content = issue_to_jfm_document(&issue, instance_url)?.render()?;
 
-    let Some(final_content) = edit_in_temp_file(key, &original_content, &mut read_stdin_line)?
-    else {
-        return Ok(());
-    };
-
-    apply_jira_edit(key, client, &issue, &original_content, &final_content).await
+    let (issue, original) = (&issue, original_content.as_str());
+    edit_and_apply(
+        key,
+        original_content.clone(),
+        &mut read_stdin_line,
+        &mut open_editor,
+        |edited| async move { apply_jira_edit(key, client, issue, original, &edited).await },
+    )
+    .await
 }
 
 /// Writes the difference between the document the editor was given and the one
@@ -589,62 +614,6 @@ async fn apply_jira_edit(
 /// [`open_editor`] reads it too.
 fn read_stdin_line(buffer: &mut String) -> io::Result<usize> {
     io::stdin().read_line(buffer)
-}
-
-/// Writes `original` to a temporary file and runs the accept/show/edit/quit
-/// menu over it. Returns the final content when the user accepts a change, and
-/// `None` when there is nothing to apply.
-fn edit_in_temp_file(
-    id: &str,
-    original: &str,
-    read_line: &mut dyn FnMut(&mut String) -> io::Result<usize>,
-) -> Result<Option<String>> {
-    let temp_dir = tempfile::tempdir()?;
-    let temp_file = temp_dir.path().join(format!("{id}.md"));
-    fs::write(&temp_file, original)?;
-
-    println!("Saved to: {}", temp_file.display());
-
-    loop {
-        print!("\n[A]ccept, [S]how, [E]dit, or [Q]uit? [a/s/e/q] ");
-        io::stdout().flush()?;
-
-        let mut answer = String::new();
-        if read_line(&mut answer)? == 0 {
-            println!("Cancelled.");
-            return Ok(None);
-        }
-
-        match answer.trim().to_lowercase().as_str() {
-            "a" | "accept" => {
-                let final_content =
-                    fs::read_to_string(&temp_file).context("Failed to read temp file")?;
-
-                if final_content == original {
-                    println!("No changes detected.");
-                    return Ok(None);
-                }
-
-                return Ok(Some(final_content));
-            }
-            "s" | "show" => {
-                let content = fs::read_to_string(&temp_file).context("Failed to read temp file")?;
-                println!("\n{content}");
-            }
-            "e" | "edit" => {
-                open_editor(&temp_file)?;
-            }
-            "q" | "quit" => {
-                println!("Cancelled.");
-                return Ok(None);
-            }
-            _ => {
-                println!(
-                    "Invalid choice. Enter 'a' to accept, 's' to show, 'e' to edit, or 'q' to quit."
-                );
-            }
-        }
-    }
 }
 
 /// Creates an authenticated Atlassian API client, returning the client and instance URL.
@@ -1761,6 +1730,70 @@ mod tests {
         assert!(!api.was_update_called());
     }
 
+    /// Drives `confluence edit` of the mock page: the menu is answered with
+    /// `input` and each use of the editor applies the next replacement.
+    async fn drive_page_edit(
+        api: &MockApi,
+        input: &str,
+        replacements: &[(&str, &str)],
+    ) -> (Result<()>, std::path::PathBuf) {
+        let mut input = input.as_bytes();
+        let mut replacements = replacements.iter();
+        let mut file = std::path::PathBuf::new();
+        let result = run_edit_with(
+            "12345",
+            api,
+            "https://example.atlassian.net",
+            &mut |line| io::BufRead::read_line(&mut input, line),
+            &mut |path| {
+                path.clone_into(&mut file);
+                let (from, to) = replacements.next().expect("a replacement");
+                let content = fs::read_to_string(path)?;
+                assert!(content.contains(from), "{content}");
+                fs::write(path, content.replace(from, to))?;
+                Ok(())
+            },
+        )
+        .await;
+        (result, file)
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_returns_to_the_menu_after_an_invalid_document() {
+        let api = MockApi::confluence_page(None);
+        let (result, file) = drive_page_edit(
+            &api,
+            "e\na\ne\na\n",
+            &[
+                ("space_key: ENG", "space_key: OPS"),
+                ("space_key: OPS", "space_key: ENG\nnew_key: x"),
+            ],
+        )
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("were not applied"), "{err}");
+        assert!(!api.was_update_called());
+        assert!(fs::read_to_string(&file).unwrap().contains("new_key: x"));
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_applies_a_corrected_document() {
+        let api = MockApi::confluence_page(None);
+        let (result, file) = drive_page_edit(
+            &api,
+            "e\na\ne\na\n",
+            &[
+                ("space_key: ENG", "space_key: OPS"),
+                ("space_key: OPS", "space_key: ENG\n# fixed"),
+            ],
+        )
+        .await;
+        result.unwrap();
+        assert!(api.was_update_called());
+        assert!(!file.exists());
+    }
+
     #[tokio::test]
     async fn confluence_edit_writes_a_changed_title() {
         let (result, sent) = page_edit("title: Test Page", "title: Renamed").await;
@@ -1794,18 +1827,6 @@ mod tests {
             let (result, sent) = page_edit(from, to).await;
             assert!(result.is_err(), "{to}");
             assert!(!sent, "{to}");
-        }
-    }
-
-    #[test]
-    fn edit_menu_quit_eof_and_unchanged_accept_apply_nothing() {
-        for input in ["q\n", "", "what\ns\na\n"] {
-            let mut input_bytes = input.as_bytes();
-            let result = edit_in_temp_file("PROJ-1", "content\n", &mut |line| {
-                io::BufRead::read_line(&mut input_bytes, line)
-            })
-            .unwrap();
-            assert!(result.is_none(), "{input:?}");
         }
     }
 }
