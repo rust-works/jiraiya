@@ -4986,17 +4986,26 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param("include-ancestors", "true"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": "12345",
                     "title": "Moved Page",
                     "status": "current",
                     "spaceId": "98765",
-                    "parentId": "456",
-                    "ancestors": [{"id": "456"}]
+                    "parentId": "456"
                 })),
             )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/ancestors",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "456"}]})),
+            )
+            .expect(1)
             .mount(&srv)
             .await;
         let _env = EnvGuard::set(&srv.uri());

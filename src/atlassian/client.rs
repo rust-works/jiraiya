@@ -35,11 +35,11 @@ use crate::atlassian::jira_types::{
     JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
     JiraFieldContextsResponse, JiraFieldEntry, JiraFieldOption, JiraFieldOptionsResponse,
     JiraIssue, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
-    JiraLinkType, JiraLinkTypesResponse, JiraProject, JiraProjectList, JiraProjectSearchResponse,
-    JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
-    JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
-    JiraRemoteLinkCreateResponse, JiraSearchResponse, JiraSearchResult, JiraTransition,
-    JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
+    JiraIssueResponse, JiraLinkType, JiraLinkTypesResponse, JiraProject, JiraProjectList,
+    JiraProjectSearchResponse, JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList,
+    JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
+    JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraSearchResponse, JiraSearchResult,
+    JiraTransition, JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
     JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry, JiraUserSearchResult,
     JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
     JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
@@ -81,6 +81,33 @@ pub struct AuthIdentity {
 /// Internal page size for auto-pagination. Individual API calls request
 /// this many items per page; the `limit` parameter controls the total.
 const PAGE_SIZE: u32 = 100;
+
+/// Fields requested for each issue of a search, board or sprint listing.
+const LISTED_ISSUE_FIELDS: [&str; 6] = [
+    "summary",
+    "status",
+    "issuetype",
+    "assignee",
+    "priority",
+    "labels",
+];
+
+/// Converts one issue of a listing. Listings carry no description; anything
+/// that is not an ADF document is kept out of `description_adf`.
+fn listed_issue(issue: JiraIssueResponse) -> JiraIssue {
+    let JiraIssueResponse { key, fields } = issue;
+    JiraIssue {
+        key,
+        summary: fields.summary.unwrap_or_default(),
+        description_adf: fields.description.filter(serde_json::Value::is_object),
+        status: fields.status.and_then(|s| s.name),
+        issue_type: fields.issuetype.and_then(|t| t.name),
+        assignee: fields.assignee.and_then(|a| a.display_name),
+        priority: fields.priority.and_then(|p| p.name),
+        labels: fields.labels,
+        custom_fields: Vec::new(),
+    }
+}
 
 /// JIRA's standard error envelope returned by REST API v3 on validation
 /// failures: `{ "errorMessages": [...], "errors": { "<field_id>": "<msg>" } }`.
@@ -2528,6 +2555,90 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    /// `expand=space` replaces the `_expandable.space` link with the space.
+    #[tokio::test]
+    async fn search_confluence_reads_the_expanded_space() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::query_param("expand", "space"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "111",
+                        "title": "Page",
+                        "space": {"id": 1, "key": "ENG", "name": "Engineering"},
+                        "_expandable": {"container": "/rest/api/space/ENG"}
+                    }],
+                    "size": 1
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.search_confluence("type = page", 10).await.unwrap();
+        assert_eq!(result.results[0].space_key, "ENG");
+    }
+
+    /// Every listed field must be requested, and a wiki-markup description
+    /// must never reach `description_adf`.
+    #[tokio::test]
+    async fn issue_listings_request_their_fields_and_hold_only_adf() {
+        let issues = serde_json::json!([{
+            "key": "A-1",
+            "fields": {"summary": "S", "labels": ["x"], "description": "wiki *markup*"}
+        }]);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "jql": "project = A",
+                "maxResults": 10,
+                "fields": ["summary", "status", "issuetype", "assignee", "priority", "labels"]
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": issues.clone()})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for listing in ["board", "sprint"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/rest/agile/1.0/{listing}/1/issue"
+                )))
+                .and(wiremock::matchers::query_param(
+                    "fields",
+                    "summary,status,issuetype,assignee,priority,labels",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": issues.clone(), "isLast": true, "total": 1
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        for result in [
+            client.search_issues("project = A", 10).await.unwrap(),
+            client.get_board_issues(1, None, 10).await.unwrap(),
+            client.get_sprint_issues(1, None, 10).await.unwrap(),
+        ] {
+            let issue = &result.issues[0];
+            assert_eq!(issue.labels, ["x"]);
+            assert!(issue.description_adf.is_none());
+            let json = serde_json::to_value(issue).unwrap();
+            assert!(json.get("description_adf").is_none(), "{json}");
+        }
     }
 
     #[tokio::test]
@@ -5303,6 +5414,7 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/project/search"))
+            .and(wiremock::matchers::query_param("expand", "lead"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "values": [
@@ -7624,7 +7736,7 @@ impl AtlassianClient {
             let mut body = serde_json::json!({
                 "jql": jql,
                 "maxResults": page_size,
-                "fields": ["summary", "status", "issuetype", "assignee", "priority"]
+                "fields": LISTED_ISSUE_FIELDS
             });
             if let Some(ref token) = next_token {
                 body["nextPageToken"] = serde_json::Value::String(token.clone());
@@ -7642,19 +7754,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = page.issues.len();
-            for r in page.issues {
-                all_issues.push(JiraIssue {
-                    key: r.key,
-                    summary: r.fields.summary.unwrap_or_default(),
-                    description_adf: r.fields.description,
-                    status: r.fields.status.and_then(|s| s.name),
-                    issue_type: r.fields.issuetype.and_then(|t| t.name),
-                    assignee: r.fields.assignee.and_then(|a| a.display_name),
-                    priority: r.fields.priority.and_then(|p| p.name),
-                    labels: r.fields.labels,
-                    custom_fields: Vec::new(),
-                });
-            }
+            all_issues.extend(page.issues.into_iter().map(listed_issue));
 
             match page.next_page_token {
                 Some(token) if page_count > 0 => next_token = Some(token),
@@ -7708,10 +7808,16 @@ impl AtlassianClient {
 
             let page_count = resp.results.len() as u32;
             for r in resp.results {
+                // `expand=space` returns the space inline; an unexpanded
+                // result only links to it.
                 let space_key = r
-                    .expandable
-                    .and_then(|e| e.space)
-                    .and_then(|s| s.rsplit('/').next().map(String::from))
+                    .space
+                    .and_then(|space| space.key)
+                    .or_else(|| {
+                        r.expandable
+                            .and_then(|e| e.space)
+                            .and_then(|s| s.rsplit('/').next().map(String::from))
+                    })
                     .unwrap_or_default();
                 all_results.push(ConfluenceSearchResult {
                     id: r.id,
@@ -8077,9 +8183,12 @@ impl AtlassianClient {
                 "{}/rest/agile/1.0/board/{}/issue",
                 self.instance_url, board_id
             );
+            // Naming the fields keeps `description` out of the response: the
+            // agile API renders it as wiki markup, not ADF.
             let mut params: Vec<(&str, String)> = vec![
                 ("maxResults", page_size.to_string()),
                 ("startAt", start_at.to_string()),
+                ("fields", LISTED_ISSUE_FIELDS.join(",")),
             ];
             if let Some(jql_str) = jql {
                 params.push(("jql", jql_str.to_string()));
@@ -8099,19 +8208,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.issues.len() as u32;
-            for r in resp.issues {
-                all_issues.push(JiraIssue {
-                    key: r.key,
-                    summary: r.fields.summary.unwrap_or_default(),
-                    description_adf: r.fields.description,
-                    status: r.fields.status.and_then(|s| s.name),
-                    issue_type: r.fields.issuetype.and_then(|t| t.name),
-                    assignee: r.fields.assignee.and_then(|a| a.display_name),
-                    priority: r.fields.priority.and_then(|p| p.name),
-                    labels: r.fields.labels,
-                    custom_fields: Vec::new(),
-                });
-            }
+            all_issues.extend(resp.issues.into_iter().map(listed_issue));
 
             if resp.is_last || page_count == 0 {
                 break;
@@ -8207,9 +8304,12 @@ impl AtlassianClient {
                 "{}/rest/agile/1.0/sprint/{}/issue",
                 self.instance_url, sprint_id
             );
+            // Naming the fields keeps `description` out of the response: the
+            // agile API renders it as wiki markup, not ADF.
             let mut params: Vec<(&str, String)> = vec![
                 ("maxResults", page_size.to_string()),
                 ("startAt", start_at.to_string()),
+                ("fields", LISTED_ISSUE_FIELDS.join(",")),
             ];
             if let Some(jql_str) = jql {
                 params.push(("jql", jql_str.to_string()));
@@ -8229,19 +8329,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.issues.len() as u32;
-            for r in resp.issues {
-                all_issues.push(JiraIssue {
-                    key: r.key,
-                    summary: r.fields.summary.unwrap_or_default(),
-                    description_adf: r.fields.description,
-                    status: r.fields.status.and_then(|s| s.name),
-                    issue_type: r.fields.issuetype.and_then(|t| t.name),
-                    assignee: r.fields.assignee.and_then(|a| a.display_name),
-                    priority: r.fields.priority.and_then(|p| p.name),
-                    labels: r.fields.labels,
-                    custom_fields: Vec::new(),
-                });
-            }
+            all_issues.extend(resp.issues.into_iter().map(listed_issue));
 
             if resp.is_last || page_count == 0 {
                 break;
@@ -9384,7 +9472,7 @@ impl AtlassianClient {
             let page_size = remaining.min(PAGE_SIZE);
 
             let url = format!(
-                "{}/rest/api/3/project/search?maxResults={}&startAt={}",
+                "{}/rest/api/3/project/search?maxResults={}&startAt={}&expand=lead",
                 self.instance_url, page_size, start_at
             );
 
