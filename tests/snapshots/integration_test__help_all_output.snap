@@ -278,6 +278,7 @@ Commands:
   add         Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
   add-inline  Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
   replies     Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool)
+  reply       Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool)
   audit       Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool)
   reanchor    Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool)
   edit        Edits an existing comment's body (mirrors the `confluence_comment_edit` MCP tool)
@@ -447,6 +448,24 @@ Options:
       --kind <KIND>      Whether the parent is a footer or inline comment (the Confluence API requires this to pick the right endpoint) [possible values: footer, inline]
       --limit <LIMIT>    Maximum number of replies to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence comment reply - Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool)
+
+Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool)
+
+Usage: reply [OPTIONS] --kind <KIND> <COMMENT_ID> [FILE]
+
+Arguments:
+  <COMMENT_ID>  ID of the comment to reply to (from `comment list` or `comment replies`)
+  [FILE]        Input file (reads from stdin if omitted or "-")
+
+Options:
+      --kind <KIND>      Whether the comment is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
+      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
   -h, --help             Print help (see more with '--help')
 
 

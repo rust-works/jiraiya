@@ -221,6 +221,7 @@ mod tests {
             "confluence_copy",
             "confluence_comment_list",
             "confluence_comment_add",
+            "confluence_comment_reply",
             "confluence_comment_audit",
             "confluence_comment_reanchor",
             "confluence_comment_edit",
