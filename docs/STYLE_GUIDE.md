@@ -370,7 +370,8 @@ Writing a commit message.
 
 Follow [`.omni-dev/commit-guidelines.md`](../.omni-dev/commit-guidelines.md) for the full
 specification including types, scopes, subject line rules, body guidelines, and breaking
-change conventions. See [`omni-dev-directory.md`](omni-dev-directory.md#commit-guidelinesmd)
+change conventions. See omni-dev's
+[`omni-dev-directory.md`](https://github.com/rust-works/omni-dev/blob/main/docs/omni-dev-directory.md#commit-guidelinesmd)
 for the file's format contract, validation behaviour, and how it is resolved relative to
 local overrides and the global fallback.
 
@@ -385,7 +386,7 @@ with the scope definitions in `.omni-dev/scopes.yaml`:
    exceptions.
 2. **Examples** — every `<scope>` used in the `## Examples` section must be a scope that
    exists in `scopes.yaml`. Do not use scopes from other projects or hypothetical scopes.
-3. **Tree coverage** — every tracked file under `src/`, `editors/` and `.github/` must be
+3. **Tree coverage** — every tracked file under `src/` and `.github/` must be
    matched by some scope's `file_patterns` (or listed in the `allow:` list for files that
    legitimately belong to no subsystem). When a new subsystem or module facade lands,
    `scopes.yaml` must gain a pattern for it in the same change. Coverage is checked against
@@ -395,15 +396,9 @@ with the scope definitions in `.omni-dev/scopes.yaml`:
    one — so keep it small and prefer a scope or a `file_patterns` entry; growing it is at
    least a visible diff in review, unlike a catch-all that absorbs new subsystems silently.
 
-The inventory and example contracts are enforced by
-[`tests/commit_guidelines_scopes_test.rs`](../tests/commit_guidelines_scopes_test.rs), which
-also checks that the guidelines' example subjects remain parseable. Prompt unit tests in
-[`src/claude/prompts.rs`](../src/claude/prompts.rs) cover injection with custom guidelines
-and compatibility with downstream Markdown scope lists when the resolved set is empty.
-Clause 3 is enforced by `omni-dev config scopes lint --root src --root editors --root .github`,
-exercised end-to-end by the `binary_config_scopes_lint_*` tests in
-[`tests/integration_test.rs`](../tests/integration_test.rs). Together they make a divergence
-fail the build rather than silently degrading the prompt.
+No jiraiya test or CI job enforces these clauses: the `commit-lint` workflow checks commit
+messages, not the two files against each other. Keep clauses 1 and 2 by hand, and check
+clause 3 with `omni-dev config scopes lint --root src --root .github`.
 
 ### Motivation
 
@@ -415,10 +410,10 @@ Both `commit-guidelines.md` and `scopes.yaml` are injected into the AI prompt fo
 checking. If the two files list different scopes the AI receives contradictory instructions
 and may incorrectly flag valid scopes as invalid — or accept scopes that no longer exist.
 
-The list is hand-maintained, and before it was tested it had drifted by nine entries
+A hand-maintained second list drifts. omni-dev's fell nine entries behind
 ([#1421](https://github.com/rust-works/omni-dev/issues/1421)) without producing a visible
 failure: the judge happened to resolve the contradiction in favour of `scopes.yaml`. Relying
-on that is a coin flip, which is why the rule is now checked by a test.
+on that is a coin flip, which is why `scopes.yaml` is the only inventory.
 
 ---
 
@@ -1193,7 +1188,7 @@ After creating one or more commits and before pushing or opening a pull request.
 
 After every `git commit`, invoke the `commit-twiddle` skill to validate and fix the
 message against the guidelines in
-[`.omni-dev/commit-guidelines.md`](omni-dev-directory.md#commit-guidelinesmd). The skill
+[`.omni-dev/commit-guidelines.md`](../.omni-dev/commit-guidelines.md). The skill
 calls `omni-dev git commit message view` to analyse the commit, then
 `omni-dev git commit message amend` to rewrite the message if needed.
 
@@ -1367,7 +1362,7 @@ Adding or modifying MCP tools, resources, or supporting types under `src/mcp/`.
 
 2. **One tool router per module.** Group related tools in their own submodule
    and expose the router via `#[tool_router(router = name_tool_router, vis = "pub")]`
-   (see [src/mcp/git_tools.rs](../src/mcp/git_tools.rs)). `OmniDevServer::new`
+   (see [src/mcp/jira_tools.rs](../src/mcp/jira_tools.rs)). `JiraiyaServer::new`
    combines all routers — add a new module there rather than cramming tools
    into an existing router.
 
@@ -1419,7 +1414,7 @@ caught without requiring a live Claude Desktop to reproduce.
 
 ### Situation
 
-Adding or substantially editing a file in [`docs/plan/`](plan/).
+Adding or substantially editing a file in `docs/plan/` (jiraiya has no plan documents yet).
 
 ### Guidance
 
@@ -1437,7 +1432,7 @@ Adding or substantially editing a file in [`docs/plan/`](plan/).
 2. **ADR cross-links.** When one or more ADRs describe the same decisions, add an `**ADRs:**` line immediately after the Status line, listing each ADR as a relative link separated by ` · ` (middle dot, surrounded by spaces). Example:
 
    ```markdown
-   **ADRs:** [ADR-0002](../adrs/adr-0002.md) · [ADR-0014](../adrs/adr-0014.md)
+   **ADRs:** [ADR-0020](../adrs/adr-0020.md) · [ADR-0029](../adrs/adr-0029.md)
    ```
 
 3. **When to retire.** Once a plan's decisions are captured in one or more ADRs, change its status to `Built` (with ADR cross-links) or `Historical` rather than deleting it — preserving the doc keeps prior reasoning discoverable.
@@ -1468,7 +1463,7 @@ environment**. Pick the seam by what is read:
 1. **Resolved domain value** — incidental config. Provide a `*_from(value)`
    constructor alongside the env-resolving entry point. (e.g.
    [`create_client_from`](../src/cli/atlassian/helpers.rs),
-   [`DatadogClient::from_credentials`](../src/datadog/client.rs).)
+   [`AtlassianClient::from_credentials`](../src/atlassian/client.rs).)
 
    ```rust
    pub fn create_client() -> Result<(Client, String)> {
@@ -1523,9 +1518,8 @@ quality* the agent actually reads.
 ### Guidance
 
 Every tool description and parameter doc comment must satisfy this checklist.
-The reference exemplars are [`LinkCreateParams`](../src/mcp/jira_tools.rs)
-(`inward`/`outward` with the concrete `Blocks` example) and the
-[`git_*` tool descriptions](../src/mcp/git_tools.rs).
+The reference exemplar is [`LinkCreateParams`](../src/mcp/jira_tools.rs)
+(`inward`/`outward` with the concrete `Blocks` example).
 
 **Tool-level `description`:**
 

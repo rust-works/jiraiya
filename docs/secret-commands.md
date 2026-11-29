@@ -150,8 +150,5 @@ unset the exported variable) and run the command again. `auth logout` removes th
 ## Not covered
 
 Reading the OS keychain directly, without a command, is not built. The design
-is recorded in omni-dev's
-[ADR-0089](https://github.com/rust-works/omni-dev/blob/main/docs/adrs/adr-0089.md)
-(`_FILE`) and
-[ADR-0090](https://github.com/rust-works/omni-dev/blob/main/docs/adrs/adr-0090.md)
-(`_COMMAND`).
+is recorded in [ADR-0089](adrs/adr-0089.md) (`_FILE`) and
+[ADR-0090](adrs/adr-0090.md) (`_COMMAND`).

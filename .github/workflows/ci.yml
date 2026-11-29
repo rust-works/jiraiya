@@ -22,13 +22,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Path-split gate. Docs/skills-only PRs skip the heavy jobs while still
-  # publishing every required status context, so they merge in seconds without
-  # deadlocking branch protection. A single gate is the source of truth for the
-  # split. Non-PR events (main pushes, release tags, merge queue entries) always
-  # take the full path. `src/templates/*.md` are include_str!-compiled and
-  # unit-tested, so the doc set scopes `*.md` to the repo root only — never
-  # `**/*.md` — and anything not explicitly a doc runs full CI (fail-safe).
+  # Path-split gate, meant to let docs-only PRs skip the heavy jobs while still
+  # publishing every required status context. A single gate is the source of
+  # truth for the split, and non-PR events (main pushes, release tags, merge
+  # queue entries) always take the full path.
+  #
+  # As written, the filter skips nothing: under the action's default
+  # `predicate-quantifier` (`some`) a file counts if any one pattern matches it,
+  # and `**` matches every file, so every PR takes the full path. If the
+  # exclusions are ever made to apply, `docs/**` must not take
+  # `docs/specs/jfm.md` with it: that file is compiled into the binary
+  # (`src/resources.rs`) and covered by tests.
   gate:
     name: Gate
     runs-on: ubuntu-latest
