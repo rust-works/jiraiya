@@ -29,7 +29,8 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
-use crate::utils::path::attachment_filename;
+use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
+use crate::utils::path::attachment_destinations;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Attachment tools
@@ -81,6 +82,10 @@ pub struct AttachmentDownloadParams {
     /// Case-insensitive filename substring filter.
     #[serde(default)]
     pub filter: Option<String>,
+    /// Replaces files that already exist in `output_dir`. Without it nothing
+    /// is downloaded if one does. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `jira_attachment_images` tool.
@@ -91,6 +96,10 @@ pub struct AttachmentImagesParams {
     /// Output directory. Defaults to a fresh temp directory.
     #[serde(default)]
     pub output_dir: Option<String>,
+    /// Replaces files that already exist in `output_dir`. Without it nothing
+    /// is downloaded if one does. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `jira_attachment_upload` tool.
@@ -133,6 +142,7 @@ pub(crate) async fn attachment_download_yaml(
     key: &str,
     output_dir: &Path,
     filter: Option<&str>,
+    overwrite: bool,
 ) -> Result<String> {
     let attachments = client.get_attachments(key).await?;
     let selected = match filter {
@@ -145,7 +155,7 @@ pub(crate) async fn attachment_download_yaml(
         }
         None => attachments,
     };
-    download_to_yaml(client, output_dir, &selected).await
+    download_to_yaml(client, output_dir, &selected, overwrite).await
 }
 
 /// Downloads only image attachments and returns YAML metadata.
@@ -153,20 +163,31 @@ pub(crate) async fn attachment_images_yaml(
     client: &AtlassianClient,
     key: &str,
     output_dir: &Path,
+    overwrite: bool,
 ) -> Result<String> {
     let attachments = client.get_attachments(key).await?;
     let selected: Vec<JiraAttachment> = attachments
         .into_iter()
         .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
         .collect();
-    download_to_yaml(client, output_dir, &selected).await
+    download_to_yaml(client, output_dir, &selected, overwrite).await
 }
 
 async fn download_to_yaml(
     client: &AtlassianClient,
     output_dir: &Path,
     attachments: &[JiraAttachment],
+    overwrite: bool,
 ) -> Result<String> {
+    let destinations = attachment_destinations(
+        output_dir,
+        attachments
+            .iter()
+            .map(|a| (a.filename.as_str(), a.id.as_str())),
+    );
+    if !overwrite {
+        ensure_nothing_overwritten(&destinations)?;
+    }
     fs::create_dir_all(output_dir).with_context(|| {
         format!(
             "Failed to create output directory: {}",
@@ -174,10 +195,12 @@ async fn download_to_yaml(
         )
     })?;
     let mut files = Vec::with_capacity(attachments.len());
-    for a in attachments {
+    let mut written = Vec::with_capacity(destinations.len());
+    for (a, destination) in attachments.iter().zip(destinations) {
         let bytes = client.get_bytes(&a.content_url).await?;
-        let path = output_dir.join(attachment_filename(&a.filename, &a.id));
-        fs::write(&path, &bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+        let path = unwritten_destination(&destination, &a.id, &written);
+        save_download(&path, &bytes, overwrite)?;
+        written.push(path.clone());
         files.push(DownloadedAttachment {
             id: a.id.clone(),
             filename: a.filename.clone(),
@@ -1442,7 +1465,8 @@ impl JiraiyaServer {
                        (id, filename, mime_type, size, on-disk path) for each downloaded file. \
                        If `output_dir` is omitted, files are written to a fresh temp directory \
                        whose path is in the result; the assistant can then read them via the \
-                       filesystem tool. Mirrors `jiraiya jira attachment download`."
+                       filesystem tool. Fails without downloading if a file is already there, \
+                       unless `overwrite` is true. Mirrors `jiraiya jira attachment download`."
     )]
     pub async fn jira_attachment_download(
         &self,
@@ -1451,7 +1475,14 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             let dir = resolve_output_dir(params.output_dir.as_deref())?;
-            attachment_download_yaml(&client, &params.key, &dir, params.filter.as_deref()).await
+            attachment_download_yaml(
+                &client,
+                &params.key,
+                &dir,
+                params.filter.as_deref(),
+                params.overwrite.unwrap_or(false),
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -1464,7 +1495,8 @@ impl JiraiyaServer {
         description = "Download image attachments (PNG, JPEG, GIF, SVG, WebP) on a JIRA issue \
                        to disk. Returns YAML metadata for each downloaded image. If \
                        `output_dir` is omitted, files are written to a fresh temp directory. \
-                       Mirrors `jiraiya jira attachment images`."
+                       Fails without downloading if a file is already there, unless `overwrite` \
+                       is true. Mirrors `jiraiya jira attachment images`."
     )]
     pub async fn jira_attachment_images(
         &self,
@@ -1473,7 +1505,8 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             let dir = resolve_output_dir(params.output_dir.as_deref())?;
-            attachment_images_yaml(&client, &params.key, &dir).await
+            let overwrite = params.overwrite.unwrap_or(false);
+            attachment_images_yaml(&client, &params.key, &dir, overwrite).await
         })
         .await
         .map_err(tool_error)?;
@@ -2546,12 +2579,48 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        let yaml = attachment_download_yaml(&client, "PROJ-1", dir.path(), None)
+        let yaml = attachment_download_yaml(&client, "PROJ-1", dir.path(), None, false)
             .await
             .unwrap();
         assert!(yaml.contains("note.txt"));
         assert!(yaml.contains(dir.path().to_str().unwrap()));
         assert!(dir.path().join("note.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn attachment_download_yaml_keeps_existing_files_without_overwrite() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {"attachment": [{
+                        "id": "1", "filename": "mine.txt", "mimeType": "text/plain", "size": 6,
+                        "content": format!("{}/content/1", server.uri())
+                    }]}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/content/1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("theirs"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mine.txt");
+        std::fs::write(&path, "mine").unwrap();
+
+        let error = attachment_download_yaml(&client, "PROJ-1", dir.path(), None, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overwrite: true"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+
+        attachment_download_yaml(&client, "PROJ-1", dir.path(), None, true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
     }
 
     #[tokio::test]
@@ -2578,7 +2647,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        attachment_download_yaml(&client, "PROJ-1", dir.path(), None)
+        attachment_download_yaml(&client, "PROJ-1", dir.path(), None, false)
             .await
             .unwrap();
         assert!(dir.path().join("escape.txt").exists());
@@ -2610,7 +2679,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        attachment_download_yaml(&client, "PROJ-1", dir.path(), None)
+        attachment_download_yaml(&client, "PROJ-1", dir.path(), None, false)
             .await
             .unwrap();
         assert!(dir.path().join("attachment-1").exists());
@@ -2641,7 +2710,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        let yaml = attachment_download_yaml(&client, "PROJ-2", dir.path(), Some("screen"))
+        let yaml = attachment_download_yaml(&client, "PROJ-2", dir.path(), Some("screen"), false)
             .await
             .unwrap();
         assert!(yaml.contains("screenshot.png"));
@@ -2658,7 +2727,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        let err = attachment_download_yaml(&client, "NOPE-1", dir.path(), None)
+        let err = attachment_download_yaml(&client, "NOPE-1", dir.path(), None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -2687,7 +2756,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        let yaml = attachment_images_yaml(&client, "PROJ-3", dir.path())
+        let yaml = attachment_images_yaml(&client, "PROJ-3", dir.path(), false)
             .await
             .unwrap();
         assert!(yaml.contains("photo.png"));
@@ -2705,7 +2774,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let dir = tempfile::tempdir().unwrap();
-        let err = attachment_images_yaml(&client, "NOPE-2", dir.path())
+        let err = attachment_images_yaml(&client, "NOPE-2", dir.path(), false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("500"));
@@ -2724,7 +2793,7 @@ mod tests {
         let client = mock_client(&server.uri());
         // A path under /dev/null cannot be created.
         let bad = Path::new("/dev/null/does/not/exist");
-        let err = attachment_download_yaml(&client, "PROJ-1", bad, None)
+        let err = attachment_download_yaml(&client, "PROJ-1", bad, None, false)
             .await
             .unwrap_err();
         let msg = format!("{err:#}");

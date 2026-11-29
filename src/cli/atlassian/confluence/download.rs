@@ -18,7 +18,8 @@ use crate::atlassian::confluence_types::{ChildPage, ConfluenceAttachment, PAGE_C
 use crate::atlassian::document::content_item_to_document;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
-use crate::utils::path::attachment_filename;
+use crate::utils::download::{holds_a_file, replace_file, unwritten_destination};
+use crate::utils::path::{attachment_destinations, id_component};
 
 /// Behavior when a file already exists at the download target.
 #[derive(Clone, Debug, Default, ValueEnum)]
@@ -36,9 +37,10 @@ pub enum OnConflict {
 ///
 /// Pages inside folders, whiteboards and databases are included. The command
 /// fails if any page or attachment could not be downloaded, or the children of
-/// any item could not be listed.
+/// any item could not be listed. `manifest.json` in the output directory
+/// records every page downloaded there, including by earlier runs.
 ///
-/// Takes either a single root page ID (positional) or a space key
+/// Takes either a single root page or folder ID (positional) or a space key
 /// (`--space`), from which every top-level page in the space becomes
 /// a separate root in the download tree.
 #[derive(Parser)]
@@ -48,7 +50,7 @@ pub enum OnConflict {
         .args(["id", "space"]),
 ))]
 pub struct DownloadCommand {
-    /// Root Confluence page ID to start from.
+    /// Root Confluence page or folder ID to start from.
     pub id: Option<String>,
 
     /// Space key — downloads every top-level page in the space.
@@ -76,7 +78,8 @@ pub struct DownloadCommand {
     #[arg(long)]
     pub title_filter: Option<String>,
 
-    /// Use manifest for ID-aware resume (skip already-downloaded pages).
+    /// Use manifest for ID-aware resume: skip pages whose files are already
+    /// downloaded, and restore any that have been deleted.
     #[arg(long)]
     pub resume: bool,
 
@@ -85,7 +88,7 @@ pub struct DownloadCommand {
     #[arg(long)]
     pub include_attachments: bool,
 
-    /// What to do when a file already exists.
+    /// What to do when a page or attachment file already exists.
     #[arg(long, value_enum, default_value_t = OnConflict::Backup)]
     pub on_conflict: OnConflict,
 }
@@ -106,6 +109,7 @@ struct DownloadConfig {
     ext: String,
     instance_url: String,
     on_conflict: OnConflict,
+    output_dir: PathBuf,
     backup_dir: PathBuf,
     include_attachments: bool,
 }
@@ -212,12 +216,17 @@ impl DownloadCommand {
         let (client, instance_url) = create_client()?;
         let api = Arc::new(ConfluenceApi::new(client));
         let params = DownloadParams::from_command(self, instance_url);
-        run_download(&api, &params).await
+        run_download(&api, &params).await?;
+        Ok(())
     }
 }
 
-/// Recursively downloads a Confluence page tree.
-pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> Result<()> {
+/// Recursively downloads a Confluence page tree, and returns the manifest
+/// entries of the pages this run found or put in place, by page ID.
+pub async fn run_download(
+    api: &Arc<ConfluenceApi>,
+    params: &DownloadParams,
+) -> Result<BTreeMap<String, ManifestEntry>> {
     // With no permits, no page would ever be fetched.
     if params.concurrency == 0 {
         anyhow::bail!("Invalid concurrency 0: it must be at least 1");
@@ -229,7 +238,7 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
         Arc::new(Mutex::new(BTreeMap::new()));
 
     let timestamp = Timestamp::now().strftime("%Y-%m-%dT%H-%M-%S").to_string();
-    let backup_dir = params.output_dir.join(".backups").join(&timestamp);
+    let backup_dir = unused_backup_dir(&params.output_dir.join(".backups"), &timestamp);
 
     let title_filter = params.title_filter.as_ref().map(|s| s.to_lowercase());
 
@@ -238,16 +247,14 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
         format: params.format.clone(),
         instance_url: params.instance_url.clone(),
         on_conflict: params.on_conflict.clone(),
+        output_dir: params.output_dir.clone(),
         backup_dir,
         include_attachments: params.include_attachments,
     });
 
-    // Load existing manifest for resume
-    let old_manifest = if params.resume {
-        load_manifest(&params.output_dir)
-    } else {
-        BTreeMap::new()
-    };
+    // What earlier runs downloaded here: it steers a resume, and stays in the
+    // manifest this run writes.
+    let old_manifest = load_manifest(&params.output_dir);
 
     // Seed the queue. Either one explicit root page or every
     // top-level page in a space.
@@ -255,11 +262,12 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
     let roots = seed_roots(api, params.id.as_deref(), params.space.as_deref()).await?;
     if roots.is_empty() {
         eprintln!("No pages to download.");
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     for root in roots {
-        let slug = slugify(&root.title);
-        let dir = params.output_dir.join(format!("{}-{}", root.id, slug));
+        let dir = params
+            .output_dir
+            .join(directory_name(&root.id, &root.title));
         queue.push_back(PageTask {
             id: root.id,
             content_type: root.content_type,
@@ -319,29 +327,42 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
             .to_string();
 
         // Resume: check manifest for ID-based skip
-        if params.resume {
-            if let Some(entry) = old_manifest.get(&task.id) {
-                if entry.path == relative_path {
-                    // Same path — skip
-                    stats.skipped.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("  Skipped (resume): {} - {}", task.id, task.title);
-                    log_entries.lock().await.push(LogEntry {
-                        action: "skipped".to_string(),
-                        id: task.id.clone(),
-                        path: relative_path.clone(),
-                        detail: "resume".to_string(),
-                    });
-                    // Still record in new manifest
-                    manifest_entries.lock().await.insert(
-                        task.id.clone(),
-                        ManifestEntry {
-                            title: task.title.clone(),
-                            path: relative_path,
-                            parent_id: task.parent_id.clone(),
-                        },
-                    );
-                    // Still need to discover children
-                } else {
+        let previous = old_manifest.get(&task.id).filter(|_| params.resume);
+        let in_place = previous.is_some_and(|entry| entry.path == relative_path)
+            && params.output_dir.join(&relative_path).is_file()
+            && task.dir.join(META_FILE).is_file();
+        if in_place {
+            stats.skipped.fetch_add(1, Ordering::Relaxed);
+            eprintln!("  Skipped (resume): {} - {}", task.id, task.title);
+            log_entries.lock().await.push(LogEntry {
+                action: "skipped".to_string(),
+                id: task.id.clone(),
+                path: relative_path.clone(),
+                detail: "resume".to_string(),
+            });
+            // Still record in new manifest
+            manifest_entries.lock().await.insert(
+                task.id.clone(),
+                ManifestEntry {
+                    title: task.title.clone(),
+                    path: relative_path.clone(),
+                    parent_id: task.parent_id.clone(),
+                },
+            );
+            if config.include_attachments {
+                spawn_attachment_restore(
+                    &mut handles,
+                    api,
+                    &semaphore,
+                    &stats,
+                    &config,
+                    &log_entries,
+                    &task,
+                );
+            }
+        } else {
+            if let Some(entry) = previous {
+                if entry.path != relative_path {
                     // Page moved — download to new path (old path becomes orphan)
                     eprintln!(
                         "  Moved: {} - {} (was: {})",
@@ -353,34 +374,16 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
                         path: relative_path.clone(),
                         detail: format!("was: {}", entry.path),
                     });
-                    // Fall through to download
-                    spawn_download(
-                        &mut handles,
-                        api,
-                        &semaphore,
-                        &stats,
-                        &config,
-                        &log_entries,
-                        &manifest_entries,
-                        &task,
-                        &relative_path,
-                    );
+                } else {
+                    eprintln!("  Restoring: {} - {}", task.id, task.title);
+                    log_entries.lock().await.push(LogEntry {
+                        action: "missing".to_string(),
+                        id: task.id.clone(),
+                        path: relative_path.clone(),
+                        detail: "files were removed".to_string(),
+                    });
                 }
-            } else {
-                // Not in manifest — new page, download
-                spawn_download(
-                    &mut handles,
-                    api,
-                    &semaphore,
-                    &stats,
-                    &config,
-                    &log_entries,
-                    &manifest_entries,
-                    &task,
-                    &relative_path,
-                );
             }
-        } else {
             spawn_download(
                 &mut handles,
                 api,
@@ -408,8 +411,10 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
     }
 
     // Write manifest
-    let manifest = manifest_entries.lock().await;
-    write_manifest(&params.output_dir, &manifest);
+    let manifest = manifest_entries.lock().await.clone();
+    let manifest_error = save_manifest(&config, &params.output_dir, old_manifest, &manifest)
+        .await
+        .err();
 
     // Write log
     let entries = log_entries.lock().await;
@@ -429,6 +434,9 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
     let mut problems = Vec::new();
     if failed > 0 {
         problems.push(format!("{failed} page(s) failed to download"));
+    }
+    if let Some(error) = manifest_error {
+        problems.push(format!("the manifest could not be written: {error:#}"));
     }
     if attachments_failed > 0 {
         problems.push(format!(
@@ -455,8 +463,14 @@ pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> 
         );
     }
 
-    Ok(())
+    Ok(manifest)
 }
+
+/// The record of downloaded pages in the output directory.
+const MANIFEST_FILE: &str = "manifest.json";
+
+/// The metadata file beside each downloaded page.
+const META_FILE: &str = "meta.json";
 
 /// How many unlisted items the final error describes.
 const MAX_REPORTED_PROBLEMS: usize = 5;
@@ -516,7 +530,21 @@ async fn seed_roots(
 
     let id = id.context("either a page ID or --space must be provided")?;
     eprintln!("Fetching root page {id}...");
-    let root = api.get_content(id).await?;
+    let root = match api.get_content(id).await {
+        Ok(root) => root,
+        // The ID may be a folder's, or another container's.
+        Err(error) => {
+            let Some(container) = api.find_container(id, &error).await? else {
+                return Err(error);
+            };
+            return Ok(vec![RootPage {
+                id: container.id,
+                content_type: container.content_type,
+                title: container.title,
+                parent_id: container.parent_id,
+            }]);
+        }
+    };
     Ok(vec![RootPage {
         parent_id: metadata_parent_id(&root.metadata),
         content_type: PAGE_CONTENT_TYPE.to_string(),
@@ -558,8 +586,7 @@ async fn enqueue_children(
 
 /// Converts a `ChildPage` into a `PageTask` under the parent's directory.
 fn child_to_task(child: ChildPage, parent: &PageTask) -> PageTask {
-    let slug = slugify(&child.title);
-    let dir = parent.dir.join(format!("{}-{}", child.id, slug));
+    let dir = parent.dir.join(directory_name(&child.id, &child.title));
     PageTask {
         id: child.id,
         content_type: child.content_type,
@@ -568,6 +595,12 @@ fn child_to_task(child: ChildPage, parent: &PageTask) -> PageTask {
         depth: parent.depth + 1,
         parent_id: Some(parent.id.clone()),
     }
+}
+
+/// The directory an item's files go in, a single path component whatever the
+/// server sent.
+fn directory_name(id: &str, title: &str) -> String {
+    format!("{}-{}", id_component(id), slugify(title))
 }
 
 /// Returns true when the page title matches the optional title filter.
@@ -636,6 +669,44 @@ fn spawn_download(
     }));
 }
 
+/// Spawns a task that downloads whichever attachments of an already downloaded
+/// page are missing.
+fn spawn_attachment_restore(
+    handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    api: &Arc<ConfluenceApi>,
+    semaphore: &Arc<Semaphore>,
+    stats: &Arc<DownloadStats>,
+    config: &Arc<DownloadConfig>,
+    log_entries: &Arc<Mutex<Vec<LogEntry>>>,
+    task: &PageTask,
+) {
+    let api = Arc::clone(api);
+    let semaphore = Arc::clone(semaphore);
+    let stats = Arc::clone(stats);
+    let config = Arc::clone(config);
+    let log_entries = Arc::clone(log_entries);
+    let (id, title, dir) = (task.id.clone(), task.title.clone(), task.dir.clone());
+
+    handles.push(tokio::spawn(async move {
+        let Ok(_permit) = semaphore.acquire().await else {
+            return;
+        };
+        let failures = download_page_attachments(
+            &api,
+            &id,
+            &title,
+            &dir,
+            &config,
+            &OnConflict::Skip,
+            &log_entries,
+        )
+        .await;
+        stats
+            .attachments_failed
+            .fetch_add(failures, Ordering::Relaxed);
+    }));
+}
+
 /// Downloads a single page. Returns true if successfully recorded (downloaded or clobbered).
 #[allow(clippy::too_many_arguments)]
 async fn download_page(
@@ -650,7 +721,12 @@ async fn download_page(
     relative_path: &str,
 ) -> bool {
     let output_path = dir.join(format!("index.{}", config.ext));
-    let meta_path = dir.join("meta.json");
+    let meta_path = dir.join(META_FILE);
+    let meta = PageMeta {
+        id: id.to_string(),
+        title: title.to_string(),
+        parent_id: parent_id.clone(),
+    };
 
     // Handle existing file
     if output_path.exists() {
@@ -664,6 +740,29 @@ async fn download_page(
                     path: relative_path.to_string(),
                     detail: "file exists".to_string(),
                 });
+                // What is missing beside the page is still downloaded.
+                if !meta_path.exists() {
+                    if let Err(e) = write_meta(&meta_path, &meta) {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("  FAILED meta.json: {id} - {title}: {e:#}");
+                        return false;
+                    }
+                }
+                if config.include_attachments {
+                    let failures = download_page_attachments(
+                        api,
+                        id,
+                        title,
+                        dir,
+                        config,
+                        &config.on_conflict,
+                        log_entries,
+                    )
+                    .await;
+                    stats
+                        .attachments_failed
+                        .fetch_add(failures, Ordering::Relaxed);
+                }
                 return true; // still counts as "present"
             }
             OnConflict::Backup => {
@@ -749,25 +848,18 @@ async fn download_page(
     }
 
     // Write content file
-    if let Err(e) = tokio::fs::write(&output_path, &content).await {
+    if let Err(e) = replace_file(&output_path, content.as_bytes()) {
         stats.failed.fetch_add(1, Ordering::Relaxed);
         eprintln!("  FAILED: {id} - {title}: {e}");
         return false;
     }
 
     // Write meta.json
-    let meta = PageMeta {
-        id: id.to_string(),
-        title: title.to_string(),
-        parent_id: parent_id.clone(),
-    };
-    if let Ok(meta_json) = serde_json::to_string_pretty(&meta) {
-        if let Err(e) = tokio::fs::write(&meta_path, meta_json).await {
-            // meta.json failure = page failure (don't record in manifest)
-            stats.failed.fetch_add(1, Ordering::Relaxed);
-            eprintln!("  FAILED meta.json: {id} - {title}: {e}");
-            return false;
-        }
+    if let Err(e) = write_meta(&meta_path, &meta) {
+        // meta.json failure = page failure (don't record in manifest)
+        stats.failed.fetch_add(1, Ordering::Relaxed);
+        eprintln!("  FAILED meta.json: {id} - {title}: {e:#}");
+        return false;
     }
 
     stats.downloaded.fetch_add(1, Ordering::Relaxed);
@@ -782,7 +874,16 @@ async fn download_page(
     // Fetch attachment binaries beside the page content. A failure leaves the
     // page in place and is counted against the run.
     if config.include_attachments {
-        let failures = download_page_attachments(api, id, title, dir, log_entries).await;
+        let failures = download_page_attachments(
+            api,
+            id,
+            title,
+            dir,
+            config,
+            &config.on_conflict,
+            log_entries,
+        )
+        .await;
         stats
             .attachments_failed
             .fetch_add(failures, Ordering::Relaxed);
@@ -791,7 +892,15 @@ async fn download_page(
     true
 }
 
-/// Downloads every attachment on a page into `dir/attachments/`.
+/// Writes a page's `meta.json`.
+fn write_meta(path: &Path, meta: &PageMeta) -> Result<()> {
+    let json = serde_json::to_string_pretty(meta).context("Failed to serialize page metadata")?;
+    replace_file(path, json.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Downloads every attachment on a page into `dir/attachments/`, treating a
+/// file already there as `on_conflict` says.
 ///
 /// Every attachment is tried. Failures are logged, and their number returned.
 async fn download_page_attachments(
@@ -799,6 +908,8 @@ async fn download_page_attachments(
     id: &str,
     title: &str,
     dir: &Path,
+    config: &DownloadConfig,
+    on_conflict: &OnConflict,
     log_entries: &Mutex<Vec<LogEntry>>,
 ) -> usize {
     let attachments = match drain_attachments(api, id).await {
@@ -824,49 +935,90 @@ async fn download_page_attachments(
         return attachments.len();
     }
 
+    let destinations = attachment_destinations(
+        &att_dir,
+        attachments
+            .iter()
+            .map(|att| (att.title.as_str(), att.id.as_str())),
+    );
+    let mut written: Vec<PathBuf> = Vec::new();
     let mut failures = 0;
-    for att in &attachments {
-        let dest = att_dir.join(attachment_filename(&att.title, &att.id));
-        let entry = match api.download_attachment_bytes(att).await {
-            Ok(bytes) => match tokio::fs::write(&dest, &bytes).await {
-                Ok(()) => {
-                    eprintln!("    Attachment: {} - {}", att.id, att.title);
-                    LogEntry {
-                        action: "attachment".to_string(),
-                        id: att.id.clone(),
-                        path: dest.to_string_lossy().to_string(),
-                        detail: String::new(),
-                    }
-                }
-                Err(e) => {
-                    eprintln!("  WARNING: failed to write attachment {}: {e}", att.title);
-                    LogEntry {
-                        action: "attachment-failed".to_string(),
-                        id: att.id.clone(),
-                        path: dest.to_string_lossy().to_string(),
-                        detail: format!("{e}"),
-                    }
-                }
-            },
+    for (att, destination) in attachments.iter().zip(destinations) {
+        let dest = unwritten_destination(&destination, &att.id, &written);
+        let exists = holds_a_file(&dest);
+        let log = |action: &str, detail: String| LogEntry {
+            action: action.to_string(),
+            id: att.id.clone(),
+            path: dest.to_string_lossy().to_string(),
+            detail,
+        };
+        if exists && matches!(on_conflict, OnConflict::Skip) {
+            let entry = log("attachment-skipped", "file exists".to_string());
+            log_entries.lock().await.push(entry);
+            written.push(dest.clone());
+            continue;
+        }
+        let bytes = match api.download_attachment_bytes(att).await {
+            Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!(
                     "  WARNING: failed to download attachment {}: {e}",
                     att.title
                 );
-                LogEntry {
-                    action: "attachment-failed".to_string(),
-                    id: att.id.clone(),
-                    path: dest.to_string_lossy().to_string(),
-                    detail: format!("{e}"),
-                }
+                failures += 1;
+                let entry = log("attachment-failed", format!("{e}"));
+                log_entries.lock().await.push(entry);
+                continue;
             }
         };
-        if entry.action == "attachment-failed" {
-            failures += 1;
+        // Only a file whose content is about to change needs keeping.
+        if exists
+            && matches!(on_conflict, OnConflict::Backup)
+            && std::fs::read(&dest).map_or(true, |old| old != bytes)
+        {
+            let relative = backup_relative_path(config, &dest);
+            match backup_file(&dest, &config.backup_dir, &relative).await {
+                Ok(()) => {
+                    let backup_path = config.backup_dir.join(&relative);
+                    let entry = log("clobbered", format!("backup: {}", backup_path.display()));
+                    log_entries.lock().await.push(entry);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  WARNING: failed to back up attachment {}: {e:#}",
+                        att.title
+                    );
+                    failures += 1;
+                    let entry = log("attachment-failed", format!("backup failed: {e:#}"));
+                    log_entries.lock().await.push(entry);
+                    continue;
+                }
+            }
         }
+        let entry = match replace_file(&dest, &bytes) {
+            Ok(()) => {
+                eprintln!("    Attachment: {} - {}", att.id, att.title);
+                written.push(dest.clone());
+                log("attachment", String::new())
+            }
+            Err(e) => {
+                eprintln!("  WARNING: failed to write attachment {}: {e}", att.title);
+                failures += 1;
+                log("attachment-failed", format!("{e}"))
+            }
+        };
         log_entries.lock().await.push(entry);
     }
     failures
+}
+
+/// Where under the backup directory the copy of `file` goes: its path below the
+/// output directory.
+fn backup_relative_path(config: &DownloadConfig, file: &Path) -> String {
+    file.strip_prefix(&config.output_dir)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Drains every page of a page's attachment list into one vector.
@@ -889,6 +1041,18 @@ async fn drain_attachments(
     Ok(all)
 }
 
+/// The directory under `backups` for the run at `timestamp`, which no earlier
+/// run has, so that runs within one second keep their own copies.
+fn unused_backup_dir(backups: &Path, timestamp: &str) -> PathBuf {
+    let mut dir = backups.join(timestamp);
+    let mut run = 1;
+    while dir.exists() {
+        run += 1;
+        dir = backups.join(format!("{timestamp}-{run}"));
+    }
+    dir
+}
+
 /// Backs up a file before overwriting it.
 async fn backup_file(source: &Path, backup_dir: &Path, relative_path: &str) -> Result<()> {
     let dest = backup_dir.join(relative_path);
@@ -903,21 +1067,55 @@ async fn backup_file(source: &Path, backup_dir: &Path, relative_path: &str) -> R
     Ok(())
 }
 
-/// Loads an existing manifest from the output directory.
-fn load_manifest(output_dir: &Path) -> BTreeMap<String, ManifestEntry> {
-    let path = output_dir.join("manifest.json");
-    std::fs::read_to_string(&path)
+/// The manifest in `output_dir`, or `None` if there is no readable one.
+fn read_manifest(output_dir: &Path) -> Option<BTreeMap<String, ManifestEntry>> {
+    std::fs::read_to_string(output_dir.join(MANIFEST_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+}
+
+/// Loads an existing manifest from the output directory.
+fn load_manifest(output_dir: &Path) -> BTreeMap<String, ManifestEntry> {
+    read_manifest(output_dir).unwrap_or_default()
+}
+
+/// Writes the manifest of a finished run: this run's `entries`, and those of
+/// `previous` runs for other pages whose files are still there.
+///
+/// A `manifest.json` that is not one of these is someone else's file, so it is
+/// backed up first.
+async fn save_manifest(
+    config: &DownloadConfig,
+    output_dir: &Path,
+    previous: BTreeMap<String, ManifestEntry>,
+    entries: &BTreeMap<String, ManifestEntry>,
+) -> Result<()> {
+    // Nothing may have been written, as when a filter matches no page.
+    std::fs::create_dir_all(output_dir)
+        .with_context(|| format!("Failed to create {}", output_dir.display()))?;
+    let path = output_dir.join(MANIFEST_FILE);
+    if holds_a_file(&path) && read_manifest(output_dir).is_none() {
+        backup_file(&path, &config.backup_dir, MANIFEST_FILE).await?;
+        eprintln!(
+            "  WARNING: {} was not a download manifest; it is backed up under {}",
+            path.display(),
+            config.backup_dir.display()
+        );
+    }
+    let mut manifest: BTreeMap<String, ManifestEntry> = previous
+        .into_iter()
+        .filter(|(_, entry)| output_dir.join(&entry.path).is_file())
+        .collect();
+    manifest.extend(entries.clone());
+    write_manifest(output_dir, &manifest)
 }
 
 /// Writes the manifest to the output directory.
-fn write_manifest(output_dir: &Path, manifest: &BTreeMap<String, ManifestEntry>) {
-    let path = output_dir.join("manifest.json");
-    if let Ok(json) = serde_json::to_string_pretty(manifest) {
-        let _ = std::fs::write(&path, json);
-    }
+fn write_manifest(output_dir: &Path, manifest: &BTreeMap<String, ManifestEntry>) -> Result<()> {
+    let path = output_dir.join(MANIFEST_FILE);
+    let json = serde_json::to_string_pretty(manifest).context("Failed to serialize manifest")?;
+    replace_file(&path, json.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// Appends a run block to the download log.
@@ -1175,7 +1373,7 @@ mod tests {
                 parent_id: None,
             },
         );
-        write_manifest(dir.path(), &manifest);
+        write_manifest(dir.path(), &manifest).unwrap();
         let content = std::fs::read_to_string(dir.path().join("manifest.json")).unwrap();
         assert!(content.contains("12345"));
     }
@@ -1765,6 +1963,27 @@ mod tests {
         ConfluenceApi::new(client)
     }
 
+    /// [`download_page_attachments`] into the page directory `dir`, replacing
+    /// whatever is there.
+    async fn fetch_attachments(
+        api: &ConfluenceApi,
+        id: &str,
+        title: &str,
+        dir: &Path,
+        log: &Mutex<Vec<LogEntry>>,
+    ) -> usize {
+        let config = DownloadConfig {
+            format: ContentFormat::Jfm,
+            ext: "md".to_string(),
+            instance_url: String::new(),
+            on_conflict: OnConflict::Overwrite,
+            output_dir: dir.to_path_buf(),
+            backup_dir: dir.join(".backups"),
+            include_attachments: true,
+        };
+        download_page_attachments(api, id, title, dir, &config, &config.on_conflict, log).await
+    }
+
     /// Mocks the v2 attachment-list endpoint for a page with a canned body.
     async fn mock_attachment_list(
         server: &wiremock::MockServer,
@@ -1789,7 +2008,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
 
-        download_page_attachments(&api, "EMPTY", "Empty Page", temp.path(), &log).await;
+        fetch_attachments(&api, "EMPTY", "Empty Page", temp.path(), &log).await;
 
         assert!(!temp.path().join("attachments").exists());
         assert!(log.lock().await.is_empty());
@@ -1816,7 +2035,7 @@ mod tests {
         std::fs::write(temp.path().join("attachments"), b"not a dir").unwrap();
 
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
-        download_page_attachments(&api, "PG", "Page", temp.path(), &log).await;
+        fetch_attachments(&api, "PG", "Page", temp.path(), &log).await;
 
         assert!(temp.path().join("attachments").is_file());
         assert!(log.lock().await.is_empty());
@@ -1850,7 +2069,7 @@ mod tests {
         std::fs::create_dir_all(temp.path().join("attachments").join("blocked")).unwrap();
 
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
-        download_page_attachments(&api, "PG", "Page", temp.path(), &log).await;
+        fetch_attachments(&api, "PG", "Page", temp.path(), &log).await;
 
         let entries = log.lock().await;
         assert_eq!(entries.len(), 1);
@@ -1882,7 +2101,7 @@ mod tests {
         let api = build_api(&server);
         let temp = tempfile::tempdir().unwrap();
         let log: Mutex<Vec<LogEntry>> = Mutex::new(Vec::new());
-        download_page_attachments(&api, "PG", "Page", temp.path(), &log).await;
+        fetch_attachments(&api, "PG", "Page", temp.path(), &log).await;
 
         let entries = log.lock().await;
         assert_eq!(entries.len(), 1);
@@ -1966,8 +2185,15 @@ mod tests {
 
         let mut params = base_params(temp.path(), server.uri());
         params.resume = true;
+        std::fs::create_dir_all(temp.path().join("12345-root-page")).unwrap();
+        std::fs::write(temp.path().join("12345-root-page/index.md"), "kept").unwrap();
+        std::fs::write(temp.path().join("12345-root-page/meta.json"), "{}").unwrap();
 
         assert!(run_download(&api, &params).await.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("12345-root-page/index.md")).unwrap(),
+            "kept"
+        );
     }
 
     #[tokio::test]
@@ -2487,5 +2713,319 @@ mod tests {
             .path()
             .join("100-welcome/200-architecture/index.md")
             .exists());
+    }
+
+    // ── resume, manifest and existing files ────────────────────────
+
+    /// Mocks one attachment on page `id`, whose content is `body`.
+    async fn mock_one_attachment(server: &wiremock::MockServer, id: &str, body: &str) {
+        mock_attachment_list(
+            server,
+            id,
+            serde_json::json!({"results": [{
+                "id": "att-1",
+                "title": "a.txt",
+                "downloadLink": "/download/attachments/a.txt"
+            }]}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/download/attachments/a.txt"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    /// The paths requested since the server was started.
+    async fn requested(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    fn times(requests: &[String], path: &str) -> usize {
+        requests.iter().filter(|r| *r == path).count()
+    }
+
+    const PAGE_FILE: &str = "12345-root-page/index.md";
+    const META: &str = "12345-root-page/meta.json";
+    const ATTACHMENT: &str = "12345-root-page/attachments/a.txt";
+    /// The root page's own read, which every run makes to seed the tree.
+    const PAGE_PATH: &str = "/wiki/api/v2/pages/12345";
+    const ATTACHMENT_PATH: &str = "/wiki/download/attachments/a.txt";
+
+    #[tokio::test]
+    async fn resume_restores_deleted_files_and_nothing_else() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        mock_one_attachment(&server, "12345", "DATA").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+        let mut params = base_params(temp.path(), server.uri());
+        params.include_attachments = true;
+        run_download(&api, &params).await.unwrap();
+        params.resume = true;
+
+        // Everything is in place: only the seeding read of the page, and no
+        // attachment is fetched.
+        server.reset().await;
+        mock_leaf_page(&server, "12345").await;
+        mock_one_attachment(&server, "12345", "DATA").await;
+        run_download(&api, &params).await.unwrap();
+        let requests = requested(&server).await;
+        assert_eq!(times(&requests, PAGE_PATH), 1, "{requests:?}");
+        assert_eq!(times(&requests, ATTACHMENT_PATH), 0, "{requests:?}");
+
+        // A deleted attachment is fetched again, without rewriting the page.
+        std::fs::remove_file(at(ATTACHMENT)).unwrap();
+        std::fs::write(at(PAGE_FILE), "local edit").unwrap();
+        run_download(&api, &params).await.unwrap();
+        assert_eq!(std::fs::read_to_string(at(ATTACHMENT)).unwrap(), "DATA");
+        assert_eq!(
+            std::fs::read_to_string(at(PAGE_FILE)).unwrap(),
+            "local edit"
+        );
+
+        // So is a deleted page file, or metadata file.
+        for deleted in [PAGE_FILE, META] {
+            std::fs::remove_file(at(deleted)).unwrap();
+            run_download(&api, &params).await.unwrap();
+            assert!(at(deleted).is_file(), "{deleted}");
+        }
+        let log = std::fs::read_to_string(at("download.log")).unwrap();
+        assert!(log.contains("[missing]  12345"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn skip_on_conflict_restores_what_is_missing_beside_a_page() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        mock_one_attachment(&server, "12345", "DATA").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+        std::fs::create_dir_all(at("12345-root-page")).unwrap();
+        std::fs::write(at(PAGE_FILE), "mine").unwrap();
+
+        let mut params = base_params(temp.path(), server.uri());
+        params.include_attachments = true;
+        params.on_conflict = OnConflict::Skip;
+        run_download(&api, &params).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(at(PAGE_FILE)).unwrap(), "mine");
+        assert!(at(META).is_file());
+        assert_eq!(std::fs::read_to_string(at(ATTACHMENT)).unwrap(), "DATA");
+    }
+
+    #[tokio::test]
+    async fn existing_attachments_follow_on_conflict() {
+        for (on_conflict, kept, backed_up) in [
+            (OnConflict::Backup, "NEW", true),
+            (OnConflict::Skip, "mine", false),
+            (OnConflict::Overwrite, "NEW", false),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mock_leaf_page(&server, "12345").await;
+            mock_one_attachment(&server, "12345", "NEW").await;
+            let api = build_arc_api(&server);
+            let temp = tempfile::tempdir().unwrap();
+            let at = |path: &str| temp.path().join(path);
+            std::fs::create_dir_all(at("12345-root-page/attachments")).unwrap();
+            std::fs::write(at(ATTACHMENT), "mine").unwrap();
+
+            let mut params = base_params(temp.path(), server.uri());
+            params.include_attachments = true;
+            params.on_conflict = on_conflict.clone();
+            run_download(&api, &params).await.unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(at(ATTACHMENT)).unwrap(),
+                kept,
+                "{on_conflict:?}"
+            );
+            let backup = std::fs::read_dir(at(".backups"))
+                .ok()
+                .map(|runs| {
+                    runs.map(|run| run.unwrap().path().join(ATTACHMENT))
+                        .map(|file| std::fs::read_to_string(file).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            assert_eq!(backup == ["mine"], backed_up, "{on_conflict:?}: {backup:?}");
+            // A skipped attachment is not even fetched.
+            let fetched = times(&requested(&server).await, ATTACHMENT_PATH);
+            assert_eq!(
+                fetched,
+                usize::from(!matches!(on_conflict, OnConflict::Skip))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_attachments_are_not_backed_up() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        mock_one_attachment(&server, "12345", "DATA").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.include_attachments = true;
+        params.on_conflict = OnConflict::Backup;
+        run_download(&api, &params).await.unwrap();
+        run_download(&api, &params).await.unwrap();
+
+        let log = std::fs::read_to_string(temp.path().join("download.log")).unwrap();
+        assert!(!log.contains("[clobbered]  att-1"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_filtered_run_keeps_the_rest_of_the_manifest() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("999-other")).unwrap();
+        std::fs::write(temp.path().join("999-other/index.md"), "earlier").unwrap();
+        std::fs::write(
+            temp.path().join("manifest.json"),
+            serde_json::json!({
+                "999": {"title": "Other", "path": "999-other/index.md"},
+                "888": {"title": "Gone", "path": "888-gone/index.md"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for resume in [false, true] {
+            let mut params = base_params(temp.path(), server.uri());
+            params.title_filter = Some("matches nothing".to_string());
+            params.resume = resume;
+            let downloaded = run_download(&api, &params).await.unwrap();
+
+            assert!(downloaded.is_empty());
+            // The entry whose file is gone is dropped.
+            let manifest = load_manifest(temp.path());
+            assert_eq!(manifest.keys().collect::<Vec<_>>(), ["999"]);
+        }
+
+        // A later run adds to it, and reports only its own pages.
+        let downloaded = run_download(&api, &base_params(temp.path(), server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(downloaded.keys().collect::<Vec<_>>(), ["12345"]);
+        assert_eq!(
+            load_manifest(temp.path()).keys().collect::<Vec<_>>(),
+            ["12345", "999"]
+        );
+        // The manifest was one of these, so it was not backed up.
+        assert!(!temp.path().join(".backups").exists());
+    }
+
+    #[tokio::test]
+    async fn another_programs_manifest_is_backed_up() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let theirs = r#"{"name": "web app", "icons": []}"#;
+        std::fs::write(temp.path().join("manifest.json"), theirs).unwrap();
+
+        run_download(&api, &base_params(temp.path(), server.uri()))
+            .await
+            .unwrap();
+
+        let backups: Vec<_> = std::fs::read_dir(temp.path().join(".backups"))
+            .unwrap()
+            .map(|run| std::fs::read_to_string(run.unwrap().path().join("manifest.json")).unwrap())
+            .collect();
+        assert_eq!(backups, [theirs]);
+        assert!(load_manifest(temp.path()).contains_key("12345"));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_that_cannot_be_written_fails_the_run() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "12345").await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("manifest.json")).unwrap();
+
+        let error = run_download(&api, &base_params(temp.path(), server.uri()))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("manifest"), "{error}");
+    }
+
+    // ── a folder as the root ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn run_download_takes_a_folder_id() {
+        let server = wiremock::MockServer::start().await;
+        mock_leaf_page(&server, "300").await;
+        // `200` is no page, but a folder holding page `300`.
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/folders/200"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "200", "type": "folder", "title": "Docs", "status": "current",
+                    "parentId": "100"
+                })),
+            )
+            .mount(&server)
+            .await;
+        mock_children(&server, "folders", "200", &[("300", "page", "Root Page")]).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let mut params = base_params(temp.path(), server.uri());
+        params.id = Some("200".to_string());
+
+        let downloaded = run_download(&api, &params).await.unwrap();
+
+        assert!(temp
+            .path()
+            .join("200-docs/300-root-page/index.md")
+            .is_file());
+        assert_eq!(downloaded["300"].parent_id.as_deref(), Some("200"));
+    }
+
+    #[tokio::test]
+    async fn run_download_of_an_unknown_id_reports_the_page_error() {
+        let server = wiremock::MockServer::start().await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+
+        let error = run_download(&api, &base_params(temp.path(), server.uri()))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("404"), "{error}");
+        assert!(requested(&server)
+            .await
+            .contains(&"/wiki/api/v2/folders/12345".to_string()));
+    }
+
+    #[test]
+    fn each_run_gets_its_own_backup_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = unused_backup_dir(temp.path(), "now");
+        std::fs::create_dir(&first).unwrap();
+        let second = unused_backup_dir(temp.path(), "now");
+        std::fs::create_dir(&second).unwrap();
+        assert_eq!(first, temp.path().join("now"));
+        assert_eq!(second, temp.path().join("now-2"));
+        assert_eq!(
+            unused_backup_dir(temp.path(), "now"),
+            temp.path().join("now-3")
+        );
+    }
+
+    #[test]
+    fn a_server_id_cannot_leave_the_output_directory() {
+        assert_eq!(directory_name("../../x", "A/../B"), "______x-a-b");
     }
 }

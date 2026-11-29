@@ -358,6 +358,9 @@ pub(crate) struct ConfluenceChildEntry {
     pub(crate) status: Option<String>,
     #[serde(rename = "type", default)]
     pub(crate) content_type: Option<String>,
+    /// Reported for a single item, not in a listing of children.
+    #[serde(rename = "parentId", default)]
+    pub(crate) parent_id: Option<String>,
 }
 
 /// An entry of a v1 content search made with `expand=ancestors`.

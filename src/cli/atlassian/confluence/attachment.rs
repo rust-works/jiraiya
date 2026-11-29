@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
@@ -12,6 +12,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
 /// Manages attachments on Confluence pages.
@@ -289,13 +290,17 @@ pub struct DownloadCommand {
     /// Destination path. If omitted, the file is written to the attachment's
     /// filename in the current directory. If this names an existing
     /// directory, the file is written inside it under the attachment's
-    /// filename.
+    /// filename. An existing file is not replaced without `--overwrite`.
     #[arg(long = "out-file", value_name = "PATH")]
     pub out_file: Option<PathBuf>,
 
     /// Deprecated: use `--out-file` instead.
     #[arg(long = "output", hide = true)]
     pub output: Option<PathBuf>,
+
+    /// Replaces the destination file if it already exists.
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 impl DownloadCommand {
@@ -308,7 +313,13 @@ impl DownloadCommand {
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_download(&api, &self.attachment_id, self.out_file.as_deref()).await
+        run_download(
+            &api,
+            &self.attachment_id,
+            self.out_file.as_deref(),
+            self.overwrite,
+        )
+        .await
     }
 }
 
@@ -317,10 +328,15 @@ async fn run_download(
     api: &ConfluenceApi,
     attachment_id: &str,
     output: Option<&Path>,
+    overwrite: bool,
 ) -> Result<()> {
-    let (attachment, bytes) = api.download_attachment(attachment_id).await?;
+    let attachment = api.get_attachment(attachment_id).await?;
     let path = resolve_output_path(output, &attachment.title, &attachment.id);
-    std::fs::write(&path, &bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+    if !overwrite {
+        ensure_nothing_overwritten(std::slice::from_ref(&path))?;
+    }
+    let bytes = api.download_attachment_bytes(&attachment).await?;
+    save_download(&path, &bytes, overwrite)?;
     println!(
         "Downloaded {} ({} bytes) to {}.",
         attachment.title,
@@ -495,6 +511,7 @@ mod tests {
                 attachment_id: "att-1".to_string(),
                 out_file: None,
                 output: None,
+                overwrite: false,
             }),
         };
         assert!(matches!(cmd.command, AttachmentSubcommands::Download(_)));
@@ -593,6 +610,45 @@ mod tests {
         assert!(run_upload(&api, "12345", &path, None, None, false)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_download_keeps_an_existing_file_unless_overwrite_is_passed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "title": "mine.txt", "downloadLink": "/download/mine.txt"
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/download/mine.txt"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("theirs"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mine.txt");
+        std::fs::write(&path, "mine").unwrap();
+
+        // Named directly, or by the directory it is in.
+        for out in [path.as_path(), dir.path()] {
+            let error = run_download(&api, "att-1", Some(out), false)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("--overwrite"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        }
+
+        run_download(&api, "att-1", Some(&path), true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
     }
 
     // ── run_list (wiremock) ───────────────────────────────────
@@ -708,7 +764,7 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        assert!(run_download(&api, "att-1", Some(&out)).await.is_ok());
+        assert!(run_download(&api, "att-1", Some(&out), false).await.is_ok());
         assert_eq!(std::fs::read(&out).unwrap(), b"hello");
     }
 
@@ -877,6 +933,7 @@ mod tests {
                 attachment_id: "att-1".to_string(),
                 out_file: Some(out.clone()),
                 output: None,
+                overwrite: false,
             }),
         };
         let result = cmd.execute().await;
@@ -896,6 +953,7 @@ mod tests {
             attachment_id: "att-1".to_string(),
             out_file: None,
             output: Some(std::path::PathBuf::from("diagram.png")),
+            overwrite: false,
         };
         assert!(cmd.execute().await.is_err());
     }

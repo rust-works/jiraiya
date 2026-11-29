@@ -40,6 +40,7 @@ use crate::cli::atlassian::confluence::download::{
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
+use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
 use super::content_input::{require_content_input, resolve_content_input};
@@ -287,14 +288,15 @@ pub struct ConfluenceRestrictionRevokeParams {
 /// Parameters for the `confluence_download` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceDownloadParams {
-    /// Root page ID to download from. Either this or `space` must be set.
+    /// Root page or folder ID to download from. Either this or `space` must be
+    /// set.
     #[serde(default)]
     pub id: Option<String>,
     /// Space key to download from — every top-level page becomes a root.
     #[serde(default)]
     pub space: Option<String>,
-    /// Target directory for downloaded files. Defaults to a fresh tempdir
-    /// when omitted; the manifest summary reports the path used.
+    /// Target directory for downloaded files. Defaults to a fresh temp
+    /// directory, which is left in place; the summary reports the path used.
     #[serde(default)]
     pub output_dir: Option<String>,
     /// Only download pages whose title contains this substring (case-insensitive).
@@ -313,6 +315,11 @@ pub struct ConfluenceDownloadParams {
     /// subdirectory beside its content file. Defaults to false.
     #[serde(default)]
     pub include_attachments: Option<bool>,
+    /// What to do when a page or attachment file already exists in
+    /// `output_dir`: `"backup"` (default) copies it under `.backups/` before
+    /// replacing it, `"skip"` leaves it, `"overwrite"` replaces it.
+    #[serde(default)]
+    pub on_conflict: Option<String>,
 }
 
 /// Parameters for the `confluence_children` tool.
@@ -611,6 +618,10 @@ pub struct ConfluenceAttachmentDownloadParams {
     /// attachment's filename.
     #[serde(default)]
     pub output_path: Option<String>,
+    /// Replaces the destination file if it already exists. Without it the
+    /// download is refused. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `confluence_attachment_delete` tool.
@@ -844,25 +855,19 @@ fn serialize_search_results(
     serde_norway::to_string(results).context("Failed to serialize search results")
 }
 
-/// Build the download summary from the manifest produced by `run_download`.
-fn build_download_summary(output_dir: &std::path::Path) -> Result<String> {
-    let manifest_path = output_dir.join("manifest.json");
-    let pages: Vec<DownloadSummaryEntry> = if manifest_path.exists() {
-        let json = std::fs::read_to_string(&manifest_path)
-            .with_context(|| format!("Failed to read manifest at {}", manifest_path.display()))?;
-        let parsed: BTreeMap<String, ManifestEntry> =
-            serde_json::from_str(&json).context("Failed to parse download manifest")?;
-        parsed
-            .into_iter()
-            .map(|(id, entry)| DownloadSummaryEntry {
-                id,
-                title: entry.title,
-                path: entry.path,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+/// Build the download summary from the pages `run_download` reports.
+fn build_download_summary(
+    output_dir: &std::path::Path,
+    downloaded: BTreeMap<String, ManifestEntry>,
+) -> Result<String> {
+    let pages: Vec<DownloadSummaryEntry> = downloaded
+        .into_iter()
+        .map(|(id, entry)| DownloadSummaryEntry {
+            id,
+            title: entry.title,
+            path: entry.path,
+        })
+        .collect();
 
     let summary = DownloadSummary {
         output_dir: output_dir.to_string_lossy().to_string(),
@@ -872,23 +877,32 @@ fn build_download_summary(output_dir: &std::path::Path) -> Result<String> {
     serde_norway::to_string(&summary).context("Failed to serialize download summary")
 }
 
-/// Resolves the download output directory, creating a tempdir when omitted.
-///
-/// Returns the path plus an optional [`tempfile::TempDir`] guard that must be
-/// kept alive for the duration of the download when a tempdir was created.
-fn resolve_output_dir(requested: Option<String>) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+/// Resolves the download output directory, creating a temp directory when
+/// omitted. That directory holds the result, so it is never removed.
+fn resolve_output_dir(requested: Option<String>) -> Result<PathBuf> {
     if let Some(raw) = requested {
         let path = PathBuf::from(raw);
         std::fs::create_dir_all(&path)
             .with_context(|| format!("Failed to create output dir {}", path.display()))?;
-        Ok((path, None))
+        Ok(path)
     } else {
         let tmp = tempfile::Builder::new()
             .prefix("jiraiya-confluence-download-")
             .tempdir()
             .context("Failed to create download tempdir")?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
+        Ok(tmp.keep())
+    }
+}
+
+/// Parses the `on_conflict` parameter of `confluence_download`.
+fn parse_on_conflict(raw: Option<&str>) -> Result<OnConflict> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("backup") => Ok(OnConflict::Backup),
+        Some("skip") => Ok(OnConflict::Skip),
+        Some("overwrite") => Ok(OnConflict::Overwrite),
+        Some(other) => anyhow::bail!(
+            "Invalid on_conflict \"{other}\": must be \"backup\", \"skip\" or \"overwrite\""
+        ),
     }
 }
 
@@ -1442,15 +1456,20 @@ pub async fn download_attachment_yaml(
     api: &ConfluenceApi,
     attachment_id: &str,
     output_path: Option<&str>,
+    overwrite: bool,
 ) -> Result<String> {
-    let (attachment, bytes) = api.download_attachment(attachment_id).await?;
+    let attachment = api.get_attachment(attachment_id).await?;
     let path = resolve_attachment_path(output_path, &attachment.title, &attachment.id)?;
+    if !overwrite {
+        ensure_nothing_overwritten(std::slice::from_ref(&path))?;
+    }
+    let bytes = api.download_attachment_bytes(&attachment).await?;
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::fs::create_dir_all)
         .transpose()
         .with_context(|| format!("Failed to create parent directory for {}", path.display()))?;
-    std::fs::write(&path, &bytes).with_context(|| format!("Failed to write {}", path.display()))?;
+    save_download(&path, &bytes, overwrite)?;
     let result = AttachmentDownloadResult {
         id: attachment.id,
         title: attachment.title,
@@ -1911,12 +1930,14 @@ impl JiraiyaServer {
     /// Tool: recursively download a Confluence page tree.
     #[tool(
         description = "Recursively download a Confluence page or an entire space into a directory. \
-                       Either `id` (root page) or `space` (space key) must be provided. \
+                       Either `id` (root page or folder) or `space` (space key) must be \
+                       provided. Existing files are backed up before being replaced; see \
+                       `on_conflict`. \
                        Set `include_attachments: true` to also fetch each page's attachment \
                        binaries into an `attachments/` subdirectory beside its content file. \
                        Pages inside folders are included. Fails if any page could not be \
                        downloaded or any children could not be listed. \
-                       Returns a YAML manifest summary of downloaded pages. To read a single \
+                       Returns a YAML summary of the downloaded pages. To read a single \
                        page's body instead (no files written), use `confluence_read`. \
                        Mirrors `jiraiya confluence download`."
     )]
@@ -2439,7 +2460,8 @@ impl JiraiyaServer {
                        metadata (id, title, media_type, bytes, on-disk path). If \
                        `output_path` is omitted, the file is written to a fresh temp \
                        directory whose path is in the result; the assistant can then \
-                       read it via the filesystem tool. Mirrors \
+                       read it via the filesystem tool. Fails without downloading if the \
+                       destination file exists, unless `overwrite` is true. Mirrors \
                        `jiraiya confluence attachment download`."
     )]
     pub async fn confluence_attachment_download(
@@ -2448,10 +2470,14 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml =
-            download_attachment_yaml(&api, &params.attachment_id, params.output_path.as_deref())
-                .await
-                .map_err(tool_error)?;
+        let yaml = download_attachment_yaml(
+            &api,
+            &params.attachment_id,
+            params.output_path.as_deref(),
+            params.overwrite.unwrap_or(false),
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(yaml)]))
     }
 
@@ -2959,13 +2985,11 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
         anyhow::bail!("confluence_download requires either `id` or `space`");
     }
 
+    let format = parse_format(params.format.as_deref())?;
+    let on_conflict = parse_on_conflict(params.on_conflict.as_deref())?;
     let (client, instance_url) = create_client()?;
     let api = Arc::new(ConfluenceApi::new(client));
-
-    // Hold the TempDir guard (if any) across the entire download so the
-    // directory is not deleted before the manifest is read.
-    let (output_dir, guard) = resolve_output_dir(params.output_dir)?;
-    let format = parse_format(params.format.as_deref())?;
+    let output_dir = resolve_output_dir(params.output_dir)?;
 
     let download_params = DownloadParams {
         id: params.id,
@@ -2977,19 +3001,12 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
         title_filter: params.title_filter,
         resume: false,
         include_attachments: params.include_attachments.unwrap_or(false),
-        on_conflict: OnConflict::Overwrite,
+        on_conflict,
         instance_url,
     };
 
-    if let Err(error) = run_download(&api, &download_params).await {
-        // The error names the download log, so a temporary directory has to
-        // outlive it, along with whatever was downloaded.
-        if let Some(guard) = guard {
-            let _ = guard.keep();
-        }
-        return Err(error);
-    }
-    build_download_summary(&output_dir)
+    let downloaded = run_download(&api, &download_params).await?;
+    build_download_summary(&output_dir, downloaded)
 }
 
 #[cfg(test)]
@@ -3171,56 +3188,79 @@ mod tests {
     // ── build_download_summary ─────────────────────────────────────
 
     #[test]
-    fn build_download_summary_missing_manifest_is_empty() {
+    fn build_download_summary_without_pages_is_empty() {
         let tmp = tempfile::tempdir().unwrap();
-        let yaml = build_download_summary(tmp.path()).unwrap();
+        let yaml = build_download_summary(tmp.path(), BTreeMap::new()).unwrap();
         assert!(yaml.contains("page_count: 0"));
     }
 
     #[test]
-    fn build_download_summary_reads_manifest() {
+    fn build_download_summary_lists_only_the_pages_given() {
         let tmp = tempfile::tempdir().unwrap();
-        let manifest = serde_json::json!({
-            "12345": {"title": "Root Page", "path": "12345-root-page/index.md"},
-            "67890": {"title": "Child", "path": "12345-root-page/67890-child/index.md", "parent_id": "12345"}
-        });
+        // An earlier run's page in the manifest is not part of this result.
         std::fs::write(
             tmp.path().join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
+            r#"{"1": {"title": "Earlier", "path": "1-earlier/index.md"}}"#,
         )
         .unwrap();
+        let entry = |title: &str, path: &str| ManifestEntry {
+            title: title.to_string(),
+            path: path.to_string(),
+            parent_id: None,
+        };
+        let pages = BTreeMap::from([
+            (
+                "12345".to_string(),
+                entry("Root Page", "12345-root-page/index.md"),
+            ),
+            ("67890".to_string(), entry("Child", "67890-child/index.md")),
+        ]);
 
-        let yaml = build_download_summary(tmp.path()).unwrap();
-        assert!(yaml.contains("page_count: 2"));
-        assert!(yaml.contains("Root Page"));
-        assert!(yaml.contains("Child"));
-    }
-
-    #[test]
-    fn build_download_summary_corrupt_manifest_errors() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("manifest.json"), "not json").unwrap();
-        assert!(build_download_summary(tmp.path()).is_err());
+        let yaml = build_download_summary(tmp.path(), pages).unwrap();
+        assert!(yaml.contains("page_count: 2"), "{yaml}");
+        assert!(yaml.contains("Root Page"), "{yaml}");
+        assert!(yaml.contains("Child"), "{yaml}");
+        assert!(!yaml.contains("Earlier"), "{yaml}");
     }
 
     // ── resolve_output_dir ─────────────────────────────────────────
 
     #[test]
-    fn resolve_output_dir_creates_tempdir_when_absent() {
-        let (path, guard) = resolve_output_dir(None).unwrap();
-        assert!(path.exists());
-        assert!(guard.is_some(), "tempdir guard must be returned");
+    fn resolve_output_dir_keeps_the_temp_dir_it_creates() {
+        let path = resolve_output_dir(None).unwrap();
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
     fn resolve_output_dir_uses_provided_path() {
         let tmp = tempfile::tempdir().unwrap();
         let requested = tmp.path().join("sub");
-        let (path, guard) =
-            resolve_output_dir(Some(requested.to_string_lossy().to_string())).unwrap();
+        let path = resolve_output_dir(Some(requested.to_string_lossy().to_string())).unwrap();
         assert_eq!(path, requested);
         assert!(path.exists());
-        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn parse_on_conflict_defaults_to_backup() {
+        assert!(matches!(
+            parse_on_conflict(None).unwrap(),
+            OnConflict::Backup
+        ));
+        assert!(matches!(
+            parse_on_conflict(Some("Backup")).unwrap(),
+            OnConflict::Backup
+        ));
+        assert!(matches!(
+            parse_on_conflict(Some("skip")).unwrap(),
+            OnConflict::Skip
+        ));
+        assert!(matches!(
+            parse_on_conflict(Some("overwrite")).unwrap(),
+            OnConflict::Overwrite
+        ));
+        let error = parse_on_conflict(Some("keep")).unwrap_err();
+        assert!(error.to_string().contains("on_conflict"), "{error}");
     }
 
     // ── serialize_search_results ───────────────────────────────────
@@ -4058,6 +4098,7 @@ mod tests {
             max_depth: None,
             format: None,
             include_attachments: None,
+            on_conflict: None,
         };
         let err = run_confluence_download(params).await.unwrap_err();
         assert!(err.to_string().contains("`id` or `space`"));
@@ -4112,6 +4153,7 @@ mod tests {
             max_depth: None,
             format: None,
             include_attachments: None,
+            on_conflict: None,
         };
 
         let summary = run_confluence_download(params).await.unwrap();
@@ -4741,7 +4783,7 @@ mod tests {
         let out = dir.path().join("out.png");
         let client = AtlassianClient::new(&srv.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        let yaml = download_attachment_yaml(&api, "att-1", Some(out.to_str().unwrap()))
+        let yaml = download_attachment_yaml(&api, "att-1", Some(out.to_str().unwrap()), false)
             .await
             .unwrap();
 
@@ -4780,9 +4822,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let client = AtlassianClient::new(&srv.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        let yaml = download_attachment_yaml(&api, "att-1", Some(dir.path().to_str().unwrap()))
-            .await
-            .unwrap();
+        let yaml =
+            download_attachment_yaml(&api, "att-1", Some(dir.path().to_str().unwrap()), false)
+                .await
+                .unwrap();
 
         let sanitized = dir.path().join("pwn.txt");
         assert_eq!(std::fs::read(&sanitized).unwrap(), b"EVIL");
@@ -4829,6 +4872,7 @@ mod tests {
             .confluence_attachment_download(Parameters(ConfluenceAttachmentDownloadParams {
                 attachment_id: "att-1".to_string(),
                 output_path: Some(out.to_string_lossy().into_owned()),
+                overwrite: None,
             }))
             .await
             .unwrap();
@@ -4845,6 +4889,7 @@ mod tests {
             .confluence_attachment_download(Parameters(ConfluenceAttachmentDownloadParams {
                 attachment_id: "att-1".to_string(),
                 output_path: None,
+                overwrite: None,
             }))
             .await;
         assert!(result.is_err());
@@ -4879,7 +4924,7 @@ mod tests {
         let out = dir.path().join("nested").join("sub").join("out.png");
         let client = AtlassianClient::new(&srv.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        download_attachment_yaml(&api, "att-1", Some(out.to_str().unwrap()))
+        download_attachment_yaml(&api, "att-1", Some(out.to_str().unwrap()), false)
             .await
             .unwrap();
 
@@ -5500,6 +5545,7 @@ mod tests {
                 max_depth: None,
                 format: None,
                 include_attachments: None,
+                on_conflict: None,
             }))
             .await;
         let err = result.unwrap_err();
@@ -5554,6 +5600,7 @@ mod tests {
                 max_depth: None,
                 format: None,
                 include_attachments: None,
+                on_conflict: None,
             }))
             .await
             .unwrap();
@@ -7737,6 +7784,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_without_output_dir_leaves_the_files_it_reports() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Root", "status": "current", "spaceId": "1"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/wiki/api/v2/pages/12345/direct-children",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+        )
+        .mount(&srv)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/spaces/1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("12345".to_string()),
+                space: None,
+                output_dir: None,
+                title_filter: None,
+                concurrency: None,
+                max_depth: None,
+                format: None,
+                include_attachments: None,
+                on_conflict: None,
+            }))
+            .await
+            .unwrap();
+
+        let yaml = serde_json::to_value(&result.content).unwrap()[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let summary: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let dir = std::path::PathBuf::from(summary["output_dir"].as_str().unwrap());
+        let page = dir.join(summary["pages"][0]["path"].as_str().unwrap());
+        assert!(page.is_file(), "{yaml}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn confluence_download_keeps_the_temp_dir_it_reports_a_failure_in() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
@@ -7769,6 +7871,7 @@ mod tests {
                 max_depth: None,
                 format: None,
                 include_attachments: None,
+                on_conflict: None,
             }))
             .await
             .unwrap_err();

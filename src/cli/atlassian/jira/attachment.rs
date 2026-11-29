@@ -12,7 +12,8 @@ use crate::atlassian::jira_types::JiraAttachment;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
-use crate::utils::path::attachment_filename;
+use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
+use crate::utils::path::attachment_destinations;
 
 /// Image MIME types for filtering.
 const IMAGE_MIME_TYPES: &[&str] = &[
@@ -167,20 +168,33 @@ pub struct DownloadCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
 
-    /// Output directory (defaults to current directory).
+    /// Output directory (defaults to current directory). Nothing is downloaded
+    /// if a file is already there, unless `--overwrite` is passed. Attachments
+    /// sharing a name each get their ID in the file name.
     #[arg(long, default_value = ".")]
     pub output_dir: String,
 
     /// Filter filenames by substring (case-insensitive).
     #[arg(long)]
     pub filter: Option<String>,
+
+    /// Replaces files that already exist.
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 impl DownloadCommand {
     /// Fetches attachment metadata and downloads matching files.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_download(&client, &self.key, &self.output_dir, self.filter.as_deref()).await
+        run_download(
+            &client,
+            &self.key,
+            &self.output_dir,
+            self.filter.as_deref(),
+            self.overwrite,
+        )
+        .await
     }
 }
 
@@ -190,6 +204,7 @@ async fn run_download(
     key: &str,
     output_dir: &str,
     filter: Option<&str>,
+    overwrite: bool,
 ) -> Result<()> {
     let attachments = client.get_attachments(key).await?;
     let filtered = filter_attachments(&attachments, filter);
@@ -199,11 +214,7 @@ async fn run_download(
         return Ok(());
     }
 
-    ensure_dir(output_dir)?;
-
-    for attachment in &filtered {
-        download_file(client, attachment, output_dir).await?;
-    }
+    download_files(client, &filtered, output_dir, overwrite).await?;
 
     println!("Downloaded {} file(s) to {output_dir}.", filtered.len());
     Ok(())
@@ -215,21 +226,32 @@ pub struct ImagesCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
 
-    /// Output directory (defaults to current directory).
+    /// Output directory (defaults to current directory). Nothing is downloaded
+    /// if a file is already there, unless `--overwrite` is passed. Images
+    /// sharing a name each get their ID in the file name.
     #[arg(long, default_value = ".")]
     pub output_dir: String,
+
+    /// Replaces files that already exist.
+    #[arg(long)]
+    pub overwrite: bool,
 }
 
 impl ImagesCommand {
     /// Fetches attachment metadata and downloads image files.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_images(&client, &self.key, &self.output_dir).await
+        run_images(&client, &self.key, &self.output_dir, self.overwrite).await
     }
 }
 
 /// Fetches and downloads image attachments for an issue.
-async fn run_images(client: &AtlassianClient, key: &str, output_dir: &str) -> Result<()> {
+async fn run_images(
+    client: &AtlassianClient,
+    key: &str,
+    output_dir: &str,
+    overwrite: bool,
+) -> Result<()> {
     let attachments = client.get_attachments(key).await?;
     let images = filter_images(&attachments);
 
@@ -238,11 +260,7 @@ async fn run_images(client: &AtlassianClient, key: &str, output_dir: &str) -> Re
         return Ok(());
     }
 
-    ensure_dir(output_dir)?;
-
-    for attachment in &images {
-        download_file(client, attachment, output_dir).await?;
-    }
+    download_files(client, &images, output_dir, overwrite).await?;
 
     println!("Downloaded {} image(s) to {output_dir}.", images.len());
     Ok(())
@@ -282,22 +300,57 @@ fn ensure_dir(dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Downloads a single attachment to the output directory.
-async fn download_file(
-    client: &crate::atlassian::client::AtlassianClient,
-    attachment: &JiraAttachment,
+/// Downloads attachments into the output directory, creating it if needed.
+///
+/// Without `overwrite`, nothing is downloaded if any destination already holds
+/// a file.
+async fn download_files(
+    client: &AtlassianClient,
+    attachments: &[&JiraAttachment],
     output_dir: &str,
+    overwrite: bool,
 ) -> Result<()> {
+    let destinations = attachment_destinations(
+        Path::new(output_dir),
+        attachments
+            .iter()
+            .map(|a| (a.filename.as_str(), a.id.as_str())),
+    );
+    if !overwrite {
+        ensure_nothing_overwritten(&destinations)?;
+    }
+    ensure_dir(output_dir)?;
+
+    let mut written = Vec::with_capacity(destinations.len());
+    for (attachment, destination) in attachments.iter().zip(destinations) {
+        let path = unwritten_destination(&destination, &attachment.id, &written);
+        download_file(client, attachment, &path, overwrite).await?;
+        written.push(path);
+    }
+    Ok(())
+}
+
+/// Downloads a single attachment to `path`.
+async fn download_file(
+    client: &AtlassianClient,
+    attachment: &JiraAttachment,
+    path: &Path,
+    overwrite: bool,
+) -> Result<()> {
+    // Say where it goes when that is not under its own name.
+    let saved_as = match path.file_name() {
+        Some(name) if name.to_string_lossy() != attachment.filename => {
+            format!(" to {}", path.display())
+        }
+        _ => String::new(),
+    };
     eprintln!(
-        "Downloading {} ({})...",
+        "Downloading {} ({}){saved_as}...",
         attachment.filename,
         format_size(attachment.size)
     );
     let data = client.get_bytes(&attachment.content_url).await?;
-    let path =
-        Path::new(output_dir).join(attachment_filename(&attachment.filename, &attachment.id));
-    fs::write(&path, &data).with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
+    save_download(path, &data, overwrite)
 }
 
 /// Formats a file size for display.
@@ -457,7 +510,14 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let result = run_download(&client, "PROJ-1", temp.path().to_str().unwrap(), None).await;
+        let result = run_download(
+            &client,
+            "PROJ-1",
+            temp.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .await;
         assert!(result.is_ok());
         assert!(temp.path().join("test.txt").exists());
     }
@@ -497,9 +557,15 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let temp = tempfile::tempdir().unwrap();
-        run_download(&client, "PROJ-1", temp.path().to_str().unwrap(), None)
-            .await
-            .unwrap();
+        run_download(
+            &client,
+            "PROJ-1",
+            temp.path().to_str().unwrap(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(temp.path().join("evil.txt").exists());
         let escaped = temp.path().parent().unwrap().parent().unwrap();
         assert!(!escaped.join("evil.txt").exists());
@@ -521,7 +587,7 @@ mod tests {
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
-        let result = run_download(&client, "PROJ-1", ".", None).await;
+        let result = run_download(&client, "PROJ-1", ".", None, false).await;
         assert!(result.is_ok());
     }
 
@@ -538,7 +604,7 @@ mod tests {
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
-        let err = run_download(&client, "NOPE-1", ".", None)
+        let err = run_download(&client, "NOPE-1", ".", None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -580,7 +646,7 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let result = run_images(&client, "PROJ-1", temp.path().to_str().unwrap()).await;
+        let result = run_images(&client, "PROJ-1", temp.path().to_str().unwrap(), false).await;
         assert!(result.is_ok());
         assert!(temp.path().join("photo.png").exists());
     }
@@ -606,7 +672,7 @@ mod tests {
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
-        let result = run_images(&client, "PROJ-1", ".").await;
+        let result = run_images(&client, "PROJ-1", ".", false).await;
         assert!(result.is_ok());
     }
 
@@ -619,6 +685,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 output_dir: ".".to_string(),
                 filter: None,
+                overwrite: false,
             }),
         };
         assert!(matches!(cmd.command, AttachmentSubcommands::Download(_)));
@@ -630,6 +697,7 @@ mod tests {
             command: AttachmentSubcommands::Images(ImagesCommand {
                 key: "PROJ-1".to_string(),
                 output_dir: ".".to_string(),
+                overwrite: false,
             }),
         };
         assert!(matches!(cmd.command, AttachmentSubcommands::Images(_)));
@@ -641,6 +709,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             output_dir: "/tmp/out".to_string(),
             filter: Some("screenshot".to_string()),
+            overwrite: false,
         };
         assert_eq!(cmd.filter.as_deref(), Some("screenshot"));
     }
@@ -847,5 +916,86 @@ mod tests {
             }),
         };
         cmd.execute().await.unwrap();
+    }
+
+    // ── existing files and shared names ────────────────────────────
+
+    /// Mocks issue `PROJ-1` with one attachment per `(id, filename)`, each
+    /// holding its own ID.
+    async fn mock_attachments(server: &wiremock::MockServer, attachments: &[(&str, &str)]) {
+        let list: Vec<_> = attachments
+            .iter()
+            .map(|(id, filename)| {
+                serde_json::json!({
+                    "id": id, "filename": filename, "mimeType": "image/png", "size": 1,
+                    "content": format!("{}/content/{id}", server.uri())
+                })
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"attachment": list}})),
+            )
+            .mount(server)
+            .await;
+        for (id, _) in attachments {
+            wiremock::Mock::given(wiremock::matchers::path(format!("/content/{id}")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(*id))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_files_are_kept_unless_overwrite_is_passed() {
+        let server = wiremock::MockServer::start().await;
+        mock_attachments(&server, &[("1", "new.png"), ("2", "mine.png")]).await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        std::fs::write(temp.path().join("mine.png"), "mine").unwrap();
+        let read = |name: &str| std::fs::read_to_string(temp.path().join(name)).unwrap();
+
+        for error in [
+            run_download(&client, "PROJ-1", dir, None, false)
+                .await
+                .unwrap_err(),
+            run_images(&client, "PROJ-1", dir, false).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("mine.png"), "{error}");
+        }
+        // Nothing at all was downloaded.
+        assert_eq!(read("mine.png"), "mine");
+        assert!(!temp.path().join("new.png").exists());
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path().starts_with("/content/")));
+
+        run_download(&client, "PROJ-1", dir, None, true)
+            .await
+            .unwrap();
+        assert_eq!(read("mine.png"), "2");
+        assert_eq!(read("new.png"), "1");
+    }
+
+    #[tokio::test]
+    async fn attachments_sharing_a_name_are_all_saved() {
+        let server = wiremock::MockServer::start().await;
+        mock_attachments(&server, &[("1", "image.png"), ("2", "image.png")]).await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+
+        run_images(&client, "PROJ-1", temp.path().to_str().unwrap(), false)
+            .await
+            .unwrap();
+
+        for id in ["1", "2"] {
+            let saved = temp.path().join(format!("image-{id}.png"));
+            assert_eq!(std::fs::read_to_string(saved).unwrap(), id);
+        }
     }
 }

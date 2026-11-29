@@ -173,10 +173,11 @@ jiraiya confluence search --space ENG --title auth
 jiraiya confluence create page.md --space ENG --title "New Page"
 jiraiya confluence write 12345678 page.md   # refuses a stale or mismatched document
 
-# Download a page tree, or a whole space, as JFM files. Pages inside folders
-# are included, and the command fails if anything could not be fetched
+# Download a page or folder tree, or a whole space, as JFM files. Pages inside
+# folders are included, and the command fails if anything could not be fetched
 jiraiya confluence download 12345678 --output-dir ./docs
 jiraiya confluence download --space ENG --output-dir ./eng
+jiraiya confluence download --space ENG --output-dir ./eng --resume
 
 # Compare two versions
 jiraiya confluence compare run 12345678 --from previous --to latest
@@ -188,6 +189,12 @@ jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout pl
 Other `confluence` subcommands: `edit`, `delete`, `move`, `copy`, `label`,
 `attachment`, `children`, `history`, `user`, `space`, `watcher` and
 `restriction`.
+
+`confluence download` backs a file up under `.backups/` before replacing it
+(`--on-conflict skip` or `overwrite` change that), and `--resume` fetches only
+the pages and attachments that are not there. `jira attachment download`,
+`jira attachment images` and `confluence attachment download` never replace a
+file unless `--overwrite` is passed.
 
 Commands that overwrite, delete or revoke something ask for confirmation; pass
 `--force` to skip the prompt, or `--dry-run` (where offered) to preview. In a

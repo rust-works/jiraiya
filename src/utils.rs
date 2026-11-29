@@ -1,5 +1,6 @@
 //! Utility functions and helpers.
 
+pub(crate) mod download;
 pub mod env;
 pub mod fs;
 pub(crate) mod http;

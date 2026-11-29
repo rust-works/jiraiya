@@ -356,6 +356,7 @@ mod tests {
                     key: "PROJ-1".to_string(),
                     output_dir: ".".to_string(),
                     filter: None,
+                    overwrite: false,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

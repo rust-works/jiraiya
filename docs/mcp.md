@@ -199,13 +199,26 @@ not fill the assistant's context. The assistant can then read the file in
 parts. `confluence_download` and `jira_attachment_download` write to disk by
 design, and `confluence_attachment_download` takes an `output_path`.
 
+### Downloads
+
+`jira_attachment_download`, `jira_attachment_images` and
+`confluence_attachment_download` refuse to replace an existing file, and
+download nothing, unless `overwrite` is `true`. Jira attachments that share a
+file name each get their ID in it. `confluence_download` takes `on_conflict`:
+`backup` (default) copies an existing page or attachment file under `.backups/`
+before replacing it, `skip` leaves it and `overwrite` replaces it. Without an
+output path, these tools write to a new temporary directory, which is left in
+place.
+
 ### Page trees
 
 `confluence_children` lists folders, whiteboards, databases and embeds along
 with child pages, each carrying a `type` field; an entry without one is a page.
-Recursion and `confluence_download` continue into them. `confluence_download`
-returns an error, naming what is missing, if any page or requested attachment
-could not be downloaded or any children could not be listed.
+Recursion and `confluence_download` continue into them, and either takes a
+folder's ID as the root. `confluence_download` returns an error, naming what is
+missing, if any page or requested attachment could not be downloaded or any
+children could not be listed. Its result lists the pages of that call;
+`manifest.json` in the output directory also keeps those of earlier downloads.
 
 ### `*_path` on write tools
 
