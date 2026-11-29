@@ -25,7 +25,7 @@ pub struct TaskCommand {
 #[derive(Subcommand)]
 pub enum TaskSubcommands {
     /// Lists the tasks you can view, filtered by status, people, place and dates (mirrors the `confluence_task_list` MCP tool).
-    List(ListCommand),
+    List(Box<ListCommand>),
     /// Shows one task (mirrors the `confluence_task_get` MCP tool).
     Get(GetCommand),
     /// Marks a task complete (mirrors `confluence_task_update` with `status: complete`).
@@ -154,7 +154,11 @@ impl ListCommand {
 }
 
 /// Resolves the filters, fetches one page of tasks and writes it.
-async fn run_list(api: &ConfluenceApi, cmd: &ListCommand, out: &mut dyn Write) -> Result<()> {
+async fn run_list(
+    api: &ConfluenceApi,
+    cmd: &ListCommand,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
     let filter = api.resolve_task_query(&cmd.query()).await?;
     let page = api
         .list_tasks(&filter, cmd.cursor.as_deref(), cmd.limit)
@@ -166,7 +170,7 @@ async fn run_list(api: &ConfluenceApi, cmd: &ListCommand, out: &mut dyn Write) -
 }
 
 /// Writes tasks as a table, the free-text column last.
-fn write_task_table(page: &TaskPage, out: &mut dyn Write) -> Result<()> {
+fn write_task_table(page: &TaskPage, out: &mut (dyn Write + Send)) -> Result<()> {
     if page.results.is_empty() {
         writeln!(out, "No tasks found.")?;
         return Ok(());
@@ -193,7 +197,7 @@ fn write_task_table(page: &TaskPage, out: &mut dyn Write) -> Result<()> {
             *width = (*width).max(cell.chars().count());
         }
     }
-    let write_row = |out: &mut dyn Write, cells: [&str; 6]| -> io::Result<()> {
+    let write_row = |out: &mut (dyn Write + Send), cells: [&str; 6]| -> io::Result<()> {
         let mut line = String::new();
         for (cell, width) in cells.iter().zip(widths).take(5) {
             line.push_str(&format!("{cell:<width$}  "));
@@ -246,7 +250,7 @@ async fn run_get(
     api: &ConfluenceApi,
     id: &str,
     output: &OutputFormat,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let task = api.get_task(id).await?;
     if write_output(&task, output, out)? {
@@ -256,7 +260,7 @@ async fn run_get(
 }
 
 /// Writes one task as `Field: value` lines, skipping fields it lacks.
-fn write_task_fields(task: &ConfluenceTask, out: &mut dyn Write) -> Result<()> {
+fn write_task_fields(task: &ConfluenceTask, out: &mut (dyn Write + Send)) -> Result<()> {
     let fields = [
         ("ID", Some(task.id.as_str())),
         ("Status", Some(task.status.as_str())),
@@ -302,7 +306,7 @@ async fn run_set_status(
     api: &ConfluenceApi,
     id: &str,
     status: TaskStatus,
-    out: &mut dyn Write,
+    out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let change = api.set_task_status(id, status).await?;
     writeln!(out, "{}", status_message(&change, status))?;
@@ -678,7 +682,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
 
         for command in [
-            TaskSubcommands::List(list_command(OutputFormat::Table)),
+            TaskSubcommands::List(Box::new(list_command(OutputFormat::Table))),
             TaskSubcommands::Get(GetCommand {
                 id: "301".to_string(),
                 output: OutputFormat::Yaml,

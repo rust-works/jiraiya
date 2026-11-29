@@ -8,7 +8,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::atlassian::adf::{AdfDocument, AdfNode};
+use tracing::debug;
+
+use crate::atlassian::adf::AdfNode;
 use crate::atlassian::confluence_types::{parse_version_date, ConfluenceBody};
 
 /// Whether a task is done, as the tasks API names it.
@@ -136,11 +138,19 @@ impl ConfluenceTask {
 
 impl From<ConfluenceTaskEntry> for ConfluenceTask {
     fn from(e: ConfluenceTaskEntry) -> Self {
+        // The API sends a whole `doc`; any node is accepted, so a body without
+        // a `version` still has text. One that is not ADF leaves the text empty
+        // rather than failing the whole listing.
         let text = e
             .body
             .and_then(|body| body.atlas_doc_format)
-            .and_then(|adf| serde_json::from_str::<AdfDocument>(&adf.value).ok())
-            .map(|doc| task_text(&doc))
+            .and_then(|adf| match serde_json::from_str::<AdfNode>(&adf.value) {
+                Ok(root) => Some(task_text(&root)),
+                Err(err) => {
+                    debug!(task_id = %e.id, %err, "Confluence task body is not ADF");
+                    None
+                }
+            })
             .unwrap_or_default();
         Self {
             id: e.id,
@@ -312,18 +322,15 @@ pub(crate) fn date_bound_millis(raw: &str, end: BoundEnd) -> Result<i64> {
     Ok(instant.as_millisecond())
 }
 
-/// Flattens a task's ADF content to one line of text.
+/// Flattens a task's ADF content (usually a `doc`) to one line of text.
 ///
 /// Text is kept; a mention becomes its display text (`@Name`), a date its
-/// `YYYY-MM-DD`, an emoji or status lozenge its text, and a card its URL.
-/// Runs of whitespace collapse to one space and control characters are
-/// dropped, so the result is safe to print in a table.
-pub fn task_text(doc: &AdfDocument) -> String {
+/// `YYYY-MM-DD`, an emoji its text, and a status lozenge or card its text or
+/// URL set off by spaces. Runs of whitespace collapse to one space and
+/// control characters are dropped, so the result is safe to print in a table.
+pub fn task_text(root: &AdfNode) -> String {
     let mut raw = String::new();
-    for node in &doc.content {
-        push_task_text(node, &mut raw);
-        raw.push(' ');
-    }
+    push_task_text(root, &mut raw);
     raw.split_whitespace()
         .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|word| !word.is_empty())
@@ -349,8 +356,8 @@ fn push_task_text(node: &AdfNode, out: &mut String) {
         "emoji" => attr(node, "text")
             .or_else(|| attr(node, "shortName"))
             .map(str::to_string),
-        "status" => attr(node, "text").map(str::to_string),
-        "inlineCard" => attr(node, "url").map(str::to_string),
+        "status" => attr(node, "text").map(|text| format!(" {text} ")),
+        "inlineCard" => attr(node, "url").map(|url| format!(" {url} ")),
         "hardBreak" => Some(" ".to_string()),
         _ => None,
     };
@@ -370,7 +377,13 @@ fn push_task_text(node: &AdfNode, out: &mut String) {
 fn is_block(node: &AdfNode) -> bool {
     matches!(
         node.node_type.as_str(),
-        "paragraph" | "heading" | "bulletList" | "orderedList" | "listItem" | "codeBlock"
+        "paragraph"
+            | "heading"
+            | "bulletList"
+            | "orderedList"
+            | "listItem"
+            | "codeBlock"
+            | "taskItem"
     )
 }
 
@@ -379,7 +392,7 @@ fn is_block(node: &AdfNode) -> bool {
 mod tests {
     use super::*;
 
-    fn doc(content: serde_json::Value) -> AdfDocument {
+    fn doc(content: serde_json::Value) -> AdfNode {
         serde_json::from_value(serde_json::json!({
             "type": "doc",
             "version": 1,
@@ -420,7 +433,7 @@ mod tests {
         }]));
         assert_eq!(
             task_text(&adf),
-            "Ship it now with @Alice by 2026-12-31 🎉BLOCKEDhttps://example.com/x"
+            "Ship it now with @Alice by 2026-12-31 🎉 BLOCKED https://example.com/x"
         );
     }
 
@@ -453,6 +466,24 @@ mod tests {
             ]},
         ]));
         assert_eq!(task_text(&adf), "one[31m two three four five");
+    }
+
+    #[test]
+    fn task_text_accepts_a_body_that_is_not_a_versioned_doc() {
+        for body in [
+            serde_json::json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "no version"}]}
+            ]}),
+            serde_json::json!({"type": "taskItem", "content": [{"type": "text", "text": "bare item"}]}),
+        ] {
+            let task: ConfluenceTask = entry(serde_json::json!({
+                "id": "1",
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            }))
+            .into();
+            assert!(!task.text.is_empty(), "{body}");
+            assert!(task.text.contains(' '), "{}", task.text);
+        }
     }
 
     fn entry(json: serde_json::Value) -> ConfluenceTaskEntry {
