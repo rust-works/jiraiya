@@ -1,0 +1,809 @@
+//! Saved JIRA filters (`/rest/api/3/filter`): listing, reading, creating,
+//! updating, deleting and favouriting them.
+//!
+//! Share permissions are not managed here: a new filter gets the account's
+//! default share scope.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::request_url::{path_segment, query_value};
+
+/// Filters requested per page of `GET /rest/api/3/filter/search`.
+const FILTER_PAGE_SIZE: u32 = 100;
+
+/// The fields `GET /rest/api/3/filter/search` leaves out unless expanded. The
+/// other filter endpoints return them by default.
+const FILTER_SEARCH_EXPAND: &str = "description,owner,jql,viewUrl,favourite";
+
+/// A saved JIRA filter.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraFilter {
+    /// Filter ID.
+    pub id: String,
+    /// Filter name (unique per owner).
+    pub name: String,
+    /// Filter description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The filter's JQL query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jql: Option<String>,
+    /// Owner display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Owner account ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_account_id: Option<String>,
+    /// Whether the filter is one of the caller's favourites.
+    pub favourite: bool,
+    /// The filter's page in the JIRA web UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_url: Option<String>,
+}
+
+/// Filters returned by a listing.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraFilterList {
+    /// Filters returned.
+    pub filters: Vec<JiraFilter>,
+    /// Number of filters returned.
+    pub total: u32,
+}
+
+/// Which filters a listing returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterListScope {
+    /// Filters the caller owns (`GET /rest/api/3/filter/my`).
+    Mine,
+    /// The caller's favourite filters (`GET /rest/api/3/filter/favourite`).
+    Favourite,
+    /// Every filter visible to the caller, optionally narrowed by part of the
+    /// name and by the owner's account ID (`GET /rest/api/3/filter/search`).
+    Search {
+        /// Text the filter name contains.
+        name: Option<String>,
+        /// Owner account ID.
+        owner_account_id: Option<String>,
+    },
+}
+
+/// The changes `update_filter` makes; `None` keeps the current value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterUpdate {
+    /// New name.
+    pub name: Option<String>,
+    /// New JQL.
+    pub jql: Option<String>,
+    /// New description (empty clears it).
+    pub description: Option<String>,
+}
+
+impl FilterUpdate {
+    /// True when no field would change.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.jql.is_none() && self.description.is_none()
+    }
+}
+
+/// Wire shape of a filter in every `/rest/api/3/filter` response.
+#[derive(Deserialize)]
+struct FilterEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    jql: Option<String>,
+    #[serde(default)]
+    owner: Option<FilterOwner>,
+    #[serde(default)]
+    favourite: bool,
+    #[serde(rename = "viewUrl", default)]
+    view_url: Option<String>,
+}
+
+/// Wire shape of a filter's owner.
+#[derive(Deserialize)]
+struct FilterOwner {
+    #[serde(rename = "displayName", default)]
+    display_name: Option<String>,
+    #[serde(rename = "accountId", default)]
+    account_id: Option<String>,
+}
+
+/// Wire shape of one page of `GET /rest/api/3/filter/search`.
+#[derive(Deserialize)]
+struct FilterSearchPage {
+    #[serde(default)]
+    values: Vec<FilterEntry>,
+    #[serde(rename = "isLast", default)]
+    is_last: bool,
+}
+
+impl From<FilterEntry> for JiraFilter {
+    fn from(entry: FilterEntry) -> Self {
+        let (owner, owner_account_id) = entry
+            .owner
+            .map_or((None, None), |o| (o.display_name, o.account_id));
+        Self {
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+            jql: entry.jql,
+            owner,
+            owner_account_id,
+            favourite: entry.favourite,
+            view_url: entry.view_url,
+        }
+    }
+}
+
+impl AtlassianClient {
+    /// `{instance}/rest/api/3/filter/{id}`, with the ID encoded as one path
+    /// segment.
+    fn filter_url(&self, filter_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/rest/api/3/filter/{}",
+            self.instance_url(),
+            path_segment("filter ID", filter_id)?
+        ))
+    }
+
+    /// Lists saved filters in `scope`, at most `limit` of them (`0` for all).
+    ///
+    /// `Search` pages through `GET /rest/api/3/filter/search`; `Mine` and
+    /// `Favourite` are single unpaged responses, cut to `limit`.
+    pub async fn get_filters(&self, scope: &FilterListScope, limit: u32) -> Result<JiraFilterList> {
+        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let entries = match scope {
+            FilterListScope::Mine => {
+                self.get_filter_array("my", "Failed to parse my filters response")
+                    .await?
+            }
+            FilterListScope::Favourite => {
+                self.get_filter_array("favourite", "Failed to parse favourite filters response")
+                    .await?
+            }
+            FilterListScope::Search {
+                name,
+                owner_account_id,
+            } => {
+                self.search_filters(
+                    name.as_deref(),
+                    owner_account_id.as_deref(),
+                    effective_limit,
+                )
+                .await?
+            }
+        };
+        let filters: Vec<JiraFilter> = entries
+            .into_iter()
+            .take(effective_limit as usize)
+            .map(JiraFilter::from)
+            .collect();
+        let total = filters.len() as u32;
+        Ok(JiraFilterList { filters, total })
+    }
+
+    /// Fetches `GET /rest/api/3/filter/{list}`, a bare array of filters.
+    async fn get_filter_array(
+        &self,
+        list: &str,
+        context: &'static str,
+    ) -> Result<Vec<FilterEntry>> {
+        let url = format!("{}/rest/api/3/filter/{list}", self.instance_url());
+        let response = self.get_json(&url).await?;
+        Self::parse_json(Self::ensure_success(response).await?, context).await
+    }
+
+    /// Pages through `GET /rest/api/3/filter/search` until `limit` filters
+    /// are collected or the last page is reached.
+    async fn search_filters(
+        &self,
+        name: Option<&str>,
+        owner_account_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<FilterEntry>> {
+        let mut filters = Vec::new();
+        let mut start_at: u32 = 0;
+        loop {
+            let remaining = limit.saturating_sub(filters.len() as u32);
+            if remaining == 0 {
+                break;
+            }
+            let mut url = format!(
+                "{}/rest/api/3/filter/search?expand={}&maxResults={}&startAt={}",
+                self.instance_url(),
+                FILTER_SEARCH_EXPAND,
+                remaining.min(FILTER_PAGE_SIZE),
+                start_at
+            );
+            if let Some(name) = name {
+                url.push_str("&filterName=");
+                url.push_str(&query_value(name));
+            }
+            if let Some(account_id) = owner_account_id {
+                url.push_str("&accountId=");
+                url.push_str(&query_value(account_id));
+            }
+            let response = self.get_json(&url).await?;
+            let page: FilterSearchPage = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse filter search response",
+            )
+            .await?;
+            let page_count = page.values.len() as u32;
+            filters.extend(page.values);
+            if page.is_last || page_count == 0 {
+                break;
+            }
+            start_at += page_count;
+        }
+        Ok(filters)
+    }
+
+    /// Fetches one filter, with its JQL (`GET /rest/api/3/filter/{id}`).
+    pub async fn get_filter(&self, filter_id: &str) -> Result<JiraFilter> {
+        let url = self.filter_url(filter_id)?;
+        let response = self.get_json(&url).await?;
+        let entry: FilterEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse filter response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Creates a filter (`POST /rest/api/3/filter`). It gets the account's
+    /// default share scope.
+    pub async fn create_filter(
+        &self,
+        name: &str,
+        jql: &str,
+        description: Option<&str>,
+        favourite: bool,
+    ) -> Result<JiraFilter> {
+        let url = format!("{}/rest/api/3/filter", self.instance_url());
+        let mut body = serde_json::json!({ "name": name, "jql": jql });
+        if let Some(d) = description {
+            body["description"] = serde_json::Value::String(d.to_string());
+        }
+        if favourite {
+            body["favourite"] = serde_json::Value::Bool(true);
+        }
+        let response = self.post_json(&url, &body).await?;
+        let entry: FilterEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse filter create response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Updates a filter (`PUT /rest/api/3/filter/{id}`), sending only the
+    /// fields `update` sets; Jira keeps the others. Only the owner can update
+    /// a filter.
+    pub async fn update_filter(
+        &self,
+        filter_id: &str,
+        update: &FilterUpdate,
+    ) -> Result<JiraFilter> {
+        let url = self.filter_url(filter_id)?;
+        let mut body = serde_json::Map::new();
+        for (key, value) in [
+            ("name", &update.name),
+            ("jql", &update.jql),
+            ("description", &update.description),
+        ] {
+            if let Some(v) = value {
+                body.insert(key.to_string(), serde_json::Value::String(v.clone()));
+            }
+        }
+        let response = self
+            .put_json(&url, &serde_json::Value::Object(body))
+            .await?;
+        let entry: FilterEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse filter update response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Deletes a filter (`DELETE /rest/api/3/filter/{id}`). Only the owner or
+    /// a Jira administrator can.
+    pub async fn delete_filter(&self, filter_id: &str) -> Result<()> {
+        let url = self.filter_url(filter_id)?;
+        let response = self.delete(&url).await?;
+        Self::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Adds the filter to the caller's favourites (`PUT
+    /// /rest/api/3/filter/{id}/favourite`) or removes it (`DELETE`), and
+    /// returns the filter.
+    pub async fn set_filter_favourite(
+        &self,
+        filter_id: &str,
+        favourite: bool,
+    ) -> Result<JiraFilter> {
+        let url = format!("{}/favourite", self.filter_url(filter_id)?);
+        let response = if favourite {
+            self.put_json(&url, &serde_json::json!({})).await?
+        } else {
+            self.delete(&url).await?
+        };
+        let entry: FilterEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse filter favourite response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    fn filter_json(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://example.atlassian.net/rest/api/3/filter/{id}"),
+            "id": id,
+            "name": name,
+            "description": "Open bugs",
+            "jql": "project = PROJ AND type = Bug",
+            "owner": {"accountId": "acc-1", "displayName": "Alice"},
+            "favourite": true,
+            "viewUrl": format!("https://example.atlassian.net/issues/?filter={id}")
+        })
+    }
+
+    #[tokio::test]
+    async fn get_filter_maps_every_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let filter = client(&server).get_filter("10000").await.unwrap();
+        assert_eq!(filter.id, "10000");
+        assert_eq!(filter.name, "Bugs");
+        assert_eq!(filter.description.as_deref(), Some("Open bugs"));
+        assert_eq!(filter.jql.as_deref(), Some("project = PROJ AND type = Bug"));
+        assert_eq!(filter.owner.as_deref(), Some("Alice"));
+        assert_eq!(filter.owner_account_id.as_deref(), Some("acc-1"));
+        assert!(filter.favourite);
+        assert_eq!(
+            filter.view_url.as_deref(),
+            Some("https://example.atlassian.net/issues/?filter=10000")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_filter_with_only_id_and_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/7"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "7", "name": "x"})),
+            )
+            .mount(&server)
+            .await;
+        let filter = client(&server).get_filter("7").await.unwrap();
+        assert!(!filter.favourite);
+        assert!(filter.owner.is_none() && filter.owner_account_id.is_none());
+        let yaml = serde_norway::to_string(&filter).unwrap();
+        assert_eq!(yaml, "id: '7'\nname: x\nfavourite: false\n");
+    }
+
+    #[tokio::test]
+    async fn get_filter_reports_a_missing_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/99999"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errorMessages": ["The selected filter is not available to you, perhaps it has been deleted or had its permissions changed."]
+            })))
+            .mount(&server)
+            .await;
+        let err = client(&server).get_filter("99999").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("404"), "{msg}");
+        assert!(msg.contains("not available to you"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn get_filter_rejects_an_id_that_is_not_one_segment() {
+        let err = AtlassianClient::new("http://127.0.0.1:1", "u", "t")
+            .unwrap()
+            .get_filter("1/../2")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Invalid filter ID"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_filters_mine_reads_my_filters() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                filter_json("1", "A"),
+                filter_json("2", "B"),
+                filter_json("3", "C")
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(&FilterListScope::Mine, 2)
+            .await
+            .unwrap();
+        assert_eq!(list.total, 2);
+        let ids: Vec<&str> = list.filters.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn get_filters_favourite_reads_favourites_unlimited() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                filter_json("1", "A"),
+                filter_json("2", "B")
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(&FilterListScope::Favourite, 0)
+            .await
+            .unwrap();
+        assert_eq!(list.total, 2);
+    }
+
+    #[tokio::test]
+    async fn get_filters_search_sends_name_owner_and_expand() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("expand", FILTER_SEARCH_EXPAND))
+            .and(query_param("filterName", "my bugs & more"))
+            .and(query_param("accountId", "acc-1"))
+            .and(query_param("maxResults", "50"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("1", "my bugs & more")],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(
+                &FilterListScope::Search {
+                    name: Some("my bugs & more".to_string()),
+                    owner_account_id: Some("acc-1".to_string()),
+                },
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.filters[0].name, "my bugs & more");
+    }
+
+    #[tokio::test]
+    async fn get_filters_search_without_narrowing_sends_no_name_or_owner() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param_is_missing("filterName"))
+            .and(query_param_is_missing("accountId"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(
+                &FilterListScope::Search {
+                    name: None,
+                    owner_account_id: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total, 0);
+    }
+
+    #[tokio::test]
+    async fn get_filters_search_pages_until_the_last_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("1", "A"), filter_json("2", "B")],
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("3", "C")],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(
+                &FilterListScope::Search {
+                    name: None,
+                    owner_account_id: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total, 3);
+    }
+
+    #[tokio::test]
+    async fn get_filters_search_stops_at_the_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("maxResults", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("1", "A"), filter_json("2", "B")],
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(
+                &FilterListScope::Search {
+                    name: None,
+                    owner_account_id: None,
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total, 2);
+    }
+
+    #[tokio::test]
+    async fn get_filters_search_stops_on_an_empty_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [],
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filters(
+                &FilterListScope::Search {
+                    name: None,
+                    owner_account_id: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.total, 0);
+    }
+
+    #[tokio::test]
+    async fn get_filters_propagates_an_api_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .get_filters(&FilterListScope::Mine, 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("500"));
+    }
+
+    #[tokio::test]
+    async fn create_filter_sends_name_jql_description_and_favourite() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(serde_json::json!({
+                "name": "Bugs",
+                "jql": "type = Bug",
+                "description": "Open bugs",
+                "favourite": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let filter = client(&server)
+            .create_filter("Bugs", "type = Bug", Some("Open bugs"), true)
+            .await
+            .unwrap();
+        assert_eq!(filter.id, "10000");
+    }
+
+    #[tokio::test]
+    async fn create_filter_sends_only_name_and_jql_by_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(
+                serde_json::json!({"name": "Bugs", "jql": "type = Bug"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .create_filter("Bugs", "type = Bug", None, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_filter_propagates_a_duplicate_name_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": [],
+                "errors": {"filterName": "Filter with same name already exists."}
+            })))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .create_filter("Bugs", "type = Bug", None, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("same name"));
+    }
+
+    #[tokio::test]
+    async fn update_filter_sends_only_the_given_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({"jql": "type = Story"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let update = FilterUpdate {
+            jql: Some("type = Story".to_string()),
+            ..FilterUpdate::default()
+        };
+        let filter = client(&server)
+            .update_filter("10000", &update)
+            .await
+            .unwrap();
+        assert_eq!(filter.id, "10000");
+    }
+
+    #[tokio::test]
+    async fn update_filter_sends_every_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({
+                "name": "Renamed",
+                "jql": "type = Story",
+                "description": ""
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Renamed")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let update = FilterUpdate {
+            name: Some("Renamed".to_string()),
+            jql: Some("type = Story".to_string()),
+            description: Some(String::new()),
+        };
+        assert!(!update.is_empty());
+        client(&server)
+            .update_filter("10000", &update)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn filter_update_default_is_empty() {
+        assert!(FilterUpdate::default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_filter_sends_delete() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server).delete_filter("10000").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_filter_propagates_forbidden() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("not the owner"))
+            .mount(&server)
+            .await;
+        let err = client(&server).delete_filter("10000").await.unwrap_err();
+        assert!(format!("{err:#}").contains("403"));
+    }
+
+    #[tokio::test]
+    async fn set_filter_favourite_puts_to_add() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let filter = client(&server)
+            .set_filter_favourite("10000", true)
+            .await
+            .unwrap();
+        assert!(filter.favourite);
+    }
+
+    #[tokio::test]
+    async fn set_filter_favourite_deletes_to_remove() {
+        let server = MockServer::start().await;
+        let mut body = filter_json("10000", "Bugs");
+        body["favourite"] = serde_json::Value::Bool(false);
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let filter = client(&server)
+            .set_filter_favourite("10000", false)
+            .await
+            .unwrap();
+        assert!(!filter.favourite);
+    }
+}
