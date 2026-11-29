@@ -89,6 +89,19 @@ Page body content here.
 > frontmatter field — `instance` included — as optional, filling any gaps from
 > CLI flags, and even accepts a body with no frontmatter block at all.
 
+### Reading Custom Fields
+
+`jira read --fields "Due date,customfield_10016"` adds the listed fields to the
+document, and `--all-fields` adds every field that has a value. Rich-text values
+become sections after the description; the rest go in `custom_fields:`, keyed by
+field name, or by ID when several fields share a name.
+
+A name is matched against the site's field names, exactly before ignoring case.
+A name that matches several fields, or none, is an error; pass the ID instead.
+
+The document can be written back as it is: values that have not changed are not
+sent, including those of read-only fields such as comments.
+
 ### Writing a JIRA Document Back
 
 `jira write`, `jira edit` and the `jira_write` MCP tool apply a whole document,
@@ -110,7 +123,9 @@ from it is sent in the same request as the description.
 
 A key that is **omitted** leaves the field alone, so deleting a line never
 clears anything. A changed `custom_fields` value for a field that is not on the
-edit screen produces a warning, and an unknown field name is an error.
+edit screen, or whose type a document cannot express (comments, worklogs,
+attachments, issue links, users, time tracking and similar), is skipped with a
+warning. An unknown field name is an error.
 
 Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
 `assignee`, `reporter` and `fields` parameters) take precedence over the

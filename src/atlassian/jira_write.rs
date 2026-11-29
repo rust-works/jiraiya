@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::custom_fields::resolve_custom_fields;
+use crate::atlassian::custom_fields::{accepts_document_value, resolve_custom_fields};
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, CustomFieldSection,
     JfmDocument, JfmFrontmatter, JiraFrontmatter,
@@ -474,6 +474,18 @@ async fn plan_custom_fields(
                 return Err(conflict(name, id));
             }
         }
+        if let [id] = ids.as_slice() {
+            if let Some(field) = editmeta.fields.get(*id) {
+                if !accepts_document_value(field) {
+                    plan.warnings.push(format!(
+                        "`{name}` cannot be written from a document (field type `{}`); the \
+                         document's value was skipped",
+                        field.schema.kind
+                    ));
+                    continue;
+                }
+            }
+        }
         // `null` empties a field whatever its type; the resolver only knows
         // how to build values.
         let clearable = match ids.as_slice() {
@@ -589,14 +601,16 @@ fn current_values(issue: &JiraIssue, name: &str) -> Vec<serde_json::Value> {
     if !by_id.is_empty() {
         return by_id;
     }
-    if let Some(value) = standard_value(issue, name) {
-        return vec![value];
-    }
-    issue
-        .custom_fields
-        .iter()
-        .filter(|f| f.name == name)
-        .map(|f| f.value.clone())
+    // A custom field may share its name with a standard one (`Priority`).
+    standard_value(issue, name)
+        .into_iter()
+        .chain(
+            issue
+                .custom_fields
+                .iter()
+                .filter(|f| f.name == name)
+                .map(|f| f.value.clone()),
+        )
         .collect()
 }
 
@@ -982,6 +996,74 @@ mod tests {
         let plan = plan(&server, &doc).await.unwrap();
         assert!(plan.fields.is_empty());
         assert!(plan.warnings[0].contains("`Created` is not editable"));
+    }
+
+    #[tokio::test]
+    async fn changed_fields_a_document_cannot_express_are_skipped_with_a_warning() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "comment": {"name": "Comment", "schema": {"type": "comments-page"}},
+                    "reporter": {"name": "Reporter", "schema": {"type": "user"}},
+                    "attachment": {"name": "Attachment",
+                        "schema": {"type": "array", "items": "attachment"}}
+                }
+            })))
+            .mount(&server)
+            .await;
+        // A comment added since the document was read, and fields set to
+        // something the document format cannot express.
+        let mut current = issue();
+        current.custom_fields = vec![custom(
+            "comment",
+            "Comment",
+            serde_json::json!({"total": 1, "comments": [{"id": "1"}]}),
+        )];
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Comment:\n    total: 0\n    comments: []\n  Reporter: Someone\n  Attachment:\n",
+            "Body\n",
+        );
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &doc,
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
+        assert!(plan.warnings.iter().all(|w| w.contains("was skipped")));
+    }
+
+    #[tokio::test]
+    async fn a_custom_field_sharing_a_standard_name_writes_back_unchanged() {
+        let server = MockServer::start().await;
+        let mut current = issue();
+        current.custom_fields = vec![custom(
+            "customfield_9",
+            "Priority",
+            serde_json::json!("custom"),
+        )];
+        let doc = document(
+            "summary: Old summary\ncustom_fields:\n  Priority: custom\n",
+            "Body\n",
+        );
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &doc,
+            &current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.fields.is_empty() && plan.warnings.is_empty());
     }
 
     #[tokio::test]
