@@ -1542,6 +1542,17 @@ fn blocks_with(v: &str) -> Vec<AdfNode> {
         json!({"type": "bodiedExtension", "attrs": extension, "content": [p()]}),
         json!({"type": "blockCard", "attrs": {"url": v, "layout": v}}),
         json!({"type": "embedCard", "attrs": {"url": v, "layout": v}}),
+        json!({"type": "blockCard", "attrs": {"url": v, "layout": v, "width": 100.0,
+            "localId": v, "datasource": {"id": v, "parameters": {v: v, "jql": v},
+            "views": [{"type": "table", "properties": {"columns": [{"key": v}]}}]}}}),
+        json!({"type": "blockCard", "attrs": {"datasource": {"id": v}, "width": 66}}),
+        json!({"type": "blockCard", "attrs": {"data": {"@type": v, "name": v}}}),
+        json!({"type": "embedCard", "attrs": {"url": v, "layout": v, "width": 66.67,
+            "originalWidth": 640, "originalHeight": 360.0, "localId": v}}),
+        // Attributes and types no card directive can hold.
+        json!({"type": "blockCard", "attrs": {"url": v, "future": v}}),
+        json!({"type": "blockCard", "attrs": {"url": v, "width": v}}),
+        json!({"type": "embedCard", "attrs": {"layout": v, "url": 1}}),
         json!({"type": "mediaSingle", "attrs": {"layout": v, "widthType": v, "mode": v},
         "content": [
             {"type": "media", "attrs": {"type": "file", "id": v, "collection": v,
@@ -1597,6 +1608,9 @@ fn inline_nodes_with(v: &str) -> Vec<AdfNode> {
         json!({"type": "emoji", "attrs": {"shortName": v, "id": v, "text": v, "localId": v}}),
         json!({"type": "emoji", "attrs": {"shortName": format!(":{v}:")}}),
         json!({"type": "inlineCard", "attrs": {"url": v, "localId": v}}),
+        json!({"type": "inlineCard", "attrs": {"data": {"name": v, v: [v]}, "localId": v}}),
+        json!({"type": "inlineCard", "attrs": {"url": v, "data": {"name": v}}}),
+        json!({"type": "inlineCard", "attrs": {"url": v, "future": v}}),
         json!({"type": "mediaInline", "attrs": {"type": v, "id": v, "collection": v, "url": v,
             "alt": v, "localId": v}}),
     ]

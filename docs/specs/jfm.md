@@ -637,7 +637,7 @@ Syntax: `::name[content]{attrs}`
 Used for standalone block-level elements:
 
 ```markdown
-::card[https://example.com/page]{width=80}
+::card[https://example.com/page]{layout=wide}
 ```
 
 - Exactly two colons (not three)
@@ -862,6 +862,32 @@ goes on the next line, indented two spaces. A `{...}` block that the item's text
 ends with holds its `localId` and its `state`, which is `DECIDED` when absent.
 Braces that are text there are written `\{...}` when they could be taken for it.
 Any other line inside `:::decisions` is an error.
+
+## Smart Link Cards
+
+| ADF Type     | Directive       | Attributes                                                              |
+|--------------|-----------------|-------------------------------------------------------------------------|
+| `inlineCard` | `:card[url]`    | `localId`, `data`                                                       |
+| `blockCard`  | `::card[url]`   | `layout`, `width`, `data`, `datasource`; `localId` on the line below    |
+| `embedCard`  | `::embed[url]`  | `layout`, `originalHeight`, `originalWidth`, `width`; `localId` likewise |
+
+- `layout` is one of `center`, `wide`, `full-width`, `wrap-left`,
+  `wrap-right`, `align-start` and `align-end`. An `::embed` that names none gets
+  `center`, since Confluence and JIRA refuse an embed card without one.
+- On a `::card`, `layout` and `width` belong to a datasource card: Confluence
+  discards them from a card that has only a URL.
+- `data` and `datasource` hold JSON.
+- A card needs a URL, `data` or, for `::card`, a `datasource` (which needs
+  `id`, `parameters` and `views`). A card with none of these is rejected when the
+  document is validated.
+- A JIRA issue table is a `::card` with a `datasource`:
+
+```markdown
+::card[https://example.atlassian.net/issues/?jql=project%20%3D%20ABC]{layout=center width=100.0 datasource='{"id":"...","parameters":{"cloudId":"...","jql":"project = ABC"},"views":[{"type":"table","properties":{"columns":[{"key":"key"},{"key":"summary"}]}}]}'}
+```
+
+A card with an attribute the directive does not have is preserved as
+`adf-unsupported` JSON.
 
 ## Table Rendering Modes
 
