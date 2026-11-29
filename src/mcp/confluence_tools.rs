@@ -3297,6 +3297,7 @@ mod tests {
                 space_key: "ENG".to_string(),
             }],
             total: 1,
+            has_more: false,
         };
         let yaml = serialize_search_results(&results).unwrap();
         assert!(yaml.contains("12345"));

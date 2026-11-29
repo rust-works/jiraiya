@@ -492,12 +492,8 @@ fn print_sprint_issues(result: &JiraSearchResult) {
         );
     }
 
-    if result.total > result.issues.len() as u32 {
-        println!(
-            "\nShowing {} of {} issues.",
-            result.issues.len(),
-            result.total
-        );
+    if let Some(note) = result.truncation_note() {
+        println!("\n{note}");
     }
 }
 
@@ -644,6 +640,7 @@ mod tests {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
+            has_more: false,
         };
         print_sprint_issues(&result);
     }
@@ -656,6 +653,7 @@ mod tests {
                 sample_issue("PROJ-2", "Add feature", None, None),
             ],
             total: 2,
+            has_more: false,
         };
         print_sprint_issues(&result);
     }
@@ -665,6 +663,7 @@ mod tests {
         let result = JiraSearchResult {
             issues: vec![sample_issue("PROJ-1", "Issue", Some("Open"), None)],
             total: 100,
+            has_more: false,
         };
         print_sprint_issues(&result);
     }

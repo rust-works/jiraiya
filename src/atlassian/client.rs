@@ -28,10 +28,10 @@ use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
     DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse,
-    EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraAttachment,
-    JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry, JiraChangelogItem,
-    JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
-    JiraComponentEntry, JiraCreateMetaFullResponse, JiraCreateMetaResponse,
+    EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraApproximateCount,
+    JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry,
+    JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse,
+    JiraComponent, JiraComponentEntry, JiraCreateMetaFullResponse, JiraCreateMetaResponse,
     JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraDevBranch, JiraDevCommit,
     JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus, JiraDevStatusCount,
     JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
@@ -2748,6 +2748,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_confluence_leftover_rows_already_listed_are_no_more() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "1", "title": "A"},
+                        {"id": "2", "title": "B"},
+                        {"id": "1", "title": "A"}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.search_confluence("type = page", 2).await.unwrap();
+        assert_eq!(result.results.len(), 2);
+        assert!(!result.has_more);
+        let result = client.search_confluence("type = page", 1).await.unwrap();
+        assert!(result.has_more);
+    }
+
+    #[tokio::test]
     async fn search_confluence_api_error() {
         let server = wiremock::MockServer::start().await;
 
@@ -3663,10 +3687,127 @@ mod tests {
             .mount(&server)
             .await;
 
+        // Issue #88: the limit cut the results, so the count is asked for.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"jql": "project = PROJ"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"count": 40})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         // Limit to 2 — should not fetch second page
         let result = client.search_issues("project = PROJ", 2).await.unwrap();
         assert_eq!(result.issues.len(), 2);
+        assert!(result.has_more);
+        assert_eq!(result.total, 40);
+        assert_eq!(
+            result.truncation_note().unwrap(),
+            "Showing 2 of 40 issues. Raise --limit, or pass 0 for all, to see more."
+        );
+    }
+
+    #[tokio::test]
+    async fn search_issues_cut_short_without_a_count_still_says_so() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{"key": "PROJ-1", "fields": {"summary": "A"}}],
+                    "nextPageToken": "more"
+                })),
+            )
+            .mount(&server)
+            .await;
+        // The count endpoint is not mounted, so it answers 404.
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.search_issues("project = PROJ", 1).await.unwrap();
+        assert!(result.has_more);
+        assert_eq!(result.total, 1);
+        assert!(result.truncation_note().unwrap().contains("more match"));
+    }
+
+    #[tokio::test]
+    async fn search_issues_that_ends_on_the_limit_has_no_more() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{"key": "PROJ-1", "fields": {"summary": "A"}}],
+                    "isLast": true
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.search_issues("project = PROJ", 1).await.unwrap();
+        assert!(!result.has_more);
+        assert!(result.truncation_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn board_and_sprint_issues_say_when_the_limit_cuts_them() {
+        let server = wiremock::MockServer::start().await;
+        for container in ["board", "sprint"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/rest/agile/1.0/{container}/4/issue"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{"key": "P-1", "fields": {"summary": "A"}}],
+                        "total": 9, "isLast": false
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/rest/agile/1.0/{container}/5/issue"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{"key": "P-1", "fields": {"summary": "A"}}],
+                        "total": 1
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        for result in [
+            client.get_board_issues(4, None, 1).await.unwrap(),
+            client.get_sprint_issues(4, None, 1).await.unwrap(),
+        ] {
+            assert!(result.has_more);
+            assert_eq!(result.total, 9);
+            assert!(result
+                .truncation_note()
+                .unwrap()
+                .contains("Showing 1 of 9 issues"));
+        }
+        for result in [
+            client.get_board_issues(5, None, 1).await.unwrap(),
+            client.get_sprint_issues(5, None, 1).await.unwrap(),
+        ] {
+            // A listing that ends on the limit, without `isLast`, has no more.
+            assert!(!result.has_more);
+            assert_eq!(result.total, 1);
+        }
     }
 
     #[tokio::test]
@@ -8235,17 +8376,50 @@ impl AtlassianClient {
             let page_count = page.issues.len();
             all_issues.extend(page.issues.into_iter().map(listed_issue));
 
-            match page.next_page_token {
-                Some(token) if page_count > 0 => next_token = Some(token),
-                _ => break,
+            next_token = page.next_page_token.filter(|_| page_count > 0);
+            if next_token.is_none() {
+                break;
             }
         }
 
-        let total = all_issues.len() as u32;
+        // The search returns no total, so one is asked for only when the limit
+        // cut the results short.
+        let returned = all_issues.len() as u32;
+        let has_more = next_token.is_some();
+        let total = if has_more {
+            match self.approximate_issue_count(jql).await {
+                Ok(count) => count.max(returned),
+                Err(err) => {
+                    tracing::debug!("Could not count the matching issues: {err:#}");
+                    returned
+                }
+            }
+        } else {
+            returned
+        };
         Ok(JiraSearchResult {
             issues: all_issues,
             total,
+            has_more,
         })
+    }
+
+    /// Jira's estimate of how many issues match `jql`.
+    ///
+    /// `POST /rest/api/3/search/approximate-count`. The count is approximate,
+    /// and the endpoint needs bounded JQL.
+    pub async fn approximate_issue_count(&self, jql: &str) -> Result<u32> {
+        let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
+        let response = self
+            .post_json(&url, &serde_json::json!({ "jql": jql }))
+            .await
+            .context("Failed to send issue count request to JIRA API")?;
+        let counted: JiraApproximateCount = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue count response",
+        )
+        .await?;
+        Ok(counted.count)
     }
 
     /// Searches Confluence pages using CQL with auto-pagination.
@@ -8261,6 +8435,7 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
         let mut seen = HashSet::new();
+        let mut has_more = false;
 
         let base = format!("{}/wiki/rest/api/content/search", self.instance_url);
         let page_size = if limit == 0 {
@@ -8291,7 +8466,12 @@ impl AtlassianClient {
             let before = all_results.len();
             for r in resp.results {
                 if all_results.len() >= effective_limit {
-                    break;
+                    // A row already listed is no more.
+                    if !seen.contains(&r.id) {
+                        has_more = true;
+                        break;
+                    }
+                    continue;
                 }
                 if !seen.insert(r.id.clone()) {
                     continue;
@@ -8321,6 +8501,10 @@ impl AtlassianClient {
                 Some(next) if advanced && all_results.len() < effective_limit => {
                     url = confluence_next_url(&self.instance_url, &next);
                 }
+                Some(_) if all_results.len() >= effective_limit => {
+                    has_more = true;
+                    break;
+                }
                 _ => break,
             }
         }
@@ -8329,6 +8513,7 @@ impl AtlassianClient {
         Ok(ConfluenceSearchResults {
             results: all_results,
             total,
+            has_more,
         })
     }
 
@@ -8696,10 +8881,14 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_issues = Vec::new();
         let mut start_at: u32 = 0;
+        // Set when the limit is reached before the last page.
+        let mut has_more = false;
+        let mut total: u32 = 0;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
             if remaining == 0 {
+                has_more = true;
                 break;
             }
             let page_size = remaining.min(PAGE_SIZE);
@@ -8734,17 +8923,19 @@ impl AtlassianClient {
 
             let page_count = resp.issues.len() as u32;
             all_issues.extend(resp.issues.into_iter().map(listed_issue));
+            start_at += page_count;
+            total = total.max(resp.total);
 
-            if resp.is_last || page_count == 0 {
+            // The agile listings report `total` but not always `isLast`.
+            if resp.is_last || page_count == 0 || start_at >= resp.total {
                 break;
             }
-            start_at += page_count;
         }
 
-        let total = all_issues.len() as u32;
         Ok(JiraSearchResult {
+            total: total.max(all_issues.len() as u32),
             issues: all_issues,
-            total,
+            has_more,
         })
     }
 
@@ -8817,10 +9008,14 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_issues = Vec::new();
         let mut start_at: u32 = 0;
+        // Set when the limit is reached before the last page.
+        let mut has_more = false;
+        let mut total: u32 = 0;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
             if remaining == 0 {
+                has_more = true;
                 break;
             }
             let page_size = remaining.min(PAGE_SIZE);
@@ -8855,17 +9050,19 @@ impl AtlassianClient {
 
             let page_count = resp.issues.len() as u32;
             all_issues.extend(resp.issues.into_iter().map(listed_issue));
+            start_at += page_count;
+            total = total.max(resp.total);
 
-            if resp.is_last || page_count == 0 {
+            // The agile listings report `total` but not always `isLast`.
+            if resp.is_last || page_count == 0 || start_at >= resp.total {
                 break;
             }
-            start_at += page_count;
         }
 
-        let total = all_issues.len() as u32;
         Ok(JiraSearchResult {
+            total: total.max(all_issues.len() as u32),
             issues: all_issues,
-            total,
+            has_more,
         })
     }
 

@@ -122,11 +122,10 @@ fn print_search_results(result: &ConfluenceSearchResults) {
     }
 
     // Pagination note
-    if result.total > result.results.len() as u32 {
+    if result.has_more {
         println!(
-            "\nShowing {} of {} results.",
-            result.results.len(),
-            result.total
+            "\nShowing the first {} results; more match. Raise --limit, or pass 0 for all, to see more.",
+            result.results.len()
         );
     }
 }
@@ -248,6 +247,7 @@ mod tests {
         let result = ConfluenceSearchResults {
             results: vec![],
             total: 0,
+            has_more: false,
         };
         print_search_results(&result);
     }
@@ -260,6 +260,7 @@ mod tests {
                 sample_page("67890", "Getting Started", "DOC"),
             ],
             total: 2,
+            has_more: false,
         };
         print_search_results(&result);
     }
@@ -269,6 +270,7 @@ mod tests {
         let result = ConfluenceSearchResults {
             results: vec![sample_page("111", "First Page", "ENG")],
             total: 50,
+            has_more: false,
         };
         print_search_results(&result);
     }
@@ -278,6 +280,7 @@ mod tests {
         let result = ConfluenceSearchResults {
             results: vec![sample_page("999", "Orphan Page", "")],
             total: 1,
+            has_more: false,
         };
         print_search_results(&result);
     }

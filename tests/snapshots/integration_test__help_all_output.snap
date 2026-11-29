@@ -1886,7 +1886,7 @@ Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
 Usage: search [OPTIONS]
 
 Options:
-      --jql <JQL>            Raw JQL query string (e.g., "project = PROJ AND status = Open")
+      --jql <JQL>            Raw JQL query string (e.g., "project = PROJ AND status = Open"). Cannot be combined with the filter flags
       --project <PROJECT>    Filter by project key
       --assignee <ASSIGNEE>  Filter by assignee (display name or email)
       --status <STATUS>      Filter by status name

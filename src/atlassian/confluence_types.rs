@@ -30,8 +30,12 @@ pub struct ConfluenceSearchResult {
 pub struct ConfluenceSearchResults {
     /// Matching pages.
     pub results: Vec<ConfluenceSearchResult>,
-    /// Total number of matching results.
+    /// The number of results returned. Confluence's content search reports
+    /// no count of every match.
     pub total: u32,
+    /// Whether more content matches than was returned: the limit cut the
+    /// results short.
+    pub has_more: bool,
 }
 
 /// A single user hit from `GET /wiki/rest/api/search/user`.
