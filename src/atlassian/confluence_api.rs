@@ -69,7 +69,7 @@ use crate::atlassian::confluence_types::{
     SinceFilter,
     PAGE_CONTENT_TYPE,
 };
-use crate::atlassian::error::AtlassianError;
+use crate::atlassian::error::{summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
@@ -572,13 +572,15 @@ impl ConfluenceApi {
             if status == 403 {
                 anyhow::bail!(
                     "Move failed: insufficient permissions to move page {page_id} \
-                     relative to target {target_id}. Confluence response: {body}"
+                     relative to target {target_id}. Confluence response: {}",
+                    summarize_body(&body)
                 );
             }
             if status == 404 {
                 anyhow::bail!(
                     "Move failed: page {page_id} or target {target_id} not found, \
-                     or insufficient permissions. Confluence response: {body}"
+                     or insufficient permissions. Confluence response: {}",
+                    summarize_body(&body)
                 );
             }
             return Err(AtlassianError::ApiRequestFailed { status, body }.into());
@@ -1412,6 +1414,9 @@ impl ConfluenceApi {
     }
 
     /// Resolves a space ID to a space key via the Confluence API.
+    ///
+    /// A failed lookup is an error: the ID is not the key, and a page read with
+    /// it as one could not be written back.
     async fn resolve_space_key(&self, space_id: &str) -> Result<String> {
         let url = format!(
             "{}/wiki/api/v2/spaces/{}",
@@ -1425,12 +1430,9 @@ impl ConfluenceApi {
             .await
             .context("Failed to fetch Confluence space")?;
 
-        if !response.status().is_success() {
-            // Fall back to using the space ID as key if lookup fails.
-            return Ok(space_id.to_string());
-        }
-
-        let space: ConfluenceSpaceResponse = response
+        let space: ConfluenceSpaceResponse = AtlassianClient::ensure_success(response)
+            .await
+            .with_context(|| format!("Failed to look up the key of Confluence space {space_id}"))?
             .json()
             .await
             .context("Failed to parse Confluence space response")?;
@@ -3013,6 +3015,20 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("HTTP 409"));
     }
 
+    /// Mounts the lookup of space `id`'s key.
+    async fn mount_space(server: &wiremock::MockServer, id: &str) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/spaces/{id}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "key": "ENG" })),
+            )
+            .mount(server)
+            .await;
+    }
+
     /// Updates a page in `status` at version 1, based on that version.
     async fn update_page_in(status: &str) -> (Result<()>, Vec<serde_json::Value>) {
         use crate::atlassian::api::AtlassianApi;
@@ -3036,6 +3052,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(200))
             .mount(&server)
             .await;
+        mount_space(&server, "98765").await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let result = ConfluenceApi::new(client)
@@ -4825,7 +4842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_space_key_fallback_on_error() {
+    async fn resolve_space_key_reports_a_failed_lookup() {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -4836,9 +4853,12 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let key = api.resolve_space_key("unknown").await.unwrap();
-        // Falls back to the space ID when lookup fails
-        assert_eq!(key, "unknown");
+        let err = format!("{:#}", api.resolve_space_key("unknown").await.unwrap_err());
+        assert!(
+            err.contains("Failed to look up the key of Confluence space unknown"),
+            "{err}"
+        );
+        assert!(err.contains("HTTP 404: Not Found"), "{err}");
     }
 
     // ── get_page_comments ─────────────────────────────────────────

@@ -22,7 +22,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceUserSearchResponse, ConfluenceUserSearchResult, ConfluenceUserSearchResults,
 };
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::error::AtlassianError;
+use crate::atlassian::error::{summarize_body, AtlassianError};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
@@ -58,6 +58,52 @@ pub enum AuthService {
     Jira,
     /// Confluence current user.
     Confluence,
+}
+
+impl AuthService {
+    /// The product's name, for messages.
+    const fn product_name(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira",
+            Self::Confluence => "Confluence",
+        }
+    }
+}
+
+/// Says why a current-user request failed, without quoting the response:
+/// credentials the product refused, or a site or product that is not there.
+fn auth_check_failure(service: AuthService, status: u16) -> String {
+    let product = service.product_name();
+    match status {
+        401 | 403 => format!(
+            "Atlassian authentication failed: HTTP {status}: the credentials were rejected, or \
+             the account cannot access {product} on this site"
+        ),
+        404 => format!(
+            "Could not check authentication: HTTP 404: the {product} site was not found or is \
+             not accessible. Check the instance URL, and that the site has {product}"
+        ),
+        500..=599 => format!(
+            "Could not check authentication: HTTP {status}: {product} is unavailable at this \
+             address"
+        ),
+        _ => format!("Atlassian authentication failed: HTTP {status}"),
+    }
+}
+
+/// The login failure Jira reports in `X-Seraph-LoginReason` when it did not
+/// accept the credentials. The response then describes what an anonymous user
+/// would see.
+fn rejected_login(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get_all("x-seraph-loginreason")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find(|reason| matches!(*reason, "AUTHENTICATED_FAILED" | "AUTHENTICATION_DENIED"))
+        .map(str::to_string)
 }
 
 /// Authenticated identity, allowing Cloud and self-hosted user identifiers.
@@ -274,11 +320,10 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
 /// account-ID lookup fails. Includes a short body snippet when the API
 /// returned one so callers can distinguish "not found" from "no permission".
 fn user_lookup_error(status: u16, body: &str) -> String {
-    let snippet = body.trim();
-    if snippet.is_empty() {
+    if body.trim().is_empty() {
         format!("HTTP {status}")
     } else {
-        let snippet: String = snippet.chars().take(200).collect();
+        let snippet: String = summarize_body(body).chars().take(200).collect();
         format!("HTTP {status}: {snippet}")
     }
 }
@@ -7245,14 +7290,29 @@ impl AtlassianClient {
         .context("Failed to send GET request to Atlassian API")
     }
 
+    /// Fails with [`AtlassianError::CredentialsRejected`] when Jira says it did
+    /// not accept the credentials, whatever the status.
+    fn ensure_credentials_accepted(response: &reqwest::Response) -> Result<()> {
+        match rejected_login(response) {
+            Some(reason) => Err(AtlassianError::CredentialsRejected {
+                status: response.status().as_u16(),
+                reason,
+            }
+            .into()),
+            None => Ok(()),
+        }
+    }
+
     /// Returns `response` unchanged if its status is a success, otherwise reads
-    /// the body and fails with [`AtlassianError::ApiRequestFailed`].
+    /// the body and fails with [`AtlassianError::ApiRequestFailed`]. A response
+    /// to rejected credentials fails even when its status is a success.
     ///
     /// Centralises the "check status → read body → build error" block copied
     /// after nearly every request. Call sites that need bespoke diagnostics for
     /// specific status codes (e.g. `jira_write_error`, `confluence_write_error`)
     /// build their error directly instead of using this helper.
     pub(crate) async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
+        Self::ensure_credentials_accepted(&response)?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -7457,6 +7517,7 @@ impl AtlassianClient {
             .await
             .context("Failed to send update request to JIRA API")?;
 
+        Self::ensure_credentials_accepted(&response)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -7561,6 +7622,7 @@ impl AtlassianClient {
             .await
             .context("Failed to send create request to JIRA API")?;
 
+        Self::ensure_credentials_accepted(&response)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -10029,16 +10091,16 @@ impl AtlassianClient {
         let url = format!("{}{path}", self.instance_url);
         let response = self.get_json(&url).await?;
         // Auth diagnostics must not echo a remote body containing credentials.
+        Self::ensure_credentials_accepted(&response)?;
         if !response.status().is_success() {
             anyhow::bail!(
-                "Atlassian authentication failed: HTTP {}",
-                response.status().as_u16()
+                "{}",
+                auth_check_failure(service, response.status().as_u16())
             );
         }
-        let identity: AuthIdentity = response
-            .json()
-            .await
-            .context("Failed to parse authenticated user")?;
+        let identity: AuthIdentity = response.json().await.context(
+            "Failed to parse authenticated user: check that the instance URL is an Atlassian site",
+        )?;
         let has_id = [&identity.account_id, &identity.username, &identity.key]
             .iter()
             .any(|id| id.as_ref().is_some_and(|value| !value.trim().is_empty()));
@@ -10205,6 +10267,115 @@ mod pat_tests {
                 .as_deref(),
             Some("cloud-id")
         );
+    }
+
+    #[tokio::test]
+    async fn probe_failures_say_whether_credentials_or_the_address_are_wrong() {
+        for (status, wanted) in [
+            (
+                401,
+                "the credentials were rejected, or the account cannot access Confluence",
+            ),
+            (
+                403,
+                "the credentials were rejected, or the account cannot access Confluence",
+            ),
+            (
+                404,
+                "the Confluence site was not found or is not accessible",
+            ),
+            (503, "Confluence is unavailable at this address"),
+            (418, "Atlassian authentication failed: HTTP 418"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/rest/api/user/current"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("<html>x</html>"))
+                .mount(&server)
+                .await;
+            let err = bearer(&server.uri())
+                .auth_identity(AuthService::Confluence)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(wanted), "{status}: {err}");
+            assert!(err.contains(&format!("HTTP {status}")), "{err}");
+            assert!(!err.contains("<html>"), "{err}");
+            assert_eq!(
+                err.contains("authentication failed"),
+                matches!(status, 401 | 403 | 418),
+                "{err}"
+            );
+        }
+    }
+
+    /// Jira answers rejected credentials as it would an anonymous user, so a
+    /// success is no more to be trusted than a "does not exist".
+    #[tokio::test]
+    async fn rejected_credentials_are_reported_whatever_the_status() {
+        for (status, reason) in [
+            (200, "AUTHENTICATED_FAILED"),
+            (404, "AUTHENTICATED_FAILED"),
+            (401, "OUT, AUTHENTICATION_DENIED"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("X-Seraph-LoginReason", reason)
+                        .set_body_json(serde_json::json!({"values": [], "isLast": true})),
+                )
+                .mount(&server)
+                .await;
+            let client = bearer(&server.uri());
+            let failures = [
+                client.get_projects(10).await.unwrap_err(),
+                client.get_issue("PROJ-1").await.unwrap_err(),
+                client
+                    .create_issue("PROJ", "Task", "S", None, &[])
+                    .await
+                    .unwrap_err(),
+                client
+                    .update_issue_with_custom_fields(
+                        "PROJ-1",
+                        None,
+                        Some("S"),
+                        &std::collections::BTreeMap::new(),
+                    )
+                    .await
+                    .unwrap_err(),
+                client.auth_identity(AuthService::Jira).await.unwrap_err(),
+            ];
+            let wanted = reason.rsplit(", ").next().unwrap();
+            for err in failures {
+                let message = format!("{err:#}");
+                assert!(
+                    message.contains(&format!(
+                        "the credentials were rejected (HTTP {status}, {wanted})"
+                    )),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_login_reasons_do_not_fail_a_request() {
+        for reason in ["OK", "OUT"] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("X-Seraph-LoginReason", reason)
+                        .set_body_json(
+                            serde_json::json!({"values": [], "total": 0, "isLast": true}),
+                        ),
+                )
+                .mount(&server)
+                .await;
+            let projects = bearer(&server.uri()).get_projects(10).await.unwrap();
+            assert!(projects.projects.is_empty(), "{reason}");
+        }
     }
 
     #[tokio::test]

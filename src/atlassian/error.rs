@@ -1,5 +1,7 @@
 //! Error types for Atlassian operations.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
 
 use crate::atlassian::adf_schema::AdfSchemaViolation;
@@ -13,12 +15,33 @@ pub enum AtlassianError {
     CredentialsNotFound,
 
     /// An Atlassian API request failed.
-    #[error("Atlassian API request failed: HTTP {status}: {body}")]
+    ///
+    /// The message shortens the body (an HTML page is only named), and adds
+    /// what to check when the address or the credentials look wrong.
+    #[error(
+        "Atlassian API request failed: HTTP {status}: {}{}",
+        summarize_body(body),
+        failure_hint(*status, body)
+    )]
     ApiRequestFailed {
         /// HTTP status code.
         status: u16,
-        /// Response body text.
+        /// Response body text, in full.
         body: String,
+    },
+
+    /// Jira did not accept the credentials. It then answers as it would an
+    /// anonymous user, often with an empty result or "does not exist", so the
+    /// response is not used.
+    #[error(
+        "Atlassian authentication failed: the credentials were rejected (HTTP {status}, \
+         {reason}). Check ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN, or ATLASSIAN_PAT"
+    )]
+    CredentialsRejected {
+        /// HTTP status code.
+        status: u16,
+        /// The login failure Jira reported.
+        reason: String,
     },
 
     /// A Confluence page changed after the version an update was based on, so
@@ -99,6 +122,98 @@ pub enum AtlassianError {
         /// Raw response body (kept for callers that want to log it).
         body: String,
     },
+}
+
+/// The most characters of a response body that an error message quotes.
+const MAX_BODY_CHARS: usize = 2000;
+
+/// The most characters of an HTML page's title that an error message quotes.
+const MAX_TITLE_CHARS: usize = 200;
+
+/// Shortens a response body for an error message.
+///
+/// An HTML page is named by its title and size, since its markup says nothing
+/// more; any other body is quoted up to a bound.
+pub(crate) fn summarize_body(body: &str) -> Cow<'_, str> {
+    let text = body.trim();
+    if text.is_empty() {
+        return Cow::Borrowed("(empty response body)");
+    }
+    if is_html(text) {
+        let size = body.len();
+        return Cow::Owned(match html_title(text) {
+            Some(title) => format!("an HTML page titled \"{title}\" ({size} bytes)"),
+            None => format!("an HTML page ({size} bytes)"),
+        });
+    }
+    match text.char_indices().nth(MAX_BODY_CHARS) {
+        Some((end, _)) => Cow::Owned(format!(
+            "{}... ({} bytes in total)",
+            &text[..end],
+            body.len()
+        )),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Whether a response body is an HTML page.
+fn is_html(body: &str) -> bool {
+    let start = body.trim_start();
+    ["<!doctype html", "<html", "<head", "<body"]
+        .iter()
+        .any(|tag| {
+            start
+                .get(..tag.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+        })
+}
+
+/// The text of an HTML page's `<title>`, on one line and bounded.
+fn html_title(html: &str) -> Option<String> {
+    // ASCII lowercasing keeps every byte offset.
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let words = html[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = words
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+    (!title.is_empty()).then_some(title)
+}
+
+/// What to check after a failed request whose cause the response does not make
+/// plain; empty otherwise.
+fn failure_hint(status: u16, body: &str) -> &'static str {
+    // Atlassian Cloud's answers for an address that serves no site.
+    let unavailable = body.contains("Site temporarily unavailable")
+        || (is_html(body)
+            && html_title(body).is_some_and(|title| title.contains("Page Unavailable")));
+    match status {
+        404 | 503 if unavailable => {
+            "\nThe site was not found or is not available: check the instance URL"
+        }
+        // A web page, or the REST layer saying nothing serves the path.
+        404 if is_html(body) || body.contains("null for uri:") => {
+            "\nNo Atlassian API answered at this address: check the instance URL, and that the \
+             site has this product"
+        }
+        401 => "\nCheck the credentials, and that the account has access to this product",
+        // Confluence's answers to credentials it does not accept.
+        403 if body.contains("cannot access Confluence")
+            || body.contains("not permitted to use Confluence") =>
+        {
+            "\nCheck the credentials, and that the account has access to Confluence on this site"
+        }
+        _ => "",
+    }
 }
 
 fn format_diagnosis(diagnosis: &AdfSchemaViolation, hint: Option<&str>) -> String {
@@ -189,6 +304,118 @@ fn format_jira_adf_field_required(fields: &[String], original_message: &str) -> 
 mod tests {
     use super::*;
     use crate::atlassian::adf_schema::Quantifier;
+
+    fn failed(status: u16, body: &str) -> String {
+        AtlassianError::ApiRequestFailed {
+            status,
+            body: body.to_string(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn an_html_error_page_is_named_by_its_title_and_size() {
+        let page = format!(
+            "    \n<!DOCTYPE html><html><head><title>\n  Oops, you&#39;ve found a dead link. - JIRA\n</title></head><body>{}</body></html>",
+            "<div></div>".repeat(5000)
+        );
+        assert_eq!(
+            failed(403, &page),
+            format!(
+                "Atlassian API request failed: HTTP 403: an HTML page titled \"Oops, you've \
+                 found a dead link. - JIRA\" ({} bytes)",
+                page.len()
+            )
+        );
+    }
+
+    #[test]
+    fn an_html_page_without_a_title_is_named_by_its_size() {
+        for page in [
+            "<html><body>x</body></html>",
+            "<HTML><title></title></HTML>",
+        ] {
+            assert_eq!(
+                summarize_body(page),
+                format!("an HTML page ({} bytes)", page.len())
+            );
+        }
+        let long = format!("<html><title>{}</title></html>", "t".repeat(1000));
+        assert!(summarize_body(&long).len() < 300);
+    }
+
+    #[test]
+    fn a_long_body_is_cut_at_a_character_boundary() {
+        let body = "é".repeat(MAX_BODY_CHARS + 1);
+        assert_eq!(
+            summarize_body(&body),
+            format!(
+                "{}... ({} bytes in total)",
+                "é".repeat(MAX_BODY_CHARS),
+                body.len()
+            )
+        );
+        let fits = "é".repeat(MAX_BODY_CHARS);
+        assert_eq!(summarize_body(&fits), fits);
+    }
+
+    #[test]
+    fn a_short_body_is_quoted_and_an_empty_one_named() {
+        assert_eq!(
+            failed(400, " {\"errorMessages\":[\"bad\"]}\n"),
+            "Atlassian API request failed: HTTP 400: {\"errorMessages\":[\"bad\"]}"
+        );
+        assert_eq!(summarize_body("  \n"), "(empty response body)");
+        // Text that only mentions markup is not a page.
+        assert_eq!(summarize_body("expected <html>"), "expected <html>");
+    }
+
+    #[test]
+    fn an_unavailable_site_says_to_check_the_address() {
+        for body in [
+            r#"{"errorMessage": "Site temporarily unavailable", "errorCode": "OTHER"}"#,
+            "<!DOCTYPE html><html><head><title>Atlassian Cloud Notifications - Page Unavailable</title></head></html>",
+        ] {
+            let message = failed(404, body);
+            assert!(
+                message.ends_with(
+                    "\nThe site was not found or is not available: check the instance URL"
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_api_and_a_refused_login_say_what_to_check() {
+        let missing = failed(404, "<html><title>Not found</title></html>");
+        assert!(
+            missing.contains("No Atlassian API answered at this address"),
+            "{missing}"
+        );
+        let refused = failed(401, "Client must be authenticated to access this resource.");
+        assert!(refused.contains("Check the credentials"), "{refused}");
+        for body in [
+            r#"{"statusCode":403,"message":"Request rejected because caller cannot access Confluence"}"#,
+            r#"{"message":"Current user not permitted to use Confluence","statusCode":403}"#,
+        ] {
+            let refused = failed(403, body);
+            assert!(refused.contains("access to Confluence"), "{refused}");
+        }
+        assert_eq!(failed(403, "no permission").lines().count(), 1);
+        let unserved = failed(
+            404,
+            r#"{"message":"null for uri: https://x","status-code":404}"#,
+        );
+        assert!(unserved.contains("No Atlassian API answered"), "{unserved}");
+        // A resource that does not exist needs no advice.
+        assert_eq!(
+            failed(404, "{\"errorMessages\":[\"Issue does not exist\"]}")
+                .lines()
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn credentials_not_found_display() {

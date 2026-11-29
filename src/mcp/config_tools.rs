@@ -23,8 +23,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Report which Atlassian credential scopes have credentials configured. \
                        Returns credential presence flags, auth_mode (basic or bearer), and configuration_state only — NEVER includes the email, API \
-                       token, PAT, or any other secret. The instance URL (non-secret) is returned \
-                       verbatim. Checks local configuration only; it does NOT call the Atlassian \
+                       token, PAT, or any other secret. The instance URL (non-secret) is the one \
+                       requests go to, and instance_source says whether `JIRAIYA_INSTANCE` or \
+                       `ATLASSIAN_INSTANCE_URL` supplied it. Checks local configuration only; it does NOT call the Atlassian \
                        API, read secret files, or run credential helpers to validate the credentials (unlike `jiraiya auth status`, \
                        which signs in and prints the authenticated user). Takes no arguments. \
                        Read-only. Output is YAML."

@@ -106,6 +106,21 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
   these keys for you. Logging in with one mode removes the other mode's keys
   from the same map.
 
+### When a request fails
+
+- **Credentials rejected.** Jira answers a request with rejected credentials as
+  it would an anonymous user, with empty results or "does not exist". jiraiya
+  reads the `X-Seraph-LoginReason` header it sends and fails with
+  `authentication failed: the credentials were rejected` instead. Confluence
+  Cloud sends no such header and answers with 403 or 404; check the credentials
+  with `jiraiya auth status --service confluence`.
+- **Wrong address.** A 404 that says the site is unavailable, or that is an
+  HTML page, is reported with advice to check the instance URL.
+  `jiraiya auth status` reports a 404 as a site or product that was not found,
+  not as a failed sign-in.
+- **Error bodies** are quoted up to 2000 characters. An HTML error page is
+  named by its title and size.
+
 ### `_FILE` and `_COMMAND` companions
 
 `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept a `<NAME>_FILE`
