@@ -238,9 +238,16 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `confluence_comment_reanchor`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
-ADF still errors) but stops before the network call, returning the request it
-would have sent as YAML: `dry_run: true`, the `method` and `path`, and the
-request `body`. A dry run of a link removal does not need `confirm`.
+ADF still errors) but changes nothing, returning the request it would have sent
+as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
+run of a link removal does not need `confirm`.
+
+A few dry runs also read the target, to report what the real call would:
+`jira_write` with a document reads the issue, and `confluence_write` reads the
+page and refuses a document that does not fit it (see
+[Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)).
+Without credentials, `confluence_write` returns the preview with a warning that
+only the input was checked.
 
 ### `confirm: true`
 

@@ -26,8 +26,9 @@ use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
     PageSummaryPage, PAGE_CONTENT_TYPE,
 };
+use crate::atlassian::confluence_write::{check_target, plan_page_write, OnMismatch, PageContent};
 use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
-use crate::atlassian::document::{content_item_to_document, JfmDocument, JfmFrontmatter};
+use crate::atlassian::document::content_item_to_document;
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::download::{
@@ -161,8 +162,14 @@ pub struct ConfluenceWriteParams {
     /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
     #[serde(default)]
     pub format: Option<String>,
-    /// When true, validate and return the would-be request (method, path,
-    /// body) without updating the page. Defaults to `false`.
+    /// Writes a document whose frontmatter describes another page, site or
+    /// content type, applying only its title and body. Without it such a
+    /// document is refused. Defaults to `false`.
+    #[serde(default)]
+    pub allow_mismatch: bool,
+    /// When true, validate, read the page to check the content against it, and
+    /// return the would-be request (method, path, body) without updating the
+    /// page. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -793,37 +800,17 @@ fn render_content_item(
     }
 }
 
-/// Parses `content` into an ADF document, given its format.
+/// Parses `content` into the body to write, with its frontmatter if any.
 ///
-/// For JFM the frontmatter `title` is returned alongside; for ADF the title
-/// is empty (callers provide it separately).
-fn parse_write_content(
-    content: &str,
-    format: ContentFormat,
-) -> Result<(ValidatedAdfDocument, String)> {
-    let (adf, title): (ValidatedAdfDocument, String) = match format {
-        ContentFormat::Jfm => {
-            // JFM inputs with frontmatter are passed as-is; inputs without
-            // frontmatter are treated as raw markdown. The CLI requires
-            // frontmatter, but the MCP caller already passes `id`/`title`
-            // separately, so we don't force it here.
-            if content.starts_with("---\n") {
-                let doc = JfmDocument::parse(content)?;
-                let title = match &doc.frontmatter {
-                    JfmFrontmatter::Confluence(fm) => fm.title.clone(),
-                    JfmFrontmatter::Jira(fm) => fm.summary.clone(),
-                };
-                (markdown_to_validated_adf(&doc.body)?, title)
-            } else {
-                (markdown_to_validated_adf(content)?, String::new())
-            }
-        }
-        ContentFormat::Adf => (
-            ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
-            String::new(),
-        ),
-    };
-    Ok((adf, title))
+/// JFM input with frontmatter is a document, checked against the page it is
+/// written to. Input without frontmatter is raw markdown: the caller already
+/// names the page, so frontmatter is not required.
+fn parse_page_content(content: &str, format: ContentFormat) -> Result<PageContent> {
+    match format {
+        ContentFormat::Jfm if content.starts_with("---\n") => PageContent::from_document(content),
+        ContentFormat::Jfm => PageContent::from_markdown(content),
+        ContentFormat::Adf => PageContent::from_adf_json(content),
+    }
 }
 
 /// Serializes search results as YAML for the tool response body.
@@ -1639,9 +1626,14 @@ impl JiraiyaServer {
                        path the server reads) — not both. Prefer `content_path` when the body is \
                        already on disk: emitting a large body inline is slow, and pages routinely \
                        exceed that threshold; the inline form is fine for short bodies. \
+                       A document with frontmatter is checked against the page: its title and \
+                       body are written, one describing another page, site or content type is \
+                       refused (`allow_mismatch: true` writes its title and body anyway), and \
+                       a changed `space_key`, `parent_id` or `status` is an error (move pages \
+                       with `confluence_move`). \
                        Set `dry_run: true` first when uncertain about required fields or \
-                       formatting — validates the input and returns the request that would be \
-                       sent (method, path, body) without updating the page. \
+                       formatting — validates the input, reads the page, and returns the \
+                       request that would be sent (method, path, body) without updating it. \
                        Mirrors `jiraiya confluence write --force` (and `--dry-run`)."
     )]
     pub async fn confluence_write(
@@ -1655,9 +1647,15 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
-        let text = run_confluence_write(&params.id, &content, format, params.dry_run)
-            .await
-            .map_err(tool_error)?;
+        let text = run_confluence_write(
+            &params.id,
+            &content,
+            format,
+            params.allow_mismatch,
+            params.dry_run,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
@@ -2722,54 +2720,84 @@ async fn run_confluence_write(
     id: &str,
     content: &str,
     format: ContentFormat,
+    allow_mismatch: bool,
     dry_run: bool,
 ) -> Result<String> {
-    let (adf, title) = parse_write_content(content, format)?;
+    let content = parse_page_content(content, format)?;
+    let adf =
+        ValidatedAdfDocument::try_new_with_source(content.adf.clone(), content.source.as_deref())?;
+    let on_mismatch = if allow_mismatch {
+        OnMismatch::Allow
+    } else {
+        OnMismatch::Refuse(Some("set `allow_mismatch: true`"))
+    };
+    // Refuse what can be refused without a request.
+    check_target(&content, id, None, on_mismatch)?;
 
-    if dry_run {
-        // Mirror the `ConfluenceUpdateRequest` wire body. The current version
-        // number and (when no new title is supplied) the current title are
-        // fetched at send time, so `version.number` is omitted here. On the
-        // wire the ADF is embedded as a JSON string under `body.value`; it is
-        // shown here as a nested value for readability.
-        let mut body = serde_json::Map::new();
-        body.insert("id".to_string(), serde_json::Value::String(id.to_string()));
-        body.insert(
-            "status".to_string(),
-            serde_json::Value::String("current".to_string()),
-        );
-        if title.is_empty() {
-            body.insert(
-                "title".to_string(),
-                serde_json::Value::String("<current title kept at send time>".to_string()),
-            );
-        } else {
-            body.insert("title".to_string(), serde_json::Value::String(title));
+    let (client, instance_url) = match create_client() {
+        Ok(client) => client,
+        // A dry run stays usable as an offline check of the input; it just
+        // cannot say how the page would change.
+        Err(err) if dry_run => {
+            let preview = confluence_write_dry_run_preview(id, content.title(), &adf)?;
+            return Ok(format!(
+                "warning: the page was not read ({err:#}); only the input was checked\n{preview}"
+            ));
         }
-        body.insert(
-            "body".to_string(),
-            serde_json::json!({
-                "representation": "atlas_doc_format",
-                "value": serde_json::to_value(&adf)
-                    .context("Failed to serialize ADF document")?,
-            }),
-        );
-        return dry_run_request_yaml(
-            "PUT",
-            format!("/wiki/api/v2/pages/{}", path_segment("page ID", id)?),
-            Some(serde_json::Value::Object(body)),
-        );
+        Err(err) => return Err(err),
+    };
+    let api = ConfluenceApi::new(client);
+    let current = api.get_content(id).await?;
+    let plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch)?;
+    let mut report = String::new();
+    for warning in &plan.warnings {
+        report.push_str("warning: ");
+        report.push_str(warning);
+        report.push('\n');
     }
 
-    let (client, _instance_url) = create_client()?;
-    let api = ConfluenceApi::new(client);
-    let title_ref = if title.is_empty() {
-        None
-    } else {
-        Some(title.as_str())
-    };
-    api.update_content(id, &adf, title_ref).await?;
-    Ok(format!("Updated {id}"))
+    if dry_run {
+        report.push_str(&confluence_write_dry_run_preview(
+            id,
+            Some(plan.resulting_title()),
+            &adf,
+        )?);
+        return Ok(report);
+    }
+
+    api.update_content(id, &adf, plan.title.as_deref()).await?;
+    report.push_str(&format!("Updated {id}"));
+    if plan.title.is_some() {
+        report.push_str(&format!("\nTitle: {}", plan.describe_title()));
+    }
+    Ok(report)
+}
+
+/// Builds the would-be `PUT /wiki/api/v2/pages/{id}` request for a write
+/// dry-run, mirroring the `ConfluenceUpdateRequest` wire body. The version
+/// number is chosen at send time, so it is omitted here, as is a title that is
+/// unknown because the page was not read. On the wire the ADF is embedded as a
+/// JSON string under `body.value`; it is shown here as a nested value for
+/// readability.
+fn confluence_write_dry_run_preview(
+    id: &str,
+    title: Option<&str>,
+    adf: &ValidatedAdfDocument,
+) -> Result<String> {
+    let body = serde_json::json!({
+        "id": id,
+        "status": "current",
+        "title": title.unwrap_or("<current title kept at send time>"),
+        "body": {
+            "representation": "atlas_doc_format",
+            "value": serde_json::to_value(adf).context("Failed to serialize ADF document")?,
+        },
+    });
+    dry_run_request_yaml(
+        "PUT",
+        format!("/wiki/api/v2/pages/{}", path_segment("page ID", id)?),
+        Some(body),
+    )
 }
 
 async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<()> {
@@ -2988,41 +3016,34 @@ mod tests {
         );
     }
 
-    // ── parse_write_content ────────────────────────────────────────
+    // ── parse_page_content ─────────────────────────────────────────
 
     #[test]
-    fn parse_write_content_jfm_without_frontmatter_yields_empty_title() {
-        let (adf, title) = parse_write_content("Hello world", ContentFormat::Jfm).unwrap();
-        assert!(title.is_empty());
-        assert!(!adf.content.is_empty());
+    fn parse_page_content_jfm_without_frontmatter_is_raw_markdown() {
+        let content = parse_page_content("Hello world", ContentFormat::Jfm).unwrap();
+        assert!(content.frontmatter.is_none());
+        assert!(!content.adf.content.is_empty());
     }
 
     #[test]
-    fn parse_write_content_jfm_with_frontmatter_extracts_title() {
+    fn parse_page_content_jfm_with_frontmatter_is_a_document() {
         let input = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: My Page\nspace_key: ENG\n---\n\nBody\n";
-        let (adf, title) = parse_write_content(input, ContentFormat::Jfm).unwrap();
-        assert_eq!(title, "My Page");
-        assert!(!adf.content.is_empty());
+        let content = parse_page_content(input, ContentFormat::Jfm).unwrap();
+        assert_eq!(content.title(), Some("My Page"));
+        assert!(!content.adf.content.is_empty());
     }
 
     #[test]
-    fn parse_write_content_jfm_with_jira_frontmatter_uses_summary() {
-        let input = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Jira Summary\n---\n\nBody\n";
-        let (_adf, title) = parse_write_content(input, ContentFormat::Jfm).unwrap();
-        assert_eq!(title, "Jira Summary");
-    }
-
-    #[test]
-    fn parse_write_content_adf_roundtrips() {
+    fn parse_page_content_adf_roundtrips() {
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Hi"}]}]}"#;
-        let (adf, title) = parse_write_content(adf_json, ContentFormat::Adf).unwrap();
-        assert!(title.is_empty());
-        assert_eq!(adf.content.len(), 1);
+        let content = parse_page_content(adf_json, ContentFormat::Adf).unwrap();
+        assert!(content.title().is_none());
+        assert_eq!(content.adf.content.len(), 1);
     }
 
     #[test]
-    fn parse_write_content_adf_invalid_errors() {
-        assert!(parse_write_content("not json", ContentFormat::Adf).is_err());
+    fn parse_page_content_adf_invalid_errors() {
+        assert!(parse_page_content("not json", ContentFormat::Adf).is_err());
     }
 
     // ── build_download_summary ─────────────────────────────────────
@@ -3489,7 +3510,7 @@ mod tests {
     async fn run_confluence_write_rejects_invalid_adf_nesting() {
         // Issue #714: validation runs before any HTTP call.
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false)
+        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -3799,7 +3820,8 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let result = run_confluence_write("12345", "New body", ContentFormat::Jfm, false).await;
+        let result =
+            run_confluence_write("12345", "New body", ContentFormat::Jfm, false, false).await;
         assert!(result.is_ok(), "got: {result:?}");
     }
 
@@ -3827,7 +3849,8 @@ mod tests {
         let _env = EnvGuard::set(&server.uri());
 
         let adf_json = r#"{"version":1,"type":"doc","content":[]}"#;
-        let result = run_confluence_write("12345", adf_json, ContentFormat::Adf, false).await;
+        let result =
+            run_confluence_write("12345", adf_json, ContentFormat::Adf, false, false).await;
         assert!(result.is_ok(), "got: {result:?}");
     }
 
@@ -3957,24 +3980,19 @@ mod tests {
         assert!(summary.contains("Root Page"));
     }
 
-    // ── run_confluence_write JFM with frontmatter (covers title.as_str() branch) ────
+    // ── run_confluence_write with a document ───────────────────────
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn run_confluence_write_jfm_with_frontmatter_sends_title() {
-        let _lock = env_lock();
+    /// Mounts page `12345` and its space, accepting updates, then writes the
+    /// document `frontmatter` describes to it. `INSTANCE` in the frontmatter
+    /// stands for the mock site. Returns the result and the updates sent. The
+    /// caller holds [`env_lock`].
+    async fn write_document(
+        frontmatter: &str,
+        allow_mismatch: bool,
+        dry_run: bool,
+    ) -> (Result<String>, Vec<serde_json::Value>) {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "12345",
-                "title": "Old",
-                "status": "current",
-                "spaceId": "98765",
-                "version": {"number": 3},
-                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
-            })))
-            .mount(&server)
-            .await;
+        mock_page(&server, "12345").await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
@@ -3982,9 +4000,86 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let content = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: New Title\nspace_key: ENG\n---\n\nBody\n";
-        let result = run_confluence_write("12345", content, ContentFormat::Jfm, false).await;
-        assert!(result.is_ok(), "got: {result:?}");
+        let content =
+            format!("---\n{frontmatter}\n---\n\nBody\n").replace("INSTANCE", &server.uri());
+        let result = run_confluence_write(
+            "12345",
+            &content,
+            ContentFormat::Jfm,
+            allow_mismatch,
+            dry_run,
+        )
+        .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        (result, sent)
+    }
+
+    const OWN_PAGE: &str =
+        "type: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: New Title\nspace_key: ENG";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_sends_the_documents_title() {
+        let _lock = env_lock();
+        let (result, sent) = write_document(OWN_PAGE, false, false).await;
+        let report = result.unwrap();
+        assert!(
+            report.contains("Title: New Title (was: Mock Page)"),
+            "{report}"
+        );
+        assert_eq!(sent[0]["title"], "New Title");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_refuses_another_pages_document() {
+        let _lock = env_lock();
+        let other = OWN_PAGE.replace("'12345'", "'999'");
+        for dry_run in [false, true] {
+            let (result, sent) = write_document(&other, false, dry_run).await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("`page_id` is 999"), "{message}");
+            assert!(message.contains("allow_mismatch"), "{message}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_allow_mismatch_applies_title_and_body_with_a_warning() {
+        let _lock = env_lock();
+        let other = OWN_PAGE.replace("'12345'", "'999'");
+        let (result, sent) = write_document(&other, true, false).await;
+        assert!(result.unwrap().starts_with("warning: "));
+        assert_eq!(sent[0]["id"], "12345");
+        assert_eq!(sent[0]["title"], "New Title");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_refuses_a_changed_parent_or_space() {
+        let _lock = env_lock();
+        for line in ["parent_id: '5'", "status: draft"] {
+            let (result, sent) = write_document(&format!("{OWN_PAGE}\n{line}"), false, false).await;
+            assert!(result.is_err(), "{line}");
+            assert!(sent.is_empty());
+        }
+        let (result, sent) = write_document(&OWN_PAGE.replace("ENG", "OPS"), false, false).await;
+        assert!(result.unwrap_err().to_string().contains("space_key"));
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_dry_run_reads_the_page_and_sends_nothing() {
+        let _lock = env_lock();
+        let (result, sent) = write_document(OWN_PAGE, false, true).await;
+        let yaml = result.unwrap();
+        assert!(yaml.contains("dry_run: true"));
+        assert!(yaml.contains("title: New Title"));
+        assert!(sent.is_empty());
     }
 
     // ── Tool handler bodies (direct invocation via Parameters) ────
@@ -4782,6 +4877,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -4825,6 +4921,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -4842,6 +4939,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -4861,6 +4959,7 @@ mod tests {
         let server = make_server();
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -4879,6 +4978,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -4897,6 +4997,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
+                allow_mismatch: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -6673,38 +6774,37 @@ mod tests {
         assert!(yaml.contains("Doc Title"));
     }
 
-    #[tokio::test]
-    async fn run_confluence_write_dry_run_returns_request_without_calling_api() {
-        let yaml = run_confluence_write("12345", "# Hello", ContentFormat::Jfm, true)
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_dry_run_returns_the_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mock_page(&server, "12345").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let yaml = run_confluence_write("12345", "# Hello", ContentFormat::Jfm, false, true)
             .await
             .unwrap();
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("method: PUT"));
         assert!(yaml.contains("path: /wiki/api/v2/pages/12345"));
+        assert!(yaml.contains("title: Mock Page"));
         assert!(yaml.contains("atlas_doc_format"));
     }
 
     #[tokio::test]
     async fn run_confluence_write_dry_run_still_validates_adf() {
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, true)
+        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid ADF nesting"));
     }
 
-    #[tokio::test]
-    async fn run_confluence_write_dry_run_with_frontmatter_title_includes_it() {
-        // JFM frontmatter carries a title, exercising the non-empty-title
-        // branch of the write dry-run preview (the empty-title branch is
-        // covered by the no-frontmatter test above).
-        let content = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: New Title\nspace_key: ENG\n---\n\nBody\n";
-        let yaml = run_confluence_write("12345", content, ContentFormat::Jfm, true)
-            .await
+    #[test]
+    fn confluence_write_dry_run_preview_without_a_page_marks_the_title_unknown() {
+        let yaml = confluence_write_dry_run_preview("12345", None, &ValidatedAdfDocument::empty())
             .unwrap();
-        assert!(yaml.contains("dry_run: true"));
-        assert!(yaml.contains("method: PUT"));
-        assert!(yaml.contains("title: New Title"));
+        assert!(yaml.contains("<current title kept at send time>"));
     }
 
     // ── comment audit / reanchor (issue #1092) ──────────────────────

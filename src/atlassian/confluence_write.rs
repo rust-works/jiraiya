@@ -1,0 +1,589 @@
+//! Plans what writing content to an existing Confluence page does.
+//!
+//! `confluence write`, `confluence edit` and the `confluence_write` MCP tool
+//! all go through [`plan_page_write`], so a document means the same thing on
+//! each of them: its body and title are written, and frontmatter that a write
+//! cannot apply is rejected rather than dropped. A document that describes
+//! another page, site or content type is refused unless the caller allows it.
+//!
+//! Nothing here sends a request. Callers read the page, plan the write against
+//! it and send the result themselves.
+
+use std::collections::BTreeSet;
+
+use anyhow::{bail, Result};
+
+use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::document::{
+    split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
+};
+
+/// Frontmatter keys a `type: confluence` document may carry.
+const FRONTMATTER_KEYS: [&str; 8] = [
+    "type",
+    "instance",
+    "page_id",
+    "title",
+    "space_key",
+    "status",
+    "version",
+    "parent_id",
+];
+
+/// Content addressed at an existing page: a converted body, with the
+/// frontmatter it came with, if any.
+#[derive(Debug, Clone)]
+pub struct PageContent {
+    /// Frontmatter of a JFM document; `None` for bare markdown or ADF.
+    pub frontmatter: Option<JfmFrontmatter>,
+
+    /// Converted body. Not yet validated.
+    pub adf: AdfDocument,
+
+    /// Markdown the body was converted from, for validation diagnostics.
+    pub source: Option<String>,
+
+    /// Frontmatter keys the document spells out. An omitted field is left
+    /// alone, while a field present but empty asks for a change.
+    present: BTreeSet<String>,
+}
+
+impl PageContent {
+    /// Parses a JFM document, rejecting frontmatter keys of a
+    /// `type: confluence` document that no write would apply.
+    ///
+    /// A `type: jira` document parses too: [`plan_page_write`] decides whether
+    /// it may be written to a page.
+    pub fn from_document(input: &str) -> Result<Self> {
+        let document = JfmDocument::parse(input)?;
+        let (yaml, _) = split_frontmatter(input)?;
+        let mapping: serde_norway::Mapping = match yaml {
+            Some(yaml) => serde_norway::from_str(yaml).unwrap_or_default(),
+            None => serde_norway::Mapping::new(),
+        };
+        let present: BTreeSet<String> = mapping
+            .keys()
+            .map(|key| match key.as_str() {
+                Some(name) => name.to_string(),
+                None => format!("{key:?}"),
+            })
+            .collect();
+
+        if matches!(document.frontmatter, JfmFrontmatter::Confluence(_)) {
+            let unknown: Vec<&str> = present
+                .iter()
+                .map(String::as_str)
+                .filter(|key| !FRONTMATTER_KEYS.contains(key))
+                .collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "Unknown Confluence frontmatter key(s): {}. Supported keys are {}",
+                    unknown.join(", "),
+                    FRONTMATTER_KEYS.join(", ")
+                );
+            }
+        }
+
+        let adf = markdown_to_adf(&document.body)?;
+        Ok(Self {
+            frontmatter: Some(document.frontmatter),
+            adf,
+            source: Some(document.body),
+            present,
+        })
+    }
+
+    /// Converts markdown that carries no frontmatter.
+    pub fn from_markdown(markdown: &str) -> Result<Self> {
+        Ok(Self {
+            frontmatter: None,
+            adf: markdown_to_adf(markdown)?,
+            source: Some(markdown.to_string()),
+            present: BTreeSet::new(),
+        })
+    }
+
+    /// Parses an ADF JSON body.
+    pub fn from_adf_json(json: &str) -> Result<Self> {
+        Ok(Self {
+            frontmatter: None,
+            adf: AdfDocument::from_json_str(json)?,
+            source: None,
+            present: BTreeSet::new(),
+        })
+    }
+
+    /// The title the document asks for, when it names one.
+    pub fn title(&self) -> Option<&str> {
+        self.frontmatter
+            .as_ref()
+            .map(JfmFrontmatter::title)
+            .filter(|title| !title.trim().is_empty())
+    }
+}
+
+/// What to do with a document that describes another page, site or content
+/// type than the one being written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnMismatch {
+    /// Fail. The string, if any, tells the user how to write it regardless.
+    Refuse(Option<&'static str>),
+    /// Write its title and body, and nothing else.
+    Allow,
+}
+
+/// A write to an existing page, checked against that page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageWritePlan {
+    /// Title to set; `None` keeps the current one.
+    pub title: Option<String>,
+
+    /// The page's title before the write.
+    pub current_title: String,
+
+    /// What the document asked for that will not be applied.
+    pub warnings: Vec<String>,
+}
+
+impl PageWritePlan {
+    /// The title the page has after the write.
+    pub fn resulting_title(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.current_title)
+    }
+
+    /// Says what happens to the title.
+    pub fn describe_title(&self) -> String {
+        match &self.title {
+            Some(title) => format!("{title} (was: {})", self.current_title),
+            None => format!("{} (unchanged)", self.current_title),
+        }
+    }
+}
+
+/// Fails, unless `on_mismatch` allows it, when `content` describes something
+/// other than page `page_id` on the site at `instance_url`. Returns the
+/// differences that were allowed.
+///
+/// Needs no request, so callers run it before making any. `instance_url` is
+/// `None` while it is not yet known, which leaves the site unchecked.
+pub fn check_target(
+    content: &PageContent,
+    page_id: &str,
+    instance_url: Option<&str>,
+    on_mismatch: OnMismatch,
+) -> Result<Vec<String>> {
+    let mismatches = match &content.frontmatter {
+        Some(frontmatter) => target_mismatches(frontmatter, page_id, instance_url),
+        None => Vec::new(),
+    };
+    match on_mismatch {
+        OnMismatch::Refuse(hint) if !mismatches.is_empty() => {
+            let hint = hint.map(|hint| {
+                format!(". To write only its title and body to page {page_id} anyway, {hint}")
+            });
+            bail!(
+                "Refusing to write page {page_id}: {}. Write the document where it belongs, \
+                 or change or remove the frontmatter lines that differ{}",
+                mismatches.join("; "),
+                hint.unwrap_or_default()
+            )
+        }
+        _ => Ok(mismatches),
+    }
+}
+
+/// Plans writing `content` to `current`, the page `page_id` as it stands.
+///
+/// Fails when the document describes something else (see [`check_target`]) or
+/// asks for a change to `space_key`, `parent_id` or `status`, none of which a
+/// write can make.
+pub fn plan_page_write(
+    content: &PageContent,
+    page_id: &str,
+    current: &ContentItem,
+    instance_url: &str,
+    on_mismatch: OnMismatch,
+) -> Result<PageWritePlan> {
+    let mismatches = check_target(content, page_id, Some(instance_url), on_mismatch)?;
+
+    let mut plan = PageWritePlan {
+        title: None,
+        current_title: current.title.clone(),
+        warnings: Vec::new(),
+    };
+    let Some(frontmatter) = &content.frontmatter else {
+        return Ok(plan);
+    };
+
+    if !mismatches.is_empty() {
+        plan.warnings.push(format!(
+            "writing a document that does not describe page {page_id} ({}); only its title \
+             and body are applied",
+            mismatches.join("; ")
+        ));
+    } else if let JfmFrontmatter::Confluence(frontmatter) = frontmatter {
+        check_metadata(frontmatter, &content.present, page_id, current)?;
+        // Without a `page_id` the document is not tied to a page, so another
+        // site is only worth mentioning.
+        if !frontmatter.instance.trim().is_empty()
+            && !same_site(&frontmatter.instance, instance_url)
+        {
+            plan.warnings.push(format!(
+                "the document's `instance` is {}, but it is being written to {instance_url}",
+                frontmatter.instance
+            ));
+        }
+    }
+
+    match content.title() {
+        Some(title) if title != current.title => plan.title = Some(title.to_string()),
+        Some(_) => {}
+        None => plan
+            .warnings
+            .push("the document's title is empty; the current title is kept".to_string()),
+    }
+
+    Ok(plan)
+}
+
+/// Ways in which `frontmatter` describes something other than the target.
+fn target_mismatches(
+    frontmatter: &JfmFrontmatter,
+    page_id: &str,
+    instance_url: Option<&str>,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    let described = frontmatter.id().trim();
+    match frontmatter {
+        JfmFrontmatter::Jira(_) => mismatches.push(if described.is_empty() {
+            "it is a `type: jira` document, not `type: confluence`".to_string()
+        } else {
+            format!("it is a `type: jira` document (issue {described}), not `type: confluence`")
+        }),
+        JfmFrontmatter::Confluence(_) => {
+            if !described.is_empty() && described != page_id {
+                mismatches.push(format!("its `page_id` is {described}, not {page_id}"));
+            }
+        }
+    }
+
+    let instance = frontmatter.instance().trim();
+    if let Some(instance_url) = instance_url {
+        // A page ID only identifies a page together with its site.
+        if !described.is_empty() && !instance.is_empty() && !same_site(instance, instance_url) {
+            mismatches.push(format!(
+                "its `instance` is {instance}, but the target is on {instance_url}"
+            ));
+        }
+    }
+    mismatches
+}
+
+/// Rejects frontmatter that asks to change what a write cannot.
+fn check_metadata(
+    frontmatter: &ConfluenceFrontmatter,
+    present: &BTreeSet<String>,
+    page_id: &str,
+    current: &ContentItem,
+) -> Result<()> {
+    let ContentMetadata::Confluence {
+        space_key,
+        status,
+        parent_id,
+        ..
+    } = &current.metadata
+    else {
+        bail!("Page {page_id} was not read as a Confluence page");
+    };
+    let mut refused = Vec::new();
+
+    let wanted_space = frontmatter.space_key.trim();
+    if !wanted_space.is_empty() && !wanted_space.eq_ignore_ascii_case(space_key) {
+        refused.push(format!(
+            "`space_key` is {wanted_space} but the page is in space {space_key}; a write cannot \
+             move a page to another space"
+        ));
+    }
+
+    if present.contains("parent_id") {
+        let wanted = frontmatter
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if wanted != parent_id.as_deref() {
+            refused.push(format!(
+                "`parent_id` is {} but the page's parent is {}; a write does not move pages (use \
+                 `jiraiya confluence move` or the `confluence_move` tool)",
+                wanted.unwrap_or("empty"),
+                parent_id.as_deref().unwrap_or("empty")
+            ));
+        }
+    }
+
+    if let (Some(wanted), Some(status)) = (frontmatter.status.as_deref(), status.as_deref()) {
+        let wanted = wanted.trim();
+        if !wanted.is_empty() && !wanted.eq_ignore_ascii_case(status) {
+            refused.push(format!(
+                "`status` is {wanted} but the page is {status}; a write does not change a page's \
+                 status"
+            ));
+        }
+    }
+
+    if !refused.is_empty() {
+        bail!(
+            "The document asks for changes a write cannot make to page {page_id}: {}. Restore or \
+             remove those lines",
+            refused.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Whether two instance URLs name the same site. The scheme, the host's case,
+/// a default port, a trailing slash and a trailing `/wiki` are ignored.
+fn same_site(a: &str, b: &str) -> bool {
+    fn site(url: &str) -> String {
+        let url = url.trim().trim_end_matches('/');
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let rest = rest.strip_suffix("/wiki").unwrap_or(rest);
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = host.to_ascii_lowercase();
+        let host = host
+            .strip_suffix(":443")
+            .or_else(|| host.strip_suffix(":80"))
+            .unwrap_or(&host);
+        format!("{host}{path}")
+    }
+    site(a) == site(b)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const SITE: &str = "https://org.atlassian.net";
+
+    const DOCUMENT: &str = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: Old Title\nspace_key: ENG\nstatus: current\nversion: 3\nparent_id: '100'\n---\n\nBody\n";
+
+    fn page() -> ContentItem {
+        ContentItem {
+            id: "12345".to_string(),
+            title: "Old Title".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Confluence {
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(3),
+                parent_id: Some("100".to_string()),
+            },
+        }
+    }
+
+    fn content(from: &str, to: &str) -> PageContent {
+        assert!(DOCUMENT.contains(from), "{from:?}");
+        PageContent::from_document(&DOCUMENT.replacen(from, to, 1)).unwrap()
+    }
+
+    fn plan(content: &PageContent, on_mismatch: OnMismatch) -> Result<PageWritePlan> {
+        plan_page_write(content, "12345", &page(), SITE, on_mismatch)
+    }
+
+    fn refusal(from: &str, to: &str) -> String {
+        plan(&content(from, to), OnMismatch::Refuse(Some("pass --x")))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn an_unchanged_document_changes_no_metadata() {
+        let plan = plan(&content("Body", "Body"), OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.title, None);
+        assert_eq!(plan.resulting_title(), "Old Title");
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn a_changed_title_is_applied() {
+        let plan = plan(
+            &content("title: Old Title", "title: New Title"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.title.as_deref(), Some("New Title"));
+        assert_eq!(plan.describe_title(), "New Title (was: Old Title)");
+    }
+
+    #[test]
+    fn an_empty_title_keeps_the_current_one_with_a_warning() {
+        let plan = plan(
+            &content("title: Old Title", "title: ''"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.title, None);
+        assert!(plan.warnings[0].contains("title is empty"));
+    }
+
+    #[test]
+    fn another_pages_document_is_refused_with_the_override_hint() {
+        let message = refusal("page_id: '12345'", "page_id: '999'");
+        assert!(message.contains("`page_id` is 999, not 12345"), "{message}");
+        assert!(message.contains("pass --x"), "{message}");
+    }
+
+    #[test]
+    fn a_refusal_without_a_hint_offers_no_override() {
+        let message = plan(
+            &content("page_id: '12345'", "page_id: '999'"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!message.contains("anyway"), "{message}");
+    }
+
+    #[test]
+    fn a_document_from_another_site_is_refused() {
+        let message = refusal(
+            "instance: https://org.atlassian.net",
+            "instance: https://other.atlassian.net",
+        );
+        assert!(message.contains("other.atlassian.net"), "{message}");
+    }
+
+    #[test]
+    fn spellings_of_one_site_are_equal() {
+        for instance in [
+            "https://ORG.atlassian.net/",
+            "http://org.atlassian.net",
+            "https://org.atlassian.net:443",
+            "https://org.atlassian.net/wiki/",
+            "org.atlassian.net",
+        ] {
+            assert!(same_site(instance, SITE), "{instance}");
+        }
+        assert!(!same_site("https://org.atlassian.net.example.com", SITE));
+        assert!(!same_site(
+            "https://api.atlassian.com/ex/confluence/a",
+            "https://api.atlassian.com/ex/confluence/b"
+        ));
+    }
+
+    #[test]
+    fn a_jira_document_is_refused_unless_allowed() {
+        let jira = PageContent::from_document(
+            "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Summary\n---\n\nBody\n",
+        )
+        .unwrap();
+        let message = plan(&jira, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`type: jira` document (issue PROJ-1)"));
+
+        let allowed = plan(&jira, OnMismatch::Allow).unwrap();
+        assert_eq!(allowed.title.as_deref(), Some("Summary"));
+        assert!(allowed.warnings[0].contains("only its title and body"));
+    }
+
+    #[test]
+    fn an_allowed_foreign_document_applies_only_title_and_body() {
+        let foreign = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '999'\ntitle: Copy\nspace_key: OTHER\nstatus: draft\nparent_id: '7'\n---\n\nBody\n",
+        )
+        .unwrap();
+        let plan = plan(&foreign, OnMismatch::Allow).unwrap();
+        assert_eq!(plan.title.as_deref(), Some("Copy"));
+        assert_eq!(plan.warnings.len(), 1);
+    }
+
+    #[test]
+    fn allowing_a_mismatch_does_not_relax_checks_on_the_pages_own_document() {
+        let changed = content("space_key: ENG", "space_key: OTHER");
+        assert!(plan(&changed, OnMismatch::Allow).is_err());
+    }
+
+    #[test]
+    fn changes_a_write_cannot_make_are_refused() {
+        for (from, to, expected) in [
+            ("space_key: ENG", "space_key: OPS", "space_key"),
+            ("parent_id: '100'", "parent_id: '200'", "confluence move"),
+            ("parent_id: '100'", "parent_id: ''", "parent_id"),
+            ("parent_id: '100'", "parent_id:", "parent_id"),
+            ("status: current", "status: draft", "status"),
+        ] {
+            let message = refusal(from, to);
+            assert!(message.contains("cannot make"), "{to}: {message}");
+            assert!(message.contains(expected), "{to}: {message}");
+        }
+    }
+
+    #[test]
+    fn omitted_metadata_is_left_alone() {
+        for line in ["status: current\n", "parent_id: '100'\n", "version: 3\n"] {
+            let plan = plan(&content(line, ""), OnMismatch::Refuse(None)).unwrap();
+            assert!(plan.warnings.is_empty(), "{line}: {:?}", plan.warnings);
+        }
+    }
+
+    #[test]
+    fn space_keys_and_statuses_ignore_case() {
+        plan(
+            &content("space_key: ENG", "space_key: eng"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        plan(
+            &content("status: current", "status: Current"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_document_without_a_page_id_may_come_from_another_site() {
+        let unbound = PageContent::from_document(
+            "---\ntype: confluence\ninstance: https://other.atlassian.net\ntitle: Old Title\nspace_key: ENG\n---\n\nBody\n",
+        )
+        .unwrap();
+        let plan = plan(&unbound, OnMismatch::Refuse(None)).unwrap();
+        assert!(plan.warnings[0].contains("other.atlassian.net"));
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let err = PageContent::from_document(&DOCUMENT.replacen(
+            "version: 3",
+            "labels: [a]\nparent: '5'",
+            1,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("labels, parent"), "{err}");
+    }
+
+    #[test]
+    fn content_without_frontmatter_keeps_the_title() {
+        for content in [
+            PageContent::from_markdown("Body").unwrap(),
+            PageContent::from_adf_json(r#"{"version":1,"type":"doc","content":[]}"#).unwrap(),
+        ] {
+            let plan = plan(&content, OnMismatch::Refuse(None)).unwrap();
+            assert_eq!(plan.title, None);
+            assert!(plan.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_site_is_unchecked_until_known() {
+        let other = content(
+            "instance: https://org.atlassian.net",
+            "instance: https://other.atlassian.net",
+        );
+        assert!(check_target(&other, "12345", None, OnMismatch::Refuse(None)).is_ok());
+    }
+}

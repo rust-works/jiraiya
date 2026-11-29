@@ -10,6 +10,7 @@ use crate::atlassian::adf_validated::{validate_with_source, ValidatedAdfDocument
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_write::{plan_page_write, OnMismatch, PageContent};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, JfmDocument, JfmFrontmatter,
@@ -204,6 +205,21 @@ pub fn print_create_dry_run(
     Ok(())
 }
 
+/// Asks whether to apply the changes just described, printing `Cancelled.` for
+/// any answer but `y`.
+pub fn confirm_apply() -> Result<bool> {
+    print!("\nApply changes? [y/N] ");
+    io::stdout().flush()?;
+
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let confirmed = answer.trim().eq_ignore_ascii_case("y");
+    if !confirmed {
+        println!("Cancelled.");
+    }
+    Ok(confirmed)
+}
+
 /// Confirms and pushes content to the target.
 pub async fn run_write(
     id: &str,
@@ -217,13 +233,7 @@ pub async fn run_write(
         if !title.is_empty() {
             println!("  Title: {title}");
         }
-        print!("\nApply changes? [y/N] ");
-        io::stdout().flush()?;
-
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
+        if !confirm_apply()? {
             return Ok(());
         }
     }
@@ -262,13 +272,7 @@ pub async fn run_write_jira_with_resolved_fields(
         if !custom_fields.is_empty() {
             println!("  Custom fields: {}", custom_fields.len());
         }
-        print!("\nApply changes? [y/N] ");
-        io::stdout().flush()?;
-
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
+        if !confirm_apply()? {
             return Ok(());
         }
     }
@@ -397,13 +401,7 @@ pub async fn run_write_jira_document(
     if !force {
         println!("About to update {key}:");
         print!("{}", describe_jira_plan(plan, description_adf.is_some()));
-        print!("\nApply changes? [y/N] ");
-        io::stdout().flush()?;
-
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
+        if !confirm_apply()? {
             return Ok(());
         }
     }
@@ -450,14 +448,12 @@ pub fn print_jira_offline_dry_run(
     print_adf_and_validation(adf, Some(&document.body))
 }
 
-/// Interactive fetch-edit-push cycle for content with a title and a body.
+/// Interactive fetch-edit-push cycle for a Confluence page. Applies the title
+/// and body, and rejects frontmatter changes a write cannot make.
 pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> Result<()> {
-    use tracing::debug;
-
     // 1. Fetch the content
     println!("Fetching {id}...");
     let item = api.get_content(id).await?;
-    let original_title = item.title.clone();
 
     // 2. Convert to JFM document
     let doc = content_item_to_document(&item, instance_url)?;
@@ -469,32 +465,43 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
         return Ok(());
     };
 
-    let final_doc = JfmDocument::parse(&final_content)?;
-    debug!(
-        "Parsed JFM document, body length: {} bytes",
-        final_doc.body.len()
-    );
+    apply_page_edit(id, api, instance_url, &item, &final_content).await
+}
 
-    let adf = markdown_to_adf(&final_doc.body)?;
+/// Writes the page document the editor returned, checked against `original`,
+/// the page the editor was given.
+async fn apply_page_edit(
+    id: &str,
+    api: &dyn AtlassianApi,
+    instance_url: &str,
+    original: &ContentItem,
+    final_content: &str,
+) -> Result<()> {
+    use tracing::debug;
+
+    let content = PageContent::from_document(final_content)?;
     debug!(
         "Converted to ADF with {} top-level nodes",
-        adf.content.len()
+        content.adf.content.len()
     );
     if tracing::enabled!(tracing::Level::TRACE) {
-        let adf_json = serde_json::to_string_pretty(&adf)
+        let adf_json = serde_json::to_string_pretty(&content.adf)
             .unwrap_or_else(|e| format!("<serialization error: {e}>"));
         tracing::trace!("ADF payload:\n{adf_json}");
     }
-    let validated = ValidatedAdfDocument::try_new_with_source(adf, Some(&final_doc.body))?;
+    let plan = plan_page_write(
+        &content,
+        id,
+        original,
+        instance_url,
+        OnMismatch::Refuse(None),
+    )?;
+    let validated =
+        ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?;
 
-    let title_changed = final_doc.frontmatter.title() != original_title;
-    let title_update = if title_changed {
-        Some(final_doc.frontmatter.title())
-    } else {
-        None
-    };
-
-    api.update_content(id, &validated, title_update).await?;
+    print_write_warnings(&plan.warnings);
+    api.update_content(id, &validated, plan.title.as_deref())
+        .await?;
     println!("Updated {id} successfully.");
     Ok(())
 }
@@ -1702,6 +1709,41 @@ mod tests {
     #[tokio::test]
     async fn jira_edit_of_a_read_only_field_sends_nothing() {
         assert!(edited("status: To Do", "status: Done").await.is_empty());
+    }
+
+    /// Applies an edit of the mock Confluence page's document, with `from`
+    /// replaced by `to`. Returns the result and whether an update was sent.
+    async fn page_edit(from: &str, to: &str) -> (Result<()>, bool) {
+        const SITE: &str = "https://example.atlassian.net";
+        let api = MockApi::confluence_page(None);
+        let original = content_item_to_document(&api.content, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(original.contains(from), "{original}");
+        let changed = original.replace(from, to);
+        let result = apply_page_edit("12345", &api, SITE, &api.content, &changed).await;
+        (result, api.was_update_called())
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_writes_a_changed_title() {
+        let (result, sent) = page_edit("title: Test Page", "title: Renamed").await;
+        result.unwrap();
+        assert!(sent);
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_rejects_frontmatter_it_cannot_apply() {
+        for (from, to) in [
+            ("page_id: '12345'", "page_id: '999'"),
+            ("space_key: ENG", "space_key: OPS"),
+            ("status: current", "status: draft"),
+        ] {
+            let (result, sent) = page_edit(from, to).await;
+            assert!(result.is_err(), "{to}");
+            assert!(!sent, "{to}");
+        }
     }
 
     #[test]

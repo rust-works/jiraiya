@@ -4,11 +4,22 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_write::{
+    check_target, plan_page_write, OnMismatch, PageContent, PageWritePlan,
+};
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{create_client, prepare_write, run_write};
+use crate::cli::atlassian::helpers::{
+    confirm_apply, create_client, print_dry_run, print_write_warnings, read_input,
+};
 
 /// Pushes content to a Confluence page.
+///
+/// With a JFM document, the body and title are written. The document is also
+/// compared with the page: one that describes another page, site or content
+/// type is refused, as is a changed `space_key`, `parent_id` or `status`.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678).
@@ -21,11 +32,17 @@ pub struct WriteCommand {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
+    /// Writes a document that describes another page, site or content type,
+    /// applying only its title and body.
+    #[arg(long)]
+    pub allow_mismatch: bool,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
 
-    /// Shows what would change without writing.
+    /// Shows what would change without writing. Reads the page to compare it
+    /// with the document.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -33,23 +50,94 @@ pub struct WriteCommand {
 impl WriteCommand {
     /// Reads input and pushes to the Confluence page.
     pub async fn execute(self) -> Result<()> {
-        let (adf, title, source) = prepare_write(self.file.as_deref(), &self.format)?;
+        self.dispatch(create_client).await
+    }
+
+    /// Runs the command, building a client with `make_client` only once the
+    /// input has passed every check that needs no request.
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        let input = read_input(self.file.as_deref())?;
+        let content = match self.format {
+            ContentFormat::Jfm => PageContent::from_document(&input)?,
+            ContentFormat::Adf => PageContent::from_adf_json(&input)?,
+        };
+        let on_mismatch = if self.allow_mismatch {
+            OnMismatch::Allow
+        } else {
+            OnMismatch::Refuse(Some("pass --allow-mismatch"))
+        };
+        check_target(&content, &self.id, None, on_mismatch)?;
 
         if self.dry_run {
-            return crate::cli::atlassian::helpers::print_dry_run(
-                &self.id,
-                &adf,
-                &title,
-                source.as_deref(),
-            );
+            return self.dry_run(&content, on_mismatch, make_client).await;
         }
 
-        let validated = ValidatedAdfDocument::try_new_with_source(adf, source.as_deref())?;
-        let (client, _instance_url) = create_client()?;
+        // Validate before the first request is made.
+        let validated = ValidatedAdfDocument::try_new_with_source(
+            content.adf.clone(),
+            content.source.as_deref(),
+        )?;
+        let (client, instance_url) = make_client()?;
         let api = ConfluenceApi::new(client);
+        let current = api.get_content(&self.id).await?;
+        let plan = plan_page_write(&content, &self.id, &current, &instance_url, on_mismatch)?;
 
-        run_write(&self.id, &validated, &title, self.force, &api).await
+        run_write(&self.id, &validated, &plan, self.force, &api).await
     }
+
+    /// Shows the write that would be made.
+    async fn dry_run<F>(
+        &self,
+        content: &PageContent,
+        on_mismatch: OnMismatch,
+        make_client: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<(AtlassianClient, String)>,
+    {
+        let title = match make_client() {
+            Ok((client, instance_url)) => {
+                let current = ConfluenceApi::new(client).get_content(&self.id).await?;
+                let plan =
+                    plan_page_write(content, &self.id, &current, &instance_url, on_mismatch)?;
+                print_write_warnings(&plan.warnings);
+                plan.describe_title()
+            }
+            // A dry run stays usable as an offline check of the document; it
+            // just cannot say how the page would change.
+            Err(err) => {
+                eprintln!("warning: the page was not read ({err:#}); checking the input alone");
+                content.title().unwrap_or_default().to_string()
+            }
+        };
+        print_dry_run(&self.id, &content.adf, &title, content.source.as_deref())
+    }
+}
+
+/// Confirms and sends a planned page write.
+async fn run_write(
+    id: &str,
+    adf: &ValidatedAdfDocument,
+    plan: &PageWritePlan,
+    force: bool,
+    api: &dyn AtlassianApi,
+) -> Result<()> {
+    print_write_warnings(&plan.warnings);
+    if !force {
+        println!("About to update {id}:");
+        println!("  Title: {}", plan.describe_title());
+        if !confirm_apply()? {
+            return Ok(());
+        }
+    }
+
+    api.update_content(id, adf, plan.title.as_deref()).await?;
+    println!("Updated {id} successfully.");
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -58,84 +146,194 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn write_command_struct_fields() {
-        let cmd = WriteCommand {
+    const DOCUMENT: &str = "---\ntype: confluence\ninstance: INSTANCE\npage_id: '12345'\ntitle: My Page\nspace_key: ENG\n---\n\nPage body\n";
+
+    fn command(file: &std::path::Path) -> WriteCommand {
+        WriteCommand {
             id: "12345".to_string(),
-            file: Some("page.md".to_string()),
+            file: Some(file.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
-            force: false,
-            dry_run: true,
-        };
-        assert_eq!(cmd.id, "12345");
-        assert!(!cmd.force);
-        assert!(cmd.dry_run);
+            allow_mismatch: false,
+            force: true,
+            dry_run: false,
+        }
     }
 
-    #[test]
-    fn dry_run_adf_format() {
+    /// A page `12345` titled "Old", accepting updates.
+    async fn mock_page() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "12345",
+                    "title": "Old",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                }),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Writes `document` through `command` against the mock page, returning the
+    /// result and the bodies of the updates sent.
+    async fn write(
+        document: &str,
+        adjust: impl FnOnce(&mut WriteCommand),
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let server = mock_page().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        adjust(&mut cmd);
+
+        let result = cmd
+            .dispatch(|| {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            })
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn writes_the_title_and_body_of_the_pages_own_document() {
+        let (result, sent) = write(DOCUMENT, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["id"], "12345");
+        assert_eq!(sent[0]["title"], "My Page");
+        assert!(sent[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Page body"));
+    }
+
+    #[tokio::test]
+    async fn another_pages_document_sends_nothing() {
+        let (result, sent) = write(&DOCUMENT.replace("'12345'", "'999'"), |_| {}).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("`page_id` is 999"), "{message}");
+        assert!(message.contains("--allow-mismatch"), "{message}");
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn allow_mismatch_writes_another_pages_document() {
+        let (result, sent) = write(&DOCUMENT.replace("'12345'", "'999'"), |cmd| {
+            cmd.allow_mismatch = true;
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(sent[0]["id"], "12345");
+        assert_eq!(sent[0]["title"], "My Page");
+    }
+
+    #[tokio::test]
+    async fn a_jira_document_sends_nothing() {
+        let jira = "---\ntype: jira\ninstance: INSTANCE\nkey: PROJ-1\nsummary: S\n---\n\nBody\n";
+        let (result, sent) = write(jira, |_| {}).await;
+        assert!(result.unwrap_err().to_string().contains("type: jira"));
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_space_sends_nothing() {
+        let (result, sent) = write(
+            &DOCUMENT.replace("space_key: ENG", "space_key: OPS"),
+            |_| {},
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("space_key"));
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_compares_with_the_page_and_sends_nothing() {
+        let (result, sent) = write(DOCUMENT, |cmd| cmd.dry_run = true).await;
+        result.unwrap();
+        assert!(sent.is_empty());
+
+        let (result, sent) = write(
+            &DOCUMENT.replace("space_key: ENG", "space_key: OPS"),
+            |cmd| {
+                cmd.dry_run = true;
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("space_key"));
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_works_without_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.dry_run = true;
+        cmd.dispatch(|| anyhow::bail!("no credentials"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_adf_input() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("page.json");
         let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Hello"}]}]}"#;
         fs::write(&file_path, adf_json).unwrap();
-
-        let cmd = WriteCommand {
-            id: "12345".to_string(),
-            file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Adf,
-            force: false,
-            dry_run: true,
-        };
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
-        assert!(result.is_ok());
+        let mut cmd = command(&file_path);
+        cmd.format = ContentFormat::Adf;
+        cmd.dry_run = true;
+        cmd.dispatch(|| anyhow::bail!("no credentials"))
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn execute_send_path_rejects_invalid_adf_nesting() {
-        // Issue #714: when --dry-run is NOT set, WriteCommand::execute wraps
-        // the ADF in `ValidatedAdfDocument::try_new(...)?` before reaching
-        // create_client(). A body that produces invalid ADF (panel→expand)
-        // must short-circuit with a validation error before any env / network
-        // is touched.
+    #[tokio::test]
+    async fn invalid_adf_nesting_is_rejected_before_any_client_is_built() {
+        // Issue #714: when --dry-run is NOT set, the ADF is wrapped in
+        // `ValidatedAdfDocument` before a client is built. A body that produces
+        // invalid ADF (panel→expand) must short-circuit with a validation error
+        // before any env / network is touched.
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("page.md");
         let content = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: Bad\nspace_key: ENG\n---\n\n:::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::\n";
         fs::write(&file_path, content).unwrap();
 
-        let cmd = WriteCommand {
-            id: "12345".to_string(),
-            file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
-            force: true,
-            dry_run: false,
-        };
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let err = rt.block_on(cmd.execute()).unwrap_err();
+        let err = command(&file_path)
+            .dispatch(|| panic!("no client should be built"))
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid ADF nesting"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
-    }
-
-    #[test]
-    fn dry_run_confluence_document() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("page.md");
-        let content = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: My Page\nspace_key: ENG\n---\n\nPage body\n";
-        fs::write(&file_path, content).unwrap();
-
-        let cmd = WriteCommand {
-            id: "12345".to_string(),
-            file: Some(file_path.to_str().unwrap().to_string()),
-            format: ContentFormat::Jfm,
-            force: false,
-            dry_run: true,
-        };
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
-        assert!(result.is_ok());
     }
 }

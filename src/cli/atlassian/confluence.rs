@@ -162,6 +162,7 @@ mod tests {
                 id: "12345".to_string(),
                 file: None,
                 format: ContentFormat::Adf,
+                allow_mismatch: false,
                 force: false,
                 dry_run: false,
             }),
