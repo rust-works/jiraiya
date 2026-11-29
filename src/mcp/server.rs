@@ -149,6 +149,7 @@ impl ServerHandler for JiraiyaServer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -160,6 +161,50 @@ mod tests {
         assert!(info.capabilities.resources.is_some());
         assert_eq!(info.server_info.name, "jiraiya-mcp");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// Every tool that deletes, removes or revokes takes a `confirm` boolean
+    /// that cannot default to `true`, and says so in its description
+    /// (ADR-0027).
+    #[test]
+    fn every_destructive_tool_requires_confirm() {
+        let server = JiraiyaServer::new();
+        let destructive: Vec<_> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| {
+                tool.name
+                    .split('_')
+                    .any(|word| matches!(word, "delete" | "remove" | "revoke" | "purge"))
+            })
+            .collect();
+        // Guard against the filter silently matching nothing.
+        assert!(destructive.len() >= 17, "found {}", destructive.len());
+
+        for tool in destructive {
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            assert_eq!(
+                schema["properties"]["confirm"]["type"], "boolean",
+                "{} has no boolean `confirm` parameter",
+                tool.name
+            );
+            let required = schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|name| name == "confirm"));
+            assert!(
+                required || schema["properties"]["confirm"]["default"] == false,
+                "{} runs without the caller passing `confirm`",
+                tool.name
+            );
+            assert!(
+                tool.description
+                    .as_deref()
+                    .is_some_and(|description| description.contains("confirm: true")),
+                "{} does not mention `confirm: true` in its description",
+                tool.name
+            );
+        }
     }
 
     #[test]

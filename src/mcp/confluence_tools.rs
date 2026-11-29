@@ -206,7 +206,7 @@ pub struct ConfluenceCopyParams {
     pub title: String,
 }
 
-/// Parameters for the `confluence_watcher_{status,add,remove}` tools.
+/// Parameters for the `confluence_watcher_{status,add}` tools.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceWatchParams {
     /// Confluence page (content) ID.
@@ -216,6 +216,18 @@ pub struct ConfluenceWatchParams {
     pub account_id: Option<String>,
 }
 
+/// Parameters for the `confluence_watcher_remove` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceWatcherRemoveParams {
+    /// Confluence page (content) ID.
+    pub content_id: String,
+    /// Atlassian `accountId` of the user. Defaults to the authenticated user.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Must be set to `true` — destructive guard.
+    pub confirm: bool,
+}
+
 /// Parameters for the `confluence_restriction_get` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceRestrictionGetParams {
@@ -223,7 +235,7 @@ pub struct ConfluenceRestrictionGetParams {
     pub content_id: String,
 }
 
-/// Parameters for the `confluence_restriction_{grant,revoke}` tools.
+/// Parameters for the `confluence_restriction_grant` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceRestrictionSubjectParams {
     /// Confluence page (content) ID.
@@ -237,6 +249,24 @@ pub struct ConfluenceRestrictionSubjectParams {
     /// Group name. Exactly one of `account_id` / `group` must be set.
     #[serde(default)]
     pub group: Option<String>,
+}
+
+/// Parameters for the `confluence_restriction_revoke` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceRestrictionRevokeParams {
+    /// Confluence page (content) ID.
+    pub content_id: String,
+    /// Operation the restriction applies to — `"read"` or `"update"`.
+    pub operation: String,
+    /// Atlassian `accountId` of the user. Exactly one of `account_id` /
+    /// `group` must be set.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Group name. Exactly one of `account_id` / `group` must be set.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Must be set to `true` — destructive guard.
+    pub confirm: bool,
 }
 
 /// Parameters for the `confluence_download` tool.
@@ -558,6 +588,8 @@ pub struct ConfluenceAttachmentDownloadParams {
 pub struct ConfluenceAttachmentDeleteParams {
     /// Attachment ID.
     pub attachment_id: String,
+    /// Must be set to `true` — destructive guard.
+    pub confirm: bool,
     /// Permanently purge the attachment instead of moving it to trash
     /// (requires space admin). Defaults to false.
     #[serde(default)]
@@ -1432,12 +1464,19 @@ fn resolve_attachment_path(
     }
 }
 
-/// Deletes an attachment and returns a YAML confirmation.
+/// Deletes an attachment and returns a YAML confirmation. Refuses without an
+/// explicit `confirm`.
 pub async fn delete_attachment_result(
     api: &ConfluenceApi,
     attachment_id: &str,
     purge: bool,
+    confirm: bool,
 ) -> Result<String> {
+    if !confirm {
+        anyhow::bail!(
+            "Refusing to delete attachment {attachment_id}: pass `confirm: true` to authorise this destructive operation."
+        );
+    }
     api.delete_attachment(attachment_id, purge).await?;
     let result = MutationResult {
         ok: true,
@@ -1449,6 +1488,43 @@ pub async fn delete_attachment_result(
         labels: &[],
     };
     to_yaml(&result)
+}
+
+/// Removes a page watcher and returns YAML `{watching: false}`. Refuses
+/// without an explicit `confirm`.
+pub async fn remove_watcher_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    account_id: Option<&str>,
+    confirm: bool,
+) -> Result<String> {
+    if !confirm {
+        anyhow::bail!(
+            "Refusing to remove a watcher from page {content_id}: pass `confirm: true` to authorise this destructive operation."
+        );
+    }
+    api.remove_content_watcher(content_id, account_id).await?;
+    to_yaml(&serde_json::json!({ "watching": false }))
+}
+
+/// Revokes a user's or group's page restriction and returns YAML
+/// `{status: ok}`. Refuses without an explicit `confirm`.
+pub async fn revoke_restriction_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    operation: &str,
+    account_id: Option<&str>,
+    group: Option<&str>,
+    confirm: bool,
+) -> Result<String> {
+    if !confirm {
+        anyhow::bail!(
+            "Refusing to revoke a restriction on page {content_id}: pass `confirm: true` to authorise this destructive operation."
+        );
+    }
+    api.revoke_content_restriction(content_id, operation, account_id, group)
+        .await?;
+    to_yaml(&serde_json::json!({ "status": "ok" }))
 }
 
 // ── Tool handlers ────────────────────────────────────────────────────
@@ -1685,19 +1761,23 @@ impl JiraiyaServer {
     /// Tool: remove a watcher from a Confluence page.
     #[tool(
         description = "Remove a watcher from a Confluence page (`account_id` defaults to the \
-                       authenticated user). Returns YAML `{watching: false}`. Mirrors \
-                       `jiraiya confluence watcher remove`."
+                       authenticated user). Requires `confirm: true`. Returns YAML \
+                       `{watching: false}`. Mirrors `jiraiya confluence watcher remove`."
     )]
     pub async fn confluence_watcher_remove(
         &self,
-        Parameters(params): Parameters<ConfluenceWatchParams>,
+        Parameters(params): Parameters<ConfluenceWatcherRemoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            api.remove_content_watcher(&params.content_id, params.account_id.as_deref())
-                .await?;
-            to_yaml(&serde_json::json!({ "watching": false }))
+            remove_watcher_result(
+                &api,
+                &params.content_id,
+                params.account_id.as_deref(),
+                params.confirm,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -1757,24 +1837,26 @@ impl JiraiyaServer {
     #[tool(
         description = "Revoke a user's or group's read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
-                       `account_id` or `group`. Returns YAML `{status: ok}`. Mirrors \
+                       `account_id` or `group`. Revoking can widen who sees or edits the \
+                       page: requires `confirm: true`. Returns YAML `{status: ok}`. Mirrors \
                        `jiraiya confluence restriction revoke`."
     )]
     pub async fn confluence_restriction_revoke(
         &self,
-        Parameters(params): Parameters<ConfluenceRestrictionSubjectParams>,
+        Parameters(params): Parameters<ConfluenceRestrictionRevokeParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            api.revoke_content_restriction(
+            revoke_restriction_result(
+                &api,
                 &params.content_id,
                 &params.operation,
                 params.account_id.as_deref(),
                 params.group.as_deref(),
+                params.confirm,
             )
-            .await?;
-            to_yaml(&serde_json::json!({ "status": "ok" }))
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -2374,9 +2456,10 @@ impl JiraiyaServer {
 
     /// Deletes an attachment by ID.
     #[tool(
-        description = "Delete a Confluence attachment by ID. Set `purge: true` to \
-                       permanently purge instead of moving to trash (requires space admin). \
-                       Mirrors `jiraiya confluence attachment delete --force`."
+        description = "Delete a Confluence attachment by ID. Requires `confirm: true`. \
+                       Set `purge: true` to permanently purge instead of moving to trash \
+                       (requires space admin). Mirrors \
+                       `jiraiya confluence attachment delete --force`."
     )]
     pub async fn confluence_attachment_delete(
         &self,
@@ -2384,10 +2467,14 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml =
-            delete_attachment_result(&api, &params.attachment_id, params.purge.unwrap_or(false))
-                .await
-                .map_err(tool_error)?;
+        let yaml = delete_attachment_result(
+            &api,
+            &params.attachment_id,
+            params.purge.unwrap_or(false),
+            params.confirm,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(yaml)]))
     }
 
@@ -6993,9 +7080,10 @@ mod tests {
         watch_mock("DELETE").mount(&srv).await;
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
-            .confluence_watcher_remove(Parameters(ConfluenceWatchParams {
+            .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
                 content_id: "12345".to_string(),
                 account_id: None,
+                confirm: true,
             }))
             .await
             .unwrap();
@@ -7063,14 +7151,56 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
-            .confluence_restriction_revoke(Parameters(ConfluenceRestrictionSubjectParams {
+            .confluence_restriction_revoke(Parameters(ConfluenceRestrictionRevokeParams {
                 content_id: "12345".to_string(),
                 operation: "read".to_string(),
                 account_id: None,
                 group: Some("devs".to_string()),
+                confirm: true,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_destructive_handlers_without_confirm_send_nothing() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        for purge in [None, Some(false), Some(true)] {
+            let error = make_server()
+                .confluence_attachment_delete(Parameters(ConfluenceAttachmentDeleteParams {
+                    attachment_id: "att1".to_string(),
+                    confirm: false,
+                    purge,
+                }))
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("confirm: true"), "{}", error.message);
+        }
+        let error = make_server()
+            .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                content_id: "12345".to_string(),
+                account_id: None,
+                confirm: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("confirm: true"), "{}", error.message);
+        let error = make_server()
+            .confluence_restriction_revoke(Parameters(ConfluenceRestrictionRevokeParams {
+                content_id: "12345".to_string(),
+                operation: "read".to_string(),
+                account_id: None,
+                group: Some("devs".to_string()),
+                confirm: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("confirm: true"), "{}", error.message);
+
+        assert!(srv.received_requests().await.unwrap().is_empty());
     }
 }

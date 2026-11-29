@@ -1577,11 +1577,39 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
     assert!(!attachment_list.is_error.unwrap_or(false));
     assert!(confluence_tool_text(&attachment_list).contains("hello.txt"));
 
+    // Delete without `confirm` is refused, and so is leaving it out.
+    let refused = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_attachment_delete").with_arguments(
+                serde_json::json!({"attachment_id": "att-1", "confirm": false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await;
+    assert!(
+        refused.is_err_and(|error| error.to_string().contains("confirm: true")),
+        "delete with `confirm: false` was not refused"
+    );
+    let unconfirmed = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_attachment_delete").with_arguments(
+                serde_json::json!({"attachment_id": "att-1", "purge": true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(unconfirmed.is_error.unwrap_or(false));
+    assert!(confluence_tool_text(&unconfirmed).contains("missing field `confirm`"));
+
     // Delete — exercises the `Some` branch of `purge`.
     let attachment_delete = client
         .call_tool(
             CallToolRequestParams::new("confluence_attachment_delete").with_arguments(
-                serde_json::json!({"attachment_id": "att-1", "purge": false})
+                serde_json::json!({"attachment_id": "att-1", "purge": false, "confirm": true})
                     .as_object()
                     .unwrap()
                     .clone(),

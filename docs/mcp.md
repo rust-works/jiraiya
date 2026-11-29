@@ -236,14 +236,16 @@ request `body`. A dry run of a link removal does not need `confirm`.
 
 ### `confirm: true`
 
-These tools refuse to run unless the caller passes `confirm: true`:
+Every tool that deletes, removes or revokes something refuses to run unless the
+caller passes `confirm: true`:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
   `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
-  `jira_watcher_remove`, `jira_link_remove`, `jira_link_remote_delete`,
-  `jira_worklog_delete`
+  `jira_watcher_remove`, `jira_label_remove`, `jira_link_remove`,
+  `jira_link_remote_delete`, `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_comment_delete`,
-  `confluence_label_remove`
+  `confluence_attachment_delete`, `confluence_label_remove`,
+  `confluence_watcher_remove`, `confluence_restriction_revoke`
 
 Without it they return an error such as ``Refusing to delete PROJ-1: pass
 `confirm: true` to authorise this irreversible operation.`` This guards
