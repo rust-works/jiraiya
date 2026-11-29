@@ -38,7 +38,7 @@ with a line saying so, and YAML or JSON output has `has_more: true`.
 
 | Command                                                                             | Default `--limit` |
 |-------------------------------------------------------------------------------------|-------------------|
-| `jira search`, `jira board list`, `jira board issues`                               | 50                |
+| `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
@@ -471,8 +471,10 @@ jiraiya jira write PROJ-123 --set-field "Severity=High"        # 3. set it
 jiraiya jira board list --project PROJ --type scrum
 jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
 jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
+jiraiya jira board config --board-id 1          # columns, filter, estimation, rank field
 
 jiraiya jira sprint list --board-id 1 --state active
+jiraiya jira sprint read --sprint-id 10
 jiraiya jira sprint issues --sprint-id 10
 jiraiya jira sprint add --sprint-id 10 --issues PROJ-1,PROJ-2
 jiraiya jira sprint create --board-id 1 --name "Sprint 42" \
@@ -485,6 +487,38 @@ jiraiya jira sprint delete --sprint-id 10
 goal of a closed sprint and ignores the rest, so on a closed sprint `sprint
 update` refuses a new `--state`, `--start-date` or `--end-date` without sending
 anything.
+
+#### Backlog and ranking
+
+```bash
+jiraiya jira board backlog --board-id 1                        # in rank order
+jiraiya jira board backlog --board-id 1 --jql 'type = Bug'
+jiraiya jira backlog add --issues PROJ-1,PROJ-2                # out of their sprints
+jiraiya jira backlog add --issues PROJ-1 --board-id 1 --before PROJ-7
+jiraiya jira board add --board-id 1 --issues PROJ-3            # from the backlog onto the board
+jiraiya jira rank --issues PROJ-4,PROJ-5 --after PROJ-2
+```
+
+- `board backlog` lists the incomplete issues that are in no active or future
+  sprint. A JQL `ORDER BY` replaces the rank order. On Jira Cloud it reads the
+  Jira Software backlog API; with a Server or Data Center personal access token
+  it reads the agile API's board backlog, as only that exists there. The Cloud
+  listing comes from Jira's search index, so it can take a few seconds to show
+  a move or rank just made.
+- `backlog add` without `--board-id` takes the issues out of their active and
+  future sprints. With `--board-id` it moves them to that board's backlog (they
+  must be on the board) and can rank them with `--before` or `--after`.
+- `board add` moves issues from a board's backlog onto the board, or for a
+  kanban board with a backlog, into its first column. It also takes `--before`
+  and `--after`.
+- `rank` places the issues, in the order given, immediately before or after
+  another issue, using the board's rank field.
+- These commands send at most 50 issues per request and split longer lists,
+  keeping the given order. Jira can move or rank some issues of a request and
+  not others: the command lists each issue that failed, with Jira's reason, and
+  exits with status 1. If a later request fails outright, the error says how
+  many issues earlier requests had already moved. `-o json` (or `yaml`,
+  `jsonl`) prints the result for every issue.
 
 ### Links
 

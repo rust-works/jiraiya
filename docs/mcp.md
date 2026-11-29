@@ -133,7 +133,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                 |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                              |
 
-### Jira: everything else (57 tools)
+### Jira: everything else (63 tools)
 
 | Family      | Tools                                                                                                                                                                                                                           |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -142,8 +142,9 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                  |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                          |
 | Fields      | `jira_field_list`, `jira_field_options`                                                                                                                                                                                         |
-| Boards      | `jira_board_list`, `jira_board_issues` (`fields` adds fields to each issue)                                                                                                                                                     |
-| Sprints     | `jira_sprint_list`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                          |
+| Boards      | `jira_board_list`, `jira_board_issues` (`fields` adds fields to each issue), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_add` (backlog to board)              |
+| Sprints     | `jira_sprint_list`, `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                      |
+| Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                      |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                  |
 | Labels      | `jira_label_add`, `jira_label_remove` (incremental; other labels are left alone)                                                                                                                                                |
 | History     | `jira_changelog`                                                                                                                                                                                                                |
