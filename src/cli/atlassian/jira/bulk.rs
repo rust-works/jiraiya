@@ -1,0 +1,1314 @@
+//! CLI commands for Jira bulk operations: transitions and field edits applied
+//! to many issues at once, the asynchronous task they run as, and the
+//! sequential bulk create.
+//!
+//! `jira move` lives in [`super::move_issue`] but shares this module's issue
+//! selection, write flags and submission ([`submit_with_io`]).
+
+use std::io::{self, BufRead, Write};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_bulk::{
+    derive_edit_actions, describe_keys, edit_request_body, issue_count, plan_bulk_transition,
+    resolve_issue_selection, run_bulk_create, transition_request_body, wait_for_bulk_task,
+    BulkCreateInput, BulkEditableField, BulkOperation, BulkTaskProgress, BulkTransitionGroup,
+    WAIT_INTERVAL, WAIT_TIMEOUT,
+};
+use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
+use crate::cli::atlassian::helpers::{create_client, read_input};
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
+
+/// Applies one change to many JIRA issues.
+#[derive(Parser)]
+pub struct BulkCommand {
+    /// The bulk subcommand to execute.
+    #[command(subcommand)]
+    pub command: BulkSubcommands,
+}
+
+/// Bulk subcommands.
+#[derive(Subcommand)]
+pub enum BulkSubcommands {
+    /// Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool).
+    Transition(TransitionCommand),
+    /// Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool).
+    Transitions(TransitionsCommand),
+    /// Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool).
+    Edit(EditCommand),
+    /// Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool).
+    Fields(FieldsCommand),
+    /// Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool).
+    Status(StatusCommand),
+    /// Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool).
+    Create(CreateCommand),
+}
+
+impl BulkCommand {
+    /// Executes the bulk command.
+    pub async fn execute(self) -> Result<()> {
+        match self.command {
+            BulkSubcommands::Transition(cmd) => cmd.execute().await,
+            BulkSubcommands::Transitions(cmd) => cmd.execute().await,
+            BulkSubcommands::Edit(cmd) => cmd.execute().await,
+            BulkSubcommands::Fields(cmd) => cmd.execute().await,
+            BulkSubcommands::Status(cmd) => cmd.execute().await,
+            BulkSubcommands::Create(cmd) => cmd.execute().await,
+        }
+    }
+}
+
+// ── shared arguments and submission ────────────────────────────────────────
+
+/// The issues a bulk command acts on: keys, or a JQL query.
+#[derive(Args, Debug, Default)]
+pub struct IssueSelectionArgs {
+    /// Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use
+    /// `--jql`.
+    #[arg(value_name = "KEY", required_unless_present = "jql")]
+    pub keys: Vec<String>,
+
+    /// Acts on the issues this JQL query matches instead of named keys. It
+    /// must match between 1 and 1,000 issues.
+    #[arg(long, value_name = "JQL", conflicts_with = "keys")]
+    pub jql: Option<String>,
+}
+
+impl IssueSelectionArgs {
+    /// Resolves the selection to issue keys.
+    pub(crate) async fn resolve(&self, client: &AtlassianClient) -> Result<Vec<String>> {
+        resolve_issue_selection(client, &self.keys, self.jql.as_deref()).await
+    }
+}
+
+/// Flags every asynchronous bulk write takes.
+#[derive(Args, Debug, Default)]
+pub struct BulkWriteArgs {
+    /// Sends no bulk change notification email. Jira sends one by default.
+    #[arg(long)]
+    pub no_notify: bool,
+
+    /// Waits for the task to finish and prints its result, exiting non-zero
+    /// unless it completed on every issue. Without it the command prints the
+    /// task ID for `jira bulk status`.
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints the request that would be sent without sending it. It still
+    /// runs `--jql` and reads what the command resolves names against.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// How [`submit_with_io`] waits for a task; tests shorten it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaitPolicy {
+    /// Time between polls.
+    pub interval: Duration,
+    /// How long to wait in total.
+    pub timeout: Duration,
+}
+
+impl Default for WaitPolicy {
+    fn default() -> Self {
+        Self {
+            interval: WAIT_INTERVAL,
+            timeout: WAIT_TIMEOUT,
+        }
+    }
+}
+
+/// A bulk write ready to confirm and submit.
+pub(crate) struct Submission {
+    /// The operation.
+    pub operation: BulkOperation,
+    /// What it does, as a lower-case verb phrase:
+    /// `move 2 issues (PROJ-1, PROJ-2) to DEST as Story`.
+    pub summary: String,
+    /// The request body.
+    pub body: serde_json::Value,
+}
+
+/// Upper-cases the first character of `s`.
+fn capitalise(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+/// Confirms `submission` (or previews it for `--dry-run`), submits it, and
+/// reports the task, waiting for it with `--wait`.
+///
+/// # Errors
+///
+/// When the prompt input ends, a request fails, or with `--wait` the task does
+/// not complete on every issue.
+pub(crate) async fn submit_with_io(
+    client: &AtlassianClient,
+    submission: &Submission,
+    flags: &BulkWriteArgs,
+    wait: WaitPolicy,
+    reader: &mut (dyn BufRead + Send),
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let prompt = format!("{}? [y/N] ", capitalise(&submission.summary));
+    let dry_run_message = format!(
+        "Would {}.\n\nPOST {}\n{}",
+        submission.summary,
+        submission.operation.path(),
+        serde_json::to_string_pretty(&submission.body).context("Failed to render the request")?
+    );
+    let outcome = guard_destructive_with_io(
+        &GuardOptions {
+            prompt: &prompt,
+            dry_run_message: &dry_run_message,
+            force: flags.force,
+            dry_run: flags.dry_run,
+        },
+        reader,
+        writer,
+    )?;
+    if outcome != GuardOutcome::Proceed {
+        return Ok(());
+    }
+
+    let task = client
+        .submit_bulk_operation(submission.operation, &submission.body)
+        .await?;
+    let noun = submission.operation.noun();
+    if !flags.wait {
+        writeln!(
+            writer,
+            "Submitted bulk {noun} task {id}. Check it with `jiraiya jira bulk status {id}`.",
+            id = task.task_id
+        )?;
+        return Ok(());
+    }
+    writeln!(writer, "Submitted bulk {noun} task {}.", task.task_id)?;
+    let progress = wait_for_bulk_task(client, &task.task_id, wait.interval, wait.timeout).await?;
+    write_progress(&progress, writer)?;
+    if let Some(failure) = progress.failure() {
+        bail!(failure);
+    }
+    Ok(())
+}
+
+impl JsonlSerialize for BulkTaskProgress {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+/// Writes a task's progress as text.
+fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
+    writeln!(
+        writer,
+        "Bulk task {}: {}, {}% ({} of {} processed).",
+        progress.task_id,
+        progress.status,
+        progress.progress_percent,
+        progress.processed_issue_ids.len(),
+        issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX)),
+    )?;
+    for (issue, reasons) in &progress.failed_issues {
+        writeln!(writer, "  Issue {issue} failed: {}", reasons.join("; "))?;
+    }
+    if progress.invalid_or_inaccessible_issue_count > 0 {
+        writeln!(
+            writer,
+            "  {} invalid or inaccessible.",
+            issue_count(
+                usize::try_from(progress.invalid_or_inaccessible_issue_count).unwrap_or(usize::MAX)
+            )
+        )?;
+    }
+    Ok(())
+}
+
+// ── transition ─────────────────────────────────────────────────────────────
+
+/// Transitions many issues at once.
+///
+/// Bulk transitions offer only transitions that need no field input. The name
+/// is resolved separately in each workflow the issues use.
+#[derive(Parser)]
+pub struct TransitionCommand {
+    /// The issues to transition.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Transition name (any case) or ID.
+    #[arg(long, value_name = "NAME|ID")]
+    pub transition: String,
+
+    /// Notification, wait, confirmation and dry-run flags.
+    #[command(flatten)]
+    pub write: BulkWriteArgs,
+}
+
+impl TransitionCommand {
+    /// Executes the bulk transition.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(
+            &client,
+            WaitPolicy::default(),
+            &mut reader,
+            &mut io::stdout(),
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        wait: WaitPolicy,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let keys = self.selection.resolve(client).await?;
+        let groups = client.bulk_transitions(&keys).await?;
+        let plan = plan_bulk_transition(&self.transition, &groups)?;
+        let mut names: Vec<&str> = plan.iter().map(|p| p.transition_name.as_str()).collect();
+        names.dedup();
+        let submission = Submission {
+            operation: BulkOperation::Transition,
+            summary: format!(
+                "transition {} ({}) with \"{}\"",
+                issue_count(keys.len()),
+                describe_keys(&keys),
+                names.join("\", \"")
+            ),
+            body: transition_request_body(&plan, !self.write.no_notify),
+        };
+        submit_with_io(client, &submission, &self.write, wait, reader, writer).await
+    }
+}
+
+/// Lists the transitions a set of issues can take in bulk.
+#[derive(Parser)]
+pub struct TransitionsCommand {
+    /// The issues to check.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl TransitionsCommand {
+    /// Lists the transitions.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        self.run_with_io(&client, &mut io::stdout()).await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let keys = self.selection.resolve(client).await?;
+        let groups = client.bulk_transitions(&keys).await?;
+        if write_output(&groups, &self.output, writer)? {
+            return Ok(());
+        }
+        write_transition_groups(&groups, writer)
+    }
+}
+
+/// Writes workflow groups and their transitions as text.
+fn write_transition_groups(
+    groups: &[BulkTransitionGroup],
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    if groups.is_empty() {
+        writeln!(writer, "No transitions available.")?;
+        return Ok(());
+    }
+    for (n, group) in groups.iter().enumerate() {
+        if n > 0 {
+            writeln!(writer)?;
+        }
+        writeln!(writer, "Issues: {}", describe_keys(&group.issues))?;
+        if group.transitions.is_empty() {
+            writeln!(writer, "  No transitions available.")?;
+        }
+        let id_width = group
+            .transitions
+            .iter()
+            .map(|t| t.id.len())
+            .max()
+            .unwrap_or(0)
+            .max(2);
+        let name_width = group
+            .transitions
+            .iter()
+            .map(|t| t.name.len())
+            .max()
+            .unwrap_or(0)
+            .max(4);
+        for t in &group.transitions {
+            writeln!(
+                writer,
+                "  {:<id_width$}  {:<name_width$}  -> {}",
+                t.id,
+                t.name,
+                t.to_status.as_deref().unwrap_or("?")
+            )?;
+        }
+        if group.filtered {
+            writeln!(
+                writer,
+                "  (Transitions that need field input are not offered in bulk.)"
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ── edit ───────────────────────────────────────────────────────────────────
+
+/// Edits fields on many issues at once.
+///
+/// The edits file holds the API's `editedFieldsInput` object, as JSON or YAML;
+/// `jira bulk fields` lists the field IDs and the multi-value options. For
+/// example, to add a label:
+///
+/// `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`
+#[derive(Parser)]
+pub struct EditCommand {
+    /// The issues to edit.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// File holding the edits (`editedFieldsInput`), JSON or YAML; `-` reads
+    /// standard input.
+    #[arg(long, value_name = "FILE")]
+    pub edits: String,
+
+    /// A field ID to edit (`selectedActions`). Can be used multiple times. By
+    /// default the fields are taken from the edits: each entry's `fieldId`,
+    /// or the field a `priority`, `issueType`, `status`,
+    /// `originalEstimateField` or `timeTrackingField` entry sets.
+    #[arg(long = "action", value_name = "FIELD_ID")]
+    pub actions: Vec<String>,
+
+    /// Notification, wait, confirmation and dry-run flags.
+    #[command(flatten)]
+    pub write: BulkWriteArgs,
+}
+
+impl EditCommand {
+    /// Executes the bulk edit.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        let edits = read_input(Some(&self.edits))?;
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(
+            &client,
+            &edits,
+            WaitPolicy::default(),
+            &mut reader,
+            &mut io::stdout(),
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        edits: &str,
+        wait: WaitPolicy,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let edits = parse_edits(edits)?;
+        let actions = if self.actions.is_empty() {
+            derive_edit_actions(&edits)?
+        } else {
+            self.actions.clone()
+        };
+        let keys = self.selection.resolve(client).await?;
+        let submission = Submission {
+            operation: BulkOperation::Edit,
+            summary: format!(
+                "edit {} on {} ({})",
+                actions.join(", "),
+                issue_count(keys.len()),
+                describe_keys(&keys)
+            ),
+            body: edit_request_body(&keys, &edits, &actions, !self.write.no_notify),
+        };
+        submit_with_io(client, &submission, &self.write, wait, reader, writer).await
+    }
+}
+
+/// Parses the edits as JSON or YAML into a JSON value.
+pub(crate) fn parse_edits(text: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value = serde_norway::from_str(text)
+        .context("Failed to parse the edits as JSON or YAML (the API's `editedFieldsInput`)")?;
+    if !value.is_object() {
+        bail!("The edits must be an object (the API's `editedFieldsInput`)");
+    }
+    Ok(value)
+}
+
+/// Lists the fields a set of issues can be bulk edited in.
+#[derive(Parser)]
+pub struct FieldsCommand {
+    /// The issues to check.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Lists only the fields whose name matches this text.
+    #[arg(long, value_name = "TEXT")]
+    pub search: Option<String>,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl FieldsCommand {
+    /// Lists the fields.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        self.run_with_io(&client, &mut io::stdout()).await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let keys = self.selection.resolve(client).await?;
+        let fields = client
+            .bulk_editable_fields(&keys, self.search.as_deref())
+            .await?;
+        if write_output(&fields, &self.output, writer)? {
+            return Ok(());
+        }
+        write_fields(&fields, writer)
+    }
+}
+
+/// Writes editable fields as a table.
+fn write_fields(fields: &[BulkEditableField], writer: &mut (dyn Write + Send)) -> Result<()> {
+    if fields.is_empty() {
+        writeln!(writer, "No fields can be bulk edited.")?;
+        return Ok(());
+    }
+    let id_width = fields.iter().map(|f| f.id.len()).max().unwrap_or(0).max(2);
+    let name_width = fields
+        .iter()
+        .map(|f| f.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    writeln!(
+        writer,
+        "{:<id_width$}  {:<name_width$}  OPTIONS",
+        "ID", "NAME"
+    )?;
+    writeln!(
+        writer,
+        "{}  {}  {}",
+        "-".repeat(id_width),
+        "-".repeat(name_width),
+        "-".repeat(7)
+    )?;
+    for f in fields {
+        let mut notes = f.multi_select_options.join(",");
+        if let Some(why) = &f.unavailable {
+            if !notes.is_empty() {
+                notes.push(' ');
+            }
+            notes.push_str(&format!("(unavailable: {why})"));
+        }
+        writeln!(
+            writer,
+            "{:<id_width$}  {:<name_width$}  {notes}",
+            f.id, f.name
+        )?;
+    }
+    Ok(())
+}
+
+// ── status ─────────────────────────────────────────────────────────────────
+
+/// Shows the progress or result of a bulk task.
+#[derive(Parser)]
+pub struct StatusCommand {
+    /// The task ID a bulk move, transition or edit printed.
+    pub task_id: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl StatusCommand {
+    /// Shows the task.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        self.run_with_io(&client, &mut io::stdout()).await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let progress = client.bulk_task_progress(&self.task_id).await?;
+        if write_output(&progress, &self.output, writer)? {
+            return Ok(());
+        }
+        write_progress(&progress, writer)
+    }
+}
+
+// ── create ─────────────────────────────────────────────────────────────────
+
+/// Creates issues and the links between them from a YAML or JSON file.
+///
+/// The file has the `jira_bulk_create` tool's parameters: `issues` (each with
+/// `project`, `summary`, optional `description` in JFM, `issue_type` and
+/// `alias`), optional `links` (`link_type`, `inward`, `outward`, each an alias
+/// or an existing key) and `fail_fast`. Prints a YAML report and exits non-zero
+/// if anything failed.
+#[derive(Parser)]
+pub struct CreateCommand {
+    /// The YAML or JSON file; omit it or pass `-` to read standard input (then
+    /// pass `--force`, since the prompt cannot be answered).
+    pub file: Option<String>,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Lists what would be created without creating it. Makes no API calls.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl CreateCommand {
+    /// Executes the bulk create.
+    pub async fn execute(self) -> Result<()> {
+        let input = read_input(self.file.as_deref())?;
+        if self.dry_run {
+            // A dry run makes no API calls, so it needs no credentials.
+            let mut reader = io::BufReader::new(io::stdin());
+            return self
+                .run_with_io(None, &input, &mut reader, &mut io::stdout())
+                .await;
+        }
+        let (client, _) = create_client()?;
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(Some(&client), &input, &mut reader, &mut io::stdout())
+            .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: Option<&AtlassianClient>,
+        input: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let batch: BulkCreateInput = serde_norway::from_str(input)
+            .context("Failed to parse the bulk create file as YAML or JSON")?;
+        if batch.issues.is_empty() && batch.links.is_empty() {
+            bail!("The file names no issues and no links to create");
+        }
+        let summary = format!(
+            "create {} and {}",
+            issue_count(batch.issues.len()),
+            if batch.links.len() == 1 {
+                "1 link".to_string()
+            } else {
+                format!("{} links", batch.links.len())
+            }
+        );
+        let mut preview = format!("Would {summary}:");
+        for spec in &batch.issues {
+            preview.push_str(&format!(
+                "\n  {} {}: {}",
+                spec.project,
+                spec.issue_type.as_deref().unwrap_or("Task"),
+                spec.summary
+            ));
+            if let Some(alias) = &spec.alias {
+                preview.push_str(&format!(" (alias {alias})"));
+            }
+        }
+        for link in &batch.links {
+            preview.push_str(&format!(
+                "\n  {} {} {}",
+                link.inward, link.link_type, link.outward
+            ));
+        }
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &format!("{}? [y/N] ", capitalise(&summary)),
+                dry_run_message: &preview,
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        if outcome != GuardOutcome::Proceed {
+            return Ok(());
+        }
+        let Some(client) = client else {
+            bail!("No client to create the issues with");
+        };
+        let report = run_bulk_create(client, &batch.issues, &batch.links, batch.fail_fast).await;
+        write!(
+            writer,
+            "{}",
+            serde_norway::to_string(&report).context("Failed to serialize the report")?
+        )?;
+        if report.has_failures() {
+            bail!(
+                "{} of {} and {} of {} failed; the report lists them",
+                report.summary.issues_failed,
+                issue_count(batch.issues.len()),
+                report.summary.links_failed,
+                if batch.links.len() == 1 {
+                    "1 link".to_string()
+                } else {
+                    format!("{} links", batch.links.len())
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(crate) fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
+    }
+
+    pub(crate) const FAST: WaitPolicy = WaitPolicy {
+        interval: Duration::from_millis(5),
+        timeout: Duration::from_secs(5),
+    };
+
+    pub(crate) fn selection(keys: &[&str]) -> IssueSelectionArgs {
+        IssueSelectionArgs {
+            keys: keys.iter().map(|k| (*k).to_string()).collect(),
+            jql: None,
+        }
+    }
+
+    pub(crate) fn forced() -> BulkWriteArgs {
+        BulkWriteArgs {
+            force: true,
+            ..BulkWriteArgs::default()
+        }
+    }
+
+    pub(crate) async fn mount_task(server: &MockServer, op: &str, status: &str) {
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/bulk/issues/{op}")))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "taskId": "77",
+                "status": status,
+                "progressPercent": 100,
+                "totalIssueCount": 2,
+                "processedAccessibleIssues": [1],
+                "failedAccessibleIssues": {"2": ["Not allowed"]},
+                "invalidOrInaccessibleIssueCount": 1,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    pub(crate) async fn run_out<F>(f: F) -> (Result<()>, String)
+    where
+        F: AsyncFnOnce(&mut Cursor<Vec<u8>>, &mut Vec<u8>) -> Result<()>,
+    {
+        let mut input = Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        let result = f(&mut input, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    async fn mount_transitions(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .and(query_param("issueIdsOrKeys", "P-1,Q-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "availableTransitions": [
+                    {"issues": ["P-1"], "isTransitionsFiltered": false, "transitions": [
+                        {"transitionId": 41, "transitionName": "Done",
+                         "to": {"statusName": "Done"}}]},
+                    {"issues": ["Q-1"], "isTransitionsFiltered": true, "transitions": [
+                        {"transitionId": 7, "transitionName": "done"}]},
+                ],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    fn transition_cmd(write: BulkWriteArgs) -> TransitionCommand {
+        TransitionCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            transition: "Done".to_string(),
+            write,
+        }
+    }
+
+    #[test]
+    fn capitalise_handles_empty_and_words() {
+        assert_eq!(capitalise(""), "");
+        assert_eq!(capitalise("move it"), "Move it");
+    }
+
+    #[tokio::test]
+    async fn transition_sends_one_input_per_workflow() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .and(body_json(serde_json::json!({
+                "sendBulkNotification": false,
+                "bulkTransitionInputs": [
+                    {"selectedIssueIdsOrKeys": ["P-1"], "transitionId": "41"},
+                    {"selectedIssueIdsOrKeys": ["Q-1"], "transitionId": "7"},
+                ],
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(BulkWriteArgs {
+            no_notify: true,
+            ..forced()
+        });
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(
+            out.contains(
+                "Submitted bulk transition task 77. Check it with `jiraiya jira bulk status 77`."
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transition_prompts_and_cancels() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(BulkWriteArgs::default());
+        let mut input = Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.contains("Transition 2 issues (P-1, Q-1) with \"Done\", \"done\"? [y/N]"),
+            "{out}"
+        );
+        assert!(out.contains("Cancelled."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn transition_dry_run_prints_the_request() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(BulkWriteArgs {
+            dry_run: true,
+            ..forced()
+        });
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.starts_with("Would transition 2 issues"), "{out}");
+        assert!(
+            out.contains("POST /rest/api/3/bulk/issues/transition"),
+            "{out}"
+        );
+        assert!(out.contains("\"transitionId\": \"41\""), "{out}");
+        assert!(out.contains("\"sendBulkNotification\": true"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn transition_wait_reports_failures_and_exits_non_zero() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        mount_task(&server, "transition", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(BulkWriteArgs {
+            wait: true,
+            ..forced()
+        });
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            out.contains("Submitted bulk transition task 77.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Bulk task 77: COMPLETE, 100% (1 of 2 issues processed)."),
+            "{out}"
+        );
+        assert!(out.contains("Issue 2 failed: Not allowed"), "{out}");
+        assert!(out.contains("1 issue invalid or inaccessible."), "{out}");
+        assert!(err.contains("failed on 1 issue"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transition_without_a_match_sends_nothing() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = transition_cmd(forced());
+        cmd.transition = "Reopen".to_string();
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot transition every issue"));
+    }
+
+    #[tokio::test]
+    async fn transitions_lists_groups_as_text_and_yaml() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = TransitionsCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            output: OutputFormat::Table,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Issues: P-1\n  41  Done  -> Done"), "{text}");
+        assert!(text.contains("Issues: Q-1\n  7   done  -> ?"), "{text}");
+        assert!(text.contains("need field input"), "{text}");
+
+        let cmd = TransitionsCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            output: OutputFormat::Yaml,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let yaml = String::from_utf8(out).unwrap();
+        assert!(yaml.contains("filtered: true"), "{yaml}");
+    }
+
+    #[test]
+    fn transition_groups_text_handles_empty() {
+        let mut out = Vec::new();
+        write_transition_groups(&[], &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "No transitions available.\n"
+        );
+        let mut out = Vec::new();
+        write_transition_groups(
+            &[BulkTransitionGroup {
+                issues: vec!["P-1".to_string()],
+                transitions: vec![],
+                filtered: false,
+            }],
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("  No transitions available."));
+    }
+
+    // ── edit ───────────────────────────────────────────────────────────────
+
+    const LABEL_EDITS: &str = "labelsFields:\n  - fieldId: labels\n    \
+        bulkEditMultiSelectFieldOption: ADD\n    labels:\n      - name: triaged\n";
+
+    #[tokio::test]
+    async fn edit_derives_actions_and_sends_the_edits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {"labelsFields": [{
+                    "fieldId": "labels",
+                    "bulkEditMultiSelectFieldOption": "ADD",
+                    "labels": [{"name": "triaged"}],
+                }]},
+                "selectedActions": ["labels"],
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = EditCommand {
+            selection: selection(&["P-1", "P-2"]),
+            edits: "-".to_string(),
+            actions: vec![],
+            write: forced(),
+        };
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(&client, LABEL_EDITS, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("Submitted bulk edit task 77."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_uses_explicit_actions_and_prompts() {
+        let client = mock_client("http://127.0.0.1:1");
+        let cmd = EditCommand {
+            selection: selection(&["P-1"]),
+            edits: "-".to_string(),
+            actions: vec!["customfield_1".to_string()],
+            write: BulkWriteArgs::default(),
+        };
+        let mut input = Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(
+            &client,
+            r#"{"urlFields": [{"url": "https://example.com"}]}"#,
+            FAST,
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.contains("Edit customfield_1 on 1 issue (P-1)? [y/N]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn parse_edits_rejects_bad_input() {
+        assert!(parse_edits("[1, 2]")
+            .unwrap_err()
+            .to_string()
+            .contains("must be an object"));
+        assert!(parse_edits("{: x")
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to parse"));
+        assert!(parse_edits("{\"a\": 1}").unwrap().is_object());
+    }
+
+    #[tokio::test]
+    async fn fields_lists_ids_options_and_why_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(query_param("issueIdsOrKeys", "P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "labels", "name": "Labels", "type": "labels",
+                     "multiSelectFieldOptions": ["ADD", "REMOVE"]},
+                    {"id": "components", "name": "Components", "type": "components",
+                     "multiSelectFieldOptions": ["ADD"],
+                     "unavailableMessage": "{0}NOTE{1}: none"},
+                    {"id": "customfield_9", "name": "Dev", "type": "x",
+                     "unavailableMessage": "{0}NOTE{1}: no"},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = FieldsCommand {
+            selection: selection(&["P-1"]),
+            search: None,
+            output: OutputFormat::Table,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("ID             NAME        OPTIONS\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("labels         Labels      ADD,REMOVE\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("components     Components  ADD (unavailable: NOTE: none)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("customfield_9  Dev         (unavailable: NOTE: no)"),
+            "{text}"
+        );
+
+        let cmd = FieldsCommand {
+            selection: selection(&["P-1"]),
+            search: None,
+            output: OutputFormat::Json,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("\"type\": \"labels\""));
+    }
+
+    #[test]
+    fn fields_text_handles_empty() {
+        let mut out = Vec::new();
+        write_fields(&[], &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "No fields can be bulk edited.\n"
+        );
+    }
+
+    // ── status ─────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn status_prints_text_and_yaml() {
+        let server = MockServer::start().await;
+        mount_task(&server, "move", "RUNNING").await;
+        let client = mock_client(&server.uri());
+        let cmd = StatusCommand {
+            task_id: "77".to_string(),
+            output: OutputFormat::Table,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Bulk task 77: RUNNING, 100%"), "{text}");
+
+        let cmd = StatusCommand {
+            task_id: "77".to_string(),
+            output: OutputFormat::Yaml,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let yaml = String::from_utf8(out).unwrap();
+        assert!(yaml.contains("status: RUNNING"), "{yaml}");
+        assert!(yaml.contains("failed_issues:"), "{yaml}");
+    }
+
+    // ── create ─────────────────────────────────────────────────────────────
+
+    const BATCH: &str = "issues:\n  - project: PROJ\n    summary: Story A\n    alias: a\n  \
+        - project: PROJ\n    summary: Story B\n    issue_type: Bug\nlinks:\n  - link_type: \
+        Blocks\n    inward: a\n    outward: PROJ-9\n";
+
+    fn create_cmd(force: bool, dry_run: bool) -> CreateCommand {
+        CreateCommand {
+            file: None,
+            force,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_lists_the_batch_without_a_client() {
+        let cmd = create_cmd(false, true);
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(None, BATCH, r, w).await).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would create 2 issues and 1 link:\n  PROJ Task: Story A (alias a)\n  PROJ Bug: \
+             Story B\n  a Blocks PROJ-9\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_prompts_and_cancels() {
+        let cmd = create_cmd(false, false);
+        let mut input = Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(None, BATCH, &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.starts_with("Create 2 issues and 1 link? [y/N] "),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_runs_the_batch_and_reports_failures() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(serde_json::json!({"fields": {
+                "project": {"key": "PROJ"},
+                "issuetype": {"name": "Task"},
+                "summary": "Story A",
+            }})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "101", "key": "PROJ-101", "self": "https://example.atlassian.net/x",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad type"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .and(body_json(serde_json::json!({
+                "type": {"name": "Blocks"},
+                "inwardIssue": {"key": "PROJ-101"},
+                "outwardIssue": {"key": "PROJ-9"},
+            })))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = create_cmd(true, false);
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(Some(&client), BATCH, r, w).await).await;
+        assert!(out.contains("key: PROJ-101"), "{out}");
+        assert!(out.contains("issues_failed: 1"), "{out}");
+        assert!(out.contains("links_created: 1"), "{out}");
+        let err = result.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "1 of 2 issues and 0 of 1 link failed; the report lists them"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_succeeds_quietly_on_a_clean_batch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = create_cmd(true, false);
+        let input = r#"{"links": [
+            {"link_type": "Blocks", "inward": "P-1", "outward": "P-2"},
+            {"link_type": "Blocks", "inward": "P-2", "outward": "P-3"}]}"#;
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(Some(&client), input, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("links_created: 2"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_bad_and_empty_files() {
+        let cmd = create_cmd(true, false);
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(None, "{}", r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("no issues"));
+        let (result, _) =
+            run_out(async |r, w| cmd.run_with_io(None, "issues: 3", r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("Failed to parse"));
+        let (result, _) = run_out(async |r, w| {
+            cmd.run_with_io(
+                None,
+                "links:\n  - {link_type: B, inward: a, outward: b}",
+                r,
+                w,
+            )
+            .await
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("No client"));
+    }
+
+    // ── dispatch through `execute` ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_status_and_forced_transition_through_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = MockServer::start().await;
+        mount_task(&server, "transition", "COMPLETE").await;
+        mount_transitions(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        BulkCommand {
+            command: BulkSubcommands::Status(StatusCommand {
+                task_id: "77".to_string(),
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Transition(transition_cmd(forced())),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Transitions(TransitionsCommand {
+                selection: selection(&["P-1", "Q-1"]),
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_dry_run_create_needs_no_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("batch.yaml");
+        std::fs::write(&file, BATCH).unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Create(CreateCommand {
+                file: Some(file.to_string_lossy().into_owned()),
+                force: false,
+                dry_run: true,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+}

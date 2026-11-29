@@ -1269,6 +1269,8 @@ Commands:
   transition  Lists or executes workflow transitions on a JIRA issue
   comment     Manages comments on a JIRA issue
   delete      Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+  move        Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+  bulk        Applies one transition or field edit to many issues, and creates issues in bulk
   dev         Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
   project     Lists JIRA projects and shows one project's details, issue types, statuses and create screen
   priority    Lists JIRA issue priorities
@@ -1444,6 +1446,138 @@ Options:
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira bulk - Applies one transition or field edit to many issues, and creates issues in bulk
+
+Applies one transition or field edit to many issues, and creates issues in bulk
+
+Usage: bulk <COMMAND>
+
+Commands:
+  transition   Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool)
+  transitions  Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool)
+  edit         Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
+  fields       Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool)
+  status       Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool)
+  create       Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira bulk create - Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool)
+
+Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool)
+
+Usage: create [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  The YAML or JSON file; omit it or pass `-` to read standard input (then pass `--force`, since the prompt cannot be answered)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Lists what would be created without creating it. Makes no API calls
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira bulk edit - Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
+
+Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
+
+Usage: edit [OPTIONS] --edits <FILE> [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>          Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --edits <FILE>       File holding the edits (`editedFieldsInput`), JSON or YAML; `-` reads standard input
+      --action <FIELD_ID>  A field ID to edit (`selectedActions`). Can be used multiple times. By default the fields are taken from the edits: each entry's `fieldId`, or the field a `priority`, `issueType`, `status`, `originalEstimateField` or `timeTrackingField` entry sets
+      --no-notify          Sends no bulk change notification email. Jira sends one by default
+      --wait               Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force              Skips the confirmation prompt
+      --dry-run            Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help               Print help
+
+
+================================================================================
+
+jiraiya jira bulk fields - Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool)
+
+Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool)
+
+Usage: fields [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --search <TEXT>    Lists only the fields whose name matches this text
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira bulk status - Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool)
+
+Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool)
+
+Usage: status [OPTIONS] <TASK_ID>
+
+Arguments:
+  <TASK_ID>  The task ID a bulk move, transition or edit printed
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira bulk transition - Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool)
+
+Transitions many issues at once (mirrors the `jira_bulk_transition` MCP tool)
+
+Usage: transition [OPTIONS] --transition <NAME|ID> [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>             Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --transition <NAME|ID>  Transition name (any case) or ID
+      --no-notify             Sends no bulk change notification email. Jira sends one by default
+      --wait                  Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force                 Skips the confirmation prompt
+      --dry-run               Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help                  Print help
+
+
+================================================================================
+
+jiraiya jira bulk transitions - Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool)
+
+Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool)
+
+Usage: transitions [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -2000,6 +2134,29 @@ Usage: types [OPTIONS]
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira move - Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+
+Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool)
+
+Usage: move [OPTIONS] --project <KEY> --type <NAME|ID> [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>       Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --project <KEY>   Destination project key
+      --type <NAME|ID>  Destination issue type, by name (any case) or ID, as the destination project offers it
+      --parent <KEY>    Destination parent issue (key or ID). Required when the type is a subtask type; makes the issues children of an epic otherwise
+      --no-notify       Sends no bulk change notification email. Jira sends one by default
+      --wait            Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force           Skips the confirmation prompt
+      --dry-run         Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help            Print help
 
 
 ================================================================================

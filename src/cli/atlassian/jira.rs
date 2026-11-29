@@ -2,6 +2,7 @@
 
 pub(crate) mod attachment;
 pub(crate) mod board;
+pub(crate) mod bulk;
 pub(crate) mod changelog;
 pub(crate) mod comment;
 pub(crate) mod component;
@@ -12,6 +13,7 @@ pub(crate) mod edit;
 pub(crate) mod field;
 pub(crate) mod label;
 pub(crate) mod link;
+pub(crate) mod move_issue;
 pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod read;
@@ -59,6 +61,10 @@ pub enum JiraSubcommands {
     Comment(comment::CommentCommand),
     /// Deletes a JIRA issue (mirrors the `jira_delete` MCP tool).
     Delete(delete::DeleteCommand),
+    /// Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool).
+    Move(move_issue::MoveCommand),
+    /// Applies one transition or field edit to many issues, and creates issues in bulk.
+    Bulk(bulk::BulkCommand),
     /// Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool).
     Dev(dev::DevCommand),
     /// Lists JIRA projects and shows one project's details, issue types, statuses and create screen.
@@ -106,6 +112,8 @@ impl JiraCommand {
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
             JiraSubcommands::Delete(cmd) => cmd.execute().await,
+            JiraSubcommands::Move(cmd) => cmd.execute().await,
+            JiraSubcommands::Bulk(cmd) => cmd.execute().await,
             JiraSubcommands::Dev(cmd) => cmd.execute().await,
             JiraSubcommands::Project(cmd) => cmd.execute().await,
             JiraSubcommands::Priority(cmd) => cmd.execute().await,
