@@ -61,7 +61,7 @@ pub struct LogSearchParams {
     /// Match the status: exact (`200`), class (`5xx`), or list (`4xx,5xx`).
     #[serde(default)]
     pub status: Option<String>,
-    /// Match the service tag, e.g. `jira`, `datadog`, `browser-bridge`.
+    /// Match the service tag, e.g. `jira`, `confluence`.
     #[serde(default)]
     pub service: Option<String>,
     /// Match the resolved command-path prefix, e.g. `jira read`.

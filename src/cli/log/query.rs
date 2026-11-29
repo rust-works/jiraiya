@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use regex::Regex;
 
-use crate::request_log::{LogRecord, RecordKind, Source};
+use crate::request_log::{LogRecord, Source};
 
 /// The raw, borrowed flag values used to build a [`Filter`].
 pub struct FilterInput<'a> {
@@ -272,7 +272,6 @@ fn source_str(source: Source) -> &'static str {
     match source {
         Source::Cli => "cli",
         Source::Mcp => "mcp",
-        Source::Daemon => "daemon",
         Source::Unknown => "unknown",
     }
 }
@@ -286,14 +285,6 @@ fn field_matches(rec: &LogRecord, field: &str, value: &str) -> bool {
             .is_some_and(|s| source_str(s).eq_ignore_ascii_case(value)),
         "service" => opt_eq_ci(rec.service.as_deref(), value),
         "method" => opt_eq_ci(rec.method.as_deref(), value),
-        // A `drivemutation` record has no `status_code` — its domain status
-        // (`blocked`, `written`, `stale-revision`, ...) lives in
-        // `context["status"]`. Exact match (not `contains_ci`): the status
-        // set is enum-like and several values share substrings
-        // (`written`/`would-write`, `blocked`/`refused-*`).
-        "status" if rec.kind == RecordKind::DriveMutation => {
-            opt_eq_ci(rec.context.get("status").map(String::as_str), value)
-        }
         // `status` keeps its class syntax (`5xx`, `4xx,5xx`); a leading
         // comparator (`status:>=400`) routes to the numeric matcher instead.
         "status" if has_comparator(value) => numeric_match(rec.status_code.map(i64::from), value),
@@ -303,7 +294,6 @@ fn field_matches(rec: &LogRecord, field: &str, value: &str) -> bool {
         "id" => rec.id == value || rec.invocation_id == value,
         "invocation_id" | "inv" => rec.invocation_id == value,
         "mcp_tool" | "tool" => opt_eq_ci(rec.mcp_tool.as_deref(), value),
-        "via_daemon" => rec.via_daemon == matches!(value, "1" | "true" | "yes"),
         "error" | "err" => match rec.error.as_deref() {
             Some(e) if value.is_empty() || value == "true" => !e.is_empty() || value == "true",
             Some(e) => e.to_ascii_lowercase().contains(&value.to_ascii_lowercase()),
@@ -320,9 +310,8 @@ fn field_matches(rec: &LogRecord, field: &str, value: &str) -> bool {
         "system_user" | "user" => contains_ci(Some(&rec.system_user), value),
         "cwd" => contains_ci(Some(&rec.cwd), value),
         "auth_principal" | "principal" => contains_ci(rec.auth_principal.as_deref(), value),
-        // Unknown field names fall back to the free-form `context` map
-        // (worktree recovery fields like `branch`/`path`, HTTP correlation
-        // tags): case-insensitive substring, like `url`.
+        // Unknown field names fall back to the free-form `context` map of
+        // correlation tags: case-insensitive substring, like `url`.
         other => contains_ci(rec.context.get(other).map(String::as_str), value),
     }
 }
@@ -545,6 +534,105 @@ impl Parser {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_covers_every_field_arm() {
+        let mut rec = rec_http();
+        rec.source = Some(Source::Mcp);
+        rec.mcp_tool = Some("jira_read".to_string());
+        rec.error = Some("boom timeout".to_string());
+        rec.command = vec!["jira".to_string(), "read".to_string()];
+        let raw = serde_json::to_string(&rec).unwrap().to_ascii_lowercase();
+
+        let cases = [
+            ("kind:http", true),
+            ("kind:invocation", false),
+            ("source:mcp", true),
+            ("source:cli", false),
+            ("service:jira", true),
+            ("method:GET", true),
+            ("status:2xx", true),
+            ("status:5xx", false),
+            ("command:jira", true),
+            ("cmd:\"jira read\"", true),
+            ("url:issue", true),
+            ("id:rec-1", true),
+            ("id:inv-9", true),
+            ("id:nope", false),
+            ("inv:inv-9", true),
+            ("invocation_id:inv-9", true),
+            ("tool:jira_read", true),
+            ("mcp_tool:other", false),
+            ("error:timeout", true),
+            ("err:absent", false),
+            ("error:", true),
+            ("unknownfield:x", false),
+        ];
+        for (q, expected) in cases {
+            let parsed = parse_query(q).unwrap();
+            assert_eq!(parsed.eval(&rec, &raw), expected, "query: {q}");
+        }
+    }
+
+    #[test]
+    fn query_covers_kind_source_and_error_variants() {
+        let raw = "{}".to_ascii_lowercase();
+
+        for (kind, q, want) in [
+            (RecordKind::Invocation, "kind:invocation", true),
+            (RecordKind::Http, "kind:invocation", false),
+            (RecordKind::Unknown, "kind:unknown", true),
+        ] {
+            let rec = LogRecord {
+                kind,
+                ..LogRecord::default()
+            };
+            assert_eq!(parse_query(q).unwrap().eval(&rec, &raw), want, "{q}");
+        }
+
+        for (source, q, want) in [
+            (Source::Cli, "source:cli", true),
+            (Source::Mcp, "source:mcp", true),
+            (Source::Unknown, "source:unknown", true),
+            (Source::Mcp, "source:cli", false),
+        ] {
+            let rec = LogRecord {
+                source: Some(source),
+                ..LogRecord::default()
+            };
+            assert_eq!(parse_query(q).unwrap().eval(&rec, &raw), want, "{q}");
+        }
+
+        // The error arm with no error present returns false.
+        let rec = LogRecord::default();
+        assert!(!parse_query("error:boom").unwrap().eval(&rec, &raw));
+    }
+
+    #[test]
+    fn query_unknown_field_falls_back_to_context_map() {
+        // Free-form correlation tags live in the `context` map; an unknown
+        // field name looks them up there (case-insensitive substring).
+        let mut rec = LogRecord {
+            kind: RecordKind::Http,
+            ..LogRecord::default()
+        };
+        rec.context
+            .insert("issue".to_string(), "PROJ-1392".to_string());
+        rec.context.insert("space".to_string(), "ENG".to_string());
+        let raw = serde_json::to_string(&rec).unwrap().to_ascii_lowercase();
+
+        let cases = [
+            ("issue:proj-1392", true),
+            ("issue:PROJ-1392", true),
+            ("issue:OTHER-1", false),
+            ("space:eng", true),
+            ("page:abc", false), // key absent from context
+        ];
+        for (q, expected) in cases {
+            let parsed = parse_query(q).unwrap();
+            assert_eq!(parsed.eval(&rec, &raw), expected, "query: {q}");
+        }
+    }
     use crate::request_log::RecordKind;
 
     fn http(status: Option<u16>, service: &str, method: &str) -> LogRecord {
@@ -613,7 +701,7 @@ mod tests {
         let rec = http(Some(500), "jira", "POST");
         let expr = parse_query("status:5xx service:jira").unwrap();
         assert!(expr.eval(&rec, "{}"));
-        let expr = parse_query("status:5xx service:datadog").unwrap();
+        let expr = parse_query("status:5xx service:confluence").unwrap();
         assert!(!expr.eval(&rec, "{}"));
     }
 
@@ -801,100 +889,6 @@ mod tests {
     }
 
     #[test]
-    fn query_covers_every_field_arm() {
-        let mut rec = rec_http();
-        rec.source = Some(Source::Mcp);
-        rec.mcp_tool = Some("jira_read".to_string());
-        rec.via_daemon = true;
-        rec.error = Some("boom timeout".to_string());
-        rec.command = vec!["jira".to_string(), "read".to_string()];
-        let raw = serde_json::to_string(&rec).unwrap().to_ascii_lowercase();
-
-        let cases = [
-            ("kind:http", true),
-            ("kind:invocation", false),
-            ("source:mcp", true),
-            ("source:cli", false),
-            ("service:jira", true),
-            ("method:GET", true),
-            ("status:2xx", true),
-            ("status:5xx", false),
-            ("command:jira", true),
-            ("cmd:\"jira read\"", true),
-            ("url:issue", true),
-            ("id:rec-1", true),
-            ("id:inv-9", true),
-            ("id:nope", false),
-            ("inv:inv-9", true),
-            ("invocation_id:inv-9", true),
-            ("tool:jira_read", true),
-            ("mcp_tool:other", false),
-            ("via_daemon:true", true),
-            ("via_daemon:false", false),
-            ("error:timeout", true),
-            ("err:absent", false),
-            ("error:", true),
-            ("unknownfield:x", false),
-        ];
-        for (q, expected) in cases {
-            let parsed = parse_query(q).unwrap();
-            assert_eq!(parsed.eval(&rec, &raw), expected, "query: {q}");
-        }
-    }
-
-    #[test]
-    fn query_unknown_field_falls_back_to_context_map() {
-        // Worktree recovery fields live in the free-form `context` map; an
-        // unknown field name looks them up there (case-insensitive substring).
-        let mut rec = LogRecord {
-            kind: RecordKind::Worktree,
-            ..LogRecord::default()
-        };
-        rec.context
-            .insert("branch".to_string(), "issue-1392-log".to_string());
-        rec.context
-            .insert("path".to_string(), "/tmp/demo-wt".to_string());
-        let raw = serde_json::to_string(&rec).unwrap().to_ascii_lowercase();
-
-        let cases = [
-            ("branch:issue-1392", true),
-            ("branch:ISSUE-1392", true),
-            ("branch:other-branch", false),
-            ("path:demo-wt", true),
-            ("commit:abc", false), // key absent from context
-        ];
-        for (q, expected) in cases {
-            let parsed = parse_query(q).unwrap();
-            assert_eq!(parsed.eval(&rec, &raw), expected, "query: {q}");
-        }
-    }
-
-    #[test]
-    fn query_status_is_kind_aware_for_drivemutation() {
-        // A `drivemutation` record has no `status_code`; its domain status
-        // lives in `context["status"]` and matches by exact case-insensitive
-        // equality, not substring (see #1624).
-        let mut rec = LogRecord {
-            kind: RecordKind::DriveMutation,
-            ..LogRecord::default()
-        };
-        rec.context
-            .insert("status".to_string(), "blocked".to_string());
-        let raw = serde_json::to_string(&rec).unwrap().to_ascii_lowercase();
-
-        let cases = [
-            ("status:blocked", true),
-            ("status:BLOCKED", true),
-            ("status:written", false),
-            ("status:block", false), // exact match, not substring
-        ];
-        for (q, expected) in cases {
-            let parsed = parse_query(q).unwrap();
-            assert_eq!(parsed.eval(&rec, &raw), expected, "query: {q}");
-        }
-    }
-
-    #[test]
     fn query_parser_edge_cases() {
         let rec = LogRecord::default();
         let raw = r#"{"x":"hello world"}"#.to_ascii_lowercase();
@@ -923,7 +917,7 @@ mod tests {
         assert!(!Filter::build(status).unwrap().matches(&rec, &raw));
 
         let mut service = empty_input();
-        service.service = Some("datadog");
+        service.service = Some("confluence");
         assert!(!Filter::build(service).unwrap().matches(&rec, &raw));
 
         let mut command = empty_input();
@@ -943,7 +937,7 @@ mod tests {
         assert!(!Filter::build(grep).unwrap().matches(&rec, &raw));
 
         // A --query clause that fails also rejects the record.
-        let q = vec!["service:datadog".to_string()];
+        let q = vec!["service:confluence".to_string()];
         let mut query = empty_input();
         query.query = &q;
         assert!(!Filter::build(query).unwrap().matches(&rec, &raw));
@@ -960,40 +954,6 @@ mod tests {
         let mut empty_num = empty_input();
         empty_num.since = Some("xh");
         assert!(Filter::build(empty_num).is_err());
-    }
-
-    #[test]
-    fn query_covers_kind_source_and_error_variants() {
-        let raw = "{}".to_ascii_lowercase();
-
-        for (kind, q, want) in [
-            (RecordKind::Invocation, "kind:invocation", true),
-            (RecordKind::Http, "kind:invocation", false),
-            (RecordKind::Unknown, "kind:unknown", true),
-        ] {
-            let rec = LogRecord {
-                kind,
-                ..LogRecord::default()
-            };
-            assert_eq!(parse_query(q).unwrap().eval(&rec, &raw), want, "{q}");
-        }
-
-        for (source, q, want) in [
-            (Source::Cli, "source:cli", true),
-            (Source::Daemon, "source:daemon", true),
-            (Source::Unknown, "source:unknown", true),
-            (Source::Daemon, "source:cli", false),
-        ] {
-            let rec = LogRecord {
-                source: Some(source),
-                ..LogRecord::default()
-            };
-            assert_eq!(parse_query(q).unwrap().eval(&rec, &raw), want, "{q}");
-        }
-
-        // The error arm with no error present returns false.
-        let rec = LogRecord::default();
-        assert!(!parse_query("error:boom").unwrap().eval(&rec, &raw));
     }
 
     #[test]

@@ -11,9 +11,7 @@
 //! - **Best effort.** [`record`] swallows every error (logging only at
 //!   `tracing::debug`); a logging failure can never change the program's exit
 //!   code. Honors `JIRAIYA_LOG_DISABLE=1` for an absolute opt-out of this
-//!   log only. The separate `audit.jsonl` (written by the Drive lease audit
-//!   trail before it moved to gwi, #2203) is never rotated, pruned or disabled
-//!   by it; jiraiya still reads that file but no longer writes it.
+//!   log only.
 //! - **No secrets.** Auth headers/tokens are never written; only a non-secret
 //!   `auth_principal` identity is kept. Headers are redacted centrally
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
@@ -22,8 +20,7 @@
 //! - **Forward compatible.** A single [`LogRecord`] is used for both writing
 //!   and reading: every field is `#[serde(default)]`, and every optional field
 //!   is `skip_serializing_if`, so a newer reader never chokes on an older line
-//!   and an older reader never chokes on a newer one — the same forward-rolling
-//!   contract the daemon wire types use.
+//!   and an older reader never chokes on a newer one.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -38,15 +35,6 @@ use crate::utils::env::{non_empty_var, truthy_var, EnvSource, SystemEnv};
 
 /// Default log file name under the runtime directory.
 const LOG_FILE_NAME: &str = "log.jsonl";
-
-/// Default audit log file name under the runtime directory — a sibling of
-/// [`LOG_FILE_NAME`] ([ADR-0080](../docs/adrs/adr-0080.md) §11). Distinctness
-/// from the default `log.jsonl` path is enforced by
-/// [`resolves_to_audit_file`], not merely implied by having a different
-/// constant. jiraiya no longer writes this file (its only writer, the Drive
-/// lease audit trail, moved to gwi, #2203); it still reads, and refuses to
-/// rotate or prune, what an earlier version left there.
-const AUDIT_FILE_NAME: &str = "audit.jsonl";
 
 /// Number of rotated log files kept by default when
 /// [`JIRAIYA_LOG_MAX_SIZE`](rotation_config) enables rotation but
@@ -64,31 +52,6 @@ pub enum RecordKind {
     Invocation,
     /// One per outbound HTTP request.
     Http,
-    /// One per `gh` CLI subprocess invocation (the only path to the GitHub API;
-    /// the token never enters our process, so these are subprocess records, not
-    /// [`RecordKind::Http`]). See `crate::github_metrics`.
-    Gh,
-    /// One per wrapped `git worktree` subprocess invocation, carrying
-    /// recovery-relevant metadata (path/branch/commit) in `context`.
-    /// See `crate::cli::git` worktree subcommands.
-    Worktree,
-    /// One per Drive/Sheets/Docs content-mutating attempt. **Read-only legacy
-    /// kind**: jiraiya no longer writes it (the Drive commands moved to
-    /// [gwi](https://github.com/rust-works/gwi), #2203), but `jiraiya log`
-    /// still decodes and renders the records an earlier version left in
-    /// `log.jsonl`. Removal condition: when jiraiya 0.46.0, the last release
-    /// that wrote these records, is no longer a supported upgrade source. Until
-    /// then removal would turn those lines into [`RecordKind::Unknown`], losing
-    /// their kind label, `--kind` filtering and context rendering.
-    DriveMutation,
-    /// One per leased-write lifecycle event, from the separate `audit.jsonl`
-    /// ([ADR-0080](../docs/adrs/adr-0080.md) §11). **Read-only legacy kind**:
-    /// jiraiya no longer writes it (its only writer, the Drive lease audit
-    /// trail, moved to gwi, #2203), but `jiraiya log --audit` still reads the
-    /// file an earlier version left behind. See [`audit_file_path`]. Removal
-    /// condition: the same as [`RecordKind::DriveMutation`], applied to
-    /// `audit.jsonl` and to `jiraiya log --audit` itself.
-    Audit,
     /// A kind written by a newer version that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -102,10 +65,6 @@ impl RecordKind {
         match self {
             Self::Invocation => "invocation",
             Self::Http => "http",
-            Self::Gh => "gh",
-            Self::Worktree => "worktree",
-            Self::DriveMutation => "drivemutation",
-            Self::Audit => "audit",
             Self::Unknown => "unknown",
         }
     }
@@ -121,8 +80,6 @@ pub enum Source {
     Cli,
     /// An `jiraiya-mcp` tool call.
     Mcp,
-    /// Work performed inside the long-lived daemon process.
-    Daemon,
     /// A source written by a newer version that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -178,7 +135,7 @@ pub struct LogRecord {
     /// Whitelisted, non-secret `JIRAIYA_*` env snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// What drove the run (`cli`/`mcp`/`daemon`).
+    /// What drove the run (`cli`/`mcp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
     /// When `source = mcp`, the tool name that drove the run.
@@ -186,7 +143,7 @@ pub struct LogRecord {
     pub mcp_tool: Option<String>,
 
     // --- `kind: "http"` fields ---
-    /// Coarse service tag (`jira`/`confluence`/`datadog`/…) for fast filtering.
+    /// Coarse service tag (`jira`/`confluence`/…) for fast filtering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     /// HTTP method.
@@ -201,12 +158,6 @@ pub struct LogRecord {
     /// Elapsed time of the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
-    /// True when the request ran inside the daemon (bridge/Snowflake pool).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub via_daemon: bool,
-    /// Which pooled daemon session served the request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_session_id: Option<String>,
     /// Non-secret identity actually used (token id / OAuth principal) — never
     /// the secret itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,12 +184,6 @@ pub struct LogRecord {
     pub error: Option<String>,
 }
 
-/// `skip_serializing_if` predicate for `bool` fields that default to `false`.
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde requires `fn(&T) -> bool`
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
 impl LogRecord {
     /// Builds a record carrying only the always-present core fields.
     fn new(kind: RecordKind, invocation_id: String) -> Self {
@@ -259,7 +204,7 @@ impl LogRecord {
 
 /// The per-invocation context every record is stamped with.
 ///
-/// Held once per process in [`GLOBAL`] (CLI/daemon) and overridden per task in
+/// Held once per process in [`GLOBAL`] (CLI) and overridden per task in
 /// [`CTX`] (the multiplexed MCP server), so HTTP records can find their parent
 /// invocation without threading state through every call site.
 #[derive(Debug, Clone)]
@@ -305,7 +250,7 @@ tokio::task_local! {
     pub static CTX: RequestLogContext;
 }
 
-/// Installs the process-global context. The first call wins (the CLI/daemon
+/// Installs the process-global context. The first call wins (the CLI
 /// shell sets it once, very early); later calls are ignored.
 pub fn set_global(ctx: RequestLogContext) {
     let _ = GLOBAL.set(ctx);
@@ -321,24 +266,6 @@ pub fn current_context() -> RequestLogContext {
         return ctx.clone();
     }
     RequestLogContext::default()
-}
-
-/// Runs `fut` with the active context's `invocation_id` replaced by
-/// `origin_id`, preserving `source` and `mcp_tool`.
-///
-/// The daemon and the browser bridge scope this around a request they serve on
-/// behalf of a CLI/MCP client, so the HTTP records that request spawns
-/// correlate to the *originating* invocation rather than the server's own
-/// (#1198). `source` is deliberately preserved: a request served inside the
-/// daemon keeps `source = Daemon`, so `via_daemon` detection is unaffected while
-/// `invocation_id` now points at the caller's invocation record.
-pub async fn scope_origin_id<F, T>(origin_id: String, fut: F) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    let mut ctx = current_context();
-    ctx.invocation_id = origin_id;
-    CTX.scope(ctx, fut).await
 }
 
 /// Whether logging is disabled entirely (`JIRAIYA_LOG_DISABLE=1`).
@@ -384,252 +311,10 @@ pub fn log_file_path() -> Option<PathBuf> {
 /// [`log_file_path`], reading through an injected [`EnvSource`]
 /// (STYLE-0028). `pub(crate)` rather than private: `cli::log`'s
 /// `LogCommand::resolve_path_with` needs it for its own env-injected test.
-///
-/// Refuses (returns `None`) when the resolved path names the same file as
-/// [`audit_file_path_with`] — an `JIRAIYA_LOG_FILE` misconfiguration that
-/// would otherwise let ordinary best-effort records
-/// (`try_record`/`append_with_rotation`) and `prune` reach the fail-closed
-/// audit sink, since none of those consumers get a chance to guard against
-/// it themselves once a colliding path has already resolved
-/// ([#1747](https://github.com/rust-works/omni-dev/issues/1747), ADR-0080
-/// §11). Centralizing the refusal here — rather than relying on each
-/// consumer's own check, as `prune` and `append_with_rotation` still do for
-/// defense in depth against a caller that bypasses this resolver — means
-/// every future consumer of [`log_file_path`] is covered automatically.
 pub(crate) fn log_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
-    let path = non_empty_var(env, "JIRAIYA_LOG_FILE")
+    non_empty_var(env, "JIRAIYA_LOG_FILE")
         .map(PathBuf::from)
-        .or_else(|| jiraiya_state_subpath(LOG_FILE_NAME))?;
-    if resolves_to_audit_file_with(&path, env) {
-        tracing::warn!(
-            "request_log: JIRAIYA_LOG_FILE resolves to the audit log ({}); refusing to use it \
-             as the request log path — set JIRAIYA_LOG_FILE and/or JIRAIYA_AUDIT_LOG_FILE to \
-             distinct paths",
-            path.display()
-        );
-        return None;
-    }
-    Some(path)
-}
-
-/// Resolves the audit log file path.
-///
-/// `JIRAIYA_AUDIT_LOG_FILE` override, else `state_dir` (falling back to
-/// `data_dir`) joined with `jiraiya/audit.jsonl` — a sibling of
-/// [`log_file_path`]'s default, resolved through the same two helpers so
-/// the two sinks' policy can't drift apart. Since either can be redirected
-/// independently via its own env override, nothing here *guarantees* the
-/// two stay distinct; [`resolves_to_audit_file`] checks that wherever jiraiya
-/// would rotate or prune a path instead of merely assuming it.
-///
-/// The body is the same in every build; only `test_audit_file_override`
-/// differs. In a release build it is always `None`, so the env override
-/// and the real default are all there is. In a test build it is pinned to a
-/// shared scratch file, so no test can read or pollute the machine's real
-/// `audit.jsonl` by omission.
-pub fn audit_file_path() -> Option<PathBuf> {
-    test_audit_file_override().or_else(|| audit_file_path_with(&SystemEnv))
-}
-
-/// The pure override-or-default half of [`audit_file_path`]: honors
-/// `JIRAIYA_AUDIT_LOG_FILE` through an injected [`EnvSource`] (STYLE-0028),
-/// deliberately **not** consulting `TEST_AUDIT_ROUTE` — that per-thread
-/// routing is a test-build-only safety net for the *ambient* entry point,
-/// orthogonal to this function's own override-or-default algorithm.
-/// `pub(crate)` rather than private: `cli::log`'s `LogCommand::resolve_path_with`
-/// needs it for its own env-injected test.
-pub(crate) fn audit_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
-    non_empty_var(env, "JIRAIYA_AUDIT_LOG_FILE")
-        .map(PathBuf::from)
-        .or_else(default_audit_file_path)
-}
-
-/// Collapses `.`/`..` components **syntactically**, with no filesystem
-/// access — so `a/sub/../b` becomes `a/b` even when `sub` does not exist on
-/// disk. [`normalize`] needs this pass before it ever calls
-/// [`std::fs::canonicalize`]: canonicalizing a parent directory (its
-/// fallback for a path that doesn't exist yet) itself requires that parent
-/// to exist, and a `..` segment routed through a nonexistent intermediate
-/// directory would otherwise never resolve — exactly the `..`-spelling
-/// [`same_file()`] exists to catch. A leading `..` (or one immediately after
-/// a root/prefix) has nothing to pop, so it is kept as-is.
-fn lexically_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                _ => out.push(".."),
-            },
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Bounds how many symlinks [`normalize`] follows by hand, purely so a
-/// symlink cycle can't loop forever; a real cycle already fails
-/// `canonicalize` and is vanishingly unlikely to matter here, but the
-/// budget makes termination structural rather than assumed.
-const MAX_HAND_FOLLOWED_SYMLINK_HOPS: u32 = 8;
-
-/// Resolves `path` as close to a canonical form as possible without
-/// requiring it to exist. Lexically collapses `.`/`..` first
-/// ([`lexically_normalize`]), then tries [`std::fs::canonicalize`] (an
-/// existing file, with every symlink in the chain followed); a target that
-/// does not exist yet fails that outright, so a symlink is then followed by
-/// hand — load-bearing for a `JIRAIYA_LOG_FILE` symlink whose target
-/// `audit.jsonl` has not been created yet, since a plain "canonicalize the
-/// parent" would otherwise compare the link's own name against the target's
-/// and answer "different" right up until the first write creates the target
-/// through the link. Falls back to canonicalizing the parent and rejoining
-/// the file name, and finally to the lexically-normalized path unchanged
-/// when even that has nothing to canonicalize (`file_name()` is `None` for
-/// `/`, `.`, a bare `..`, …).
-///
-/// This only exists for [`same_file()`]'s not-yet-existing-target fallback —
-/// when both paths already exist, `same_file::is_same_file` handles
-/// symlinks (and Windows file identity) itself and this is never reached.
-fn normalize(path: &Path) -> PathBuf {
-    normalize_with_budget(&lexically_normalize(path), MAX_HAND_FOLLOWED_SYMLINK_HOPS)
-}
-
-/// The recursive body of [`normalize`]. `path` is always already lexically
-/// normalized on entry (both the initial call and the recursive one below
-/// maintain that). Each `if let Ok(..)` below falls through to the next,
-/// weaker resolution strategy on any error — expected and unremarkable here
-/// (`NotFound` is the common case, since this only runs once
-/// `same_file::is_same_file` has already failed to resolve one side), so
-/// none of them are worth logging.
-fn normalize_with_budget(path: &Path, hops: u32) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if hops > 0 {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = std::fs::read_link(path) {
-                    let resolved = if target.is_absolute() {
-                        target
-                    } else {
-                        path.parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(target)
-                    };
-                    return normalize_with_budget(&lexically_normalize(&resolved), hops - 1);
-                }
-            }
-        }
-    }
-    let Some(file_name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    match std::fs::canonicalize(parent) {
-        Ok(canon_parent) => canon_parent.join(file_name),
-        Err(_) => path.to_path_buf(),
-    }
-}
-
-/// Whether `a` and `b` name the same file, robust to `..` segments,
-/// relative-vs-absolute spellings, and symlinks — unlike a raw `PathBuf`
-/// compare, which all three pass straight through.
-///
-/// Delegates to the [`same_file`](mod@same_file) crate's `is_same_file`
-/// first — real file-identity comparison (inode on unix, a file handle on
-/// Windows), rather than a hand-rolled `(dev, ino)` check that would have
-/// no non-unix equivalent. That call requires both paths to exist, though,
-/// so it fails for the case that actually motivated this function: a
-/// `JIRAIYA_LOG_FILE` symlink whose target `audit.jsonl` has not been
-/// created yet. [`normalize`] is the fallback for exactly that gap.
-fn same_file(a: &Path, b: &Path) -> bool {
-    if let Ok(same) = same_file::is_same_file(a, b) {
-        return same;
-    }
-    normalize(a) == normalize(b)
-}
-
-/// Whether `path` resolves to the same file as [`audit_file_path`] — the
-/// check [`prune`] and [`append_with_rotation`] refuse on, so neither
-/// destructive operation can be pointed at the fail-closed audit sink by a
-/// `..`-spelled, relative, or symlinked `JIRAIYA_LOG_FILE` (ADR-0080 §11).
-///
-/// Both callers check this once, before reading/rewriting `path`, not
-/// through a handle held across the whole operation — a symlink at `path`
-/// repointed to the audit file in the narrow window between this check and
-/// the subsequent read still slips through (an attacker able to time that
-/// swap already needs write access to the log directory, i.e. this same
-/// user's own account). This narrows that window, it does not close it —
-/// a check that narrows a race rather than closing it.
-fn resolves_to_audit_file(path: &Path) -> bool {
-    audit_file_path().is_some_and(|audit| same_file(path, &audit))
-}
-
-/// [`resolves_to_audit_file`], reading the audit path through an injected
-/// [`EnvSource`] instead of the ambient [`audit_file_path`] — the
-/// [`log_file_path_with`] guard needs to compare against
-/// [`audit_file_path_with`] (same env, same test seam), not the ambient
-/// function's per-thread test override, which is orthogonal to this
-/// comparison. Deliberately does **not** short-circuit via `?` on a
-/// non-resolving audit path: an audit path that can't be resolved at all
-/// means there is nothing to collide with, not that the request-log path
-/// should be refused.
-fn resolves_to_audit_file_with(path: &Path, env: &impl EnvSource) -> bool {
-    audit_file_path_with(env).is_some_and(|audit| same_file(path, &audit))
-}
-
-/// Release builds have no per-thread override.
-#[cfg(not(test))]
-fn test_audit_file_override() -> Option<PathBuf> {
-    None
-}
-
-/// Test builds resolve the audit file to the scratch default instead of the
-/// real machine's, so a test that reads [`audit_file_path`] (the `log --audit`
-/// tests) can never touch a developer's actual `audit.jsonl`. A test that wants
-/// to observe `JIRAIYA_AUDIT_LOG_FILE` honoring an override calls
-/// [`audit_file_path_with`] directly with an injected [`EnvSource`] instead
-/// (STYLE-0028).
-#[cfg(test)]
-fn test_audit_file_override() -> Option<PathBuf> {
-    default_audit_file_path()
-}
-
-/// Where [`audit_file_path`] lands when `JIRAIYA_AUDIT_LOG_FILE` is unset.
-#[cfg(not(test))]
-fn default_audit_file_path() -> Option<PathBuf> {
-    jiraiya_state_subpath(AUDIT_FILE_NAME)
-}
-
-/// Test-build variant of the function above: one shared scratch path for
-/// the whole test binary's process lifetime, never the real machine's
-/// default. The `tempdir` is deliberately never cleaned up (`mem::forget`) —
-/// a `cargo test` process is short-lived, and the alternative is writing
-/// into a developer's or CI runner's actual `audit.jsonl`.
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-fn default_audit_file_path() -> Option<PathBuf> {
-    use std::sync::OnceLock;
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    Some(
-        PATH.get_or_init(|| {
-            let dir =
-                tempfile::tempdir().expect("failed to create a scratch dir for test audit logs");
-            let path = dir.path().join(AUDIT_FILE_NAME);
-            std::mem::forget(dir);
-            path
-        })
-        .clone(),
-    )
+        .or_else(|| jiraiya_state_subpath(LOG_FILE_NAME))
 }
 
 /// Appends one record. Best effort: every error is swallowed (logged at
@@ -644,18 +329,9 @@ pub fn record(entry: &LogRecord) {
 }
 
 /// The fallible append used by [`record`]; all errors flow back to be swallowed.
-///
-/// Refuses a [`RecordKind::Audit`] entry outright: that kind belongs to the
-/// separate `audit.jsonl` (no longer written by jiraiya, #2203), and routing
-/// it through this best-effort path would subject a forensic record to
-/// `JIRAIYA_LOG_DISABLE`, rotation and `prune`.
 fn try_record(entry: &LogRecord) -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
+    use anyhow::Context;
 
-    ensure!(
-        entry.kind != RecordKind::Audit,
-        "an audit-kind record does not belong in log.jsonl; jiraiya no longer writes audit.jsonl"
-    );
     let path = log_file_path().context("could not resolve the log file path")?;
     append_record_to(&path, entry, append_line)
 }
@@ -860,20 +536,9 @@ pub(crate) fn rotate(path: &Path, keep_files: u32) -> anyhow::Result<()> {
 /// itself rotated — stat the log, rotate if this line would push a non-empty
 /// file past the cap, then append to the (possibly fresh) file. A rotation
 /// failure is logged at debug and the line is still appended (best effort).
-///
-/// Never rotates when `path` [resolves to the audit
-/// file](resolves_to_audit_file) — checked first, before the `<path>.lock`
-/// sibling below is created next to it — falling back to the plain
-/// never-rotates append instead (ADR-0080 §11). The line is still appended:
-/// this only withholds rotation, matching [`record`]'s best-effort, always
-/// try to write it contract.
 #[cfg(unix)]
 fn append_with_rotation(path: &Path, line: &str, cfg: &RotationConfig) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-
-    if resolves_to_audit_file(path) {
-        return append_line_no_rotation(path, line);
-    }
 
     let lock_path = sibling(path, ".lock");
     let lock_file = std::fs::OpenOptions::new()
@@ -937,23 +602,8 @@ pub struct PruneOutcome {
 /// atomically renamed over the original, so a reader never sees a half-written
 /// file. A missing log is a no-op; a no-change prune skips the rewrite (leaving
 /// the file's inode — and any concurrent appends — untouched).
-///
-/// Refuses outright when `path` [resolves to the audit file](resolves_to_audit_file)
-/// — regardless of who computed `path`, since `--audit`'s own refusal
-/// (`src/cli/log/prune.rs`) only catches that one flag, not a
-/// `JIRAIYA_LOG_FILE` override spelled to name `audit.jsonl` directly, via
-/// `..`, or via a symlink. Exemption from pruning is the point (ADR-0080
-/// §11); this applies even under `dry_run`, since `jiraiya log --audit` is
-/// the supported way to read the file.
 pub fn prune(path: &Path, opts: &PruneOptions) -> anyhow::Result<PruneOutcome> {
     use anyhow::Context as _;
-
-    anyhow::ensure!(
-        !resolves_to_audit_file(path),
-        "refusing to prune {}: it resolves to the audit log, which is exempt from pruning by \
-         design (ADR-0080 §11); read it with `jiraiya log --audit` instead",
-        path.display()
-    );
 
     let data = match std::fs::read(path) {
         Ok(data) => data,
@@ -1090,112 +740,10 @@ pub fn record_invocation(outcome: InvocationOutcome) {
     record(&rec);
 }
 
-/// The outcome of one `gh` subprocess invocation, recorded by
-/// `crate::github_metrics::run_gh` after the process exits.
-#[derive(Debug, Clone)]
-pub struct GhOutcome {
-    /// The semantic subcommand label, e.g. `"api graphql"`, `"pr list"`. Split on
-    /// spaces into the record's `command` so `--command`/`command:` queries work.
-    pub label: String,
-    /// Full argv passed to `gh` (without the binary path). Scrubbed before write.
-    pub argv: Vec<String>,
-    /// Process exit code; `None` when the process could not be spawned.
-    pub exit_code: Option<i32>,
-    /// Wall time of the subprocess.
-    pub duration: Duration,
-    /// Spawn/collection error, when the invocation did not complete.
-    pub error: Option<String>,
-}
-
-/// Appends one `kind: "gh"` record from the active context.
-///
-/// Best effort and exit-code-safe: it goes through [`record`], which swallows
-/// every error, so a logging failure can never change a `gh` caller's result.
-pub fn record_gh(outcome: GhOutcome) {
-    record(&build_gh_record(outcome, current_context()));
-}
-
-/// Builds the `kind: "gh"` record for `outcome` under `ctx`. Split out from
-/// [`record_gh`] so the record shape (source stamping, subcommand split, argv
-/// scrubbing) is unit-testable without touching the filesystem or environment.
-fn build_gh_record(outcome: GhOutcome, ctx: RequestLogContext) -> LogRecord {
-    let mut rec = LogRecord::new(RecordKind::Gh, ctx.invocation_id);
-    rec.source = Some(ctx.source);
-    rec.mcp_tool = ctx.mcp_tool;
-    rec.command = outcome
-        .label
-        .split(' ')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    // Same scrubbing as invocation records — defense in depth. `gh` manages its
-    // own auth (the token never enters our argv), but any secret-bearing `--flag`
-    // or URL-query value is redacted regardless.
-    rec.command_line = scrub_argv(&outcome.argv);
-    rec.exit_code = outcome.exit_code;
-    rec.error = outcome.error;
-    rec.duration_ms = Some(outcome.duration.as_millis() as u64);
-    rec
-}
-
-/// The outcome of one wrapped `git worktree` subprocess, recorded by the
-/// `crate::cli::git` worktree subcommands after the process exits.
-#[derive(Debug, Clone)]
-pub struct WorktreeOutcome {
-    /// The verb (`add`/`remove`/`list`/`move`/`prune`/`repair`); the record's
-    /// `command` becomes `["git", "worktree", verb]` so `--command`/`command:`
-    /// queries work.
-    pub verb: String,
-    /// Full argv passed to `git` (without the binary path). Scrubbed before
-    /// write.
-    pub argv: Vec<String>,
-    /// Process exit code; `None` when the process could not be spawned.
-    pub exit_code: Option<i32>,
-    /// Wall time of the subprocess (metadata enrichment excluded).
-    pub duration: Duration,
-    /// Spawn/collection error, when the invocation did not complete.
-    pub error: Option<String>,
-    /// Recovery-relevant per-verb fields (`path`/`branch`/`commit`/
-    /// `had_uncommitted`/`used_force`/…), written to the record's `context`.
-    pub context: BTreeMap<String, String>,
-}
-
-/// Appends one `kind: "worktree"` record from the active context.
-///
-/// Best effort and exit-code-safe: it goes through [`record`], which swallows
-/// every error, so a logging failure can never change the wrapped git
-/// operation's result.
-pub fn record_worktree(outcome: WorktreeOutcome) {
-    record(&build_worktree_record(outcome, current_context()));
-}
-
-/// Builds the `kind: "worktree"` record for `outcome` under `ctx`. Split out
-/// from [`record_worktree`] so the record shape (source stamping, service tag,
-/// context passthrough, argv scrubbing) is unit-testable without touching the
-/// filesystem or environment.
-fn build_worktree_record(outcome: WorktreeOutcome, ctx: RequestLogContext) -> LogRecord {
-    let mut rec = LogRecord::new(RecordKind::Worktree, ctx.invocation_id);
-    rec.source = Some(ctx.source);
-    rec.mcp_tool = ctx.mcp_tool;
-    // The service tag makes `--service worktree` the canonical recovery query.
-    rec.service = Some("worktree".to_string());
-    rec.command = vec!["git".to_string(), "worktree".to_string(), outcome.verb];
-    rec.command_line = scrub_argv(&outcome.argv);
-    rec.exit_code = outcome.exit_code;
-    rec.error = outcome.error;
-    rec.duration_ms = Some(outcome.duration.as_millis() as u64);
-    rec.context = outcome.context;
-    rec
-}
-
 /// Optional, non-secret extras for an HTTP record. Bodies/headers are gated and
 /// redacted centrally in [`record_http_with`], so callers may pass them freely.
 #[derive(Debug, Clone, Default)]
 pub struct HttpExtra {
-    /// True when served inside the daemon.
-    pub via_daemon: bool,
-    /// Pooled daemon session id that served the request.
-    pub daemon_session_id: Option<String>,
     /// Non-secret identity used (never the secret).
     pub auth_principal: Option<String>,
     /// Raw request headers (redacted + gated before writing).
@@ -1295,8 +843,6 @@ pub fn record_http_with(
     rec.status_code = status;
     rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     rec.error = error.map(str::to_string);
-    rec.via_daemon = extra.via_daemon;
-    rec.daemon_session_id = extra.daemon_session_id;
     rec.auth_principal = extra.auth_principal;
     rec.context = extra.context;
     if headers_enabled() {
@@ -1523,8 +1069,7 @@ fn redact_pairs(pairs: &str) -> String {
 
 /// Redacts secret-bearing query and fragment parameter values in a URL,
 /// preserving scheme, host, path, and all parameter keys so `--url` substring
-/// filtering stays useful. Handles relative URLs (the browser bridge logs
-/// page-origin targets like `/api/foo?sig=…`), so this never requires the
+/// filtering stays useful. Handles relative URLs (e.g. `/api/foo?sig=…`), so this never requires the
 /// input to parse as an absolute [`url::Url`].
 fn redact_url(url: &str) -> String {
     let (rest, fragment) = url
@@ -1625,23 +1170,20 @@ fn scrub_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, S
         .collect()
 }
 
-/// Lines as jiraiya 0.46.0 wrote them, kept as literals rather than builder calls:
-/// the Google writers move to gwi (#2203, ADR-0095), but the reader must keep
-/// decoding and rendering what they left behind in `log.jsonl` and `audit.jsonl`.
-#[cfg(test)]
-pub(crate) mod legacy_lines {
-    /// A `drivemutation` line from `log.jsonl`.
-    pub(crate) const DRIVE_MUTATION: &str = r#"{"id":"rec-1","invocation_id":"inv-3","kind":"drivemutation","timestamp":"2026-06-22T12:34:56.789Z","hostname":"host","pid":4242,"jiraiya_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","move"],"duration_ms":17,"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"added_principals":"alice@example.com","crosses_drive_boundary":"true","file_id":"f1","file_name":"report.pdf","resolved_folder_id":"dest1","status":"blocked"}}"#;
-
-    /// An `audit` line from `audit.jsonl`.
-    pub(crate) const AUDIT: &str = r#"{"id":"rec-2","invocation_id":"inv-3","kind":"audit","timestamp":"2026-06-22T12:35:00.000Z","hostname":"host","pid":4242,"jiraiya_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","lease-acquire"],"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"file_id":"f1","integration":"drive","lease_id":"lease-1","verdict":"acquired","version_after":"7"}}"#;
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::test_support::env::MapEnv;
+
+    #[test]
+    fn optional_fields_are_skipped_when_empty() {
+        let rec = LogRecord::new(RecordKind::Invocation, "i".to_string());
+        let line = serde_json::to_string(&rec).unwrap();
+        // Empty collections / None options must not appear on the wire.
+        assert!(!line.contains("status_code"));
+        assert!(!line.contains("request_headers"));
+        assert!(!line.contains("\"env\""));
+    }
 
     #[test]
     fn env_snapshot_scrubs_url_query_secrets_from_forwarded_flags() {
@@ -1723,17 +1265,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_fields_are_skipped_when_empty() {
-        let rec = LogRecord::new(RecordKind::Invocation, "i".to_string());
-        let line = serde_json::to_string(&rec).unwrap();
-        // Empty collections / None options must not appear on the wire.
-        assert!(!line.contains("status_code"));
-        assert!(!line.contains("request_headers"));
-        assert!(!line.contains("via_daemon"));
-        assert!(!line.contains("\"env\""));
-    }
-
-    #[test]
     fn ids_are_time_sortable() {
         let a = new_id();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1758,222 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn build_gh_record_stamps_kind_source_and_split_command() {
-        let ctx = RequestLogContext {
-            invocation_id: "inv-1".to_string(),
-            source: Source::Daemon,
-            mcp_tool: None,
-        };
-        let rec = build_gh_record(
-            GhOutcome {
-                label: "api graphql".to_string(),
-                argv: argv(&["api", "graphql", "-f", "query=xyz"]),
-                exit_code: Some(0),
-                duration: Duration::from_millis(120),
-                error: None,
-            },
-            ctx,
-        );
-        assert_eq!(rec.kind, RecordKind::Gh);
-        assert_eq!(rec.invocation_id, "inv-1");
-        assert_eq!(rec.source, Some(Source::Daemon));
-        // The label is split into `command` for per-subcommand aggregation.
-        assert_eq!(rec.command, argv(&["api", "graphql"]));
-        assert_eq!(
-            rec.command_line,
-            argv(&["api", "graphql", "-f", "query=xyz"])
-        );
-        assert_eq!(rec.exit_code, Some(0));
-        assert_eq!(rec.duration_ms, Some(120));
-        assert!(rec.error.is_none());
-    }
-
-    #[test]
-    fn build_gh_record_scrubs_secret_bearing_argv() {
-        // Defense in depth: even though `gh` never receives our auth, a
-        // secret-bearing flag value in the argv is redacted before write.
-        let rec = build_gh_record(
-            GhOutcome {
-                label: "api graphql".to_string(),
-                argv: argv(&["api", "--header", "Authorization: Bearer sekret"]),
-                exit_code: Some(0),
-                duration: Duration::from_millis(5),
-                error: None,
-            },
-            RequestLogContext::default(),
-        );
-        assert_eq!(
-            rec.command_line,
-            argv(&["api", "--header", "Authorization: REDACTED"])
-        );
-    }
-
-    #[test]
-    fn build_worktree_record_stamps_kind_service_command_and_context() {
-        let ctx = RequestLogContext {
-            invocation_id: "inv-2".to_string(),
-            source: Source::Mcp,
-            mcp_tool: Some("some_tool".to_string()),
-        };
-        let mut context = BTreeMap::new();
-        context.insert("path".to_string(), "/tmp/wt".to_string());
-        context.insert("branch".to_string(), "demo-wt".to_string());
-        context.insert("had_uncommitted".to_string(), "true".to_string());
-        let rec = build_worktree_record(
-            WorktreeOutcome {
-                verb: "remove".to_string(),
-                argv: argv(&["worktree", "remove", "--force", "/tmp/wt"]),
-                exit_code: Some(0),
-                duration: Duration::from_millis(42),
-                error: None,
-                context,
-            },
-            ctx,
-        );
-        assert_eq!(rec.kind, RecordKind::Worktree);
-        assert_eq!(rec.invocation_id, "inv-2");
-        assert_eq!(rec.source, Some(Source::Mcp));
-        assert_eq!(rec.mcp_tool.as_deref(), Some("some_tool"));
-        assert_eq!(rec.service.as_deref(), Some("worktree"));
-        assert_eq!(rec.command, argv(&["git", "worktree", "remove"]));
-        assert_eq!(
-            rec.command_line,
-            argv(&["worktree", "remove", "--force", "/tmp/wt"])
-        );
-        assert_eq!(rec.exit_code, Some(0));
-        assert_eq!(rec.duration_ms, Some(42));
-        assert_eq!(
-            rec.context.get("branch").map(String::as_str),
-            Some("demo-wt")
-        );
-        assert_eq!(
-            rec.context.get("had_uncommitted").map(String::as_str),
-            Some("true")
-        );
-    }
-
-    #[test]
-    fn record_kind_worktree_serializes_as_worktree_and_round_trips() {
-        let rec = build_worktree_record(
-            WorktreeOutcome {
-                verb: "add".to_string(),
-                argv: argv(&["worktree", "add", "wt"]),
-                exit_code: Some(1),
-                duration: Duration::from_millis(1),
-                error: Some("boom".to_string()),
-                context: BTreeMap::new(),
-            },
-            RequestLogContext::default(),
-        );
-        let line = serde_json::to_string(&rec).unwrap();
-        assert!(line.contains("\"kind\":\"worktree\""), "line was: {line}");
-        assert!(
-            line.contains("\"service\":\"worktree\""),
-            "line was: {line}"
-        );
-        // The display name matches the wire form.
-        assert_eq!(RecordKind::Worktree.as_str(), "worktree");
-        let back: LogRecord = serde_json::from_str(&line).unwrap();
-        assert_eq!(back.kind, RecordKind::Worktree);
-        assert_eq!(back.command, argv(&["git", "worktree", "add"]));
-        assert_eq!(back.error.as_deref(), Some("boom"));
-    }
-
-    #[test]
-    fn legacy_drive_mutation_line_still_decodes_with_its_kind_and_context() {
-        let rec: LogRecord = serde_json::from_str(legacy_lines::DRIVE_MUTATION).unwrap();
-        assert_eq!(rec.kind, RecordKind::DriveMutation);
-        assert_eq!(rec.kind.as_str(), "drivemutation");
-        assert_eq!(rec.invocation_id, "inv-3");
-        assert_eq!(rec.source, Some(Source::Mcp));
-        assert_eq!(rec.mcp_tool.as_deref(), Some("drive_file_move"));
-        assert_eq!(rec.command, argv(&["drive", "move"]));
-        assert_eq!(rec.duration_ms, Some(17));
-        assert_eq!(
-            rec.context.get("file_name").map(String::as_str),
-            Some("report.pdf")
-        );
-        assert_eq!(
-            rec.context.get("status").map(String::as_str),
-            Some("blocked")
-        );
-    }
-
-    #[test]
-    fn legacy_audit_line_still_decodes_with_its_kind_and_context() {
-        let rec: LogRecord = serde_json::from_str(legacy_lines::AUDIT).unwrap();
-        assert_eq!(rec.kind, RecordKind::Audit);
-        assert_eq!(rec.kind.as_str(), "audit");
-        assert_eq!(rec.command, argv(&["drive", "lease-acquire"]));
-        assert_eq!(
-            rec.context.get("integration").map(String::as_str),
-            Some("drive")
-        );
-        assert_eq!(
-            rec.context.get("lease_id").map(String::as_str),
-            Some("lease-1")
-        );
-        assert_eq!(
-            rec.context.get("verdict").map(String::as_str),
-            Some("acquired")
-        );
-    }
-
-    #[test]
-    fn audit_file_path_never_resolves_to_the_real_machine_default_when_unset() {
-        // Regression test for a real incident: before this fallback
-        // existed, any test exercising a leased write or `drive lease
-        // acquire` without itself redirecting the audit log silently
-        // wrote into this machine's actual `audit.jsonl`. With the var
-        // unset, every call in a test build must land on the same shared
-        // scratch path — stable across calls (so it's memoized once, not
-        // re-created per call) and never the real
-        // `dirs::state_dir()`/`dirs::data_dir()`-based default the
-        // non-test build resolves to, whether resolved through the pure
-        // `audit_file_path_with` seam or the ambient `audit_file_path`.
-        let real_default = dirs::state_dir()
-            .or_else(dirs::data_dir)
-            .unwrap()
-            .join("jiraiya")
-            .join(AUDIT_FILE_NAME);
-
-        let unset = MapEnv::new();
-        let unrouted = audit_file_path_with(&unset).unwrap();
-        assert_eq!(
-            unrouted,
-            audit_file_path_with(&unset).unwrap(),
-            "the fallback path must be stable across calls"
-        );
-        assert_ne!(
-            unrouted, real_default,
-            "must never fall back to the real machine's default audit log path in a test build"
-        );
-
-        assert_eq!(
-            audit_file_path().unwrap(),
-            unrouted,
-            "the ambient entry point with no thread-local route lands on the same scratch file"
-        );
-    }
-
-    #[test]
-    fn record_audit_fails_closed_when_the_write_errors() {
-        // A directory is not a valid target for `OpenOptions::append`, so this
-        // forces the same write failure a permission error or a missing parent
-        // would — the point is that `record_audit`, unlike `record`, hands the
-        // error back rather than swallowing it.
-        let dir = tempfile::tempdir().unwrap();
-        let rec = LogRecord {
-            kind: RecordKind::Audit,
-            id: new_id(),
-            invocation_id: new_id(),
-            ..LogRecord::default()
-        };
-        let err = append_record_to(dir.path(), &rec, append_line_no_rotation).unwrap_err();
-        assert!(!err.to_string().is_empty());
-    }
-
-    #[test]
     fn the_audit_write_path_never_gates_on_log_disable() {
         // The exemption test above pins `record_audit_with`, the injected-env
         // test seam — never the ambient `record_audit`/`record_audit_to` that
@@ -1994,121 +1309,6 @@ mod tests {
             !audit_write_path.contains("disabled"),
             "the fail-closed audit sink must never gate on JIRAIYA_LOG_DISABLE:\n{audit_write_path}"
         );
-    }
-
-    #[test]
-    fn try_record_refuses_an_audit_kind_entry() {
-        let rec = LogRecord {
-            kind: RecordKind::Audit,
-            id: new_id(),
-            invocation_id: new_id(),
-            ..LogRecord::default()
-        };
-        let err = try_record(&rec).unwrap_err();
-        assert!(
-            err.to_string().contains("no longer writes audit.jsonl"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn log_file_path_with_refuses_when_it_resolves_to_the_audit_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let shared = dir.path().join("shared.jsonl");
-        let shared_str = shared.to_str().unwrap();
-        let env = MapEnv::new()
-            .with("JIRAIYA_LOG_FILE", shared_str)
-            .with("JIRAIYA_AUDIT_LOG_FILE", shared_str);
-
-        let mut resolved = Some(PathBuf::new());
-        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
-            resolved = log_file_path_with(&env);
-        });
-
-        assert!(resolved.is_none());
-        assert!(logs.contains("resolves to the audit log"), "{logs}");
-        assert!(logs.contains(shared_str), "{logs}");
-    }
-
-    #[test]
-    fn log_file_path_with_refuses_a_dot_dot_spelling_of_the_audit_file() {
-        // Mirrors `same_file_matches_a_dot_dot_spelling_routed_through_a_nonexistent_directory`:
-        // the guard must compare by file identity, not raw spelling.
-        let dir = tempfile::tempdir().unwrap();
-        let audit = dir.path().join("audit.jsonl");
-        std::fs::write(&audit, "{}\n").unwrap();
-        let dotted = dir.path().join("sub/../audit.jsonl");
-        let env = MapEnv::new()
-            .with("JIRAIYA_LOG_FILE", dotted.to_str().unwrap())
-            .with("JIRAIYA_AUDIT_LOG_FILE", audit.to_str().unwrap());
-
-        assert!(log_file_path_with(&env).is_none());
-    }
-
-    fn prune_options(dry_run: bool) -> PruneOptions {
-        PruneOptions {
-            older_than: None,
-            max_size: Some(1),
-            dry_run,
-        }
-    }
-
-    #[test]
-    fn prune_refuses_the_audit_file_by_direct_path() {
-        let audit = audit_file_path().unwrap();
-
-        let err = prune(&audit, &prune_options(false)).err().unwrap();
-
-        assert!(err.to_string().contains("audit log"), "{err}");
-    }
-
-    #[test]
-    fn prune_refuses_a_dot_dot_spelling_of_the_audit_file() {
-        let audit = audit_file_path().unwrap();
-        let dotted = audit
-            .parent()
-            .unwrap()
-            .join("sub/..")
-            .join(audit.file_name().unwrap());
-
-        let err = prune(&dotted, &prune_options(false)).err().unwrap();
-
-        assert!(err.to_string().contains("audit log"), "{err}");
-    }
-
-    #[test]
-    fn prune_refuses_the_audit_file_even_under_dry_run() {
-        // Exemption from pruning is the point, and `jiraiya log --audit` is
-        // the supported way to read the file — a read-only dry run is not a
-        // carve-out.
-        let audit = audit_file_path().unwrap();
-
-        let err = prune(&audit, &prune_options(true)).err().unwrap();
-
-        assert!(err.to_string().contains("audit log"), "{err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn append_with_rotation_refuses_to_rotate_the_audit_file() {
-        let audit = audit_file_path().unwrap();
-        // Even a cap of one byte must not rotate (or lock) the audit file.
-        let cfg = RotationConfig {
-            max_size: 1,
-            keep_files: 1,
-        };
-
-        append_with_rotation(&audit, "{}\n", &cfg).unwrap();
-
-        assert!(
-            !sibling(&audit, ".1").exists(),
-            "the audit file must never be rotated"
-        );
-        assert!(
-            !sibling(&audit, ".lock").exists(),
-            "a refused rotation must not create a lock file next to the audit file"
-        );
-        assert!(audit.exists(), "the line is still appended (best effort)");
     }
 
     #[test]
@@ -2619,106 +1819,6 @@ mod tests {
     // --- same_file / normalize / lexically_normalize (issue #1694) ---
 
     #[test]
-    fn same_file_matches_identical_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        assert!(same_file(&path, &path));
-    }
-
-    #[test]
-    fn same_file_matches_a_dot_dot_spelling_routed_through_a_nonexistent_directory() {
-        // `metadata` fails for the dotted spelling (it must traverse the
-        // nonexistent `sub` to apply `..`), forcing the fallback through
-        // `lexically_normalize`, which collapses the `..` with no filesystem
-        // access before canonicalizing what remains.
-        let dir = tempfile::tempdir().unwrap();
-        let audit = dir.path().join("audit.jsonl");
-        std::fs::write(&audit, "{}\n").unwrap();
-        let dotted = dir.path().join("sub/../audit.jsonl");
-        assert!(same_file(&audit, &dotted));
-    }
-
-    #[test]
-    fn same_file_matches_a_hard_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("audit.jsonl");
-        std::fs::write(&original, "{}\n").unwrap();
-        let linked = dir.path().join("linked.jsonl");
-        std::fs::hard_link(&original, &linked).unwrap();
-        assert!(same_file(&original, &linked));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn same_file_matches_a_symlink_to_an_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("audit.jsonl");
-        std::fs::write(&original, "{}\n").unwrap();
-        let link = dir.path().join("link.jsonl");
-        std::os::unix::fs::symlink(&original, &link).unwrap();
-        assert!(same_file(&original, &link));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn same_file_matches_a_symlink_to_a_not_yet_existing_target() {
-        // `fs::metadata` follows symlinks, so a link whose target does not
-        // exist yet fails both `metadata` calls; the fallback must resolve
-        // the link by hand rather than comparing the link's own name against
-        // the target's, which would answer "different" right up until the
-        // first write creates the target through the link.
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("audit.jsonl"); // never created
-        let link = dir.path().join("link.jsonl");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(same_file(&target, &link));
-    }
-
-    #[test]
-    fn same_file_rejects_two_distinct_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.jsonl");
-        let b = dir.path().join("b.jsonl");
-        std::fs::write(&a, "a").unwrap();
-        std::fs::write(&b, "b").unwrap();
-        assert!(!same_file(&a, &b));
-    }
-
-    #[test]
-    fn same_file_rejects_two_distinct_paths_that_both_do_not_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.jsonl");
-        let b = dir.path().join("b.jsonl");
-        assert!(!same_file(&a, &b));
-    }
-
-    #[test]
-    fn lexically_normalize_collapses_dot_dot_without_touching_disk() {
-        assert_eq!(
-            lexically_normalize(Path::new("a/sub/../b")),
-            PathBuf::from("a/b")
-        );
-        assert_eq!(
-            lexically_normalize(Path::new("./a/./b")),
-            PathBuf::from("a/b")
-        );
-        // A leading `..` has nothing to pop, and must be kept rather than
-        // dropped or turned into an error.
-        assert_eq!(
-            lexically_normalize(Path::new("../a")),
-            PathBuf::from("../a")
-        );
-    }
-
-    #[test]
-    fn normalize_returns_the_lexical_form_unchanged_when_there_is_nothing_left_to_canonicalize() {
-        // An empty path has no file name and does not canonicalize; the
-        // defensive fallback must return it unchanged rather than panicking
-        // on a `None` `file_name()`.
-        assert_eq!(normalize(Path::new("")), PathBuf::new());
-    }
-
-    #[test]
     fn prune_surfaces_a_read_error() {
         // Reading a directory as the log yields an error other than NotFound,
         // which prune propagates rather than treating as an empty log.
@@ -2783,29 +1883,5 @@ mod tests {
         );
         assert!(result.is_err(), "a failing rewrite surfaces as an error");
         let _ = std::fs::remove_dir(&tmp);
-    }
-
-    #[tokio::test]
-    async fn scope_origin_id_overwrites_id_but_preserves_source() {
-        // A daemon-side base context: source = Daemon (so `via_daemon` detection
-        // keeps working) with the daemon's own invocation id.
-        let base = RequestLogContext {
-            invocation_id: "daemon-1".to_string(),
-            source: Source::Daemon,
-            mcp_tool: None,
-        };
-        CTX.scope(base, async {
-            scope_origin_id("cli-42".to_string(), async {
-                let ctx = current_context();
-                // Correlation id now points at the originating CLI invocation…
-                assert_eq!(ctx.invocation_id, "cli-42");
-                // …while the source stays Daemon, so `via_daemon` is unaffected.
-                assert_eq!(ctx.source, Source::Daemon);
-            })
-            .await;
-            // The override is scoped: outside it, the base id is restored.
-            assert_eq!(current_context().invocation_id, "daemon-1");
-        })
-        .await;
     }
 }

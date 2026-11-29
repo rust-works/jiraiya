@@ -1,20 +1,19 @@
 //! Shared HTTP helpers for the REST clients.
 //!
-//! [`retry_429`] is the literal-429-only driver behind the Atlassian and
-//! Datadog clients — a thin wrapper over [`retry_if`], the general driver
-//! that also lets a client retry its own overload signal (Jev's `529`, which
-//! Atlassian and Datadog never emit). Both rebuild the request per attempt,
+//! [`retry_429`] is the literal-429-only driver behind the Atlassian client —
+//! a thin wrapper over [`retry_if`], the general driver that also lets a
+//! client retry its own overload signal. Both rebuild the request per attempt,
 //! log every attempt, and on a retryable response wait per `Retry-After`,
 //! then `X-RateLimit-Reset`, then exponential backoff.
 //! Consolidating the previously per-verb loops also unified the
-//! `X-RateLimit-Reset` awareness that used to live only in Datadog (#1152).
+//! `X-RateLimit-Reset` awareness (#1152).
 
 use std::time::{Duration, Instant};
 
 use reqwest::{Response, ResponseBuilderExt as _};
 
 /// Default timeout for just the connect phase (TCP + TLS handshake) of a
-/// REST client request (Atlassian, Datadog, Jev). Overridable via
+/// REST client request. Overridable via
 /// [`CONNECT_TIMEOUT_ENV_VAR`].
 ///
 /// Deliberately short and independent of [`DEFAULT_READ_TIMEOUT`]: a
@@ -24,7 +23,7 @@ use reqwest::{Response, ResponseBuilderExt as _};
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default timeout for each individual read operation of a REST client
-/// response body (Atlassian, Datadog, Jev). Overridable via
+/// response body. Overridable via
 /// [`READ_TIMEOUT_ENV_VAR`].
 ///
 /// `reqwest`'s `read_timeout` resets on every successful read rather than
@@ -45,16 +44,12 @@ pub(crate) const CONNECT_TIMEOUT_ENV_VAR: &str = "JIRAIYA_HTTP_CONNECT_TIMEOUT_S
 /// Env var overriding [`DEFAULT_READ_TIMEOUT`]. Value is whole seconds; a
 /// missing, non-numeric, or non-positive value falls back to the default.
 ///
-/// Both env vars are separate from `claude::ai::TIMEOUT_ENV_VAR`
-/// (`JIRAIYA_AI_TIMEOUT_SECS`) so the REST-client family can be tuned
-/// independently of the AI backends, mirroring the existing
-/// `JIRAIYA_CLAUDE_CLI_TIMEOUT_SECS`/`JIRAIYA_AI_TIMEOUT_SECS` split.
 pub(crate) const READ_TIMEOUT_ENV_VAR: &str = "JIRAIYA_HTTP_READ_TIMEOUT_SECS";
 
 /// Resolves the connect-phase timeout, honouring [`CONNECT_TIMEOUT_ENV_VAR`].
 ///
 /// Reads through the settings helper so the override can also come from a
-/// `settings.json` `env` bundle, consistent with `claude::ai::request_timeout`.
+/// `settings.json` `env` bundle.
 pub(crate) fn connect_timeout() -> Duration {
     duration_from_secs(
         crate::utils::settings::get_env_var(CONNECT_TIMEOUT_ENV_VAR).ok(),
@@ -98,9 +93,8 @@ const DEFAULT_RETRY_DELAY_SECS: u64 = 2;
 
 /// Drives an HTTP request through the shared literal-429 retry loop.
 ///
-/// A thin [`retry_if`] wrapper retrying only `status == 429` — Atlassian and
-/// Datadog never emit anything else worth retrying, so this keeps their call
-/// sites unchanged.
+/// A thin [`retry_if`] wrapper retrying only `status == 429` — Atlassian
+/// never emits anything else worth retrying.
 pub(crate) async fn retry_429<B, L>(build: B, log: L) -> reqwest::Result<Response>
 where
     B: Fn() -> reqwest::RequestBuilder,
@@ -183,7 +177,7 @@ where
 /// Waits before retrying a retryable (429, or a caller-recognised
 /// equivalent) response.
 ///
-/// Consults, in order: `Retry-After`, then Datadog's `X-RateLimit-Reset`, then
+/// Consults, in order: `Retry-After`, then `X-RateLimit-Reset`, then
 /// exponential backoff (`DEFAULT_RETRY_DELAY_SECS ^ (attempt + 1)`).
 async fn wait_for_retry(headers: &reqwest::header::HeaderMap, status: u16, attempt: u32) {
     let delay = header_u64(headers, "Retry-After")

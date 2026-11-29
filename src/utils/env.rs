@@ -115,17 +115,16 @@ mod tests {
 
     #[test]
     fn map_env_returns_inserted_values_and_none_otherwise() {
-        let env = MapEnv::new().with("USE_OPENAI", "true");
-        assert_eq!(env.var("USE_OPENAI").as_deref(), Some("true"));
+        let env = MapEnv::new().with("FEATURE_FLAG", "true");
+        assert_eq!(env.var("FEATURE_FLAG").as_deref(), Some("true"));
         assert_eq!(env.var("MISSING"), None);
     }
 
     #[test]
     fn var_any_returns_first_set_key() {
-        let env = MapEnv::new().with("ANTHROPIC_API_KEY", "k");
+        let env = MapEnv::new().with("PRIMARY_KEY", "k");
         assert_eq!(
-            env.var_any(&["CLAUDE_API_KEY", "ANTHROPIC_API_KEY"])
-                .as_deref(),
+            env.var_any(&["LEGACY_KEY", "PRIMARY_KEY"]).as_deref(),
             Some("k")
         );
         assert_eq!(env.var_any(&["A", "B"]), None);

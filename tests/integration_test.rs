@@ -465,14 +465,14 @@ fn log_auto_rotates_at_size_cap() {
 // ── Log filter surface (#1122) ──────────────────────────────────────────
 
 /// A pre-populated log with distinct records for exercising the new filter
-/// surface (#1122): a failed transcript invocation, its slow transcript HTTP
-/// request, and a fast anthropic request on a later day.
+/// surface (#1122): a failed `jira read` invocation, its slow Jira HTTP
+/// request, and a fast Confluence request on a later day.
 fn seeded_log(dir: &std::path::Path) -> std::path::PathBuf {
     let log = dir.join("log.jsonl");
     let lines = [
-        r#"{"id":"0001","invocation_id":"inv-a","kind":"invocation","timestamp":"2026-07-01T00:00:00.000Z","command":["transcript","fetch"],"exit_code":1,"duration_ms":100,"source":"cli"}"#,
-        r#"{"id":"0002","invocation_id":"inv-a","kind":"http","timestamp":"2026-07-01T00:00:01.000Z","service":"transcript","method":"GET","status_code":200,"elapsed_ms":2500,"url":"https://www.youtube.com/watch?v=x"}"#,
-        r#"{"id":"0003","invocation_id":"inv-b","kind":"http","timestamp":"2026-07-03T00:00:00.000Z","service":"anthropic","method":"POST","status_code":200,"elapsed_ms":50,"url":"https://api.anthropic.com/v1/messages"}"#,
+        r#"{"id":"0001","invocation_id":"inv-a","kind":"invocation","timestamp":"2026-07-01T00:00:00.000Z","command":["jira","read"],"exit_code":1,"duration_ms":100,"source":"cli"}"#,
+        r#"{"id":"0002","invocation_id":"inv-a","kind":"http","timestamp":"2026-07-01T00:00:01.000Z","service":"jira","method":"GET","status_code":200,"elapsed_ms":2500,"url":"https://example.atlassian.net/rest/api/3/issue/PROJ-1"}"#,
+        r#"{"id":"0003","invocation_id":"inv-b","kind":"http","timestamp":"2026-07-03T00:00:00.000Z","service":"confluence","method":"POST","status_code":200,"elapsed_ms":50,"url":"https://example.atlassian.net/wiki/api/v2/pages/1"}"#,
     ];
     fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
     log
@@ -483,11 +483,8 @@ fn log_filters_slow_requests_and_failed_runs() {
     let dir = TempDir::new().unwrap();
     let log = seeded_log(dir.path());
 
-    // Slow requests: only the 2500ms transcript request, not the 50ms one.
-    let out = run_with_log(
-        &log,
-        &["log", "--query", "elapsed:>1000", "--format", "json"],
-    );
+    // Slow requests: only the 2500ms Jira request, not the 50ms one.
+    let out = run_with_log(&log, &["log", "--query", "elapsed:>1000", "-o", "json"]);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(r#""id":"0002""#),
@@ -496,10 +493,7 @@ fn log_filters_slow_requests_and_failed_runs() {
     assert!(!stdout.contains(r#""id":"0003""#), "fast request excluded");
 
     // Failed runs: the exit_code:1 invocation.
-    let out = run_with_log(
-        &log,
-        &["log", "--query", "exit_code:>0", "--format", "json"],
-    );
+    let out = run_with_log(&log, &["log", "--query", "exit_code:>0", "-o", "json"]);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(r#""id":"0001""#),
@@ -509,59 +503,20 @@ fn log_filters_slow_requests_and_failed_runs() {
 }
 
 #[test]
-fn log_query_status_matches_drivemutation_context_not_http_status_code() {
-    // The documented form from docs/drive.md (#1624): a `drivemutation`
-    // record has no `status_code`, so `status:` there must match the domain
-    // status in `context["status"]`, not fall through to the HTTP path.
-    let dir = TempDir::new().unwrap();
-    let log = dir.path().join("log.jsonl");
-    let lines = [
-        r#"{"id":"0001","invocation_id":"inv-a","kind":"drivemutation","timestamp":"2026-07-01T00:00:00.000Z","service":"drive","command":["drive","move"],"context":{"status":"blocked","file_id":"f1"}}"#,
-        r#"{"id":"0002","invocation_id":"inv-b","kind":"drivemutation","timestamp":"2026-07-01T00:00:01.000Z","service":"drive","command":["drive","move"],"context":{"status":"moved","file_id":"f2"}}"#,
-        r#"{"id":"0003","invocation_id":"inv-c","kind":"http","timestamp":"2026-07-01T00:00:02.000Z","service":"drive","status_code":200}"#,
-    ];
-    fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
-
-    let out = run_with_log(
-        &log,
-        &[
-            "log",
-            "--query",
-            "kind:drivemutation status:blocked",
-            "-o",
-            "json",
-        ],
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        stdout.contains(r#""id":"0001""#),
-        "blocked drivemutation record present:\n{stdout}"
-    );
-    assert!(!stdout.contains(r#""id":"0002""#), "moved record excluded");
-    assert!(
-        !stdout.contains(r#""id":"0003""#),
-        "unrelated http record excluded"
-    );
-}
-
-#[test]
 fn log_filters_by_service_and_bounded_window() {
     let dir = TempDir::new().unwrap();
     let log = seeded_log(dir.path());
 
-    // The new transcript service tag is filterable.
-    let out = run_with_log(
-        &log,
-        &["log", "--service", "transcript", "--format", "json"],
-    );
+    // The service tag is filterable.
+    let out = run_with_log(&log, &["log", "--service", "jira", "-o", "json"]);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(r#""id":"0002""#),
-        "transcript record present:\n{stdout}"
+        "jira record present:\n{stdout}"
     );
     assert!(
         !stdout.contains(r#""id":"0003""#),
-        "anthropic record excluded"
+        "confluence record excluded"
     );
 
     // A bounded window with absolute dates keeps only July 3rd's record.
@@ -573,7 +528,7 @@ fn log_filters_by_service_and_bounded_window() {
             "2026-07-02",
             "--until",
             "2026-07-04",
-            "--format",
+            "-o",
             "json",
         ],
     );

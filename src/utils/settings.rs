@@ -131,15 +131,6 @@ pub struct McpSettings {
     pub max_response_bytes: Option<usize>,
 }
 
-/// Defaults for the long-lived daemon, independent of the launcher's environment.
-#[derive(Debug, Default, Deserialize)]
-pub struct DaemonSettings {
-    /// Tracing directive (e.g. `"info"` or `"jiraiya::sessions=debug"`).
-    /// A valid `RUST_LOG` overrides this; the built-in fallback is `"info"`.
-    #[serde(default)]
-    pub log_level: Option<String>,
-}
-
 /// Settings loaded from $HOME/.jiraiya/settings.json.
 #[derive(Debug, Default, Deserialize)]
 pub struct Settings {
@@ -157,10 +148,6 @@ pub struct Settings {
     /// [`McpSettings::default`].
     #[serde(default)]
     pub mcp: McpSettings,
-
-    /// Daemon tracing defaults; an absent section preserves the built-in filter.
-    #[serde(default)]
-    pub daemon: DaemonSettings,
 }
 
 /// Returns the active profile name from `raw` (the process environment), or
@@ -393,11 +380,6 @@ impl Settings {
     /// [`Self::load_or_warn_default`] (issue #1744).
     pub fn load_mcp() -> McpSettings {
         Self::load_or_warn_default().mcp
-    }
-
-    /// Loads daemon defaults with the shared warn-and-default contract.
-    pub fn load_daemon() -> DaemonSettings {
-        Self::load_or_warn_default().daemon
     }
 
     /// Records a bootstrap settings failure after tracing has been installed.
@@ -909,20 +891,6 @@ where
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    #[test]
-    fn daemon_settings_are_optional_and_accept_directives() {
-        for json in ["{}", r#"{"daemon":{}}"#] {
-            let settings: super::Settings = serde_json::from_str(json).unwrap();
-            assert!(settings.daemon.log_level.is_none());
-        }
-        let settings: super::Settings =
-            serde_json::from_str(r#"{"daemon":{"log_level":"info,jiraiya::sessions=debug"}}"#)
-                .unwrap();
-        assert_eq!(
-            settings.daemon.log_level.as_deref(),
-            Some("info,jiraiya::sessions=debug")
-        );
-    }
 
     use super::*;
     use crate::test_support::env::MapEnv;
@@ -1049,36 +1017,6 @@ mod tests {
             let settings = Settings::load_or_warn_default();
             assert!(settings.env.is_empty());
             assert!(settings.profiles.is_empty());
-        });
-        assert!(logs.contains("settings.json"), "{logs}");
-    }
-
-    #[test]
-    fn load_daemon_reads_the_daemon_section_of_settings_json() {
-        let guard = HomeGuard::take();
-        let settings_dir = guard.dir.path().join(".jiraiya");
-        fs::create_dir_all(&settings_dir).unwrap();
-        fs::write(
-            settings_dir.join("settings.json"),
-            r#"{"daemon":{"log_level":"jiraiya::sessions=debug"}}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            Settings::load_daemon().log_level.as_deref(),
-            Some("jiraiya::sessions=debug")
-        );
-    }
-
-    #[test]
-    fn load_daemon_warns_and_falls_back_when_settings_json_fails_to_parse() {
-        let guard = HomeGuard::take();
-        let settings_dir = guard.dir.path().join(".jiraiya");
-        fs::create_dir_all(&settings_dir).unwrap();
-        fs::write(settings_dir.join("settings.json"), "{not valid json").unwrap();
-
-        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
-            assert!(Settings::load_daemon().log_level.is_none());
         });
         assert!(logs.contains("settings.json"), "{logs}");
     }
@@ -1867,22 +1805,19 @@ mod tests {
         }
     }
 
-    /// A settings file as gwi leaves it in a shared home: the `gmail`, `drive` and
-    /// `lease` blocks, a field no jiraiya type models, and an unrelated block
-    /// from a product jiraiya has never heard of.
-    ///
-    /// A literal rather than typed structs: the Google types moved to gwi
-    /// (#2203, ADR-0095), so jiraiya no longer models these blocks but must
-    /// still carry them through its own writes (gwi's import reads them).
-    const GOOGLE_BLOCKS_SETTINGS: &str = r#"{
+    /// A settings file carrying blocks no jiraiya type models: nested objects,
+    /// lists, and a field inside them nobody declares. jiraiya's writers must
+    /// carry them through unchanged, so a future version (or a hand edit) never
+    /// loses data to an older one.
+    const UNMODELLED_BLOCKS_SETTINGS: &str = r#"{
         "env": {"KEEP": "me"},
-        "gmail": {
+        "alpha": {
             "default_account": "work",
             "accounts": {
-                "work": {"client_id": "cid", "refresh_token_file": "/secrets/gmail-token", "scope": "gmail.readonly"}
+                "work": {"client_id": "cid", "refresh_token_file": "/secrets/alpha-token", "scope": "alpha.readonly"}
             }
         },
-        "drive": {
+        "beta": {
             "default_account": "work",
             "accounts": {
                 "work": {
@@ -1895,17 +1830,17 @@ mod tests {
                 }
             }
         },
-        "lease": {"expiry_minutes": 15, "biometrics_only": true},
+        "gamma": {"expiry_minutes": 15, "biometrics_only": true},
         "futureproduct": {"nested": {"list": [1, 2, 3]}}
     }"#;
 
     #[test]
-    fn google_blocks_survive_every_non_google_settings_writer() {
+    fn unmodelled_blocks_survive_every_settings_writer() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, GOOGLE_BLOCKS_SETTINGS).unwrap();
-        let original: serde_json::Value = serde_json::from_str(GOOGLE_BLOCKS_SETTINGS).unwrap();
-        let untouched = ["gmail", "drive", "lease", "futureproduct"];
+        fs::write(&path, UNMODELLED_BLOCKS_SETTINGS).unwrap();
+        let original: serde_json::Value = serde_json::from_str(UNMODELLED_BLOCKS_SETTINGS).unwrap();
+        let untouched = ["alpha", "beta", "gamma", "futureproduct"];
         let assert_untouched = |step: &str| {
             let now = read_json(&path);
             for key in untouched {
@@ -1933,7 +1868,7 @@ mod tests {
     fn settings_with_a_block_jiraiya_does_not_model_still_load() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, GOOGLE_BLOCKS_SETTINGS).unwrap();
+        fs::write(&path, UNMODELLED_BLOCKS_SETTINGS).unwrap();
 
         let settings = Settings::load_from_path(&path).unwrap();
 

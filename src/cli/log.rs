@@ -9,7 +9,7 @@ mod prune;
 mod query;
 mod stream;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::request_log;
@@ -51,7 +51,7 @@ pub struct LogCommand {
     /// Match the status: exact (`200`), class (`5xx`), or list (`4xx,5xx`).
     #[arg(long, value_name = "STATUS")]
     status: Option<String>,
-    /// Match the service tag, e.g. `jira`, `datadog`, `browser-bridge`.
+    /// Match the service tag, e.g. `jira`, `confluence`.
     #[arg(long, value_name = "NAME")]
     service: Option<String>,
     /// Match the resolved command path prefix, e.g. `"jira read"`.
@@ -76,23 +76,12 @@ pub struct LogCommand {
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = Format::Oneline)]
     output: Format,
-    /// Deprecated: use `-o`/`--output` instead.
-    #[arg(long = "format", hide = true)]
-    format: Option<Format>,
     /// Show at most N (most recent) matching records.
     #[arg(short = 'n', long, value_name = "N")]
     limit: Option<usize>,
     /// Follow the log, printing new matching records as they are appended.
     #[arg(short = 'f', long)]
     follow: bool,
-    /// Read the fail-closed audit log (`audit.jsonl`) instead of the
-    /// best-effort request log — the leased-write lifecycle and refusal
-    /// trail ([ADR-0080](../../docs/adrs/adr-0080.md) §11), not subject to
-    /// `JIRAIYA_LOG_DISABLE`, rotation or `prune`. Every filter, the
-    /// `--query` mini-language and all three output formats apply
-    /// unchanged; only the file being read differs.
-    #[arg(long)]
-    audit: bool,
 }
 
 /// A `log` subcommand. Absent = search (the flags on [`LogCommand`]).
@@ -104,29 +93,11 @@ enum LogAction {
 
 impl LogCommand {
     /// Executes the `jiraiya log` command.
-    pub fn execute(mut self) -> Result<()> {
+    pub fn execute(self) -> Result<()> {
         if let Some(action) = self.action {
-            // `self.audit` only affects the bare search below — a subcommand
-            // never sees it, so silently proceeding here would make `--audit`
-            // placed before the subcommand name a silent no-op instead of the
-            // explicit refusal ADR-0080 §11 calls for. `prune` has its own
-            // `--audit` (placed *after* the subcommand) that refuses loudly.
-            if self.audit {
-                let sub = match &action {
-                    LogAction::Prune(_) => "prune",
-                };
-                bail!(
-                    "--audit has no effect here: it must follow the subcommand, e.g. \
-                     `jiraiya log {sub} --audit`, not `jiraiya log --audit {sub}`"
-                );
-            }
             return match action {
                 LogAction::Prune(cmd) => cmd.execute(),
             };
-        }
-        if let Some(format) = self.format.take() {
-            eprintln!("warning: --format is deprecated; use -o/--output instead");
-            self.output = format;
         }
         let path = self.resolve_path()?;
         let filter = Filter::build(query::FilterInput {
@@ -145,9 +116,7 @@ impl LogCommand {
         stream::run(&path, &filter, self.output, self.limit, self.follow)
     }
 
-    /// Resolves which file this invocation reads: `audit.jsonl` when
-    /// `--audit` is set, else the ordinary `log.jsonl` — the entire effect
-    /// of the flag ([ADR-0080](../../docs/adrs/adr-0080.md) §11).
+    /// Resolves the log file this invocation reads.
     fn resolve_path(&self) -> Result<std::path::PathBuf> {
         self.resolve_path_with(&SystemEnv)
     }
@@ -155,12 +124,7 @@ impl LogCommand {
     /// [`Self::resolve_path`], reading through an injected [`EnvSource`]
     /// (STYLE-0028).
     fn resolve_path_with(&self, env: &impl EnvSource) -> Result<std::path::PathBuf> {
-        if self.audit {
-            request_log::audit_file_path_with(env)
-                .context("could not resolve the audit log file path")
-        } else {
-            request_log::log_file_path_with(env).context("could not resolve the log file path")
-        }
+        request_log::log_file_path_with(env).context("could not resolve the log file path")
     }
 }
 
@@ -231,7 +195,14 @@ pub(crate) fn run_search_capture(req: SearchRequest<'_>) -> Result<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::test_support::env::MapEnv;
+
+    #[test]
+    fn defaults_are_sane() {
+        let cmd = parse(&[]);
+        assert_eq!(cmd.output, Format::Oneline);
+        assert!(cmd.limit.is_none());
+        assert!(!cmd.follow);
+    }
 
     #[derive(Parser)]
     struct Wrapper {
@@ -250,62 +221,6 @@ mod tests {
         match Wrapper::try_parse_from(full).unwrap().cmd {
             Wrapped::Log(cmd) => cmd,
         }
-    }
-
-    #[test]
-    fn defaults_are_sane() {
-        let cmd = parse(&[]);
-        assert_eq!(cmd.output, Format::Oneline);
-        assert!(cmd.format.is_none());
-        assert!(cmd.limit.is_none());
-        assert!(!cmd.follow);
-        assert!(!cmd.audit);
-    }
-
-    #[test]
-    fn audit_flag_parses() {
-        assert!(parse(&["--audit"]).audit);
-    }
-
-    #[test]
-    fn resolve_path_reads_audit_jsonl_only_when_the_flag_is_set() {
-        let env = MapEnv::new().with("JIRAIYA_AUDIT_LOG_FILE", "/tmp/jiraiya-test-audit.jsonl");
-
-        // Without `--audit`, this resolves through `log_file_path` — some
-        // path other than the audit override (`JIRAIYA_LOG_FILE` is unset
-        // in `env`, so it falls to the state/data-dir default). With
-        // `--audit`, it must be exactly the override above.
-        assert_ne!(
-            parse(&[]).resolve_path_with(&env).unwrap(),
-            std::path::PathBuf::from("/tmp/jiraiya-test-audit.jsonl")
-        );
-        assert_eq!(
-            parse(&["--audit"]).resolve_path_with(&env).unwrap(),
-            std::path::PathBuf::from("/tmp/jiraiya-test-audit.jsonl")
-        );
-    }
-
-    #[test]
-    fn top_level_audit_before_a_subcommand_is_refused_not_silently_dropped() {
-        // `--audit` only wires into the bare-search path; placed before a
-        // subcommand it must never be a silent no-op (it used to be, since
-        // `execute` returned out of the subcommand match before checking
-        // `self.audit` at all).
-        let err = parse(&["--audit", "prune", "--older-than", "7d"])
-            .execute()
-            .unwrap_err();
-        assert!(
-            format!("{err}").contains("jiraiya log prune --audit"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn deprecated_format_alias_still_parses() {
-        let cmd = parse(&["--format", "json"]);
-        // Captured separately; `execute` folds it into `output` with a warning.
-        assert_eq!(cmd.format, Some(Format::Json));
-        assert_eq!(cmd.output, Format::Oneline);
     }
 
     #[test]

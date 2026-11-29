@@ -216,12 +216,7 @@ fn build(argv: &[String], own_group: bool) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // `SNOWFLAKE_PRIVATE_KEY_PATH` is the legacy alias of a registered secret
-    // (ADR-0089 point 7); it names the key's file, so it goes too.
-    for name in SECRET_ENV_VARS
-        .iter()
-        .chain(&["SNOWFLAKE_PRIVATE_KEY_PATH"])
-    {
+    for name in SECRET_ENV_VARS {
         command
             .env_remove(name)
             .env_remove(file_var_name(name))
@@ -247,21 +242,20 @@ fn run(command_var: &str, argv: &[String], limits: Limits) -> Result<Secret, Sec
     } = limits;
     let program = argv[0].clone();
     tracing::debug!(command_var, program = %program, "running a secret command");
-    let mut child =
-        build(argv, own_group)
-            .spawn()
-            .map_err(|source| SecretEnvError::CommandSpawn {
-                command_var: command_var.to_string(),
-                program: program.clone(),
-                hint: if source.kind() == std::io::ErrorKind::NotFound
-                    && !std::path::Path::new(&program).is_absolute()
-                {
-                    "; give an absolute path if jiraiya runs as a daemon, whose PATH is minimal"
-                } else {
-                    ""
-                },
-                source,
-            })?;
+    let mut child = build(argv, own_group).spawn().map_err(|source| {
+        SecretEnvError::CommandSpawn {
+            command_var: command_var.to_string(),
+            program: program.clone(),
+            hint: if source.kind() == std::io::ErrorKind::NotFound
+                && !std::path::Path::new(&program).is_absolute()
+            {
+                "; give an absolute path if jiraiya runs with a minimal PATH, as an MCP server may"
+            } else {
+                ""
+            },
+            source,
+        }
+    })?;
     let stdout = capture(child.stdout.take(), STDOUT_CAP);
     let stderr = capture(child.stderr.take(), STDERR_CAP);
 
@@ -691,7 +685,6 @@ mod tests {
                 assert!(removed.contains(&var), "{var} reaches the helper");
             }
         }
-        assert!(removed.contains(&"SNOWFLAKE_PRIVATE_KEY_PATH".to_string()));
     }
 
     #[test]
