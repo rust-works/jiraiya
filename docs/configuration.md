@@ -264,7 +264,7 @@ fields are optional.
 | Field                | Effect                                                                      | Fallback                        |
 |----------------------|-----------------------------------------------------------------------------|---------------------------------|
 | `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug`          | `warn`; `RUST_LOG` overrides it |
-| `max_response_bytes` | Cap on a `log_search` response before truncation; `0` disables truncation   | 100 KB                          |
+| `max_response_bytes` | Cap on a tool response, documents excepted; `0` disables truncation         | 100 KB                          |
 
 `log_level` is read once at start-up, so a change needs a server restart.
 `max_response_bytes` is read per tool call. See [mcp.md](mcp.md#response-size-cap).

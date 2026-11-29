@@ -1,9 +1,9 @@
 //! MCP tool handlers for configuration and credential introspection.
 
+use super::truncate::build_truncated_result;
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::Deserialize;
 
@@ -45,7 +45,7 @@ fn auth_status_result(
 ) -> Result<CallToolResult, McpError> {
     let yaml = serde_norway::to_string(status)
         .map_err(|e| tool_error(anyhow::anyhow!("Failed to serialize auth status: {e}")))?;
-    Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    Ok(build_truncated_result(yaml))
 }
 
 #[cfg(test)]
