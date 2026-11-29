@@ -35,11 +35,11 @@ use crate::atlassian::jira_types::{
     JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraDevBranch, JiraDevCommit,
     JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus, JiraDevStatusCount,
     JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
-    JiraFieldContextsResponse, JiraFieldEntry, JiraFieldOption, JiraFieldOptionsResponse,
-    JiraIssue, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
-    JiraIssueResponse, JiraLinkType, JiraLinkTypesResponse, JiraProject, JiraProjectList,
-    JiraProjectSearchResponse, JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList,
-    JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
+    JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue,
+    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
+    JiraIssueResponse, JiraLinkType, JiraLinkTypesResponse, JiraOffsetPage, JiraProject,
+    JiraProjectList, JiraProjectSearchResponse, JiraProjectVersion, JiraProjectVersionEntry,
+    JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
     JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraSearchResponse, JiraSearchResult,
     JiraTransition, JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
     JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry, JiraUserSearchResult,
@@ -132,6 +132,10 @@ pub struct AuthIdentity {
 /// Internal page size for auto-pagination. Individual API calls request
 /// this many items per page; the `limit` parameter controls the total.
 const PAGE_SIZE: u32 = 100;
+
+/// The most pages an offset-paged listing follows, so that a server that
+/// ignores `startAt` cannot keep one going for ever.
+const MAX_OFFSET_PAGES: usize = 1000;
 
 /// Fields requested for each issue of a search, board or sprint listing.
 const LISTED_ISSUE_FIELDS: [&str; 6] = [
@@ -5887,6 +5891,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_field_options_with_several_contexts_asks_for_one() {
+        // Issue #88: the first context was used without a word.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/field/customfield_10001/context",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"isLast": true, "values": [
+                    {"id": "1", "name": "Default"},
+                    {"id": "2", "name": "Project X"}
+                ]}),
+            ))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .get_field_options("customfield_10001", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has 2 contexts"), "{err}");
+        assert!(err.contains("  2  Project X"), "{err}");
+        assert!(err.contains("--context-id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_field_options_reads_every_page() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        let contexts = "/rest/api/3/field/customfield_10001/context";
+        let options = format!("{contexts}/9/option");
+        for (route, start, body) in [
+            (
+                contexts.to_string(),
+                "0",
+                serde_json::json!({"total": 1, "values": [{"id": "9"}]}),
+            ),
+            (
+                options.clone(),
+                "0",
+                serde_json::json!({"isLast": false, "values": [{"id": "1", "value": "A"}]}),
+            ),
+            (
+                options,
+                "1",
+                serde_json::json!({"isLast": true, "values": [{"id": "2", "value": "B"}]}),
+            ),
+        ] {
+            wiremock::Mock::given(method("GET"))
+                .and(path(route))
+                .and(query_param("startAt", start))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = client
+            .get_field_options("customfield_10001", None)
+            .await
+            .unwrap();
+        let values: Vec<_> = options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(values, ["A", "B"]);
+    }
+
+    #[tokio::test]
     async fn get_field_options_no_context_errors() {
         let server = wiremock::MockServer::start().await;
 
@@ -10092,29 +10165,61 @@ impl AtlassianClient {
             .collect())
     }
 
-    /// Lists options for a JIRA custom field.
-    /// Lists contexts for a JIRA custom field.
+    /// Lists the IDs of every context of a JIRA custom field.
     pub async fn get_field_contexts(&self, field_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .field_contexts(field_id)
+            .await?
+            .into_iter()
+            .map(|c| c.id)
+            .collect())
+    }
+
+    /// Every context of a custom field, following `startAt` through all pages.
+    async fn field_contexts(&self, field_id: &str) -> Result<Vec<JiraFieldContextEntry>> {
         let url = format!(
             "{}/rest/api/3/field/{}/context",
             self.instance_url,
             path_segment("field ID", field_id)?
         );
-
-        let response = self.get_json(&url).await?;
-
-        let resp: JiraFieldContextsResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse field contexts response",
-        )
-        .await?;
-
-        Ok(resp.values.into_iter().map(|c| c.id).collect())
+        self.offset_pages(&url, "field contexts").await
     }
 
-    /// Lists options for a JIRA custom field.
+    /// Every value of a `startAt`-paged listing whose pages are
+    /// `{"values": [...], "isLast": ..., "total": ...}`.
+    async fn offset_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        what: &str,
+    ) -> Result<Vec<T>> {
+        let mut all = Vec::new();
+        for _ in 0..MAX_OFFSET_PAGES {
+            let page_url = format!("{url}?startAt={}&maxResults={PAGE_SIZE}", all.len());
+            let response = self.get_json(&page_url).await?;
+            let page: JiraOffsetPage<T> = Self::ensure_success(response)
+                .await?
+                .json()
+                .await
+                .with_context(|| format!("Failed to parse {what} response"))?;
+            let count = page.values.len();
+            all.extend(page.values);
+            // A page that says neither whether it is the last nor how many
+            // there are is taken to be the only one.
+            let reached_total = page.total.is_none_or(|total| all.len() as u64 >= total);
+            if count == 0 || page.is_last.unwrap_or(reached_total) {
+                return Ok(all);
+            }
+        }
+        anyhow::bail!(
+            "Incomplete listing of {what}: Jira still reported more after {MAX_OFFSET_PAGES} pages"
+        )
+    }
+
+    /// Lists every option of a JIRA custom field in one of its contexts.
     ///
-    /// When `context_id` is `None`, auto-discovers the first context for the field.
+    /// When `context_id` is `None`, a field with a single context uses it; a
+    /// field with several is an error that lists them, since their options
+    /// can differ.
     pub async fn get_field_options(
         &self,
         field_id: &str,
@@ -10123,13 +10228,29 @@ impl AtlassianClient {
         let ctx = if let Some(id) = context_id {
             id.to_string()
         } else {
-            let contexts = self.get_field_contexts(field_id).await?;
-            contexts.into_iter().next().ok_or_else(|| {
-                anyhow::anyhow!(
+            let contexts = self.field_contexts(field_id).await?;
+            match contexts.as_slice() {
+                [] => anyhow::bail!(
                     "No contexts found for field \"{field_id}\". \
                      Use --context-id to specify one explicitly."
-                )
-            })?
+                ),
+                [only] => only.id.clone(),
+                several => {
+                    let listed = several
+                        .iter()
+                        .map(|c| match &c.name {
+                            Some(name) => format!("  {}  {name}", c.id),
+                            None => format!("  {}", c.id),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    anyhow::bail!(
+                        "Field \"{field_id}\" has {} contexts, whose options can differ; \
+                         choose one with --context-id (MCP: `context_id`):\n{listed}",
+                        several.len()
+                    );
+                }
+            }
         };
 
         let url = format!(
@@ -10138,17 +10259,8 @@ impl AtlassianClient {
             path_segment("field ID", field_id)?,
             path_segment("context ID", &ctx)?
         );
-
-        let response = self.get_json(&url).await?;
-
-        let resp: JiraFieldOptionsResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse field options response",
-        )
-        .await?;
-
-        Ok(resp
-            .values
+        let options: Vec<JiraFieldOptionEntry> = self.offset_pages(&url, "field options").await?;
+        Ok(options
             .into_iter()
             .map(|o| JiraFieldOption {
                 id: o.id,

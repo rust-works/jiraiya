@@ -1590,7 +1590,7 @@ Usage: options [OPTIONS] --field-id <FIELD_ID>
 
 Options:
       --field-id <FIELD_ID>      Field ID (e.g., "customfield_10001")
-      --context-id <CONTEXT_ID>  Context ID (auto-discovered if omitted)
+      --context-id <CONTEXT_ID>  Context ID. Required when the field has several contexts; a field with one uses it
   -o, --output <OUTPUT>          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                     Print help (see more with '--help')
 

@@ -62,7 +62,8 @@ pub struct OptionsCommand {
     #[arg(long)]
     pub field_id: String,
 
-    /// Context ID (auto-discovered if omitted).
+    /// Context ID. Required when the field has several contexts; a field with
+    /// one uses it.
     #[arg(long)]
     pub context_id: Option<String>,
 

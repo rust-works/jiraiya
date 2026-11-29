@@ -334,8 +334,9 @@ jiraiya jira field options --field-id customfield_10042 --context-id 10100
 ```
 
 A field can have different options in different contexts. Without
-`--context-id`, the options of the first context Jira returns are shown. Only
-the first page of contexts and of options is read.
+`--context-id`, a field with one context shows its options, and a field with
+several fails and lists their IDs and names to choose from. Every option is
+listed, however many pages Jira splits them into.
 
 To set a field on an issue:
 
