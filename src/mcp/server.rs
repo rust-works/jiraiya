@@ -42,6 +42,7 @@ impl JiraiyaServer {
     pub fn new() -> Self {
         let tool_router = Self::jira_tool_router()
             + Self::jira_core_tool_router()
+            + Self::jira_bulk_tool_router()
             + Self::confluence_tool_router()
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
@@ -411,6 +412,12 @@ mod tests {
             "jira_dev",
             "jira_user_search",
             "jira_user_get",
+            "jira_move",
+            "jira_bulk_transition",
+            "jira_bulk_transition_list",
+            "jira_bulk_edit",
+            "jira_bulk_fields",
+            "jira_bulk_status",
         ] {
             assert!(server.tool_router.has_route(name), "missing tool: {name}");
         }
