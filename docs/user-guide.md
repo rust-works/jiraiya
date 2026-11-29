@@ -731,6 +731,27 @@ trashed page from the trash before restoring one of its versions.
 Each command reads the page first. `--dry-run` says what it would do, and
 `--force` skips the question.
 
+### Blog posts
+
+```bash
+jiraiya confluence blog list --space ENG                  # every space's without --space
+jiraiya confluence blog list --space ENG --status trashed --sort -created-date
+jiraiya confluence blog read 23456789 --out-file post.md
+jiraiya confluence blog write 23456789 post.md --dry-run
+jiraiya confluence blog write 23456789 post.md            # asks first
+jiraiya confluence blog create post.md --space ENG --title "Release notes"
+jiraiya confluence blog delete 23456789                   # to the trash; asks first
+```
+
+Blog posts are read, written, created and deleted as pages are, and the same
+checks apply. A blog post's document says `content_type: blogpost` in its
+frontmatter, so `confluence write` refuses to write it to a page, and `blog
+write` refuses a page's document (`--allow-mismatch` writes only the title and
+body either way). `create` and `blog create` refuse each other's documents in
+the same way. A blog post has no parent page: `blog create` refuses a document
+with a `parent_id`. `blog list` cannot list drafts. Comments, labels,
+attachments and history for blog posts are not supported yet.
+
 ### Searching
 
 ```bash
