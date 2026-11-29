@@ -1356,6 +1356,60 @@ pub struct ProjectCreateMetaParams {
     pub issue_type: String,
 }
 
+/// Parameters for the `jira_project_read`, `jira_project_issue_types` and
+/// `jira_project_statuses` tools.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProjectKeyParams {
+    /// Project key (e.g., `PROJ`).
+    pub project: String,
+}
+
+/// Parameters for the `jira_priority_list` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PriorityListParams {
+    /// Only the priorities of this project (e.g., `PROJ`). All priorities when omitted.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// Parameters for the `jira_resolution_list` tool (it takes none).
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ResolutionListParams {}
+
+pub(crate) async fn project_read_yaml(client: &AtlassianClient, project: &str) -> Result<String> {
+    let details = client.get_project(project).await?;
+    serde_norway::to_string(&details).context("Failed to serialize project as YAML")
+}
+
+pub(crate) async fn project_issue_types_yaml(
+    client: &AtlassianClient,
+    project: &str,
+) -> Result<String> {
+    let types = client.get_project_issue_types(project).await?;
+    serde_norway::to_string(&types).context("Failed to serialize issue types as YAML")
+}
+
+pub(crate) async fn project_statuses_yaml(
+    client: &AtlassianClient,
+    project: &str,
+) -> Result<String> {
+    let statuses = client.get_project_statuses(project).await?;
+    serde_norway::to_string(&statuses).context("Failed to serialize statuses as YAML")
+}
+
+pub(crate) async fn priority_list_yaml(
+    client: &AtlassianClient,
+    project: Option<&str>,
+) -> Result<String> {
+    let priorities = client.get_priorities(project).await?;
+    serde_norway::to_string(&priorities).context("Failed to serialize priorities as YAML")
+}
+
+pub(crate) async fn resolution_list_yaml(client: &AtlassianClient) -> Result<String> {
+    let resolutions = client.get_resolutions().await?;
+    serde_norway::to_string(&resolutions).context("Failed to serialize resolutions as YAML")
+}
+
 pub(crate) async fn project_list_yaml(
     client: &AtlassianClient,
     cache: &CatalogueCache,
@@ -2488,6 +2542,106 @@ impl JiraiyaServer {
         .await
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: one project's details.
+    #[tool(
+        description = "Show one JIRA project: ID, key, name, description, project type, style \
+                       (`classic` company-managed or `next-gen` team-managed), lead and issue \
+                       types. Returns YAML. Mirrors `jiraiya jira project read`."
+    )]
+    pub async fn jira_project_read(
+        &self,
+        Parameters(params): Parameters<ProjectKeyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            project_read_yaml(&client, &params.project).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: the issue types that can be created in a project.
+    #[tool(
+        description = "List the issue types you may create in a JIRA project (ID, name, \
+                       subtask flag, hierarchy level): the names `jira_create` and \
+                       `jira_project_create_meta` take. Returns YAML. Mirrors `jiraiya jira \
+                       project issue-types`."
+    )]
+    pub async fn jira_project_issue_types(
+        &self,
+        Parameters(params): Parameters<ProjectKeyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            project_issue_types_yaml(&client, &params.project).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: a project's statuses by issue type.
+    #[tool(
+        description = "List a JIRA project's statuses, grouped by issue type, each with its ID \
+                       and status category (`new`, `indeterminate`, `done`): the names JQL \
+                       `status = ...` takes. Returns YAML. Mirrors `jiraiya jira project \
+                       statuses`."
+    )]
+    pub async fn jira_project_statuses(
+        &self,
+        Parameters(params): Parameters<ProjectKeyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            project_statuses_yaml(&client, &params.project).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    // ── priorities and resolutions ─────────────────────────────────
+
+    /// Tool: list priorities.
+    #[tool(
+        description = "List JIRA issue priorities (ID, name, description, default flag), or \
+                       only those of one `project`: the names the Priority field and the \
+                       `priority:` frontmatter take. Returns YAML. Mirrors `jiraiya jira \
+                       priority list`."
+    )]
+    pub async fn jira_priority_list(
+        &self,
+        Parameters(params): Parameters<PriorityListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            priority_list_yaml(&client, params.project.as_deref()).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: list resolutions.
+    #[tool(
+        description = "List JIRA issue resolutions (ID, name, description, default flag): the \
+                       names `jira_transition`'s `resolution` takes. Returns YAML. Mirrors \
+                       `jiraiya jira resolution list`."
+    )]
+    pub async fn jira_resolution_list(
+        &self,
+        Parameters(_params): Parameters<ResolutionListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            resolution_list_yaml(&client).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
     }
 
     // ── changelog ──────────────────────────────────────────────────
@@ -4405,6 +4559,202 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn project_read_yaml_returns_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .and(query_param("expand", "description,lead,issueTypes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10002", "key": "PROJ", "name": "Project",
+                "description": "What we build.",
+                "lead": {"displayName": "Alice"},
+                "issueTypes": [{"id": "1", "name": "Task", "subtask": false}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = project_read_yaml(&client, "PROJ").await.unwrap();
+        assert!(yaml.contains("description: What we build."), "{yaml}");
+        assert!(yaml.contains("lead: Alice"), "{yaml}");
+        assert!(yaml.contains("name: Task"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn project_issue_types_yaml_returns_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 1,
+                "issueTypes": [{"id": "1", "name": "Bug", "subtask": false, "hierarchyLevel": 0}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = project_issue_types_yaml(&client, "PROJ").await.unwrap();
+        assert!(yaml.contains("name: Bug"), "{yaml}");
+        assert!(yaml.contains("hierarchy_level: 0"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn project_statuses_yaml_returns_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "1", "name": "Task",
+                "statuses": [{"id": "10", "name": "In Progress", "statusCategory": {"key": "indeterminate"}}]
+            }])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = project_statuses_yaml(&client, "PROJ").await.unwrap();
+        assert!(yaml.contains("issue_type: Task"), "{yaml}");
+        assert!(yaml.contains("name: In Progress"), "{yaml}");
+        assert!(yaml.contains("category: indeterminate"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn project_tools_propagate_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("No project"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for err in [
+            project_read_yaml(&client, "NOPE").await.unwrap_err(),
+            project_issue_types_yaml(&client, "NOPE").await.unwrap_err(),
+            project_statuses_yaml(&client, "NOPE").await.unwrap_err(),
+            priority_list_yaml(&client, Some("NOPE")).await.unwrap_err(),
+            resolution_list_yaml(&client).await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("404"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_list_yaml_filters_by_the_project_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10002", "key": "PROJ", "name": "P"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/priority/search"))
+            .and(query_param("projectId", "10002"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "isLast": true,
+                "values": [{"id": "2", "name": "High", "isDefault": false}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = priority_list_yaml(&client, Some("PROJ")).await.unwrap();
+        assert!(yaml.contains("name: High"), "{yaml}");
+        assert!(yaml.contains("is_default: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn resolution_list_yaml_returns_yaml() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/resolution/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "isLast": true,
+                "values": [{"id": "1", "name": "Fixed", "isDefault": true}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = resolution_list_yaml(&client).await.unwrap();
+        assert!(yaml.contains("name: Fixed"), "{yaml}");
+        assert!(yaml.contains("is_default: true"), "{yaml}");
+    }
+
+    /// Drives the five discovery tool handlers end-to-end — `create_client()`
+    /// reading credentials from env, then the YAML helper — against a mock.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn discovery_tool_handlers_return_success() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "1", "key": "PROJ", "name": "P"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total": 0, "issueTypes": []})),
+            )
+            .mount(&server)
+            .await;
+        for route in [
+            "/rest/api/3/priority/search",
+            "/rest/api/3/resolution/search",
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"isLast": true, "values": []})),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let srv = JiraiyaServer::new();
+        let key = || {
+            Parameters(ProjectKeyParams {
+                project: "PROJ".to_string(),
+            })
+        };
+        let results = [
+            srv.jira_project_read(key()).await.unwrap(),
+            srv.jira_project_issue_types(key()).await.unwrap(),
+            srv.jira_project_statuses(key()).await.unwrap(),
+            srv.jira_priority_list(Parameters(PriorityListParams {
+                project: Some("PROJ".to_string()),
+            }))
+            .await
+            .unwrap(),
+            srv.jira_resolution_list(Parameters(ResolutionListParams::default()))
+                .await
+                .unwrap(),
+        ];
+        for result in results {
+            assert!(!result.is_error.unwrap_or(false));
+        }
     }
 
     /// Drives the production `jira_project_create_meta` tool handler end-to-end
