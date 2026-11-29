@@ -141,7 +141,9 @@ python3 scripts/check_glibc_floor.py --floor 2.35 jiraiya
 - Update the README and the files under `docs/` when your change affects
   usage.
 
-For extending the ADF schema with a new node type, see
+For adding a tool to the MCP server, see
+[docs/contributing/adding-an-mcp-tool.md](docs/contributing/adding-an-mcp-tool.md),
+and for extending the ADF schema with a new node type,
 [docs/contributing/extending-the-adf-schema.md](docs/contributing/extending-the-adf-schema.md).
 Design decisions are recorded in [docs/adrs/](docs/adrs/README.md).
 

@@ -98,10 +98,10 @@ Both fields are optional:
 }
 ```
 
-| Field                | Effect                                                                                                                | Precedence / fallback                                       |
-|----------------------|-----------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
-| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                                    | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
-| `max_response_bytes` | Byte cap on a tool response before truncation (see [Response size cap](#response-size-cap)). `0` disables truncation. | This value; otherwise 100 KB.                               |
+| Field                | Effect                                                                                                      | Precedence / fallback                                       |
+|----------------------|-------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| `log_level`          | Tracing filter for the server (e.g. `info`, `jiraiya::mcp=debug`).                                          | `RUST_LOG` wins when set; otherwise this; otherwise `warn`. |
+| `max_response_bytes` | Byte cap on a `log_search` response (see [Response size cap](#response-size-cap)). `0` disables truncation. | This value; otherwise 100 KB.                               |
 
 `log_level` is read once at start-up, so changing it needs a restart.
 `max_response_bytes` and credentials are read on each tool call, so changes
@@ -335,15 +335,15 @@ exactly what succeeded, so a retry can send only the remainder.
 
 ### Response size cap
 
-Tools that can produce large output cap their response so a multi-megabyte
-payload cannot fill the assistant's context. An oversized response is
-truncated on a UTF-8 boundary, a `[output truncated]` marker is appended, and
-a second JSON payload, `{"truncated": true, "original_bytes": N,
-"limit_bytes": L}`, tells the caller what happened so it can narrow the query
-or use `output_file`.
+`log_search` caps its response: an oversized one is truncated on a UTF-8
+boundary, a `[output truncated]` marker is appended, and a second JSON payload,
+`{"truncated": true, "original_bytes": N, "limit_bytes": L}`, tells the caller
+what happened so it can narrow the query. The cap defaults to 100 KB and is set
+by `mcp.max_response_bytes` in `settings.json`; `0` disables it.
 
-The cap defaults to 100 KB and is set by `mcp.max_response_bytes` in
-`settings.json`; `0` disables it.
+The other tools return their whole output. To keep a large document out of the
+assistant's context, pass `output_file` to `jira_read` or `confluence_read`, and
+ask searches and listings for fewer results with `limit`.
 
 ## Troubleshooting
 
@@ -369,6 +369,9 @@ The cap defaults to 100 KB and is set by `mcp.max_response_bytes` in
 
 ## See also
 
+- [User guide](user-guide.md): what each command, and so each tool, does
+- [Troubleshooting](troubleshooting.md)
+- [Adding an MCP tool](contributing/adding-an-mcp-tool.md)
 - [JFM specification](specs/jfm.md), also served as `jiraiya://specs/jfm`
 - [Why JFM?](why-jfm.md)
 - [Configuration](configuration.md)

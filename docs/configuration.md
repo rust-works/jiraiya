@@ -101,10 +101,84 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
   an authentication failure.
 - `--instance <URL>` is accepted by `jira`, `confluence` and `auth status`. It
   changes only the site; the email and token still come from the environment
-  or settings.
+  or settings. `JIRAIYA_INSTANCE` is read from the process environment only,
+  not from `settings.json`.
 - `jiraiya auth login` (or `auth login --auth-mode bearer` for a PAT) writes
-  these keys for you. Logging in with one mode removes the other mode's keys
-  from the same map.
+  these keys for you.
+
+### What login and logout change
+
+`auth login` prompts for the instance URL and then the email and API token, or
+the PAT. The token is shown as you type or paste it. Login writes to the active
+profile's `env` map (the base `env` map without a profile), creating the file if
+needed, and does not contact the site.
+
+- It saves `ATLASSIAN_INSTANCE_URL` with `ATLASSIAN_EMAIL` and
+  `ATLASSIAN_API_TOKEN`, or with `ATLASSIAN_PAT`.
+- It removes the other mode's keys from the same map (`ATLASSIAN_PAT` after a
+  Basic login; the email and API token after a Bearer login), including the
+  secret's `_FILE` and `_COMMAND` forms.
+- It removes a `_FILE` form of the secret it saves.
+- It refuses, saving nothing, if that map fetches the secret it would save with
+  a `_COMMAND`, or if `ATLASSIAN_API_TOKEN` or `ATLASSIAN_PAT`, in any of the
+  three forms, is set in the process environment.
+
+`auth logout` removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
+`ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE` and `_COMMAND` forms
+of the two secrets, from the active profile's map (or the base map). Other
+settings and maps are kept, exported variables stay set, and nothing is revoked
+at Atlassian.
+
+### Server and Data Center personal access tokens
+
+Jira 8.14 and later and Confluence 7.9 and later issue personal access tokens,
+which are sent as Bearer tokens:
+
+```bash
+jiraiya auth login --auth-mode bearer
+jiraiya auth status --service jira
+jiraiya auth status --service confluence   # for a Confluence site
+```
+
+Or set the variables, or keep them in a profile, away from Cloud credentials:
+
+```json
+{
+  "profiles": {
+    "self-hosted": {
+      "env": {
+        "ATLASSIAN_INSTANCE_URL": "https://jira.example.com/jira",
+        "ATLASSIAN_PAT_FILE": "/run/secrets/atlassian-pat"
+      }
+    }
+  }
+}
+```
+
+```bash
+jiraiya --profile self-hosted auth status
+```
+
+- **Include any context path** in the URL, such as
+  `https://jira.example.com/jira` or `https://docs.example.com/confluence`.
+- **One mode at a time.** `ATLASSIAN_API_TOKEN` always means Basic
+  authentication and needs `ATLASSIAN_EMAIL`; `ATLASSIAN_PAT` needs no email. If
+  both tokens are configured, from any source, loading fails with a conflict. A
+  blank token is rejected, and jiraiya never switches modes after an
+  authentication failure. An email on its own does not prevent PAT
+  authentication.
+- **Verification.** With a PAT, `auth status` calls `/rest/api/2/myself` for
+  Jira and `/rest/api/user/current` for Confluence, both under the instance URL
+  (no `/wiki` is added). An anonymous answer counts as a failure even with HTTP
+  200.
+- **Limits.** PAT support covers authentication and this current-user check.
+  Most commands still call Cloud endpoints and send Cloud payloads and account
+  IDs, so they may fail on Server or Data Center. Cloud OAuth 2.0 (3LO) is not
+  supported.
+- The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
+  token is configured), `auth_mode` and `configuration_state` (`missing`,
+  `incomplete`, `configured` or `conflict`) without reading secret files,
+  running helpers or contacting the site.
 
 ### When a request fails
 
@@ -112,14 +186,16 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
   it would an anonymous user, with empty results or "does not exist". jiraiya
   reads the `X-Seraph-LoginReason` header it sends and fails with
   `authentication failed: the credentials were rejected` instead. Confluence
-  Cloud sends no such header and answers with 403 or 404; check the credentials
-  with `jiraiya auth status --service confluence`.
+  Cloud sends no such header and answers with 401, 403 or 404; check the
+  credentials with `jiraiya auth status --service confluence`.
 - **Wrong address.** A 404 that says the site is unavailable, or that is an
   HTML page, is reported with advice to check the instance URL.
   `jiraiya auth status` reports a 404 as a site or product that was not found,
   not as a failed sign-in.
 - **Error bodies** are quoted up to 2000 characters. An HTML error page is
   named by its title and size.
+
+[Troubleshooting](troubleshooting.md) lists the common errors and their causes.
 
 ### `_FILE` and `_COMMAND` companions
 
@@ -185,13 +261,13 @@ environment only. See [log.md](log.md) for details.
 The `mcp` section of `settings.json` holds defaults for `jiraiya-mcp`. Both
 fields are optional.
 
-| Field                | Effect                                                             | Fallback                        |
-|----------------------|--------------------------------------------------------------------|---------------------------------|
-| `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug` | `warn`; `RUST_LOG` overrides it |
-| `max_response_bytes` | Cap on a tool response before truncation; `0` disables truncation  | 100 KB                          |
+| Field                | Effect                                                                      | Fallback                        |
+|----------------------|-----------------------------------------------------------------------------|---------------------------------|
+| `log_level`          | Tracing filter for the server, e.g. `info` or `jiraiya::mcp=debug`          | `warn`; `RUST_LOG` overrides it |
+| `max_response_bytes` | Cap on a `log_search` response before truncation; `0` disables truncation   | 100 KB                          |
 
 `log_level` is read once at start-up, so a change needs a server restart.
-`max_response_bytes` is read per tool call. See [mcp.md](mcp.md).
+`max_response_bytes` is read per tool call. See [mcp.md](mcp.md#response-size-cap).
 
 ## Tracing
 

@@ -51,6 +51,8 @@ from source with `cargo install` as above.
 eval "$(jiraiya completions bash)"
 ```
 
+See [shell completion](docs/shell-completion.md) for the other shells.
+
 ## Authentication
 
 ### Atlassian Cloud
@@ -119,7 +121,8 @@ rules.
 
 ## Commands
 
-Run `jiraiya help-all` for every command and flag.
+The [user guide](docs/user-guide.md) covers each command; `jiraiya help-all`
+prints every flag.
 
 | Command      | Purpose                                                          |
 |--------------|------------------------------------------------------------------|
@@ -296,6 +299,9 @@ RUST_LOG=jiraiya=debug jiraiya jira read PROJ-123
 
 ## Documentation
 
+- [User guide](docs/user-guide.md): the Jira and Confluence commands
+- [Troubleshooting](docs/troubleshooting.md)
+- [Shell completion](docs/shell-completion.md)
 - [Configuration](docs/configuration.md): `settings.json`, profiles,
   environment variables
 - [Secret commands](docs/secret-commands.md): `_FILE` and `_COMMAND`
