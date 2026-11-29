@@ -1210,13 +1210,24 @@ pub(crate) async fn worklog_delete_yaml(
 // Label tools
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Parameters for the `jira_label_add` / `jira_label_remove` tools.
+/// Parameters for the `jira_label_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LabelMutateParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Labels to add or remove. JIRA labels cannot contain spaces.
+    /// Labels to add. JIRA labels cannot contain spaces.
     pub labels: Vec<String>,
+}
+
+/// Parameters for the `jira_label_remove` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LabelRemoveParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// Labels to remove. JIRA labels cannot contain spaces.
+    pub labels: Vec<String>,
+    /// Must be `true` — destructive guard.
+    pub confirm: bool,
 }
 
 pub(crate) async fn label_add_yaml(
@@ -1235,9 +1246,15 @@ pub(crate) async fn label_remove_yaml(
     client: &AtlassianClient,
     key: &str,
     labels: &[String],
+    confirm: bool,
 ) -> Result<String> {
     if labels.is_empty() {
         return Err(anyhow!("No labels supplied."));
+    }
+    if !confirm {
+        return Err(anyhow!(
+            "Refusing to remove labels from {key}: pass `confirm: true` to authorise this destructive operation."
+        ));
     }
     client.modify_issue_labels(key, &[], labels).await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
@@ -2335,16 +2352,16 @@ impl JiraiyaServer {
     /// Tool: remove labels from an issue incrementally.
     #[tool(
         description = "Remove one or more labels from a JIRA issue incrementally (leaves the \
-                       issue's other labels untouched). Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira label remove`."
+                       issue's other labels untouched). Requires `confirm: true`. Returns \
+                       YAML `{status: ok}`. Mirrors `jiraiya jira label remove`."
     )]
     pub async fn jira_label_remove(
         &self,
-        Parameters(params): Parameters<LabelMutateParams>,
+        Parameters(params): Parameters<LabelRemoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            label_remove_yaml(&client, &params.key, &params.labels).await
+            label_remove_yaml(&client, &params.key, &params.labels, params.confirm).await
         })
         .await
         .map_err(tool_error)?;
@@ -4061,10 +4078,21 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()])
+        let yaml = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()], true)
             .await
             .unwrap();
         assert!(yaml.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn label_remove_yaml_without_confirm_sends_nothing() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let err = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("confirm: true"));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4077,7 +4105,9 @@ mod tests {
     #[tokio::test]
     async fn label_remove_yaml_empty_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = label_remove_yaml(&client, "PROJ-1", &[]).await.unwrap_err();
+        let err = label_remove_yaml(&client, "PROJ-1", &[], true)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("No labels"));
     }
 
@@ -4671,9 +4701,10 @@ mod tests {
             .await;
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
-            .jira_label_remove(Parameters(LabelMutateParams {
+            .jira_label_remove(Parameters(LabelRemoveParams {
                 key: "PROJ-1".to_string(),
                 labels: vec!["stale".to_string()],
+                confirm: true,
             }))
             .await
             .unwrap();
