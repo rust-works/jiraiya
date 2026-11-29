@@ -8431,10 +8431,10 @@ impl AtlassianClient {
     /// Fetches field metadata for creating a JIRA issue of a given project
     /// and issue type.
     ///
-    /// Reads the create screen through
-    /// [`get_create_screen_fields`](Self::get_create_screen_fields), the
+    /// Reads the create screen from the per-project createmeta endpoints, the
     /// write-time source of truth for custom-field resolution prior to issue
-    /// creation.
+    /// creation. An issue type the project does not have is an error naming
+    /// the ones it has.
     pub async fn get_createmeta(&self, project_key: &str, issue_type: &str) -> Result<EditMeta> {
         let fields: Vec<(String, JiraEditMetaField)> = self
             .get_create_screen_fields(project_key, issue_type)
