@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{bail, Result};
 
-use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::convert::markdown_to_adf;
@@ -257,6 +257,13 @@ pub fn plan_page_write(
         current_title: current.title.clone(),
         warnings: Vec::new(),
     };
+    if has_link_title(&content.adf.content) {
+        plan.warnings.push(
+            "Confluence discards a link's title, so the document's link titles will not be \
+             stored"
+                .to_string(),
+        );
+    }
     let Some(frontmatter) = &content.frontmatter else {
         return Ok(plan);
     };
@@ -293,6 +300,20 @@ pub fn plan_page_write(
     }
 
     Ok(plan)
+}
+
+/// Whether a run of `nodes`, at any depth, carries a link mark with a title.
+fn has_link_title(nodes: &[AdfNode]) -> bool {
+    nodes.iter().any(|node| {
+        node.marks.iter().flatten().any(|mark| {
+            mark.mark_type == "link"
+                && mark
+                    .attrs
+                    .as_ref()
+                    .and_then(|attrs| attrs.get("title"))
+                    .is_some_and(|title| !title.is_null())
+        }) || node.content.as_deref().is_some_and(has_link_title)
+    })
 }
 
 /// Ways in which `frontmatter` describes something other than the target.
@@ -486,6 +507,35 @@ mod tests {
         plan(&content(from, to), OnMismatch::Refuse(Some("pass --x")))
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn a_link_title_is_reported_as_discarded() {
+        // Issue #88: Confluence drops link titles, and the write said nothing.
+        let titled = content(
+            "Body",
+            "See [a](https://example.com \"t\") and > [b](https://example.com/b \"u\")",
+        );
+        let plan = plan(&titled, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("link titles will not be stored"),
+            "{:?}",
+            plan.warnings
+        );
+
+        let plain = PageContent::from_markdown("[a](https://example.com)").unwrap();
+        assert!(plan_page_write(
+            &plain,
+            "12345",
+            &page(),
+            SITE,
+            OnMismatch::Refuse(None),
+            OnStaleVersion::Refuse(None),
+        )
+        .unwrap()
+        .warnings
+        .is_empty());
     }
 
     #[test]

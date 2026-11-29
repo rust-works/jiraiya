@@ -468,7 +468,8 @@ their own use, are not carried.
 
 Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
 text with one of these is written as JSON, including a title written as
-`[text](url "title")`. Confluence discards a link's title.
+`[text](url "title")`. Confluence discards a link's title, and a page write
+whose document has one warns that it will not be stored.
 
 ### Unsupported Node Handling
 

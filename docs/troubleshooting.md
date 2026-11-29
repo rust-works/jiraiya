@@ -110,7 +110,9 @@ Error: Atlassian authentication failed: the credentials were rejected (HTTP 404,
 ```
 
 Jira reports rejected credentials this way. Confluence answers with an HTTP error
-such as `401`, `403` or `404`; run `jiraiya auth status --service confluence`.
+such as `401`, `403` or `404`; run `jiraiya auth status --service confluence`. A
+page read that Confluence answers with a bare `Not Found`, rather than `Cannot
+find a page with id`, is followed by a hint to check the credentials.
 
 - The API token may have expired or been revoked. Create a new one and run
   `jiraiya auth login`.

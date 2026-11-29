@@ -85,6 +85,9 @@ const ANCESTOR_LIMIT: usize = 250;
 /// The largest page the v2 space, space-page and attachment listings return.
 const MAX_PAGE_LIMIT: u32 = 250;
 
+/// The most labels Confluence adds in one request.
+const LABELS_PER_REQUEST: usize = 20;
+
 /// The page size to ask for to honour `limit`, where 0 asks for everything.
 const fn page_limit(limit: u32) -> u32 {
     if limit == 0 {
@@ -1635,32 +1638,41 @@ impl ConfluenceApi {
             check_label_can_be_added(name)?;
         }
 
-        let body: Vec<ConfluenceAddLabelEntry> = names
-            .iter()
-            .map(|name| ConfluenceAddLabelEntry {
-                prefix: "global".to_string(),
-                name: name.clone(),
-            })
-            .collect();
+        // Confluence takes at most `LABELS_PER_REQUEST` labels in one request
+        // (`labels.too.many.entries`), so more are sent in batches.
+        let mut listed = Vec::new();
+        for (batch, chunk) in names.chunks(LABELS_PER_REQUEST).enumerate() {
+            let body: Vec<ConfluenceAddLabelEntry> = chunk
+                .iter()
+                .map(|name| ConfluenceAddLabelEntry {
+                    prefix: "global".to_string(),
+                    name: name.clone(),
+                })
+                .collect();
 
-        let response = self
-            .client
-            .post_json(&url, &body)
-            .await
-            .context("Failed to add labels")?;
-
-        // The response lists the content's labels, but only the first of many.
-        let listed: ConfluenceAddLabelResponse = AtlassianClient::ensure_success(response)
-            .await?
-            .json()
-            .await
-            .unwrap_or_default();
+            let sent = match self.client.post_json(&url, &body).await {
+                Ok(response) => AtlassianClient::ensure_success(response).await,
+                Err(error) => Err(error.context("Failed to add labels")),
+            };
+            let response = match sent {
+                Ok(response) => response,
+                Err(error) if batch == 0 => return Err(error),
+                Err(error) => {
+                    let added = batch * LABELS_PER_REQUEST;
+                    return Err(error.context(format!(
+                        "Failed to add labels after the first {added} were added"
+                    )));
+                }
+            };
+            // The response lists the content's labels, but only the first of many.
+            let page: ConfluenceAddLabelResponse = response.json().await.unwrap_or_default();
+            listed.extend(page.results);
+        }
         Ok(names
             .iter()
             .map(|name| {
                 let wanted = name.to_lowercase();
                 listed
-                    .results
                     .iter()
                     .find(|label| label.name.to_lowercase() == wanted)
                     .map_or(wanted, |label| label.name.clone())
@@ -2069,21 +2081,50 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// Lists attachments on a Confluence page (one page at a time).
+    /// Lists attachments on a Confluence page, blog post or custom content
+    /// (one page of results at a time).
     ///
     /// Unlike other v2 list helpers in this module, one response of up to
     /// `limit` attachments is returned: pass
     /// [`ConfluenceAttachmentPage::next_cursor`] back as `cursor` to fetch the
     /// next one. A `limit` of 0 returns every attachment from `cursor` on.
+    ///
+    /// The ID does not say what kind of content it names, so the pages
+    /// collection is asked first and the others when it answers 404.
     pub async fn list_attachments(
         &self,
         page_id: &str,
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
+        let mut not_found = None;
+        for collection in ATTACHMENT_COLLECTIONS {
+            match self
+                .list_attachments_in(collection, page_id, cursor, limit)
+                .await
+            {
+                Err(error) if is_not_found(&error) => {
+                    // The first error is the one about the page.
+                    not_found.get_or_insert(error);
+                }
+                listed => return listed,
+            }
+        }
+        Err(not_found.unwrap_or_else(|| anyhow::anyhow!("Content {page_id} not found")))
+    }
+
+    /// [`Self::list_attachments`] in one v2 `collection`.
+    async fn list_attachments_in(
+        &self,
+        collection: &str,
+        page_id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<ConfluenceAttachmentPage> {
         let mut url = format!(
-            "{}/attachments?limit={}",
-            self.page_url(page_id)?,
+            "{}/wiki/api/v2/{collection}/{}/attachments?limit={}",
+            self.client.instance_url(),
+            path_segment("page ID", page_id)?,
             page_limit(limit)
         );
         if let Some(c) = cursor {
@@ -7945,6 +7986,76 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let err = api.list_attachments("99999", None, 25).await.unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn add_labels_sends_at_most_20_per_request() {
+        // Issue #88: 21 or more labels failed with `labels.too.many.entries`.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/label",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let labels: Vec<String> = (1..=25).map(|n| format!("l{n}")).collect();
+        let added = api.add_labels("12345", &labels).await.unwrap();
+        assert_eq!(added, labels);
+
+        let sizes: Vec<usize> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json::<Vec<serde_json::Value>>().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [20, 5]);
+    }
+
+    #[tokio::test]
+    async fn list_attachments_of_a_blog_post() {
+        // Issue #88: only the pages collection was asked, which answers 404
+        // for a blog post.
+        let server = wiremock::MockServer::start().await;
+        for limit in ["25", "250"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/wiki/api/v2/blogposts/777/attachments",
+                ))
+                .and(wiremock::matchers::query_param("limit", limit))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"results": [
+                        {"id": "att1", "title": "a.png", "mediaType": "image/png", "fileSize": 1}
+                    ]}),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        for limit in [25, 0] {
+            let listed = api.list_attachments("777", None, limit).await.unwrap();
+            assert_eq!(listed.results[0].id, "att1");
+        }
+        let asked: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(asked[0], "/wiki/api/v2/pages/777/attachments");
+        assert_eq!(asked[1], "/wiki/api/v2/blogposts/777/attachments");
     }
 
     #[tokio::test]
