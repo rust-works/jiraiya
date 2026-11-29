@@ -52,8 +52,8 @@ const MAX_PAGES: usize = 100;
 /// Resolves the issues a bulk operation acts on: the `keys` given, or the
 /// issues `jql` matches (exactly one of the two).
 ///
-/// Keys are trimmed, blanks dropped and duplicates removed, keeping the first
-/// occurrence's position.
+/// Keys are trimmed, blanks dropped and duplicates (in any case) removed,
+/// keeping the first occurrence's position.
 ///
 /// # Errors
 ///
@@ -96,11 +96,12 @@ pub async fn resolve_issue_selection(
 }
 
 /// Trims `keys`, drops blanks and removes duplicates, keeping order.
+/// Jira keys are case-insensitive, so `proj-1` and `PROJ-1` are one issue.
 fn dedup_keys(keys: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     keys.iter()
         .map(|k| k.trim())
-        .filter(|k| !k.is_empty() && seen.insert(k.to_string()))
+        .filter(|k| !k.is_empty() && seen.insert(k.to_ascii_uppercase()))
         .map(str::to_string)
         .collect()
 }
@@ -380,6 +381,22 @@ pub fn resolve_issue_type<'a>(
     }
 }
 
+/// Checks that a move to a subtask type names the parent the subtasks go
+/// under, which Jira would otherwise reject only after the confirmation.
+///
+/// # Errors
+///
+/// When `issue_type` is a subtask type and `parent` is `None`.
+pub fn check_move_parent(issue_type: &ProjectIssueType, parent: Option<&str>) -> Result<()> {
+    if issue_type.subtask && parent.is_none() {
+        bail!(
+            "\"{}\" is a subtask type: name the parent the issues move under",
+            issue_type.name
+        );
+    }
+    Ok(())
+}
+
 /// The body of `POST /rest/api/3/bulk/issues/move`: every issue in `keys` to
 /// `project` and `issue_type_id`, under `parent` when given.
 ///
@@ -511,6 +528,37 @@ pub struct PlannedTransition {
     pub transition_name: String,
     /// The issues that take it.
     pub issues: Vec<String>,
+}
+
+/// Checks that Jira grouped every selected issue.
+///
+/// An issue left out of every workflow group (it does not exist, or the user
+/// cannot transition it) would otherwise be skipped without a word. Numeric
+/// issue IDs are not checked, since the groups name issues by key.
+///
+/// # Errors
+///
+/// Naming the issues no group contains.
+pub fn ensure_every_issue_grouped(keys: &[String], groups: &[BulkTransitionGroup]) -> Result<()> {
+    let grouped: HashSet<String> = groups
+        .iter()
+        .flat_map(|g| g.issues.iter().map(|k| k.to_ascii_uppercase()))
+        .collect();
+    let missing: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.chars().all(|c| c.is_ascii_digit()))
+        .filter(|k| !grouped.contains(&k.to_ascii_uppercase()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "Jira offers no bulk transition for {} ({}): the issues do not exist, or you cannot \
+         transition them. Leave them out and try again",
+        issue_count(missing.len()),
+        describe_keys(&missing)
+    )
 }
 
 /// Resolves `target` (a transition name, any case, or ID) in each workflow
@@ -948,6 +996,42 @@ pub struct BulkCreateInput {
     /// Stop at the first failure.
     #[serde(default)]
     pub fail_fast: bool,
+}
+
+/// Parses a `jiraiya jira bulk create` file (YAML or JSON), rejecting unknown
+/// keys in it and in each issue and link, so a misspelt `issue_type` is an
+/// error rather than a silently created `Task`.
+///
+/// # Errors
+///
+/// When the file does not parse, or names a key the batch does not take.
+pub fn parse_bulk_create_input(text: &str) -> Result<BulkCreateInput> {
+    const ISSUE_KEYS: &[&str] = &["alias", "project", "summary", "description", "issue_type"];
+    const LINK_KEYS: &[&str] = &["link_type", "inward", "outward"];
+    let value: serde_json::Value = serde_norway::from_str(text)
+        .context("Failed to parse the bulk create file as YAML or JSON")?;
+    for (list, allowed) in [("issues", ISSUE_KEYS), ("links", LINK_KEYS)] {
+        let entries = value.get(list).and_then(serde_json::Value::as_array);
+        for (n, entry) in entries.into_iter().flatten().enumerate() {
+            let unknown: Vec<&str> = entry
+                .as_object()
+                .into_iter()
+                .flat_map(serde_json::Map::keys)
+                .map(String::as_str)
+                .filter(|k| !allowed.contains(k))
+                .collect();
+            if !unknown.is_empty() {
+                bail!(
+                    "Entry {} of `{list}` has unknown {} {}; it takes {}",
+                    n + 1,
+                    if unknown.len() == 1 { "key" } else { "keys" },
+                    unknown.join(", "),
+                    allowed.join(", ")
+                );
+            }
+        }
+    }
+    serde_json::from_value(value).context("Failed to read the bulk create file")
 }
 
 /// Per-issue outcome in a [`BulkCreateReport`].
@@ -1633,6 +1717,28 @@ mod tests {
     }
 
     #[test]
+    fn every_issue_must_be_grouped() {
+        let groups = vec![group(&["P-1"], &[("41", "Done")])];
+        ensure_every_issue_grouped(&keys(&["p-1", "10047"]), &groups).unwrap();
+        let err = ensure_every_issue_grouped(&keys(&["P-1", "P-3"]), &groups)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Jira offers no bulk transition for 1 issue (P-3)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn selection_drops_keys_that_differ_only_in_case() {
+        let client = mock_client("http://127.0.0.1:1");
+        let got = resolve_issue_selection(&client, &keys(&["proj-1", "PROJ-1"]), None)
+            .await
+            .unwrap();
+        assert_eq!(got, keys(&["proj-1"]));
+    }
+
+    #[test]
     fn plan_resolves_the_name_in_each_workflow() {
         let groups = vec![
             group(&["P-1"], &[("21", "In Progress"), ("41", "Done")]),
@@ -1838,6 +1944,45 @@ mod tests {
         assert!(!ok.fail_fast);
         let err = serde_norway::from_str::<BulkCreateInput>("issue: []\n").unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn strict_parse_rejects_unknown_nested_keys() {
+        let ok = parse_bulk_create_input(
+            "issues:\n  - {project: P, summary: S, issue_type: Bug}\nlinks: []\n",
+        )
+        .unwrap();
+        assert_eq!(ok.issues[0].issue_type.as_deref(), Some("Bug"));
+        let err = parse_bulk_create_input("issues:\n  - {project: P, summary: S, type: Bug}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Entry 1 of `issues` has unknown key type"),
+            "{err}"
+        );
+        let err = parse_bulk_create_input(
+            "links:\n  - {link_type: B, inward: a, outward: b, from: x, to: y}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown keys from, to"), "{err}");
+        let err = parse_bulk_create_input("issues: 3").unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to read"), "{err:#}");
+        let err = parse_bulk_create_input("{: x").unwrap_err();
+        assert!(err.to_string().contains("Failed to parse"), "{err}");
+    }
+
+    #[test]
+    fn subtask_moves_need_a_parent() {
+        let sub = ProjectIssueType {
+            id: "1".to_string(),
+            name: "Subtask".to_string(),
+            subtask: true,
+        };
+        let err = check_move_parent(&sub, None).unwrap_err().to_string();
+        assert!(err.contains("subtask type"), "{err}");
+        check_move_parent(&sub, Some("P-1")).unwrap();
+        check_move_parent(&types()[0], None).unwrap();
     }
 
     #[test]

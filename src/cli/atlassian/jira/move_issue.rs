@@ -8,7 +8,8 @@ use clap::Parser;
 use super::bulk::{submit_with_io, BulkWriteArgs, IssueSelectionArgs, Submission, WaitPolicy};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    describe_keys, issue_count, move_request_body, resolve_issue_type, BulkOperation,
+    check_move_parent, describe_keys, issue_count, move_request_body, resolve_issue_type,
+    BulkOperation,
 };
 use crate::cli::atlassian::helpers::create_client;
 
@@ -68,6 +69,7 @@ impl MoveCommand {
         let keys = self.selection.resolve(client).await?;
         let types = client.get_project_all_issue_types(&self.project).await?;
         let issue_type = resolve_issue_type(&self.project, &self.issue_type, &types)?;
+        check_move_parent(issue_type, self.parent.as_deref())?;
         let body = move_request_body(
             &keys,
             &self.project,
@@ -198,6 +200,19 @@ mod tests {
         );
         assert!(out.contains("\"DEST,10115,DEST-5\""), "{out}");
         assert!(out.contains("\"sendBulkNotification\": false"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn move_to_a_subtask_type_needs_a_parent() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.issue_type = "Subtask".to_string();
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is a subtask type"), "{err}");
+        assert!(out.is_empty(), "{out}");
     }
 
     #[tokio::test]

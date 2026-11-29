@@ -376,8 +376,14 @@ Each requires `confirm: true` unless `dry_run` is set, and
 the change as a background task: the tool returns `{operation, issue_count,
 task_id}`, and `jira_bulk_status` reports the task's `status`,
 `progress_percent`, processed issue IDs and per-issue `failed_issues`. With
-`wait: true` the tool waits up to 10 minutes for the task and adds its
-`progress`, plus a `failure` message when it did not complete on every issue.
+`wait: true` the tool waits up to 60 seconds for the task and adds its
+`progress`, plus a `failure` message when it did not complete on every issue or
+could not be waited for; the `task_id` is returned either way, so a retry never
+repeats a change that was submitted.
+
+`jira_bulk_transition` refuses issues that Jira leaves out of every workflow
+group (they do not exist, or the caller cannot transition them), and
+`jira_move` refuses a subtask type without a `parent`.
 
 ### Response size cap
 
