@@ -33,12 +33,13 @@ use crate::atlassian::confluence_types::{
     ConfluenceChildEntry,
     ConfluenceComment,
     ConfluenceCommentDetail,
-    ConfluenceCommentsResponse,
+    ConfluenceCommentEntry,
+    ConfluenceCommentVersion,
     ConfluenceContainerEntry,
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceLabel,
-    ConfluenceLabelsResponse,
+    ConfluenceLabelEntry,
     ConfluenceListing,
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
@@ -1060,60 +1061,71 @@ impl ConfluenceApi {
     /// Shared paginated GET for the comments and replies endpoints.
     async fn fetch_comments_paginated(
         &self,
-        mut url: String,
+        url: String,
         kind: CommentKind,
     ) -> Result<Vec<ConfluenceComment>> {
-        let mut all_comments = Vec::new();
+        let entries: Vec<ConfluenceCommentEntry> =
+            self.drain_listing(url, "Confluence comments").await?;
 
-        loop {
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch Confluence comments")?;
-
-            let resp: ConfluenceCommentsResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse Confluence comments response",
-            )
-            .await?;
-
-            let page_count = resp.results.len();
-            for c in resp.results {
-                let body_adf = c.body.and_then(|b| {
-                    b.atlas_doc_format
-                        .and_then(|a| serde_json::from_str(&a.value).ok())
-                });
-                let author = c
-                    .version
-                    .as_ref()
-                    .and_then(|v| v.author_id.clone())
-                    .unwrap_or_default();
-                let created = c.version.and_then(|v| v.created_at).unwrap_or_default();
-                let (inline_marker_ref, inline_original_selection) = match c.properties {
-                    Some(p) => (p.inline_marker_ref, p.inline_original_selection),
-                    None => (None, None),
-                };
-                all_comments.push(ConfluenceComment {
-                    id: c.id,
-                    author,
-                    kind,
-                    body_adf,
-                    created,
-                    inline_marker_ref,
-                    inline_original_selection,
-                });
-            }
-
-            match resp.links.and_then(|l| l.next) {
-                Some(next_path) if page_count > 0 => {
-                    url = format!("{}{}", self.client.instance_url(), next_path);
-                }
-                _ => break,
-            }
+        let mut all_comments = Vec::with_capacity(entries.len());
+        for c in entries {
+            let body_adf = c.body.and_then(|b| {
+                b.atlas_doc_format
+                    .and_then(|a| serde_json::from_str(&a.value).ok())
+            });
+            // A listing describes the latest version of a comment, so who wrote
+            // an edited comment, and when, is on its first version.
+            let latest = c.version.unwrap_or_default();
+            let version = latest.number;
+            let (first, last_change) = if version.is_some_and(|number| number > 1) {
+                let first = self.get_first_comment_version(&c.id, kind).await?;
+                (first, Some(latest))
+            } else {
+                (latest, None)
+            };
+            let (updated, updated_by) = match last_change {
+                Some(change) => (change.created_at, change.author_id),
+                None => (None, None),
+            };
+            let (inline_marker_ref, inline_original_selection) = match c.properties {
+                Some(p) => (p.inline_marker_ref, p.inline_original_selection),
+                None => (None, None),
+            };
+            all_comments.push(ConfluenceComment {
+                id: c.id,
+                author: first.author_id.unwrap_or_default(),
+                kind,
+                body_adf,
+                created: first.created_at.unwrap_or_default(),
+                version,
+                updated,
+                updated_by,
+                resolution_status: c.resolution_status,
+                inline_marker_ref,
+                inline_original_selection,
+            });
         }
 
         Ok(all_comments)
+    }
+
+    /// Reads who first wrote a comment, and when.
+    async fn get_first_comment_version(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+    ) -> Result<ConfluenceCommentVersion> {
+        let url = format!("{}/versions/1", self.comment_url(comment_id, kind)?);
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the first version of a Confluence comment")?;
+        AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence comment version",
+        )
+        .await
     }
 
     /// Adds a footer comment to a Confluence page.
@@ -1196,7 +1208,8 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// Reads a single comment's current `version.number` and ADF body value.
+    /// Reads a single comment's current `version.number` and ADF body value,
+    /// and the ID of the comment it replies to, if any.
     ///
     /// `GET /wiki/api/v2/{segment}/{id}?body-format=atlas_doc_format`. Used by
     /// [`Self::update_page_comment`] (needs the version to bump) and
@@ -1206,7 +1219,7 @@ impl ConfluenceApi {
         &self,
         comment_id: &str,
         kind: CommentKind,
-    ) -> Result<(u32, String)> {
+    ) -> Result<(u32, String, Option<String>)> {
         let url = format!(
             "{}?body-format=atlas_doc_format",
             self.comment_url(comment_id, kind)?
@@ -1234,7 +1247,7 @@ impl ConfluenceApi {
             .map(|v| v.value)
             .unwrap_or_default();
 
-        Ok((version, body))
+        Ok((version, body, detail.parent_comment_id))
     }
 
     /// Edits an existing footer or inline comment's body.
@@ -1242,13 +1255,25 @@ impl ConfluenceApi {
     /// `PUT /wiki/api/v2/{segment}/{id}`. Confluence versions comments, so the
     /// current version is fetched first and the update sends `version.number +
     /// 1` alongside the new ADF body.
+    ///
+    /// `expected_version` is the version the new body was written from. The edit
+    /// fails if the comment has changed since; without it, whatever the comment
+    /// now says is replaced.
     pub async fn update_page_comment(
         &self,
         comment_id: &str,
         kind: CommentKind,
         body_adf: &ValidatedAdfDocument,
+        expected_version: Option<u32>,
     ) -> Result<()> {
-        let (version, _current_body) = self.get_comment_version_and_body(comment_id, kind).await?;
+        let (version, _current_body, _parent) =
+            self.get_comment_version_and_body(comment_id, kind).await?;
+        if let Some(expected) = expected_version.filter(|expected| *expected != version) {
+            anyhow::bail!(
+                "Version conflict: comment {comment_id} is at version {version}, not {expected}. \
+                 List the comments again and reapply the change"
+            );
+        }
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -1302,15 +1327,24 @@ impl ConfluenceApi {
     /// `PUT /wiki/api/v2/inline-comments/{id}` carrying the `resolved` flag. The
     /// v2 update contract requires `version` and `body`, so the current version
     /// and body are fetched first and re-sent unchanged with the toggled flag.
-    /// Footer comments have no resolution state, so this is inline-only.
+    /// This is for inline comments, and for the comment that starts a thread:
+    /// Confluence accepts the flag on a reply and then ignores it, so a reply is
+    /// refused.
     pub async fn set_inline_comment_resolved(
         &self,
         comment_id: &str,
         resolved: bool,
     ) -> Result<()> {
-        let (version, current_body) = self
+        let (version, current_body, parent) = self
             .get_comment_version_and_body(comment_id, CommentKind::Inline)
             .await?;
+        if let Some(parent) = parent {
+            let verb = if resolved { "resolve" } else { "reopen" };
+            anyhow::bail!(
+                "Comment {comment_id} is a reply, and only the comment that starts a thread can \
+                 be {verb}d. Use comment {parent}"
+            );
+        }
 
         let request = ConfluenceUpdateCommentRequest {
             version: ConfluenceUpdateVersion {
@@ -1399,40 +1433,17 @@ impl ConfluenceApi {
 
     /// Fetches all labels on a Confluence page, handling pagination.
     pub async fn get_labels(&self, page_id: &str) -> Result<Vec<ConfluenceLabel>> {
-        let mut all_labels = Vec::new();
-        let mut url = format!("{}/labels", self.page_url(page_id)?);
+        let url = format!("{}/labels", self.page_url(page_id)?);
+        let labels: Vec<ConfluenceLabelEntry> = self.drain_listing(url, "page labels").await?;
 
-        loop {
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch page labels")?;
-
-            let resp: ConfluenceLabelsResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse labels response",
-            )
-            .await?;
-
-            let page_count = resp.results.len();
-            for entry in resp.results {
-                all_labels.push(ConfluenceLabel {
-                    id: entry.id,
-                    name: entry.name,
-                    prefix: entry.prefix,
-                });
-            }
-
-            match resp.links.and_then(|l| l.next) {
-                Some(next_path) if page_count > 0 => {
-                    url = format!("{}{}", self.client.instance_url(), next_path);
-                }
-                _ => break,
-            }
-        }
-
-        Ok(all_labels)
+        Ok(labels
+            .into_iter()
+            .map(|entry| ConfluenceLabel {
+                id: entry.id,
+                name: entry.name,
+                prefix: entry.prefix,
+            })
+            .collect())
     }
 
     /// Adds one or more labels to a Confluence page.
@@ -1525,7 +1536,9 @@ impl ConfluenceApi {
         let mut url = format!("{}/versions?limit={}", self.page_url(page_id)?, page_size);
 
         let mut collected: Vec<PageVersion> = Vec::new();
+        let mut visited = HashSet::new();
 
+        // A response may be empty and still link onwards.
         loop {
             let response = self
                 .client
@@ -1568,11 +1581,14 @@ impl ConfluenceApi {
                 }
             }
 
-            match next_link {
-                Some(next_path) if page_count > 0 => {
-                    url = format!("{}{}", self.client.instance_url(), next_path);
-                }
-                _ => return Ok((collected, false)),
+            let Some(next_path) = next_link else {
+                return Ok((collected, false));
+            };
+            url = confluence_next_url(self.client.instance_url(), &next_path);
+            if !visited.insert(url.clone()) {
+                anyhow::bail!(
+                    "Incomplete listing of page versions: Confluence repeated a next-page link"
+                );
             }
         }
     }
@@ -5006,22 +5022,135 @@ mod tests {
         assert_eq!(comments[1].author, "user-def");
     }
 
+    /// A response may be empty and still link onwards.
     #[tokio::test]
-    async fn get_page_comments_pagination_stops_on_empty_page() {
+    async fn get_page_comments_follows_the_next_link_of_an_empty_page() {
         let server = wiremock::MockServer::start().await;
+        mock_listing_pages(
+            &server,
+            "/wiki/api/v2/pages/12345/footer-comments",
+            serde_json::json!({"id": "9"}),
+        )
+        .await;
 
-        // Response advertises a next link but returns no results; loop must stop
-        // to avoid infinite pagination.
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let comments = api.get_page_comments("12345").await.unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].id, "9");
+    }
+
+    #[tokio::test]
+    async fn get_labels_and_versions_follow_the_next_link_of_an_empty_page() {
+        let server = wiremock::MockServer::start().await;
+        mock_listing_pages(
+            &server,
+            "/wiki/api/v2/pages/12345/labels",
+            serde_json::json!({"id": "1", "name": "n", "prefix": "global"}),
+        )
+        .await;
+        mock_listing_pages(
+            &server,
+            "/wiki/api/v2/pages/12345/versions",
+            serde_json::json!({"number": 3}),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        assert_eq!(api.get_labels("12345").await.unwrap().len(), 1);
+        let (versions, truncated) = api.list_page_versions("12345", None, 0).await.unwrap();
+        assert_eq!((versions.len(), truncated), (1, false));
+    }
+
+    /// Mounts a listing whose first response is empty and links to a second one
+    /// holding `entry`.
+    async fn mock_listing_pages(
+        server: &wiremock::MockServer,
+        route: &str,
+        entry: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .and(wiremock::matchers::query_param("cursor", "two"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [entry]})),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [],
+                    "_links": {"next": format!("{route}?cursor=two")}
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn listings_fail_on_a_repeated_next_link() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [],
+                    "_links": {"next": "/wiki/api/v2/pages/12345/loop?cursor=same"}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        for err in [
+            api.get_page_comments("12345").await.unwrap_err(),
+            api.get_labels("12345").await.unwrap_err(),
+            api.list_page_versions("12345", None, 0).await.unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("repeated a next-page link"),
+                "{err}"
+            );
+        }
+    }
+
+    /// An edited comment is listed by its latest version; who wrote it, and
+    /// when, comes from the first.
+    #[tokio::test]
+    async fn edited_comments_keep_their_author_and_creation_time() {
+        let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
                 "/wiki/api/v2/pages/12345/footer-comments",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [],
-                    "_links": {
-                        "next": "/wiki/api/v2/pages/12345/footer-comments?cursor=loop"
-                    }
+                    "results": [
+                        {"id": "1", "resolutionStatus": "open", "version": {
+                            "number": 3, "authorId": "editor",
+                            "createdAt": "2026-05-03T10:00:00Z"}},
+                        {"id": "2", "version": {
+                            "number": 1, "authorId": "other",
+                            "createdAt": "2026-05-02T10:00:00Z"}}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/footer-comments/1/versions/1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "number": 1, "authorId": "author", "createdAt": "2026-05-01T10:00:00Z"
                 })),
             )
             .expect(1)
@@ -5031,7 +5160,82 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let comments = api.get_page_comments("12345").await.unwrap();
-        assert!(comments.is_empty());
+
+        let edited = &comments[0];
+        assert_eq!(edited.author, "author");
+        assert_eq!(edited.created, "2026-05-01T10:00:00Z");
+        assert_eq!(edited.version, Some(3));
+        assert_eq!(edited.updated.as_deref(), Some("2026-05-03T10:00:00Z"));
+        assert_eq!(edited.updated_by.as_deref(), Some("editor"));
+        assert_eq!(edited.resolution_status.as_deref(), Some("open"));
+        assert_eq!(comments[1].author, "other");
+        assert!(comments[1].updated.is_none());
+        assert!(comments[1].resolution_status.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolving_a_reply_is_refused_without_a_write() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "parentCommentId": "1",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": "{}"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        for resolved in [true, false] {
+            let err = api
+                .set_inline_comment_resolved("2", resolved)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Use comment 1"), "{err}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::GET));
+    }
+
+    #[tokio::test]
+    async fn editing_a_comment_changed_since_it_was_read_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "version": {"number": 3}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"version": {"number": 4}}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let adf = crate::atlassian::adf_validated::markdown_to_validated_adf("new").unwrap();
+        let err = api
+            .update_page_comment("555", CommentKind::Footer, &adf, Some(2))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at version 3, not 2"), "{err}");
+        api.update_page_comment("555", CommentKind::Footer, &adf, Some(3))
+            .await
+            .unwrap();
     }
 
     // ── add_page_comment ──────────────────────────────────────────
@@ -5136,7 +5340,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
-        api.update_page_comment("555", CommentKind::Footer, &adf)
+        api.update_page_comment("555", CommentKind::Footer, &adf, None)
             .await
             .unwrap();
     }
@@ -5159,7 +5363,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
         let err = api
-            .update_page_comment("555", CommentKind::Footer, &adf)
+            .update_page_comment("555", CommentKind::Footer, &adf, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing version.number"));
@@ -5187,7 +5391,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
         let err = api
-            .update_page_comment("555", CommentKind::Footer, &adf)
+            .update_page_comment("555", CommentKind::Footer, &adf, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));

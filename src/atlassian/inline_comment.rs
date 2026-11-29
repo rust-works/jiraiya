@@ -11,13 +11,19 @@
 //!
 //! - [`audit_inline_comments`] — read-only: for every inline comment on a page,
 //!   compare the text currently bearing its annotation mark against the
-//!   reviewer's original highlight (`inlineOriginalSelection`, stored durably on
-//!   the comment) and classify the drift ([`DriftStatus`]).
+//!   reviewer's original highlight and classify the drift ([`DriftStatus`]).
+//!   Confluence stores the highlight on the comment
+//!   (`inlineOriginalSelection`), but rewrites it to whatever the mark covers on
+//!   the first edit of a page, so it is read from the page version that was
+//!   current when the comment was made.
 //! - [`reanchor_inline_comment`] — write: move a comment's annotation mark to a
 //!   new run in the current-version ADF and PUT the page back in one update.
 //!
 //! Both operate directly on the typed ADF (`atlas_doc_format`) — never via JFM,
 //! which would lose the mark structure the anchor depends on.
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -26,6 +32,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceComment;
 use crate::atlassian::convert::adf_to_plain_text;
 
 // ── Drift classification ────────────────────────────────────────────
@@ -34,12 +41,12 @@ use crate::atlassian::convert::adf_to_plain_text;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriftStatus {
-    /// A single run still bears the mark and its text matches the original
-    /// highlight — the anchor is healthy.
+    /// The marked text matches the original highlight and is unbroken — the
+    /// anchor is healthy. It may span formatting changes and blocks.
     Ok,
-    /// The mark survives and the joined text still matches the original, but it
-    /// is split across multiple disjoint runs (a "torn" anchor). Cosmetic; the
-    /// comment still points at the right words.
+    /// The mark survives and the joined text still matches the original, but
+    /// unmarked text now sits inside it (a "torn" anchor). Cosmetic; the comment
+    /// still points at the right words.
     Torn,
     /// No run in the current ADF bears the mark — Confluence dropped it during
     /// an edit. The comment no longer highlights anything.
@@ -58,6 +65,9 @@ pub struct CommentDrift {
     pub author: String,
     /// ISO 8601 creation timestamp.
     pub created: String,
+    /// Confluence's resolution status, e.g. `open` or `resolved`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_status: Option<String>,
     /// The `annotation`-mark `id` this comment is anchored to.
     pub marker_ref: String,
     /// Drift classification.
@@ -103,10 +113,10 @@ pub struct ReanchorOutcome {
 
 /// Audits every inline comment on `page_id` for anchor drift.
 ///
-/// Read-only. Fetches the current ADF and the inline comments (which carry the
-/// durable `inlineMarkerRef` / `inlineOriginalSelection` properties), then for
-/// each comment compares the currently-annotated text against the original
-/// highlight. Comments with no marker reference are skipped.
+/// Read-only. Fetches the current ADF, the inline comments and the page versions
+/// they were made on, then for each comment compares the currently-annotated
+/// text against the original highlight. Comments with no marker reference are
+/// skipped.
 pub async fn audit_inline_comments(
     api: &ConfluenceApi,
     page_id: &str,
@@ -114,20 +124,18 @@ pub async fn audit_inline_comments(
     let (doc, _) = fetch_page_adf(api, page_id).await?;
     let plain = adf_to_plain_text(&doc);
     let comments = api.get_page_inline_comments(page_id).await?;
+    let mut originals = original_selections(api, page_id, &comments).await?;
 
     let mut reports = Vec::new();
     for comment in comments {
         let Some(marker) = comment.inline_marker_ref.as_deref() else {
             continue;
         };
-        let original = comment
-            .inline_original_selection
-            .clone()
-            .unwrap_or_default();
+        let original = originals.remove(&comment.id).unwrap_or_default();
 
         let runs = collect_annotation_runs(&doc, marker);
         let joined = runs.concat();
-        let status = classify(&runs, &joined, &original);
+        let status = classify(&anchored_text(&doc, marker), &original);
 
         let (suggested_new_anchor, suggested_match_count) = match status {
             DriftStatus::Ok | DriftStatus::Torn => (None, None),
@@ -145,6 +153,7 @@ pub async fn audit_inline_comments(
             comment_id: comment.id,
             author: comment.author,
             created: comment.created,
+            resolution_status: comment.resolution_status,
             marker_ref: marker.to_string(),
             status,
             original_selection: original,
@@ -187,7 +196,17 @@ pub async fn reanchor_inline_comment(
     let marker = comment.inline_marker_ref.clone().with_context(|| {
         format!("comment {comment_id} has no inline marker reference (is it an inline comment?)")
     })?;
-    let original_selection = comment.inline_original_selection.clone();
+    // Reported for context only, so history that cannot be read does not stop
+    // the move.
+    let original_selection = original_selections(api, page_id, std::slice::from_ref(comment))
+        .await
+        .map_or_else(
+            |err| {
+                tracing::debug!("original highlight of {comment_id} not read: {err:#}");
+                comment.inline_original_selection.clone()
+            },
+            |mut selections| selections.remove(comment_id),
+        );
 
     let (mut doc, version) = fetch_page_adf(api, page_id).await?;
 
@@ -220,6 +239,14 @@ pub async fn reanchor_inline_comment(
     })
 }
 
+/// A page body as a typed [`AdfDocument`]; empty when there is none.
+fn page_adf(body: Option<serde_json::Value>) -> Result<AdfDocument> {
+    match body {
+        Some(value) => serde_json::from_value(value).context("failed to parse page ADF"),
+        None => Ok(AdfDocument::new()),
+    }
+}
+
 /// Fetches the current-version ADF of `page_id` as a typed [`AdfDocument`],
 /// with that version's number.
 async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<(AdfDocument, Option<u32>)> {
@@ -228,25 +255,83 @@ async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<(AdfDocume
         ContentMetadata::Confluence { version, .. } => version,
         ContentMetadata::Jira { .. } => None,
     };
-    let doc = match page.body_adf {
-        Some(value) => serde_json::from_value(value).context("failed to parse page ADF")?,
-        None => AdfDocument::new(),
-    };
-    Ok((doc, version))
+    Ok((page_adf(page.body_adf)?, version))
 }
 
-/// Classifies a comment's anchor from its current runs vs. the original highlight.
-fn classify(runs: &[String], joined: &str, original: &str) -> DriftStatus {
-    if runs.is_empty() {
-        DriftStatus::MarkLost
-    } else if normalize(joined) == normalize(original) {
-        if runs.len() == 1 {
-            DriftStatus::Ok
-        } else {
-            DriftStatus::Torn
-        }
+/// The text each comment was put on, keyed by comment ID.
+///
+/// Confluence adds a comment's mark to the version of the page that is current
+/// when the comment is made, and earlier versions never change. What the mark
+/// covers there is the highlight. When that version lacks the mark, as it can
+/// for a comment made while the page was being edited, the highlight is the one
+/// Confluence stored on the comment.
+async fn original_selections(
+    api: &ConfluenceApi,
+    page_id: &str,
+    comments: &[ConfluenceComment],
+) -> Result<HashMap<String, String>> {
+    let made_at = |comment: &ConfluenceComment| comment.created.parse::<jiff::Timestamp>().ok();
+    // Without a time to go by, the history cannot be consulted.
+    let dated = comments
+        .iter()
+        .any(|c| c.inline_marker_ref.is_some() && made_at(c).is_some());
+    let versions = if dated {
+        api.list_page_versions(page_id, None, 0).await?.0
     } else {
+        Vec::new()
+    };
+    let mut pages: HashMap<u32, AdfDocument> = HashMap::new();
+    let mut selections = HashMap::new();
+
+    for comment in comments {
+        let Some(marker) = comment.inline_marker_ref.as_deref() else {
+            continue;
+        };
+        // Versions are listed newest first.
+        let version = made_at(comment).and_then(|created| {
+            versions.iter().find(|version| {
+                version
+                    .created_at
+                    .parse::<jiff::Timestamp>()
+                    .is_ok_and(|at| at <= created)
+            })
+        });
+        let highlighted = if let Some(version) = version {
+            let page = match pages.entry(version.number) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let page = api.get_page_at_version(page_id, version.number).await?;
+                    entry.insert(page_adf(page.body_adf)?)
+                }
+            };
+            collect_annotation_runs(page, marker).concat()
+        } else {
+            String::new()
+        };
+        let highlighted = if highlighted.is_empty() {
+            comment
+                .inline_original_selection
+                .clone()
+                .unwrap_or_default()
+        } else {
+            highlighted
+        };
+        selections.insert(comment.id.clone(), highlighted);
+    }
+    Ok(selections)
+}
+
+/// Classifies a comment's anchor from what it covers now vs. the original
+/// highlight.
+fn classify(anchor: &AnchoredText, original: &str) -> DriftStatus {
+    if anchor.pieces.is_empty() {
+        DriftStatus::MarkLost
+    } else if !anchor.matches(original) {
         DriftStatus::Drifted
+    } else if anchor.torn {
+        DriftStatus::Torn
+    } else {
+        DriftStatus::Ok
     }
 }
 
@@ -271,6 +356,77 @@ fn collect_runs_in_node(node: &AdfNode, marker_id: &str, out: &mut Vec<String>) 
     if let Some(content) = &node.content {
         for child in content {
             collect_runs_in_node(child, marker_id, out);
+        }
+    }
+}
+
+/// What an annotation covers.
+#[derive(Debug, Default)]
+struct AnchoredText {
+    /// The marked text, one piece for each block or line it runs through.
+    pieces: Vec<String>,
+    /// Whether unmarked text lies between marked text.
+    torn: bool,
+}
+
+impl AnchoredText {
+    /// Whether the pieces read as `original`, which may have whitespace of any
+    /// kind, or none, where one piece ends and the next begins.
+    fn matches(&self, original: &str) -> bool {
+        let original = normalize(original);
+        let mut rest = original.as_str();
+        for piece in &self.pieces {
+            let Some(after) = rest.strip_prefix(&normalize(piece)) else {
+                return false;
+            };
+            rest = after.trim_start();
+        }
+        rest.is_empty()
+    }
+}
+
+fn anchored_text(doc: &AdfDocument, marker_id: &str) -> AnchoredText {
+    let mut walk = AnchorWalk::default();
+    for node in &doc.content {
+        walk.visit(node, marker_id);
+    }
+    walk.anchor
+}
+
+#[derive(Default)]
+struct AnchorWalk {
+    anchor: AnchoredText,
+    /// Whether the next marked run starts a piece of its own.
+    new_piece: bool,
+    /// Whether unmarked text has followed the last marked run.
+    interrupted: bool,
+}
+
+impl AnchorWalk {
+    fn visit(&mut self, node: &AdfNode, marker_id: &str) {
+        if is_text_node(node) {
+            let text = node.text.as_deref().unwrap_or_default();
+            if has_annotation(node, marker_id) {
+                match self.anchor.pieces.last_mut() {
+                    Some(piece) if !self.new_piece => piece.push_str(text),
+                    _ => self.anchor.pieces.push(text.to_string()),
+                }
+                self.anchor.torn |= self.interrupted;
+                self.new_piece = false;
+            } else if !self.anchor.pieces.is_empty() && !text.trim().is_empty() {
+                self.interrupted = true;
+            }
+            return;
+        }
+        if node.node_type == "hardBreak" {
+            self.new_piece = true;
+        }
+        if let Some(content) = &node.content {
+            self.new_piece = true;
+            for child in content {
+                self.visit(child, marker_id);
+            }
+            self.new_piece = true;
         }
     }
 }
@@ -628,19 +784,34 @@ mod tests {
 
     // ── classify ────────────────────────────────────────────────────
 
+    /// Classifies what comment `aaa` covers in a document of `paragraphs`.
+    fn classified(paragraphs: Vec<Vec<AdfNode>>, original: &str) -> DriftStatus {
+        classify(&anchored_text(&doc(paragraphs), "aaa"), original)
+    }
+
     #[test]
     fn classify_ok_torn_lost_drifted() {
         assert_eq!(
-            classify(&["hello".into()], "hello", "hello"),
+            classified(vec![vec![annotated("hello", "aaa")]], "hello"),
             DriftStatus::Ok
         );
         assert_eq!(
-            classify(&["hel".into(), "lo".into()], "hello", "hello"),
+            classified(
+                vec![vec![
+                    annotated("hel", "aaa"),
+                    AdfNode::text("p me, hel"),
+                    annotated("lo", "aaa"),
+                ]],
+                "hello"
+            ),
             DriftStatus::Torn
         );
-        assert_eq!(classify(&[], "", "hello"), DriftStatus::MarkLost);
         assert_eq!(
-            classify(&["goodbye".into()], "goodbye", "hello"),
+            classified(vec![vec![AdfNode::text("hello")]], "hello"),
+            DriftStatus::MarkLost
+        );
+        assert_eq!(
+            classified(vec![vec![annotated("goodbye", "aaa")]], "hello"),
             DriftStatus::Drifted
         );
     }
@@ -648,9 +819,77 @@ mod tests {
     #[test]
     fn classify_normalizes_whitespace() {
         assert_eq!(
-            classify(&["a  b\n c".into()], "a  b\n c", "a b c"),
+            classified(vec![vec![annotated("a  b\n c", "aaa")]], "a b c"),
             DriftStatus::Ok
         );
+    }
+
+    /// Formatting splits an anchor into several runs without breaking it.
+    #[test]
+    fn classify_accepts_an_anchor_spanning_formatting() {
+        let bold = AdfNode::text_with_marks(
+            "brown",
+            vec![strong(), AdfMark::annotation("aaa", "inlineComment")],
+        );
+        let paragraph = vec![
+            AdfNode::text("The "),
+            annotated("quick ", "aaa"),
+            bold,
+            annotated(" fox", "aaa"),
+            AdfNode::text(" jumps."),
+        ];
+        assert_eq!(
+            classified(vec![paragraph], "quick brown fox"),
+            DriftStatus::Ok
+        );
+    }
+
+    /// Between blocks, Confluence stores the selection with no separator, and
+    /// another client may store one.
+    #[test]
+    fn classify_accepts_an_anchor_spanning_blocks() {
+        let paragraphs = || {
+            vec![
+                vec![
+                    AdfNode::text("First block "),
+                    annotated("ends here.", "aaa"),
+                ],
+                vec![annotated("Second", "aaa"), AdfNode::text(" block.")],
+            ]
+        };
+        for original in [
+            "ends here.Second",
+            "ends here. Second",
+            "ends here.\nSecond",
+        ] {
+            assert_eq!(
+                classified(paragraphs(), original),
+                DriftStatus::Ok,
+                "{original:?}"
+            );
+        }
+        assert_eq!(
+            classified(paragraphs(), "ends here. Third"),
+            DriftStatus::Drifted
+        );
+        // A word break inside one block still counts.
+        assert_eq!(
+            classified(vec![vec![annotated("now here", "aaa")]], "nowhere"),
+            DriftStatus::Drifted
+        );
+    }
+
+    #[test]
+    fn classify_calls_unmarked_text_between_blocks_torn() {
+        let status = classified(
+            vec![
+                vec![annotated("one", "aaa")],
+                vec![AdfNode::text("inserted")],
+                vec![annotated("two", "aaa")],
+            ],
+            "onetwo",
+        );
+        assert_eq!(status, DriftStatus::Torn);
     }
 
     // ── remove_annotation ───────────────────────────────────────────
@@ -877,6 +1116,118 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
             .mount(server)
             .await;
+    }
+
+    /// Mounts the version listing of page `id`: version `n` was created at
+    /// 10:00 on day `n`.
+    async fn mount_versions(server: &wiremock::MockServer, id: &str, numbers: &[u32]) {
+        let results: Vec<_> = numbers
+            .iter()
+            .map(|n| serde_json::json!({"number": n, "createdAt": format!("2026-05-0{n}T10:00:00.000Z")}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/pages/{id}/versions"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": results})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Confluence rewrites `inlineOriginalSelection` to what the mark covers on
+    /// a page edit, so the highlight comes from the version the comment was made
+    /// on.
+    #[tokio::test]
+    async fn audit_reads_the_original_highlight_from_the_page_history() {
+        let server = wiremock::MockServer::start().await;
+        let before = doc(vec![vec![annotated("alpha text", "aaa")]]);
+        let after = doc(vec![vec![annotated("beta words", "aaa")]]);
+        for (version, page) in [(1, &before), (2, &after)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param(
+                    "version",
+                    version.to_string(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "title": "Mock", "status": "current", "spaceId": "98",
+                        "version": {"number": version},
+                        "body": {"atlas_doc_format": {
+                            "value": serde_json::to_string(page).unwrap()
+                        }}
+                    }),
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        mount_page_at_version(&server, "12345", &after, 2).await;
+        mount_versions(&server, "12345", &[2, 1]).await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({"results": [
+                // Made between the two versions.
+                {"id": "ic1", "resolutionStatus": "resolved",
+                 "version": {"number": 1, "authorId": "a", "createdAt": "2026-05-01T11:00:00.000Z"},
+                 "properties": {"inlineMarkerRef": "aaa",
+                                "inlineOriginalSelection": "beta words"}}
+            ]}),
+        )
+        .await;
+
+        let api = mock_api(&server);
+        let reports = audit_inline_comments(&api, "12345").await.unwrap();
+
+        assert_eq!(reports[0].original_selection, "alpha text");
+        assert_eq!(reports[0].status, DriftStatus::Drifted);
+        assert_eq!(reports[0].resolution_status.as_deref(), Some("resolved"));
+    }
+
+    /// A comment made while the page was being edited is not marked on the
+    /// version current at the time.
+    #[tokio::test]
+    async fn audit_falls_back_to_the_stored_selection() {
+        let server = wiremock::MockServer::start().await;
+        let page = doc(vec![vec![annotated("stored", "aaa")]]);
+        let unmarked = doc(vec![vec![AdfNode::text("stored")]]);
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("version", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Mock", "status": "current", "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {
+                        "value": serde_json::to_string(&unmarked).unwrap()
+                    }}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_page_at_version(&server, "12345", &page, 2).await;
+        mount_versions(&server, "12345", &[2, 1]).await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({"results": [
+                {"id": "ic1",
+                 "version": {"number": 1, "authorId": "a", "createdAt": "2026-05-01T11:00:00.000Z"},
+                 "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "stored"}}
+            ]}),
+        )
+        .await;
+
+        let api = mock_api(&server);
+        let reports = audit_inline_comments(&api, "12345").await.unwrap();
+
+        assert_eq!(reports[0].original_selection, "stored");
+        assert_eq!(reports[0].status, DriftStatus::Ok);
     }
 
     #[tokio::test]

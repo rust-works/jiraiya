@@ -498,7 +498,7 @@ pub struct InlineAnchor {
 pub struct ConfluenceComment {
     /// Comment ID.
     pub id: String,
-    /// Author display name.
+    /// Account ID of whoever wrote the comment.
     pub author: String,
     /// Whether this is a footer or inline comment.
     pub kind: CommentKind,
@@ -506,29 +506,31 @@ pub struct ConfluenceComment {
     pub body_adf: Option<serde_json::Value>,
     /// ISO 8601 creation timestamp.
     pub created: String,
+    /// Current version number, which an edit can be made conditional on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// When the comment was last changed (its body, or whether it is
+    /// resolved). `None` for a comment that never was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+    /// Account ID of whoever made that change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    /// Confluence's resolution status, e.g. `open`, `resolved`, `reopened` or
+    /// `dangling`. `None` for replies, which have none of their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_status: Option<String>,
     /// For inline comments: the `id` of the `annotation` mark this comment is
     /// anchored to inside the page ADF (Confluence's `inlineMarkerRef`). `None`
     /// for footer comments. Used to locate — and re-anchor — the highlighted run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_marker_ref: Option<String>,
-    /// For inline comments: the plaintext the reviewer originally highlighted
-    /// (Confluence's `inlineOriginalSelection`). This is durable — it does not
-    /// drift when the surrounding page text is edited — so it is the ground
-    /// truth for inline-comment drift auditing. `None` for footer comments.
+    /// For inline comments: Confluence's `inlineOriginalSelection`, the
+    /// plaintext highlighted. Confluence can rewrite it when the page is first
+    /// edited, so the audit reads the highlight from the page's history and
+    /// only falls back to this. `None` for footer comments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_original_selection: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceCommentsResponse {
-    pub(crate) results: Vec<ConfluenceCommentEntry>,
-    #[serde(rename = "_links", default)]
-    pub(crate) links: Option<ConfluenceCommentsLinks>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceCommentsLinks {
-    pub(crate) next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -536,6 +538,8 @@ pub(crate) struct ConfluenceCommentEntry {
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceCommentVersion>,
+    #[serde(rename = "resolutionStatus", default)]
+    pub(crate) resolution_status: Option<String>,
     #[serde(default)]
     pub(crate) body: Option<ConfluenceCommentBody>,
     /// Inline-comment anchor metadata. Present on the v2 `inline-comments`
@@ -557,14 +561,13 @@ pub(crate) struct ConfluenceInlineCommentProperties {
     pub(crate) inline_original_selection: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct ConfluenceCommentVersion {
     #[serde(rename = "authorId", default)]
     pub(crate) author_id: Option<String>,
     #[serde(rename = "createdAt", default)]
     pub(crate) created_at: Option<String>,
-    /// Monotonic version number. Absent from list responses we ignore it on;
-    /// present when a single comment is fetched to bump for an update.
+    /// Monotonic version number, from 1.
     #[serde(default)]
     pub(crate) number: Option<u32>,
 }
@@ -619,6 +622,9 @@ pub(crate) struct ConfluenceUpdateCommentRequest {
 /// [`ConfluenceCommentVersion`] / [`ConfluenceCommentBody`] shapes.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceCommentDetail {
+    /// Set on a reply.
+    #[serde(rename = "parentCommentId", default)]
+    pub(crate) parent_comment_id: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceCommentVersion>,
     #[serde(default)]
@@ -637,22 +643,10 @@ pub struct ConfluenceWatchStatus {
 // ── Labels ─────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub(crate) struct ConfluenceLabelsResponse {
-    pub(crate) results: Vec<ConfluenceLabelEntry>,
-    #[serde(rename = "_links", default)]
-    pub(crate) links: Option<ConfluenceLabelsLinks>,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct ConfluenceLabelEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) prefix: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceLabelsLinks {
-    pub(crate) next: Option<String>,
 }
 
 /// A label on a Confluence page.

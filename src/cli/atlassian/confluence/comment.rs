@@ -115,7 +115,7 @@ pub struct ListCommand {
     #[arg(long, value_enum, default_value_t = CommentKindFilter::All)]
     pub kind: CommentKindFilter,
 
-    /// Maximum number of comments to display.
+    /// Maximum number of comments to display, 0 for unlimited (default: 25).
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
 
@@ -207,7 +207,7 @@ pub struct RepliesCommand {
     #[arg(long, value_enum)]
     pub kind: CommentKindArg,
 
-    /// Maximum number of replies to display.
+    /// Maximum number of replies to display, 0 for unlimited (default: 25).
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
 
@@ -363,6 +363,11 @@ pub struct EditCommand {
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// The `version` the new body was written from (from `comment list -o
+    /// yaml`). The edit fails if the comment has changed since.
+    #[arg(long, value_name = "VERSION")]
+    pub expected_version: Option<u32>,
 }
 
 impl EditCommand {
@@ -371,8 +376,13 @@ impl EditCommand {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        api.update_page_comment(&self.comment_id, self.kind.into(), &adf)
-            .await?;
+        api.update_page_comment(
+            &self.comment_id,
+            self.kind.into(),
+            &adf,
+            self.expected_version,
+        )
+        .await?;
         println!("Comment {} updated.", self.comment_id);
         Ok(())
     }
@@ -494,7 +504,12 @@ fn print_drifts(drifts: &[CommentDrift]) {
             DriftStatus::MarkLost => "MARK LOST",
             DriftStatus::Drifted => "DRIFTED",
         };
-        println!("--- {} | {} ---", drift.comment_id, status);
+        match &drift.resolution_status {
+            Some(resolution) => {
+                println!("--- {} | {status} | {resolution} ---", drift.comment_id);
+            }
+            None => println!("--- {} | {status} ---", drift.comment_id),
+        }
         println!("  original:  {:?}", drift.original_selection);
         match &drift.current_anchored_text {
             Some(text) => println!("  current:   {text:?}"),
@@ -534,7 +549,7 @@ async fn run_list_comments(
     limit: usize,
     output: &OutputFormat,
 ) -> Result<()> {
-    let mut comments = match kind {
+    let comments = match kind {
         CommentKindFilter::Footer => api.get_page_comments(id).await?,
         CommentKindFilter::Inline => api.get_page_inline_comments(id).await?,
         CommentKindFilter::All => {
@@ -545,11 +560,37 @@ async fn run_list_comments(
             footer
         }
     };
-    comments.truncate(limit);
-    if output_as(&comments, output)? {
-        return Ok(());
+    print_limited_comments(comments, limit, output)
+}
+
+/// Keeps the first `limit` comments, 0 keeping them all, and says what was
+/// left out, if anything.
+pub(crate) fn limit_comments(
+    comments: &mut Vec<ConfluenceComment>,
+    limit: usize,
+) -> Option<String> {
+    let total = comments.len();
+    if limit == 0 || total <= limit {
+        return None;
     }
-    print_comments(&comments);
+    comments.truncate(limit);
+    Some(format!("Showing {limit} of {total} comments"))
+}
+
+/// Prints at most `limit` comments, with a note on stderr when some are left
+/// out.
+fn print_limited_comments(
+    mut comments: Vec<ConfluenceComment>,
+    limit: usize,
+    output: &OutputFormat,
+) -> Result<()> {
+    let omitted = limit_comments(&mut comments, limit);
+    if !output_as(&comments, output)? {
+        print_comments(&comments);
+    }
+    if let Some(omitted) = omitted {
+        eprintln!("{omitted}; pass --limit 0 for all of them.");
+    }
     Ok(())
 }
 
@@ -561,13 +602,8 @@ async fn run_list_replies(
     limit: usize,
     output: &OutputFormat,
 ) -> Result<()> {
-    let mut replies = api.get_comment_replies(comment_id, kind).await?;
-    replies.truncate(limit);
-    if output_as(&replies, output)? {
-        return Ok(());
-    }
-    print_comments(&replies);
-    Ok(())
+    let replies = api.get_comment_replies(comment_id, kind).await?;
+    print_limited_comments(replies, limit, output)
 }
 
 /// Posts a footer comment to a page.
@@ -609,12 +645,21 @@ fn render_comments(comments: &[ConfluenceComment]) -> String {
     let blocks: Vec<String> = comments
         .iter()
         .map(|comment| {
-            format!(
-                "--- ID {} | {} | {} | {} ---\n{}\n",
+            let mut header = format!(
+                "ID {} | {} | {} | {}",
                 comment.id,
                 comment.author,
                 format_timestamp(&comment.created),
                 comment.kind,
+            );
+            if let Some(resolution) = &comment.resolution_status {
+                header = format!("{header} | {resolution}");
+            }
+            if let Some(updated) = &comment.updated {
+                header = format!("{header} | updated {}", format_timestamp(updated));
+            }
+            format!(
+                "--- {header} ---\n{}\n",
                 format_comment_body(&comment.body_adf)
             )
         })
@@ -668,6 +713,10 @@ mod tests {
             kind: CommentKind::Footer,
             body_adf,
             created: "2026-04-01T10:30:00.000Z".to_string(),
+            version: None,
+            updated: None,
+            updated_by: None,
+            resolution_status: None,
             inline_marker_ref: None,
             inline_original_selection: None,
         }
@@ -684,6 +733,10 @@ mod tests {
             kind: CommentKind::Inline,
             body_adf,
             created: "2026-04-02T10:30:00.000Z".to_string(),
+            version: None,
+            updated: None,
+            updated_by: None,
+            resolution_status: None,
             inline_marker_ref: Some("marker-1".to_string()),
             inline_original_selection: Some("original highlighted text".to_string()),
         }
@@ -970,6 +1023,7 @@ mod tests {
     fn comment_command_edit_variant() {
         let cmd = CommentCommand {
             command: CommentSubcommands::Edit(EditCommand {
+                expected_version: None,
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Footer,
                 file: None,
@@ -1103,6 +1157,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         CommentCommand {
             command: CommentSubcommands::Edit(EditCommand {
+                expected_version: None,
                 comment_id: "555".to_string(),
                 kind: CommentKindArg::Footer,
                 file: Some(file.to_string_lossy().into_owned()),
@@ -1675,10 +1730,47 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    #[test]
+    fn limit_comments_treats_zero_as_unlimited_and_says_what_it_drops() {
+        let comments = || {
+            vec![
+                sample_comment("1", "a", None),
+                sample_comment("2", "b", None),
+            ]
+        };
+        for limit in [0, 2, 3] {
+            let mut kept = comments();
+            assert_eq!(limit_comments(&mut kept, limit), None, "{limit}");
+            assert_eq!(kept.len(), 2);
+        }
+        let mut kept = comments();
+        assert_eq!(
+            limit_comments(&mut kept, 1).as_deref(),
+            Some("Showing 1 of 2 comments")
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn render_comments_shows_resolution_and_edit_time() {
+        let mut comment = sample_comment("7", "alice", None);
+        comment.resolution_status = Some("resolved".to_string());
+        comment.updated = Some("2026-04-03T09:00:00.000Z".to_string());
+        let header = render_comments(&[comment]);
+        assert!(
+            header.starts_with(
+                "--- ID 7 | alice | 2026-04-01T10:30:00 | footer | resolved | updated \
+                 2026-04-03T09:00:00 ---\n"
+            ),
+            "{header}"
+        );
+    }
+
     // ── print_drifts ───────────────────────────────────────────────
 
     fn sample_drift(id: &str, status: DriftStatus) -> CommentDrift {
         CommentDrift {
+            resolution_status: None,
             comment_id: id.to_string(),
             author: "alice".to_string(),
             created: "2026-04-01T10:00:00.000Z".to_string(),

@@ -842,7 +842,7 @@ mod builder_tests {
             );
             sends!(
                 s,
-                api.update_page_comment(RAW, kind, &adf),
+                api.update_page_comment(RAW, kind, &adf, None),
                 format!("GET {comment}?body-format=atlas_doc_format")
             );
             sends!(
@@ -867,7 +867,7 @@ mod builder_tests {
             rejects!(
                 s,
                 bad,
-                api.update_page_comment(bad, CommentKind::Footer, &adf)
+                api.update_page_comment(bad, CommentKind::Footer, &adf, None)
             );
             rejects!(s, bad, api.delete_page_comment(bad, CommentKind::Inline));
             rejects!(s, bad, api.set_inline_comment_resolved(bad, true));
@@ -933,7 +933,7 @@ mod builder_tests {
         let api = ConfluenceApi::new(client(&s));
 
         let _ = api
-            .update_page_comment(RAW, CommentKind::Footer, &body())
+            .update_page_comment(RAW, CommentKind::Footer, &body(), None)
             .await;
         let _ = api.set_inline_comment_resolved(RAW, true).await;
 
