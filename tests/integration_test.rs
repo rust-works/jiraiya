@@ -232,6 +232,52 @@ fn omni_dev_log_reads_back_records_byte_identically() {
 }
 
 #[test]
+fn invocation_command_line_redacts_url_query_secrets() {
+    // A secret carried in a URL query/fragment must not reach the log via the
+    // invocation record's argv (#1162). The command fails before any network
+    // call (no credentials in a hermetic HOME), but the invocation record is
+    // written on the error path too.
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+        .args([
+            "atlassian",
+            "jira",
+            "read",
+            "PROJ-1",
+            "--instance",
+            "https://example.invalid/?access_token=hunter2&sig=deadbeef&page=3",
+        ])
+        .env("OMNI_DEV_LOG_FILE", &log)
+        .env("HOME", &home)
+        .env_remove("ATLASSIAN_EMAIL")
+        .env_remove("ATLASSIAN_API_TOKEN")
+        .env_remove("ATLASSIAN_PAT")
+        .env_remove("ATLASSIAN_INSTANCE_URL")
+        .env_remove("OMNI_DEV_PROFILE")
+        .output()
+        .expect("failed to run binary");
+    assert!(
+        !output.status.success(),
+        "no credentials, so the read fails"
+    );
+
+    let contents = fs::read_to_string(&log).expect("log file should exist");
+    assert!(
+        !contents.contains("hunter2") && !contents.contains("deadbeef"),
+        "url query secrets must not appear anywhere in the log:\n{contents}"
+    );
+    // The redacted, still-greppable form is what lands on disk; benign params
+    // survive so substring filtering keeps working.
+    assert!(contents.contains("access_token=REDACTED"));
+    assert!(contents.contains("sig=REDACTED"));
+    assert!(contents.contains("page=3"));
+}
+
+#[test]
 fn log_disable_appends_nothing() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");

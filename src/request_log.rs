@@ -1603,11 +1603,23 @@ const SECRETISH: &[&str] = &["TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD"];
 
 /// Snapshot of `OMNI_DEV_*` env vars, with secret-looking values redacted.
 fn whitelisted_env() -> BTreeMap<String, String> {
-    std::env::vars()
-        .filter(|(k, _)| k.starts_with("OMNI_DEV_"))
+    scrub_env(std::env::vars())
+}
+
+/// Keeps the `OMNI_DEV_*` entries of `vars`, redacting the value of a
+/// secret-looking name outright and scrubbing the secret query parameters of
+/// any other value with [`redact_url`], the same scrub argv gets. A flag such
+/// as `--instance` is forwarded into an `OMNI_DEV_*` variable, so without the
+/// second step a secret the argv scrub removed would reach the log here.
+fn scrub_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    vars.filter(|(k, _)| k.starts_with("OMNI_DEV_"))
         .map(|(k, v)| {
             let secretish = SECRETISH.iter().any(|needle| k.contains(needle));
-            let value = if secretish { "REDACTED".to_string() } else { v };
+            let value = if secretish {
+                "REDACTED".to_string()
+            } else {
+                redact_url(&v)
+            };
             (k, value)
         })
         .collect()
@@ -1630,6 +1642,29 @@ pub(crate) mod legacy_lines {
 mod tests {
     use super::*;
     use crate::test_support::env::MapEnv;
+
+    #[test]
+    fn env_snapshot_scrubs_url_query_secrets_from_forwarded_flags() {
+        let vars = [
+            (
+                "OMNI_DEV_ATLASSIAN_INSTANCE",
+                "https://example.invalid/?access_token=hunter2&page=3",
+            ),
+            ("OMNI_DEV_API_TOKEN", "sekret"),
+            ("OMNI_DEV_LOG_FILE", "/tmp/log.jsonl"),
+            ("UNRELATED", "https://example.invalid/?token=x"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = scrub_env(vars);
+        assert_eq!(
+            env["OMNI_DEV_ATLASSIAN_INSTANCE"],
+            "https://example.invalid/?access_token=REDACTED&page=3"
+        );
+        assert_eq!(env["OMNI_DEV_API_TOKEN"], "REDACTED");
+        assert_eq!(env["OMNI_DEV_LOG_FILE"], "/tmp/log.jsonl");
+        assert!(!env.contains_key("UNRELATED"));
+    }
 
     #[test]
     fn record_timestamps_are_utc_millis() {
