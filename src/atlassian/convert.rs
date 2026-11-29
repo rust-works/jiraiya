@@ -4,6 +4,8 @@
 //! marks (bold, italic, code, strikethrough, links), images, lists, code
 //! blocks, blockquotes, horizontal rules, and tables.
 
+use std::borrow::Cow;
+
 use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 
@@ -22,8 +24,8 @@ mod media;
 
 use escape::{
     append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
-    shield_quoted_values, unescape_destination, unescape_directive_text, InlineBuf, Place,
-    BRACKET_CHARS, EMPHASIS_CHARS,
+    shield_quoted_values, split_destination, unescape_destination, unescape_directive_text,
+    InlineBuf, Place, BRACKET_CHARS, EMPHASIS_CHARS,
 };
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
@@ -2357,7 +2359,7 @@ fn parse_image_syntax(line: &str) -> Option<(&str, &str)> {
     let alt_end = image_alt_end(line)?;
     let alt = &line[2..alt_end];
     let paren_start = alt_end + 1; // index of the '('
-    let url_end = find_closing_paren(line, paren_start)?;
+    let url_end = find_link_end(line, paren_start)?;
     let url = &line[paren_start + 1..url_end];
 
     Some((alt, url))
@@ -2468,25 +2470,13 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 }
             }
             '[' => {
-                if let Some((end, link_text, destination)) = try_parse_link(text, i) {
+                if let Some((end, link_nodes)) =
+                    try_parse_link(text, i).and_then(|(end, link_text, written)| {
+                        Some((end, parse_link_nodes(link_text, written, depth)?))
+                    })
+                {
                     flush_plain(text, plain_start, i, &mut nodes);
-                    let href = &*unescape_destination(destination);
-                    if link_text.starts_with("http://") || link_text.starts_with("https://") {
-                        // URL-as-link-text: emit as text with link mark,
-                        // not via parse_inline which would produce an inlineCard.
-                        // Covers both exact matches and trailing-slash mismatches
-                        // (issue #523).
-                        nodes.push(AdfNode::text_with_marks(
-                            link_text,
-                            vec![AdfMark::link(href)],
-                        ));
-                    } else {
-                        let inner = parse_inline_impl(link_text, false, depth + 1);
-                        for mut node in inner {
-                            prepend_mark(&mut node, AdfMark::link(href));
-                            nodes.push(node);
-                        }
-                    }
+                    nodes.extend(link_nodes);
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
@@ -2551,9 +2541,9 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 flush_plain(text, plain_start, i, &mut nodes);
                 chars.next(); // consume the '!'
                 plain_start = i + 1;
-                if let Some((end, "", destination)) = try_parse_inline_image(text, i) {
-                    let href = &*unescape_destination(destination);
-                    nodes.push(AdfNode::text_with_marks(href, vec![AdfMark::link(href)]));
+                if let Some((end, "", written)) = try_parse_inline_image(text, i) {
+                    let href = unescape_destination(split_destination(written).0);
+                    nodes.push(AdfNode::text_with_marks(&href, vec![link_mark(written)]));
                     while chars.peek().is_some_and(|&(idx, _)| idx < end) {
                         chars.next();
                     }
@@ -3265,8 +3255,9 @@ fn try_parse_inline_image(text: &str, i: usize) -> Option<(usize, &str, &str)> {
     try_parse_link(text, i + 1).filter(|(_, _, destination)| !destination.is_empty())
 }
 
-/// Tries to parse [text](url) starting at position `i`.  The destination is
-/// returned as written; see [`unescape_destination`].
+/// Tries to parse [text](url) starting at position `i`.  What is between the
+/// parentheses is returned as written; see [`split_destination`] and
+/// [`unescape_destination`].
 ///
 /// Uses bracket depth counting to find the matching `]`, so that `[` characters
 /// inside the text (e.g. `[Task] some text ([Link](url))`) don't cause a false
@@ -3285,10 +3276,141 @@ fn try_parse_link(text: &str, i: usize) -> Option<(usize, &str, &str)> {
         return None;
     }
     let url_start = text_end + 1; // index of the '('
-    let url_end = find_closing_paren(rest, url_start)?;
+    let url_end = find_link_end(rest, url_start)?;
     let href = &rest[url_start + 1..url_end];
 
     Some((i + url_end + 1, link_text, href))
+}
+
+/// Returns the index of the `)` that ends the destination, and perhaps title,
+/// opened by the `(` at `open`.
+fn find_link_end(s: &str, open: usize) -> Option<usize> {
+    find_titled_link_end(s, open).or_else(|| find_closing_paren(s, open))
+}
+
+/// [`find_link_end`] for `(url "title")`, whose title may hold parentheses that
+/// do not pair up.  `None` if no title comes before the parentheses close.
+fn find_titled_link_end(s: &str, open: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut destination = false;
+    let mut after_space = false;
+    let mut chars = s[open + 1..].char_indices();
+    while let Some((at, ch)) = chars.next() {
+        if after_space && destination && depth == 0 && matches!(ch, '"' | '\'') {
+            let title = open + 1 + at + 1;
+            let end = find_unescaped_char(&s[title..], ch as u8).and_then(|close| {
+                let after = &s[title + close + 1..];
+                let space = after.len() - after.trim_start().len();
+                after[space..]
+                    .starts_with(')')
+                    .then_some(title + close + 1 + space)
+            });
+            if end.is_some() {
+                return end;
+            }
+        }
+        after_space = ch.is_whitespace();
+        destination |= !after_space;
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The link mark of what is between the parentheses of a link, as written.
+fn link_mark(written: &str) -> AdfMark {
+    let (destination, title) = split_destination(written);
+    let mut mark = AdfMark::link(&unescape_destination(destination));
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        if let Some(attrs) = mark.attrs.as_mut() {
+            attrs["title"] = unescape_destination(title).into_owned().into();
+        }
+    }
+    mark
+}
+
+/// A link's text with each image in it replaced by what a link can hold of one:
+/// its alt text, or without any, its URL.  A link cannot hold another, so the
+/// image's address is otherwise dropped, with a warning.
+fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
+    if !link_text.contains("![") {
+        return Cow::Borrowed(link_text);
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(ch) = link_text[i..].chars().next() {
+        match ch {
+            '\\' => {
+                i += 1;
+                i += link_text[i..].chars().next().map_or(0, char::len_utf8);
+                continue;
+            }
+            '`' => {
+                if let Some((end, _)) = try_parse_inline_code(link_text, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            '!' => {
+                if let Some((end, alt, written)) = try_parse_inline_image(link_text, i) {
+                    out.push_str(&link_text[copied..i]);
+                    let url = unescape_destination(split_destination(written).0);
+                    if alt.is_empty() {
+                        // Escaped, so that it is read as the text it is.
+                        for ch in url.chars() {
+                            if ch.is_ascii_punctuation() {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                    } else {
+                        warn!(
+                            "An image inside a link keeps only its alt text, so the address \
+                             {url} is dropped; put the linked image on a line of its own to \
+                             keep it"
+                        );
+                        out.push_str(alt);
+                    }
+                    i = end;
+                    copied = end;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    out.push_str(&link_text[copied..]);
+    Cow::Owned(out)
+}
+
+/// The text nodes of `[link_text](written)`, or `None` when that is no link, as
+/// it names nothing and shows nothing.
+fn parse_link_nodes(link_text: &str, written: &str, depth: usize) -> Option<Vec<AdfNode>> {
+    let mark = link_mark(written);
+    let href = unescape_destination(split_destination(written).0);
+    if link_text.is_empty() {
+        // Without any text, the URL is what there is to show.
+        return (!href.is_empty()).then(|| vec![AdfNode::text_with_marks(&href, vec![mark])]);
+    }
+    if link_text.starts_with("http://") || link_text.starts_with("https://") {
+        // URL-as-link-text: emit as text with link mark, not via parse_inline
+        // which would produce an inlineCard.  Covers both exact matches and
+        // trailing-slash mismatches (issue #523).
+        return Some(vec![AdfNode::text_with_marks(link_text, vec![mark])]);
+    }
+    let mut nodes = parse_inline_impl(&images_as_link_text(link_text), false, depth + 1);
+    for node in &mut nodes {
+        prepend_mark(node, mark.clone());
+    }
+    Some(nodes)
 }
 
 // ── ADF → Markdown ──────────────────────────────────────────────────

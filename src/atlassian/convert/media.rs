@@ -7,11 +7,15 @@
 //! it is lost.
 
 use serde_json::{json, Map, Value};
+use tracing::warn;
 
-use super::escape::{escape_directive_text, link_destination, unescape_directive_text};
+use super::escape::{
+    escape_directive_text, link_destination, split_destination, unescape_directive_text,
+};
 use super::{
-    find_closing_paren, fmt_numeric_attr, image_alt_end, maybe_push_local_id, parse_image_syntax,
-    parse_numeric_attr, render_caption_content, unescape_destination, RenderOptions,
+    find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
+    parse_image_syntax, parse_numeric_attr, render_caption_content, try_parse_link,
+    unescape_destination, RenderOptions,
 };
 use crate::atlassian::adf::{AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
@@ -53,18 +57,25 @@ fn is_editor_attr(key: &str) -> bool {
 /// The line has to hold nothing but the image and its attributes (and perhaps a
 /// hardBreak, which has nothing to break after a block): text beside them would
 /// be lost, so such a line is a paragraph's.
+///
+/// A linked image, `[![alt](url)](page)`, is the image with a link on its
+/// `media`, as `{link=page}` writes it.
 pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     let line = line.trim();
+    if line.starts_with("[![") {
+        return parse_linked_image(line);
+    }
     if !line.starts_with("![") {
         return None;
     }
 
-    let (alt, destination) = parse_image_syntax(line)?;
+    let (alt, written) = parse_image_syntax(line)?;
+    let (destination, title) = split_destination(written);
     let url = unescape_destination(destination);
     let alt = unescape_directive_text(alt);
 
     let paren_open = image_alt_end(line)? + 1; // index of '('
-    let img_end = find_closing_paren(line, paren_open)? + 1;
+    let img_end = find_link_end(line, paren_open)? + 1;
     let after_img = line[img_end..].trim_start();
     let (attrs_end, attrs) = match parse_attrs(after_img, 0) {
         Some((end, attrs)) => (end, attrs),
@@ -72,6 +83,10 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     };
     if !matches!(after_img[attrs_end..].trim(), "" | "\\") {
         return None;
+    }
+
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        warn!("An image has no title in ADF, so {title:?} is dropped from the image {url}");
     }
 
     // Confluence file attachment, or an external image.
@@ -138,6 +153,25 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
         local_id: None,
         parameters: None,
     })
+}
+
+/// [`parse_media_single_from_line`] for `[![alt](url)](page)`.  Attributes may
+/// follow the image or the link.  `None` if the link holds more than an image,
+/// or the image has a link already.
+fn parse_linked_image(line: &str) -> Option<AdfNode> {
+    let (end, image, written) = try_parse_link(line, 0)?;
+    let image = image.trim();
+    if !image.starts_with("![") || split_destination(written).0.trim().is_empty() {
+        return None;
+    }
+    let mut node = parse_media_single_from_line(&format!("{image}{}", &line[end..]))?;
+    let media = node.content.as_mut()?.first_mut()?;
+    let marks = media.marks.get_or_insert_with(Vec::new);
+    if marks.iter().any(|mark| mark.mark_type == "link") {
+        return None;
+    }
+    marks.insert(0, link_mark(written));
+    Some(node)
 }
 
 /// The marks of an image's `media`, in the order their keys are written.

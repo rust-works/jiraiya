@@ -378,7 +378,7 @@ ADF v1.
 | `em`              | `*italic*`                                              |
 | `code`            | `` `code` ``                                            |
 | `strike`          | `~~strikethrough~~`                                     |
-| `link`            | `[text](url)` (a link with only an `href`)              |
+| `link`            | `[text](url)` (see [Links](#links))                     |
 | `underline`       | `[text]{underline}`                                     |
 | `textColor`       | `:span[text]{color=#rrggbb}`                            |
 | `backgroundColor` | `:span[text]{bg=#rrggbb}`                               |
@@ -428,6 +428,23 @@ ADF v1.
 > conflicting marks (issue #1047). Without that validator the API would
 > reject such a document as an opaque `INVALID_INPUT`.
 
+### Links
+
+`[text](url)` is a link. A title may follow the URL, in double or single
+quotes: `[text](url "title")` sets the link mark's `title`. A quote of the
+title's own kind is written `\"` or `\'`, and an empty title is none. In a URL
+that holds a space followed by a quote, write the quote as `\"`, or it opens a
+title.
+
+A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
+`[]()` names nothing, and stays as written.
+
+A link cannot hold an image, so one in a link's text is replaced by its alt
+text, or without any by its URL: `see [![logo](https://example.com/a.png)](https://example.com) now`
+is the text `logo` linked to `https://example.com`, and the image's address is
+dropped, with a warning. Put a linked image on a line of its own to keep both
+(see [Images](#links-and-comments-on-media)).
+
 ### Nodes JFM Cannot Hold
 
 A node with an attribute or mark that its JFM syntax cannot express is written
@@ -441,8 +458,8 @@ with a link, border or data mark, and a line break with a comment on it or a
 their own use, are not carried.
 
 Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
-text with one of these is written as JSON. `[text](url "title")` is not a way to
-give one: the whole of what is between the parentheses is the destination.
+text with one of these is written as JSON, including a title written as
+`[text](url "title")`. Confluence discards a link's title.
 
 ### Unsupported Node Handling
 
@@ -806,8 +823,8 @@ opening line of `:::panel`, `:::expand`, `:::nested-expand`, `:::layout`,
 `:::decisions`, `:::table` or `:::extension`. A line indented two spaces after a
 hard break is still the paragraph's text.
 
-An image is a block when its line holds nothing but the image and its
-`{attrs}`. A line with other text beside the image is a paragraph, in which the
+An image, or a linked image, is a block when its line holds nothing but it and
+its `{attrs}`. A line with other text beside the image is a paragraph, in which the
 image is read as a link: `see ![logo](https://example.com/a.png)` is the text
 `see ` and a link `logo`, and an image with no alt text is a link whose text is
 its URL. An image with no URL, such as a file attachment, cannot be a link and
@@ -1086,7 +1103,11 @@ of an external image itself is `imageWidth` and `imageHeight`.
 ### Links and Comments on Media
 
 `link=URL` is a link mark on the `media`, and `mediaLink=URL` one on the
-`mediaSingle`. An inline comment is `annotation-id=... annotation-type=...`,
+`mediaSingle`. A linked image on a line of its own, `[![alt](url)](page)`, is
+read as `![alt](url){link=page}`, which is how it is written back; the image's
+`{…}` block may follow the image or the link. A title on the outer link is the
+link's title. An image's own title, as in `![alt](url "title")`, has no place in
+ADF and is dropped from an image on its own line, with a warning. An inline comment is `annotation-id=... annotation-type=...`,
 repeated for each comment. Marks keep the order their keys are written in.
 
 ```markdown

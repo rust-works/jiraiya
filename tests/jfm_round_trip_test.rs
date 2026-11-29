@@ -2299,3 +2299,186 @@ fn a_mention_has_the_text_it_is_given() {
         assert_eq!(read(jfm)[0]["content"][0]["attrs"], attrs, "{jfm:?}");
     }
 }
+
+fn linked(text: &str, attrs: serde_json::Value) -> serde_json::Value {
+    json!({"type": "text", "text": text, "marks": [{"type": "link", "attrs": attrs}]})
+}
+
+fn plain(text: &str) -> serde_json::Value {
+    json!({"type": "text", "text": text})
+}
+
+/// A linked image on a line of its own is the image with its link (issue #74).
+#[test]
+fn a_linked_image_is_an_image_with_a_link() {
+    let image = "https://example.com/i.png";
+    let page = "https://example.com/p";
+    let expected = read(&format!("![a]({image}){{link={page}}}"));
+    assert_eq!(expected[0]["content"][0]["marks"][0]["attrs"]["href"], page);
+    for jfm in [
+        format!("[![a]({image})]({page})"),
+        format!("[![a]({image})]({page})\\"),
+    ] {
+        assert_eq!(read(&jfm), expected, "{jfm:?}");
+    }
+    // Attributes may follow the image or the link.
+    let sized = read(&format!("![a]({image}){{width=50 link={page}}}"));
+    for jfm in [
+        format!("[![a]({image}){{width=50}}]({page})"),
+        format!("[![a]({image})]({page}){{width=50}}"),
+    ] {
+        assert_eq!(read(&jfm), sized, "{jfm:?}");
+    }
+    // It ends a paragraph, and can be a list item's block, as an image does.
+    let blocks = read(&format!("text\n[![a]({image})]({page})\n"));
+    assert_eq!(blocks[1], expected[0]);
+    let list = read(&format!("- [![a]({image})]({page})"));
+    assert_eq!(list[0]["content"][0]["content"][0], expected[0]);
+    // The result is written and read back unchanged.
+    let doc = markdown_to_adf(&format!("[![a]({image})]({page})")).unwrap();
+    assert_eq!(round_trip_difference(&doc), None);
+}
+
+/// Among other text, a linked image is the link around its alt text, with one
+/// link mark and no `!` (issue #74).
+#[test]
+fn a_linked_image_among_text_has_one_link() {
+    let image = "https://example.com/i.png";
+    let page = "https://example.com/p";
+    let href = || json!({"href": page});
+    for (jfm, content) in [
+        (
+            format!("x [![a]({image})]({page}) y"),
+            json!([plain("x "), linked("a", href()), plain(" y")]),
+        ),
+        // Without alt text, the image's URL is the text.
+        (
+            format!("x [![]({image})]({page})"),
+            json!([plain("x "), linked(image, href())]),
+        ),
+        (
+            format!("x [see ![a]({image}) here]({page})"),
+            json!([plain("x "), linked("see a here", href())]),
+        ),
+        // In a code span it is text, not an image.
+        (
+            format!("x [`![a](u)`]({page})"),
+            json!([plain("x "), {"type": "text", "text": "![a](u)", "marks": [
+                {"type": "link", "attrs": href()}, {"type": "code"}
+            ]}]),
+        ),
+        // More than an image in the outer brackets is a paragraph.
+        (
+            format!("[![a]({image}) b]({page})"),
+            json!([linked("a b", href())]),
+        ),
+    ] {
+        assert_eq!(read(&jfm)[0]["content"], content, "{jfm:?}");
+    }
+}
+
+/// A link without text shows its URL instead of vanishing (issue #74).
+#[test]
+fn a_link_without_text_shows_its_url() {
+    let page = "https://example.com/p";
+    assert_eq!(
+        read(&format!("x []({page}) y"))[0]["content"],
+        json!([
+            plain("x "),
+            linked(page, json!({"href": page})),
+            plain(" y")
+        ])
+    );
+    assert_eq!(
+        read(&format!("[]({page} \"T\")"))[0]["content"],
+        json!([linked(page, json!({"href": page, "title": "T"}))])
+    );
+    // With nothing to show or to name, the brackets are text.
+    for jfm in ["[]()", "a [] b ()"] {
+        assert_eq!(read(jfm)[0]["content"], json!([plain(jfm)]), "{jfm:?}");
+    }
+}
+
+/// A title is the link's title, not part of its URL (issue #74).
+#[test]
+fn a_link_title_is_not_part_of_the_url() {
+    let page = "https://example.com/a_(b)";
+    for (written, title) in [
+        (r#" "T""#, "T"),
+        (" 'T'", "T"),
+        (r#"  "Two words"  "#, "Two words"),
+        (r#" "a) b ((""#, "a) b (("),
+        (r#" "say \"hi\"""#, r#"say "hi""#),
+        (r#" 'say "hi"'"#, r#"say "hi""#),
+        (r#" "C:\\temp""#, r"C:\temp"),
+    ] {
+        let jfm = format!("[x]({page}{written}) y");
+        assert_eq!(
+            read(&jfm)[0]["content"],
+            json!([
+                linked("x", json!({"href": page, "title": title})),
+                plain(" y")
+            ]),
+            "{jfm:?}"
+        );
+    }
+    // An empty title is none.
+    assert_eq!(
+        read(&format!("[x]({page} \"\")"))[0]["content"],
+        json!([linked("x", json!({"href": page}))])
+    );
+    // An image among text is a link, which takes the title.
+    assert_eq!(
+        read(&format!("see ![a]({page} \"T\")"))[0]["content"][1],
+        linked("a", json!({"href": page, "title": "T"}))
+    );
+    // ADF has no title for an image, so a block image keeps only its URL.
+    let media = &read(&format!("![a]({page} \"T\")"))[0]["content"][0]["attrs"];
+    assert_eq!(*media, json!({"type": "external", "url": page, "alt": "a"}));
+    // On a linked image, the outer title is the link's.
+    let marks = &read(&format!("[![a]({page} \"I\")]({page} \"L\")"))[0]["content"][0]["marks"];
+    assert_eq!(marks[0]["attrs"], json!({"href": page, "title": "L"}));
+}
+
+/// A URL that looks as if it ends in a title is written so that it is read back
+/// whole.
+#[test]
+fn a_url_resembling_a_title_survives() {
+    for href in [
+        r#"https://example.com/a "b""#,
+        "https://example.com/a 'b'",
+        r#"https://example.com/a "(")"#,
+        r#"https://example.com/ " b"#,
+        r#"https://example.com/"b""#,
+    ] {
+        let mut text = AdfDocument::new();
+        text.content = vec![AdfNode::paragraph(vec![AdfNode::text_with_marks(
+            "x",
+            vec![AdfMark::link(href)],
+        )])];
+        assert_eq!(round_trip_difference(&text), None, "{href:?}");
+
+        let image: AdfNode = serde_json::from_value(json!({
+            "type": "mediaSingle", "attrs": {"layout": "center"},
+            "content": [{
+                "type": "media", "attrs": {"type": "external", "url": href},
+                "marks": [{"type": "link", "attrs": {"href": href}}]
+            }]
+        }))
+        .unwrap();
+        let mut doc = AdfDocument::new();
+        doc.content = vec![image];
+        assert_eq!(round_trip_difference(&doc), None, "{href:?}");
+    }
+    // Text that only looks like a titled link stays text.
+    for text in [
+        r#"[x](u "a) b")"#,
+        r#"![x](u "t")"#,
+        "[](u)",
+        "[![a](b)](c)",
+    ] {
+        let mut doc = AdfDocument::new();
+        doc.content = vec![text_paragraph(text)];
+        assert_eq!(round_trip_difference(&doc), None, "{text:?}");
+    }
+}
