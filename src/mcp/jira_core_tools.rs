@@ -26,8 +26,10 @@ use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
+use crate::atlassian::jira_bulk::run_bulk_create;
+pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_types::{
-    EditMeta, FieldSelection, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
+    EditMeta, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
@@ -177,44 +179,6 @@ pub struct JiraCreateParams {
     pub dry_run: bool,
 }
 
-/// One issue spec within a [`JiraBulkCreateParams`] batch.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct BulkIssueSpec {
-    /// Optional local alias used to reference this issue from `links` before
-    /// its real key exists (e.g. `story-a`). Resolved alias-first, then as a
-    /// literal key — so don't reuse a real issue key as an alias.
-    #[serde(default)]
-    pub alias: Option<String>,
-    /// Project key (e.g., `PROJ`).
-    pub project: String,
-    /// Issue summary / title.
-    pub summary: String,
-    /// Optional description in JFM markdown — see resource
-    /// `jiraiya://specs/jfm` for syntax. JFM is GitHub-style markdown, NOT
-    /// JIRA wiki markup (use `##` not `h2.`, triple-backtick fences not
-    /// `{code}`, backtick inline code not `{{...}}`).
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Issue type (defaults to `Task`).
-    #[serde(default)]
-    pub issue_type: Option<String>,
-}
-
-/// One dependency link within a [`JiraBulkCreateParams`] batch. `inward` and
-/// `outward` may each be a local alias minted earlier in the batch or an
-/// existing JIRA key.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct BulkLinkSpec {
-    /// Link type name (e.g., `Blocks`; list options with `jira_link_types`).
-    pub link_type: String,
-    /// Source (inward) issue — e.g. for `Blocks`, the issue doing the blocking.
-    /// May be a batch alias minted earlier in this call or an existing key.
-    pub inward: String,
-    /// Target (outward) issue — e.g. for `Blocks`, the issue being blocked.
-    /// May be a batch alias minted earlier in this call or an existing key.
-    pub outward: String,
-}
-
 /// Parameters for the `jira_bulk_create` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraBulkCreateParams {
@@ -231,50 +195,6 @@ pub struct JiraBulkCreateParams {
     /// (continue-on-error).
     #[serde(default)]
     pub fail_fast: Option<bool>,
-}
-
-/// Per-issue outcome in a [`run_jira_bulk_create`] report.
-#[derive(Debug, Serialize)]
-struct BulkIssueResult {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    alias: Option<String>,
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    self_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-/// Per-link outcome in a [`run_jira_bulk_create`] report. `inward`/`outward`
-/// echo the request (alias or key), not the resolved key.
-#[derive(Debug, Serialize)]
-struct BulkLinkResult {
-    link_type: String,
-    inward: String,
-    outward: String,
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-/// Tallies for a [`run_jira_bulk_create`] report.
-#[derive(Debug, Serialize)]
-struct BulkSummary {
-    issues_created: usize,
-    issues_failed: usize,
-    links_created: usize,
-    links_failed: usize,
-    stopped_early: bool,
-}
-
-/// Structured result of a [`run_jira_bulk_create`] batch.
-#[derive(Debug, Serialize)]
-struct BulkCreateReport {
-    issues: Vec<BulkIssueResult>,
-    links: Vec<BulkLinkResult>,
-    summary: BulkSummary,
 }
 
 /// Parameters for the `jira_write` tool.
@@ -708,151 +628,16 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
     yaml_result(&created)
 }
 
-/// Creates a single issue from a [`BulkIssueSpec`], mirroring
-/// [`run_jira_create`]'s JFM→ADF handling but returning the created issue
-/// rather than YAML.
-async fn create_one_issue(
-    client: &AtlassianClient,
-    spec: &BulkIssueSpec,
-) -> Result<JiraCreatedIssue> {
-    let issue_type = spec.issue_type.as_deref().unwrap_or("Task");
-    let adf = match spec.description.as_deref() {
-        Some(md) if !md.is_empty() => Some(body_to_validated_adf(md)?),
-        _ => None,
-    };
-    client
-        .create_issue(&spec.project, issue_type, &spec.summary, adf.as_ref(), &[])
-        .await
-}
-
 /// Creates a batch of JIRA issues and (optionally) dependency links between
-/// them in a single call, returning a structured YAML report.
-///
-/// Sequential and continue-on-error by default: each issue then each link is
-/// attempted in turn and its outcome recorded. An individual failure never
-/// aborts the batch and is never propagated as `Err`, so already-minted keys
-/// are never lost. When `fail_fast` is set, the first failed create or link
-/// stops all further calls and the partial report is returned with
-/// `stopped_early: true`.
-///
-/// Link endpoints (`inward`/`outward`) are resolved alias-first, then as a
-/// literal key: a string matching an `alias` minted in this batch uses that
-/// issue's new key; otherwise it is sent unchanged (an existing key). An
-/// endpoint that names an alias whose create failed records the link as a
-/// skipped error without an HTTP call.
+/// them in a single call, returning the YAML report of
+/// [`run_bulk_create`].
 async fn run_jira_bulk_create(
     client: &AtlassianClient,
     issues: &[BulkIssueSpec],
     links: &[BulkLinkSpec],
     fail_fast: bool,
 ) -> Result<String> {
-    use std::collections::{HashMap, HashSet};
-
-    let mut issue_results: Vec<BulkIssueResult> = Vec::with_capacity(issues.len());
-    let mut link_results: Vec<BulkLinkResult> = Vec::with_capacity(links.len());
-    let mut alias_to_key: HashMap<&str, String> = HashMap::new();
-    let mut failed_aliases: HashSet<&str> = HashSet::new();
-    let mut summary = BulkSummary {
-        issues_created: 0,
-        issues_failed: 0,
-        links_created: 0,
-        links_failed: 0,
-        stopped_early: false,
-    };
-
-    for spec in issues {
-        match create_one_issue(client, spec).await {
-            Ok(created) => {
-                summary.issues_created += 1;
-                if let Some(alias) = spec.alias.as_deref() {
-                    alias_to_key.insert(alias, created.key.clone());
-                }
-                issue_results.push(BulkIssueResult {
-                    alias: spec.alias.clone(),
-                    ok: true,
-                    key: Some(created.key),
-                    self_url: Some(created.self_url),
-                    error: None,
-                });
-            }
-            Err(e) => {
-                summary.issues_failed += 1;
-                if let Some(alias) = spec.alias.as_deref() {
-                    failed_aliases.insert(alias);
-                }
-                issue_results.push(BulkIssueResult {
-                    alias: spec.alias.clone(),
-                    ok: false,
-                    key: None,
-                    self_url: None,
-                    error: Some(format!("{e:#}")),
-                });
-                if fail_fast {
-                    summary.stopped_early = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if !summary.stopped_early {
-        // Resolve an endpoint alias-first, then as a literal key. `Err` means
-        // the endpoint named an alias whose create failed (or never ran).
-        let resolve = |endpoint: &str| -> std::result::Result<String, String> {
-            if let Some(key) = alias_to_key.get(endpoint) {
-                Ok(key.clone())
-            } else if failed_aliases.contains(endpoint) {
-                Err(format!("skipped: alias {endpoint:?} was not created"))
-            } else {
-                Ok(endpoint.to_string())
-            }
-        };
-
-        for link in links {
-            let resolved = resolve(&link.inward)
-                .and_then(|inward| resolve(&link.outward).map(|outward| (inward, outward)));
-            let outcome = match resolved {
-                Ok((inward, outward)) => client
-                    .create_issue_link(&link.link_type, &inward, &outward)
-                    .await
-                    .map_err(|e| format!("{e:#}")),
-                Err(reason) => Err(reason),
-            };
-            match outcome {
-                Ok(()) => {
-                    summary.links_created += 1;
-                    link_results.push(BulkLinkResult {
-                        link_type: link.link_type.clone(),
-                        inward: link.inward.clone(),
-                        outward: link.outward.clone(),
-                        ok: true,
-                        error: None,
-                    });
-                }
-                Err(error) => {
-                    summary.links_failed += 1;
-                    link_results.push(BulkLinkResult {
-                        link_type: link.link_type.clone(),
-                        inward: link.inward.clone(),
-                        outward: link.outward.clone(),
-                        ok: false,
-                        error: Some(error),
-                    });
-                    if fail_fast {
-                        summary.stopped_early = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let report = BulkCreateReport {
-        issues: issue_results,
-        links: link_results,
-        summary,
-    };
-    yaml_result(&report)
+    yaml_result(&run_bulk_create(client, issues, links, fail_fast).await)
 }
 
 /// Builds the would-be `POST /rest/api/3/issue` request for a create dry-run,
@@ -3088,18 +2873,21 @@ mod tests {
         run_jira_comment_edit(&client, "PROJ-1", "1", document, None)
             .await
             .unwrap();
-        create_one_issue(
+        let report = run_jira_bulk_create(
             &client,
-            &BulkIssueSpec {
+            &[BulkIssueSpec {
                 alias: None,
                 project: "PROJ".to_string(),
                 summary: "S".to_string(),
                 issue_type: None,
                 description: Some(document.to_string()),
-            },
+            }],
+            &[],
+            true,
         )
         .await
         .unwrap();
+        assert!(report.contains("issues_created: 1"), "{report}");
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 3);
