@@ -140,16 +140,26 @@ fn resolve_section_field<'a>(
 /// rich-text content that JFM cannot express). Other scalars (numbers,
 /// bools, sequences) are rejected.
 ///
-/// Null handling is load-bearing for the CLI: `--set-field "Name="` parses
-/// the empty RHS as YAML null (not a string), so a "clear the field"
-/// invocation arrives here as `Value::Null`.
+/// Null handling is load-bearing for the CLI: `--set-field "Name="` reads
+/// the empty RHS as null (not a string), so a "clear the field" invocation
+/// arrives here as `Value::Null`. A `--set-field` value is text, so a raw ADF
+/// document arrives as text that reads as a `{type: doc, ...}` mapping.
 fn rich_text_scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
     id: &str,
 ) -> Result<serde_json::Value> {
     let s = match value {
-        serde_norway::Value::String(s) => s.clone(),
+        serde_norway::Value::String(s) => match flow_collection(s) {
+            // `{type: doc, ...}` written as text is the raw ADF escape hatch;
+            // any other text is Markdown.
+            Some(mapping)
+                if mapping.get("type").and_then(serde_norway::Value::as_str) == Some("doc") =>
+            {
+                return adf_mapping_to_api_value(&mapping, field, id);
+            }
+            _ => s.clone(),
+        },
         serde_norway::Value::Null => String::new(),
         serde_norway::Value::Mapping(_) => return adf_mapping_to_api_value(value, field, id),
         _ => bail!(
@@ -260,6 +270,12 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 
 /// Dispatches a scalar YAML value to the API shape expected for a given
 /// field schema.
+///
+/// A text value (every `--set-field` value is one) is read by the field's
+/// type: a number field parses it as a number, an array field reads `[a, b]`
+/// as a list and anything else as comma-separated values, an issue-link field
+/// reads `{...}` as a ready-made payload and anything else as a key, and text,
+/// date and option fields take it as written.
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -278,19 +294,26 @@ fn scalar_to_api_value(
         ("array", _) => {
             // Element shape depends on the array's item type: labels and
             // labels-like custom fields take bare strings, components and
-            // versions take `{"name"}`, options (the historical default)
-            // take `{"value"}`.
+            // versions take `{"name"}`, options (the historical default for
+            // an unstated item type) take `{"value"}`. Other item types
+            // (attachments, sprints, users, links, ...) have no shape a value
+            // here can be sent in, and are refused before the request.
             let wrap: fn(String) -> serde_json::Value = match field.schema.items.as_deref() {
                 Some("string") => serde_json::Value::String,
                 Some("component" | "version") => |s| serde_json::json!({ "name": s }),
-                _ => |s| serde_json::json!({ "value": s }),
+                None | Some("option") => |s| serde_json::json!({ "value": s }),
+                Some(other) => return Err(unsupported_array(field, other)),
             };
             // A scalar is accepted as comma-separated shorthand for a
             // sequence (split on ',', trim, drop empties), so
             // `Labels=a,b,c` works alongside `Labels=[a, b, c]`. Sequence
             // elements are never split — `Labels=["a,b"]` is the escape
             // hatch for a literal comma inside one element.
-            let elements: Vec<String> = match value {
+            let listed = match value {
+                serde_norway::Value::String(s) => flow_collection(s).filter(serde_norway::Value::is_sequence),
+                _ => None,
+            };
+            let elements: Vec<String> = match listed.as_ref().unwrap_or(value) {
                 serde_norway::Value::Sequence(seq) => seq
                     .iter()
                     .map(|v| {
@@ -325,7 +348,11 @@ fn scalar_to_api_value(
             Ok(serde_json::Value::Array(items))
         }
         ("issuelink", _) => match value {
-            serde_norway::Value::String(s) => Ok(serde_json::json!({ "key": s })),
+            serde_norway::Value::String(s) => match flow_collection(s) {
+                // A pre-shaped payload written as text.
+                Some(mapping) if mapping.is_mapping() => yaml_to_json(&mapping),
+                _ => Ok(serde_json::json!({ "key": s })),
+            },
             // Pre-shaped payloads ({"key": ...} / {"id": ...}) pass through.
             serde_norway::Value::Mapping(_) => yaml_to_json(value),
             _ => Err(anyhow!(
@@ -333,12 +360,56 @@ fn scalar_to_api_value(
                 field.name
             )),
         },
-        ("string" | "number" | "date" | "datetime", _) => yaml_to_json(value),
+        ("number", _) => match value {
+            serde_norway::Value::String(s) => number_from_text(s).ok_or_else(|| {
+                anyhow!("expected a number for number field '{}', got '{s}'", field.name)
+            }),
+            _ => yaml_to_json(value),
+        },
+        ("string" | "date" | "datetime", _) => yaml_to_json(value),
         (other, _) => Err(anyhow!(
             "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, and arrays of options, strings/labels, components, or versions",
             field.name
         )),
     }
+}
+
+/// The error for an array field whose items cannot be set from a value.
+fn unsupported_array(field: &EditMetaField, items: &str) -> anyhow::Error {
+    if field.schema.custom.as_deref() == Some(SPRINT_CUSTOM_TYPE) {
+        return anyhow!(
+            "Field '{}' is a sprint field, which cannot be set this way; use `jira sprint add` \
+             (MCP: `jira_sprint_add`) to move the issue into a sprint",
+            field.name
+        );
+    }
+    let instead = match items {
+        "attachment" => "; use `jira attachment upload` (MCP: `jira_attachment_upload`)",
+        "issuelinks" => "; use `jira link create` (MCP: `jira_link_create`)",
+        _ => "",
+    };
+    anyhow!(
+        "Unsupported field type 'array of {items}' for '{}'; array fields can be set when they \
+         hold options, strings/labels, components, or versions{instead}",
+        field.name
+    )
+}
+
+/// The schema `custom` type of Jira Software's Sprint field.
+const SPRINT_CUSTOM_TYPE: &str = "com.pyxis.greenhopper.jira:gh-sprint";
+
+/// Parses a number written as text: an integer when it is one, otherwise a
+/// finite decimal.
+fn number_from_text(text: &str) -> Option<serde_json::Value> {
+    let text = text.trim();
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(n.into());
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .and_then(serde_json::Number::from_f64)
+        .map(serde_json::Value::Number)
 }
 
 /// Validates a supplied option string against a field's enumerated
@@ -383,9 +454,12 @@ fn yaml_to_json(value: &serde_norway::Value) -> Result<serde_json::Value> {
 
 /// Parses a `--set-field NAME=VALUE` argument into a `(name, value)` pair.
 ///
-/// The value is parsed as YAML when possible so `--set-field "Points=8"`
-/// becomes a number and `--set-field "Enabled=true"` becomes a bool.
-/// Values that fail to parse as YAML fall back to plain strings.
+/// The value is kept as the text written: it is not parsed as YAML, since
+/// YAML reads much ordinary text as something else (`# Heading` is a comment
+/// and so null, `Fix: the bug` a mapping, `- item` a list), which would send
+/// the wrong value or clear the field. An empty value is null, which clears
+/// the field. The field's type decides how the text is read; see
+/// [`resolve_custom_fields`].
 pub fn parse_set_field(input: &str) -> Result<(String, serde_norway::Value)> {
     let (name, value) = input
         .split_once('=')
@@ -394,9 +468,30 @@ pub fn parse_set_field(input: &str) -> Result<(String, serde_norway::Value)> {
     if name.is_empty() {
         bail!("--set-field requires a non-empty name before '='");
     }
-    let yaml_value = serde_norway::from_str::<serde_norway::Value>(value)
-        .unwrap_or_else(|_| serde_norway::Value::String(value.to_string()));
-    Ok((name, yaml_value))
+    let value = if value.is_empty() {
+        serde_norway::Value::Null
+    } else {
+        serde_norway::Value::String(value.to_string())
+    };
+    Ok((name, value))
+}
+
+/// Reads text written as a YAML flow collection (`[a, b]` or `{k: v}`) as that
+/// collection, so a text value can still carry a list or a mapping where the
+/// field takes one. `None` when the text is not delimited that way or does not
+/// parse to the collection it looks like.
+fn flow_collection(text: &str) -> Option<serde_norway::Value> {
+    let trimmed = text.trim();
+    let (open, close) = (trimmed.chars().next()?, trimmed.chars().next_back()?);
+    if !matches!((open, close), ('[', ']') | ('{', '}')) {
+        return None;
+    }
+    serde_norway::from_str::<serde_norway::Value>(trimmed)
+        .ok()
+        .filter(|value| match open {
+            '[' => value.is_sequence(),
+            _ => value.is_mapping(),
+        })
 }
 
 /// Translates an `accountId`-style assignee/reporter input to the JSON
@@ -1562,15 +1657,166 @@ content:
     }
 
     #[test]
-    fn parse_set_field_numeric_value_becomes_number() {
-        let (_name, value) = parse_set_field("Points=8").unwrap();
-        assert_eq!(value, serde_norway::Value::Number(8.into()));
+    fn parse_set_field_keeps_the_value_as_text() {
+        // Issue #88: YAML read these as a comment (null, which cleared the
+        // field), a mapping, a list, a number and a bool.
+        for text in [
+            "# Heading",
+            "Fix: the bug",
+            "- item",
+            "8",
+            "true",
+            "[WIP] title",
+            "&anchor",
+        ] {
+            let (_name, value) = parse_set_field(&format!("Field={text}")).unwrap();
+            assert_eq!(
+                value,
+                serde_norway::Value::String(text.to_string()),
+                "{text}"
+            );
+        }
     }
 
     #[test]
-    fn parse_set_field_bool_value_becomes_bool() {
-        let (_name, value) = parse_set_field("Enabled=true").unwrap();
-        assert_eq!(value, serde_norway::Value::Bool(true));
+    fn parse_set_field_empty_value_is_null() {
+        let (_name, value) = parse_set_field("Field=").unwrap();
+        assert_eq!(value, serde_norway::Value::Null);
+    }
+
+    /// Resolves one `--set-field` argument against `editmeta`.
+    fn resolve_set_field(arg: &str, editmeta: &EditMeta) -> Result<serde_json::Value> {
+        let (name, value) = parse_set_field(arg).unwrap();
+        let scalars = BTreeMap::from([(name, value)]);
+        let mut out = resolve_custom_fields(&scalars, &[], editmeta)?;
+        Ok(out.pop_first().unwrap().1)
+    }
+
+    #[test]
+    fn set_field_markdown_heading_sets_the_description() {
+        let editmeta = meta_with_schema(
+            "description",
+            "Description",
+            EditMetaSchema {
+                kind: "string".to_string(),
+                custom: None,
+                items: None,
+                system: Some("description".to_string()),
+            },
+        );
+        let value = resolve_set_field("Description=# Heading", &editmeta).unwrap();
+        assert_eq!(value["type"], "doc");
+        assert_eq!(value["content"][0]["type"], "heading");
+        assert_eq!(value["content"][0]["content"][0]["text"], "Heading");
+    }
+
+    #[test]
+    fn set_field_text_with_a_colon_is_sent_as_text() {
+        let editmeta = meta(&[("summary", "Summary", "string", None)]);
+        let value = resolve_set_field("Summary=Fix: the bug", &editmeta).unwrap();
+        assert_eq!(value, serde_json::json!("Fix: the bug"));
+        let value = resolve_set_field("Summary=[WIP] 2026", &editmeta).unwrap();
+        assert_eq!(value, serde_json::json!("[WIP] 2026"));
+    }
+
+    #[test]
+    fn set_field_number_field_parses_the_text() {
+        let editmeta = meta(&[("customfield_1", "Points", "number", None)]);
+        assert_eq!(
+            resolve_set_field("Points=8", &editmeta).unwrap(),
+            serde_json::json!(8)
+        );
+        assert_eq!(
+            resolve_set_field("Points=2.5", &editmeta).unwrap(),
+            serde_json::json!(2.5)
+        );
+        let err = resolve_set_field("Points=eight", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("expected a number"), "{err:#}");
+        // Clearing still works.
+        assert_eq!(
+            resolve_set_field("Points=", &editmeta).unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn set_field_list_and_comma_forms_for_array_fields() {
+        let editmeta = labels_meta();
+        for arg in ["Labels=[a, b]", "Labels=a,b", "Labels= [a, b] "] {
+            assert_eq!(
+                resolve_set_field(arg, &editmeta).unwrap(),
+                serde_json::json!(["a", "b"]),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            resolve_set_field(r#"Labels=["a,b"]"#, &editmeta).unwrap(),
+            serde_json::json!(["a,b"])
+        );
+        assert_eq!(
+            resolve_set_field("Labels=[]", &editmeta).unwrap(),
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn set_field_raw_adf_for_rich_text_field() {
+        let editmeta = meta(&[("customfield_1", "Notes", "string", Some(CUSTOM_TEXTAREA))]);
+        let arg = "Notes={type: doc, version: 1, content: [{type: paragraph, content: [{type: text, text: hi}]}]}";
+        let value = resolve_set_field(arg, &editmeta).unwrap();
+        assert_eq!(value["content"][0]["content"][0]["text"], "hi");
+        // Braces that are not a document are Markdown.
+        let value = resolve_set_field("Notes={not a doc}", &editmeta).unwrap();
+        assert_eq!(value["content"][0]["content"][0]["text"], "{not a doc}");
+    }
+
+    #[test]
+    fn set_field_issue_link_takes_a_key_or_a_payload() {
+        let editmeta = meta(&[("parent", "Parent", "issuelink", None)]);
+        assert_eq!(
+            resolve_set_field("Parent=PROJ-1", &editmeta).unwrap(),
+            serde_json::json!({"key": "PROJ-1"})
+        );
+        assert_eq!(
+            resolve_set_field("Parent={id: '10001'}", &editmeta).unwrap(),
+            serde_json::json!({"id": "10001"})
+        );
+    }
+
+    #[test]
+    fn array_of_unsupported_items_is_refused() {
+        // Issue #88: these were sent as `[{"value": "x"}]`.
+        let editmeta = meta_with_schema(
+            "attachment",
+            "Attachment",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                custom: None,
+                items: Some("attachment".to_string()),
+                system: Some("attachment".to_string()),
+            },
+        );
+        let err = resolve_set_field("attachment=x", &editmeta).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("'array of attachment'"), "{msg}");
+        assert!(msg.contains("jira attachment upload"), "{msg}");
+        assert!(msg.contains("Attachment"), "{msg}");
+    }
+
+    #[test]
+    fn sprint_field_is_refused_with_a_pointer_to_sprint_add() {
+        let editmeta = meta_with_schema(
+            "customfield_10020",
+            "Sprint",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                custom: Some(SPRINT_CUSTOM_TYPE.to_string()),
+                items: Some("json".to_string()),
+                system: None,
+            },
+        );
+        let err = resolve_set_field("Sprint=1", &editmeta).unwrap_err();
+        assert!(format!("{err:#}").contains("jira sprint add"), "{err:#}");
     }
 
     #[test]

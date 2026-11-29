@@ -2042,7 +2042,7 @@ Arguments:
   <TRANSITION>  Transition name or ID to execute
 
 Options:
-      --set-field <NAME=VALUE>  Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. Values are parsed as YAML scalars (numbers, bools) when possible, falling back to strings. Array fields accept comma-separated values (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Names resolve against the transition's screen fields
+      --set-field <NAME=VALUE>  Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`). Names resolve against the transition's screen fields
       --resolution <NAME>       Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
       --comment <JFM>           Add a comment (JFM markdown) with the transition. Delivered in the transition itself when the screen accepts a comment (atomic, satisfies a mandatory-comment screen); otherwise posted as a separate comment
   -h, --help                    Print help
@@ -2416,7 +2416,7 @@ Options:
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
       --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user search` to resolve a name or email to an `accountId`
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter
-      --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. Values are parsed as YAML scalars (numbers, bools) when possible, falling back to strings. Array fields (labels, components, versions) accept comma-separated values (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Overrides values from the frontmatter `custom_fields:` map for the same name
+      --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type: a number field takes a number, rich-text fields take JFM markdown, and array fields (labels, components, versions) take comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`). An empty VALUE clears the field. Overrides values from the frontmatter `custom_fields:` map for the same name
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. With a document, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values. Otherwise no API calls are made
   -h, --help                    Print help (see more with '--help')

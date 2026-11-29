@@ -83,11 +83,11 @@ pub struct CreateCommand {
     /// further `=` are kept verbatim, so only your shell's quoting is needed
     /// (e.g. `--set-field "Work Type=Product Features (Planned)"`).
     ///
-    /// VALUE is parsed as a YAML scalar (number, bool) when possible, else a
-    /// string; the wire type then follows the field's schema — option fields
-    /// send `{"value": ...}`, number fields send a number, and so on. Array
-    /// fields (labels, components, versions) accept comma-separated values
-    /// (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`).
+    /// VALUE is text; the wire type follows the field's schema — option
+    /// fields send `{"value": ...}`, number fields send the number, rich-text
+    /// fields convert JFM markdown, and so on. Array fields (labels,
+    /// components, versions) accept comma-separated values (`Labels=a,b,c`)
+    /// or a list (`Labels=[a, b]`).
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.

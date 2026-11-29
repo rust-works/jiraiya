@@ -188,26 +188,28 @@ assigns automatically.
   field name. The field must be on the relevant screen: edit, create or
   transition. An unknown name fails and lists the fields that are; an ambiguous
   name lists the matching IDs.
-- **Value.** Everything after the first `=`, read as **YAML**. `5` is a number
-  and `[a, b]` is a list. Text that YAML would read as something else needs
-  quotes inside the shell quotes: `#123 fix` is a YAML comment, so it reads as
-  empty and **clears the field**; `Fix: the bug` is a mapping, `- item` is a
-  list and `2026` is a number. Write `--set-field 'Summary="Fix: the bug"'`.
-  The same holds for Markdown: `'Description=# Heading'` clears the
-  description. Check with `--dry-run`, and use a document for longer text.
+- **Value.** Everything after the first `=`, taken as text exactly as written,
+  so `'Description=# Heading'` sets a heading and `'Summary=Fix: the bug'` sets
+  that summary. An empty value clears the field. The field's type decides how
+  the text is read: a number field takes a number (`Story Points=5`), and the
+  forms below cover lists, rich text and issue links. Check with `--dry-run`,
+  and use a document for longer text.
 - **Shape.** The value is sent in the form the field's type takes: option fields
   as `{"value": …}`, components and versions as `{"name": …}`, a parent or
   issue link as `{"key": …}`, number and date fields as they are. A value outside
   a field's listed options is rejected before the request.
 - **Lists.** Array fields (labels, components, versions, multi-selects) take a
-  YAML list or a comma-separated string: `Labels=a,b,c` and `Labels=[a, b, c]`
+  YAML flow list or a comma-separated string: `Labels=a,b,c` and `Labels=[a, b, c]`
   are the same. `Labels=["a,b"]` keeps a comma inside one value. The value
   **replaces** the field; `Labels=[]` empties it. To add or remove single
   labels, use [`jira label`](#labels-components-and-versions).
 - **Rich text.** Rich-text fields, including `Description`, take JFM Markdown.
-  An empty value clears them, as it does a number field.
-- **Other types.** Users, sprints and other structured fields cannot be set this
-  way; use `--assignee`, `--reporter` or [`jira sprint add`](#boards-and-sprints).
+  A value that is a YAML mapping with `type: doc` is sent as a raw ADF document.
+- **Issue links.** A parent or issue-link field takes an issue key, or a YAML
+  mapping such as `{id: '10001'}` sent as written.
+- **Other types.** Users, sprints, attachments and other structured fields
+  cannot be set this way, and are refused before the request; use `--assignee`,
+  `--reporter` or [`jira sprint add`](#boards-and-sprints).
 
 `--set-field` overrides a `custom_fields:` entry of the same name in a document,
 and needs `--format jfm`.

@@ -11,7 +11,7 @@ use crate::atlassian::custom_fields::{
     apply_user_field_overrides, merge_set_field_overrides, parse_set_field, resolve_custom_fields,
 };
 use crate::atlassian::jira_api::JiraApi;
-use crate::atlassian::jira_types::EditMeta;
+use crate::atlassian::jira_types::{EditMeta, FieldSelection};
 use crate::atlassian::jira_write::{plan_document_fields, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -64,10 +64,11 @@ pub struct WriteCommand {
     pub reporter: Option<String>,
 
     /// Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used
-    /// multiple times. Values are parsed as YAML scalars (numbers, bools)
-    /// when possible, falling back to strings. Array fields (labels,
-    /// components, versions) accept comma-separated values
-    /// (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Overrides values
+    /// multiple times. VALUE is text, read by the field's type: a number
+    /// field takes a number, rich-text fields take JFM markdown, and array
+    /// fields (labels, components, versions) take comma-separated values
+    /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`). An empty VALUE clears
+    /// the field. Overrides values
     /// from the frontmatter `custom_fields:` map for the same name.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
@@ -273,9 +274,14 @@ impl WriteCommand {
             make_client()?
         };
 
-        let current = client
-            .get_issue_with_fields(&self.key, document.field_selection())
-            .await?;
+        // A `--set-field` value is compared with, and shown next to, the
+        // issue's current value, which only a read of every field includes.
+        let selection = if scalars.is_empty() {
+            document.field_selection()
+        } else {
+            FieldSelection::All
+        };
+        let current = client.get_issue_with_fields(&self.key, selection).await?;
         let mut editmeta = None;
         let explicit = self
             .explicit_fields(&client, scalars, &mut editmeta)
@@ -496,6 +502,70 @@ mod tests {
             assert!(err.contains(wanted), "{field}: {err}");
             assert_eq!(requests.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn document_dry_run_with_set_field_reads_the_fields_it_shows() {
+        // Issue #88: the current value of an explicitly set custom field
+        // showed as `(not read)`, since only the standard fields were read.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": "T",
+                        "customfield_10001": [{"value": "Impediment"}]
+                    },
+                    "names": {"customfield_10001": "Flagged"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "fields": {
+                    "customfield_10001": {
+                        "name": "Flagged",
+                        "schema": {"type": "array", "items": "option"},
+                        "allowedValues": [{"value": "Impediment"}]
+                    }
+                }}),
+            ))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nBody\n",
+        )
+        .unwrap();
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(file_path.to_str().unwrap().to_string());
+        c.set_fields = vec!["Flagged=Impediment".to_string()];
+        c.dry_run = true;
+        c.execute_with_client(client).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let read = requests
+            .iter()
+            .find(|r| r.url.path() == "/rest/api/3/issue/PROJ-1")
+            .unwrap();
+        let fields = read
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "fields")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(fields, "*all");
     }
 
     #[tokio::test]
@@ -1047,23 +1117,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_set_field_textarea_non_string_errors() {
-        // `--set-field "Acceptance Criteria=42"` parses to a number. Rich-text
-        // fields don't accept non-string scalars — error message should point
-        // at the rich-text + JFM contract.
+    async fn execute_set_field_textarea_digits_are_markdown() {
+        // `--set-field "Acceptance Criteria=42"` is text, so a rich-text
+        // field gets a paragraph saying 42 (YAML once read it as a number,
+        // which was refused).
         let server = wiremock::MockServer::start().await;
         mount_textarea_editmeta(&server, "PROJ-1").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {"customfield_10088": {
+                    "version": 1,
+                    "type": "doc",
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": "42"}]}]
+                }}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         let mut c = cmd("PROJ-1");
         c.no_content = true;
         c.set_fields = vec!["Acceptance Criteria=42".to_string()];
-        let err = c
-            .execute_with_client(mock_client(&server.uri()))
+        c.execute_with_client(mock_client(&server.uri()))
             .await
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("rich-text field"), "got: {msg}");
-        assert!(msg.contains("JFM markdown"), "got: {msg}");
+            .unwrap();
     }
 
     #[tokio::test]
