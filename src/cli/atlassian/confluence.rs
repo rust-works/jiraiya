@@ -18,6 +18,7 @@ pub(crate) mod restore;
 pub(crate) mod restriction;
 pub(crate) mod search;
 pub(crate) mod space;
+pub(crate) mod task;
 pub(crate) mod user;
 pub(crate) mod watcher;
 pub(crate) mod write;
@@ -95,6 +96,8 @@ pub enum ConfluenceSubcommands {
     Watcher(watcher::WatcherCommand),
     /// Manages read/update restrictions on Confluence pages.
     Restriction(restriction::RestrictionCommand),
+    /// Lists, completes and reopens Confluence tasks (action items).
+    Task(task::TaskCommand),
 }
 
 impl ConfluenceCommand {
@@ -123,6 +126,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Space(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
         }
     }
 }
@@ -730,6 +734,29 @@ mod tests {
             command: ConfluenceSubcommands::Restriction(restriction::RestrictionCommand {
                 command: restriction::RestrictionSubcommands::Get(restriction::GetCommand {
                     id: "12345".to_string(),
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let _ = cmd.execute().await;
+
+        clear_credentials_env();
+    }
+
+    /// Exercises the `Task` dispatch arm in `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_task_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::Task(task::TaskCommand {
+                command: task::TaskSubcommands::Get(task::GetCommand {
+                    id: "12345".to_string(),
+                    output: OutputFormat::Table,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

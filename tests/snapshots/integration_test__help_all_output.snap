@@ -126,6 +126,7 @@ Commands:
   space        Confluence space operations
   watcher      Manages watchers on Confluence pages
   restriction  Manages read/update restrictions on Confluence pages
+  task         Lists, completes and reopens Confluence tasks (action items)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -923,6 +924,116 @@ Options:
       --limit <LIMIT>    Maximum number of pages to return per response (1-250), 0 for every page [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence task - Lists, completes and reopens Confluence tasks (action items)
+
+Lists, completes and reopens Confluence tasks (action items)
+
+Usage: task <COMMAND>
+
+Commands:
+  list      Lists the tasks you can view, filtered by status, people, place and dates (mirrors the `confluence_task_list` MCP tool)
+  get       Shows one task (mirrors the `confluence_task_get` MCP tool)
+  complete  Marks a task complete (mirrors `confluence_task_update` with `status: complete`)
+  reopen    Reopens a completed task (mirrors `confluence_task_update` with `status: incomplete`)
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence task complete - Marks a task complete (mirrors `confluence_task_update` with `status: complete`)
+
+Marks a task complete (mirrors `confluence_task_update` with `status: complete`)
+
+Usage: complete <ID>
+
+Arguments:
+  <ID>  Task ID (the `ID` column of `task list`)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence task get - Shows one task (mirrors the `confluence_task_get` MCP tool)
+
+Shows one task (mirrors the `confluence_task_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Task ID (the `ID` column of `task list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence task list - Lists the tasks you can view, filtered by status, people, place and dates (mirrors the `confluence_task_list` MCP tool)
+
+Lists the tasks you can view, filtered by status, people, place and dates (mirrors the `confluence_task_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --status <STATUS>
+          Only tasks with this status [possible values: incomplete, complete]
+      --assignee <ASSIGNEE>
+          Only tasks assigned to this account ID, or `me`
+      --created-by <CREATED_BY>
+          Only tasks created by this account ID, or `me`
+      --completed-by <COMPLETED_BY>
+          Only tasks completed by this account ID, or `me`
+      --space <SPACE>
+          Only tasks in the space with this key (e.g. `ENG`)
+      --page <PAGE>
+          Only tasks on this page ID
+      --blog-post <BLOG_POST>
+          Only tasks on this blog post ID
+      --due-from <DUE_FROM>
+          Only tasks due on or after this date or timestamp
+      --due-to <DUE_TO>
+          Only tasks due on or before this date or timestamp
+      --created-from <CREATED_FROM>
+          Only tasks created on or after this date or timestamp
+      --created-to <CREATED_TO>
+          Only tasks created on or before this date or timestamp
+      --completed-from <COMPLETED_FROM>
+          Only tasks completed on or after this date or timestamp
+      --completed-to <COMPLETED_TO>
+          Only tasks completed on or before this date or timestamp
+      --cursor <CURSOR>
+          Pagination cursor (printed as `Next page: --cursor ...` by a previous call)
+      --limit <LIMIT>
+          Maximum number of tasks to return per page (1-250), 0 for every task [default: 25]
+  -o, --output <OUTPUT>
+          Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help
+          Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence task reopen - Reopens a completed task (mirrors `confluence_task_update` with `status: incomplete`)
+
+Reopens a completed task (mirrors `confluence_task_update` with `status: incomplete`)
+
+Usage: reopen <ID>
+
+Arguments:
+  <ID>  Task ID (the `ID` column of `task list`)
+
+Options:
+  -h, --help  Print help (see more with '--help')
 
 
 ================================================================================

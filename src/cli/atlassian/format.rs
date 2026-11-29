@@ -16,6 +16,7 @@ pub use crate::cli::format::{
     output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
 };
 
+use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_types::{
     ConfluenceAttachmentPage, ConfluenceSpacePage, PageSummaryPage,
 };
@@ -164,6 +165,18 @@ impl JsonlSerialize for ConfluenceSpacePage {
 impl JsonlSerialize for PageSummaryPage {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for TaskPage {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceTask {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

@@ -18,7 +18,11 @@ use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
-use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::client::{AtlassianClient, AuthService};
+use crate::atlassian::confluence_task::{
+    date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
+    TaskQuery, TaskStatus, TaskStatusChange,
+};
 use crate::atlassian::confluence_types::{
     parse_version_date,
     ChildPage,
@@ -2563,6 +2567,206 @@ impl ConfluenceApi {
             },
         })
     }
+
+    // ── Tasks ───────────────────────────────────────────────────────
+
+    /// The v2 URL of a task, with the ID encoded as one path segment.
+    fn task_url(&self, task_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/wiki/api/v2/tasks/{}",
+            self.client.instance_url(),
+            path_segment("task ID", task_id)?
+        ))
+    }
+
+    /// The account ID of the authenticated user, from Confluence's
+    /// current-user API (so it works on a site without Jira).
+    pub async fn current_account_id(&self) -> Result<String> {
+        let identity = self.client.auth_identity(AuthService::Confluence).await?;
+        identity
+            .account_id
+            .filter(|id| !id.trim().is_empty())
+            .context("Confluence did not return an account ID for the authenticated user")
+    }
+
+    /// Turns a [`TaskQuery`] into the [`TaskFilter`] the API takes: parses the
+    /// dates first, so a bad one fails before any request, then resolves `me`
+    /// (once, however many filters use it) and the space key.
+    pub async fn resolve_task_query(&self, query: &TaskQuery) -> Result<TaskFilter> {
+        let bound = |raw: &Option<String>, end: BoundEnd, what: &str| -> Result<Option<i64>> {
+            raw.as_deref()
+                .map(|raw| date_bound_millis(raw, end).with_context(|| format!("Invalid {what}")))
+                .transpose()
+        };
+        let due_from = bound(&query.due_from, BoundEnd::From, "due-from date")?;
+        let due_to = bound(&query.due_to, BoundEnd::To, "due-to date")?;
+        let created_from = bound(&query.created_from, BoundEnd::From, "created-from date")?;
+        let created_to = bound(&query.created_to, BoundEnd::To, "created-to date")?;
+        let completed_from = bound(&query.completed_from, BoundEnd::From, "completed-from date")?;
+        let completed_to = bound(&query.completed_to, BoundEnd::To, "completed-to date")?;
+
+        let people = [&query.assignee, &query.created_by, &query.completed_by];
+        let me = if people.iter().any(|who| who.as_deref().is_some_and(is_me)) {
+            Some(self.current_account_id().await?)
+        } else {
+            None
+        };
+        let person = |who: &Option<String>| -> Option<String> {
+            who.as_deref().map(|who| match &me {
+                Some(me) if is_me(who) => me.clone(),
+                _ => who.trim().to_string(),
+            })
+        };
+
+        let space_id = match query.space.as_deref() {
+            Some(key) => Some(self.resolve_space_id(key.trim()).await?),
+            None => None,
+        };
+
+        Ok(TaskFilter {
+            status: query.status,
+            assigned_to: person(&query.assignee),
+            created_by: person(&query.created_by),
+            completed_by: person(&query.completed_by),
+            space_id,
+            page_id: query.page_id.as_deref().map(|id| id.trim().to_string()),
+            blog_post_id: query
+                .blog_post_id
+                .as_deref()
+                .map(|id| id.trim().to_string()),
+            due_from,
+            due_to,
+            created_from,
+            created_to,
+            completed_from,
+            completed_to,
+        })
+    }
+
+    /// Lists the tasks the user can view that match `filter` (one response
+    /// at a time).
+    ///
+    /// One response of up to `limit` tasks is returned: pass
+    /// [`TaskPage::next_cursor`] back as `cursor` to fetch the next one. A
+    /// `limit` of 0 returns every task from `cursor` on.
+    pub async fn list_tasks(
+        &self,
+        filter: &TaskFilter,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<TaskPage> {
+        let mut url = format!(
+            "{}/wiki/api/v2/tasks?body-format=atlas_doc_format&limit={}",
+            self.client.instance_url(),
+            page_limit(limit)
+        );
+        for (name, value) in filter.query_pairs() {
+            url.push('&');
+            url.push_str(name);
+            url.push('=');
+            url.push_str(&query_value(&value));
+        }
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&query_value(c));
+        }
+
+        if limit == 0 {
+            let entries: Vec<ConfluenceTaskEntry> =
+                self.drain_listing(url, "Confluence tasks").await?;
+            return Ok(TaskPage {
+                results: entries.into_iter().map(Into::into).collect(),
+                next_cursor: None,
+            });
+        }
+
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to list Confluence tasks")?;
+        let resp: ConfluenceListing<ConfluenceTaskEntry> = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence tasks response",
+        )
+        .await?;
+
+        let next_cursor = resp
+            .links
+            .and_then(|l| l.next)
+            .and_then(|next_path| extract_cursor_from_next(&next_path));
+        Ok(TaskPage {
+            results: resp.results.into_iter().map(Into::into).collect(),
+            next_cursor,
+        })
+    }
+
+    /// Fetches one task by ID.
+    pub async fn get_task(&self, task_id: &str) -> Result<ConfluenceTask> {
+        let url = format!("{}?body-format=atlas_doc_format", self.task_url(task_id)?);
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence task")?;
+        let entry: ConfluenceTaskEntry = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence task response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Sets a task's status unconditionally.
+    ///
+    /// Every update adds a version to the containing page, even one that
+    /// leaves the status as it was; [`Self::set_task_status`] avoids that.
+    pub async fn update_task_status(
+        &self,
+        task_id: &str,
+        status: TaskStatus,
+    ) -> Result<ConfluenceTask> {
+        let url = format!("{}?body-format=atlas_doc_format", self.task_url(task_id)?);
+        let body = serde_json::json!({ "status": status.as_str() });
+        let response = self
+            .client
+            .put_json(&url, &body)
+            .await
+            .context("Failed to update Confluence task")?;
+        let entry: ConfluenceTaskEntry = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence task response",
+        )
+        .await?;
+        Ok(entry.into())
+    }
+
+    /// Completes or reopens a task, sending the update only when the task's
+    /// status differs, since each update adds a version to the containing
+    /// page.
+    pub async fn set_task_status(
+        &self,
+        task_id: &str,
+        status: TaskStatus,
+    ) -> Result<TaskStatusChange> {
+        let task = self.get_task(task_id).await?;
+        if task.status.eq_ignore_ascii_case(status.as_str()) {
+            return Ok(TaskStatusChange {
+                task,
+                changed: false,
+            });
+        }
+        let task = self.update_task_status(task_id, status).await?;
+        Ok(TaskStatusChange {
+            task,
+            changed: true,
+        })
+    }
+}
+
+/// Whether a person filter names the authenticated user.
+fn is_me(who: &str) -> bool {
+    who.trim().eq_ignore_ascii_case("me")
 }
 
 /// Rejects a label name that names no label.
@@ -9321,5 +9525,337 @@ mod tests {
             );
             assert!(version_restore_path("a/b").is_err());
         }
+    }
+
+    // ── Tasks ──────────────────────────────────────────────────────
+
+    fn task_json(id: &str, status: &str) -> serde_json::Value {
+        let body = serde_json::json!({
+            "type": "doc", "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": format!("Task {id}")}]}]
+        })
+        .to_string();
+        serde_json::json!({
+            "id": id,
+            "localId": format!("l{id}"),
+            "status": status,
+            "spaceId": "100",
+            "pageId": "200",
+            "body": {"atlas_doc_format": {"representation": "atlas_doc_format", "value": body}}
+        })
+    }
+
+    async fn task_api() -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    #[tokio::test]
+    async fn list_tasks_sends_every_filter_and_reads_the_cursor() {
+        use wiremock::matchers::{method, path, query_param};
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks"))
+            .and(query_param("body-format", "atlas_doc_format"))
+            .and(query_param("limit", "10"))
+            .and(query_param("status", "incomplete"))
+            .and(query_param("assigned-to", "acc:1"))
+            .and(query_param("created-by", "acc-2"))
+            .and(query_param("completed-by", "acc-3"))
+            .and(query_param("space-id", "100"))
+            .and(query_param("page-id", "200"))
+            .and(query_param("blogpost-id", "300"))
+            .and(query_param("due-at-from", "1"))
+            .and(query_param("due-at-to", "2"))
+            .and(query_param("created-at-from", "3"))
+            .and(query_param("created-at-to", "4"))
+            .and(query_param("completed-at-from", "5"))
+            .and(query_param("completed-at-to", "6"))
+            .and(query_param("cursor", "a b"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [task_json("1", "incomplete")],
+                    "_links": {"next": "/wiki/api/v2/tasks?limit=10&cursor=next%2Bone"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let filter = TaskFilter {
+            status: Some(TaskStatus::Incomplete),
+            assigned_to: Some("acc:1".into()),
+            created_by: Some("acc-2".into()),
+            completed_by: Some("acc-3".into()),
+            space_id: Some("100".into()),
+            page_id: Some("200".into()),
+            blog_post_id: Some("300".into()),
+            due_from: Some(1),
+            due_to: Some(2),
+            created_from: Some(3),
+            created_to: Some(4),
+            completed_from: Some(5),
+            completed_to: Some(6),
+        };
+        let page = api.list_tasks(&filter, Some("a b"), 10).await.unwrap();
+        assert_eq!(page.results.len(), 1);
+        assert_eq!(page.results[0].id, "1");
+        assert_eq!(page.results[0].text, "Task 1");
+        assert_eq!(page.next_cursor.as_deref(), Some("next+one"));
+    }
+
+    #[tokio::test]
+    async fn list_tasks_with_limit_zero_follows_every_next_link() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks"))
+            .and(query_param("limit", "250"))
+            .and(query_param_is_missing("cursor"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [task_json("1", "incomplete")],
+                    "_links": {"next": "/wiki/api/v2/tasks?limit=250&cursor=c2"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks"))
+            .and(query_param("cursor", "c2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [task_json("2", "complete")]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let page = api
+            .list_tasks(&TaskFilter::default(), None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page.results.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_tasks_reports_an_api_error() {
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("bad"))
+            .mount(&server)
+            .await;
+        let err = api
+            .list_tasks(&TaskFilter::default(), None, 25)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("400"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn resolve_task_query_looks_up_me_once_and_the_space_key() {
+        use wiremock::matchers::{method, path, query_param};
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/user/current"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": "acc-me", "displayName": "Me", "type": "known"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "100", "key": "ENG"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let query = TaskQuery {
+            status: Some(TaskStatus::Complete),
+            assignee: Some("me".into()),
+            created_by: Some(" ME ".into()),
+            completed_by: Some(" acc-3 ".into()),
+            space: Some("ENG".into()),
+            page_id: Some("200".into()),
+            blog_post_id: None,
+            due_from: Some("2026-12-31".into()),
+            due_to: Some("2026-12-31".into()),
+            created_from: None,
+            created_to: Some("2026-12-31T00:00:00Z".into()),
+            completed_from: None,
+            completed_to: None,
+        };
+        let filter = api.resolve_task_query(&query).await.unwrap();
+        assert_eq!(
+            filter,
+            TaskFilter {
+                status: Some(TaskStatus::Complete),
+                assigned_to: Some("acc-me".into()),
+                created_by: Some("acc-me".into()),
+                completed_by: Some("acc-3".into()),
+                space_id: Some("100".into()),
+                page_id: Some("200".into()),
+                blog_post_id: None,
+                due_from: Some(1_798_675_200_000),
+                due_to: Some(1_798_675_200_000 + 86_400_000 - 1),
+                created_from: None,
+                created_to: Some(1_798_675_200_000),
+                completed_from: None,
+                completed_to: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_task_query_rejects_a_bad_date_before_any_request() {
+        let (server, api) = task_api().await;
+        let query = TaskQuery {
+            assignee: Some("me".into()),
+            space: Some("ENG".into()),
+            completed_to: Some("yesterday".into()),
+            ..TaskQuery::default()
+        };
+        let err = api.resolve_task_query(&query).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Invalid completed-to date"),
+            "{err:#}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_task_query_without_filters_sends_nothing() {
+        let (server, api) = task_api().await;
+        let filter = api.resolve_task_query(&TaskQuery::default()).await.unwrap();
+        assert_eq!(filter, TaskFilter::default());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn current_account_id_requires_an_account_id() {
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/user/current"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": " ", "username": "me", "displayName": "Me"}),
+            ))
+            .mount(&server)
+            .await;
+        let err = api.current_account_id().await.unwrap_err();
+        assert!(err.to_string().contains("account ID"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_task_fetches_one_task_with_its_body() {
+        use wiremock::matchers::{method, path, query_param};
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks/42"))
+            .and(query_param("body-format", "atlas_doc_format"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(task_json("42", "complete")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let task = api.get_task("42").await.unwrap();
+        assert_eq!(task.status, "complete");
+        assert_eq!(task.text, "Task 42");
+        assert_eq!(task.local_id.as_deref(), Some("l42"));
+    }
+
+    #[tokio::test]
+    async fn task_ids_must_be_one_path_segment() {
+        let (server, api) = task_api().await;
+        for err in [
+            api.get_task("1/2").await.unwrap_err(),
+            api.set_task_status("../x", TaskStatus::Complete)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("Invalid task ID"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_task_status_puts_only_the_status() {
+        use wiremock::matchers::{body_json, method, path, query_param};
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks/42"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(task_json("42", "incomplete")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/tasks/42"))
+            .and(query_param("body-format", "atlas_doc_format"))
+            .and(body_json(serde_json::json!({"status": "complete"})))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(task_json("42", "complete")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let change = api
+            .set_task_status("42", TaskStatus::Complete)
+            .await
+            .unwrap();
+        assert!(change.changed);
+        assert_eq!(change.task.status, "complete");
+        assert_eq!(change.task.text, "Task 42");
+    }
+
+    #[tokio::test]
+    async fn set_task_status_sends_no_update_when_nothing_changes() {
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/tasks/42"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(task_json("42", "incomplete")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let change = api
+            .set_task_status("42", TaskStatus::Incomplete)
+            .await
+            .unwrap();
+        assert!(!change.changed);
+        assert_eq!(change.task.status, "incomplete");
+    }
+
+    #[tokio::test]
+    async fn update_task_status_reports_an_unknown_task() {
+        let (server, api) = task_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/tasks/9"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(
+                serde_json::json!({"errors": [{"status": 404, "title": "Could not find task with id [9]"}]}),
+            ))
+            .mount(&server)
+            .await;
+        let err = api
+            .update_task_status("9", TaskStatus::Complete)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
     }
 }
