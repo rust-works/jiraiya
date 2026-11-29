@@ -14,9 +14,13 @@ const OVERWRITE_HINT: &str = "Pass `--overwrite` (MCP: `overwrite: true`) to rep
 /// Whether writing to `path` would destroy something: it is a file, or a
 /// symbolic link to a file or to nothing.
 ///
-/// A directory is left for the write to report, and a device or pipe, such as
-/// `/dev/stdout`, holds nothing to lose.
+/// A directory is left for the write to report, and a device or pipe holds
+/// nothing to lose. Neither does a standard stream named as a path, even when it
+/// is redirected to a file.
 pub(crate) fn holds_a_file(path: &Path) -> bool {
+    if names_a_stream(path) {
+        return false;
+    }
     let Ok(entry) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -25,6 +29,15 @@ pub(crate) fn holds_a_file(path: &Path) -> bool {
     } else {
         entry.is_file()
     }
+}
+
+/// Whether `path` is how Unix names a process's own streams.
+fn names_a_stream(path: &Path) -> bool {
+    cfg!(unix)
+        && (path == Path::new("/dev/stdout")
+            || path == Path::new("/dev/stderr")
+            || path.starts_with("/dev/fd")
+            || path.starts_with("/proc/self/fd"))
 }
 
 /// Fails, before anything is downloaded, if any of `paths` holds a file.
@@ -239,6 +252,9 @@ mod tests {
     fn a_device_takes_the_bytes_without_overwrite() {
         assert!(!holds_a_file(Path::new("/dev/null")));
         save_download(Path::new("/dev/null"), b"new", false).unwrap();
+        for stream in ["/dev/stdout", "/dev/stderr", "/dev/fd/1"] {
+            assert!(!holds_a_file(Path::new(stream)), "{stream}");
+        }
     }
 
     #[cfg(unix)]
