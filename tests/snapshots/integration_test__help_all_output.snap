@@ -578,7 +578,7 @@ Arguments:
 Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be deleted without deleting it. Reads the page to name it
-      --purge    Permanently purges the page instead of moving to trash (requires space admin)
+      --purge    Deletes the page permanently instead of moving it to the trash (requires space admin). A page not yet in the trash is moved there first; a page already there can only be purged
   -h, --help     Print help
 
 

@@ -45,6 +45,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceListing,
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
+    ConfluencePageStatus,
     ConfluenceSpaceEntry,
     ConfluenceSpacePage,
     ConfluenceSpacePageEntry,
@@ -907,11 +908,55 @@ impl ConfluenceApi {
         }
     }
 
-    /// Deletes a Confluence page.
+    /// Deletes a Confluence page: moves it to the trash, or with `purge`
+    /// deletes it permanently.
+    ///
+    /// The v2 API deletes each kind of page its own way, so the page is read
+    /// first: a purge applies only to a trashed page, so a current page is
+    /// trashed first and then purged; a page already in the trash can only be
+    /// purged; and a draft that has never been published is refused, since
+    /// Confluence would delete it permanently (`draft=true`) rather than move
+    /// it to the trash.
     pub async fn delete_page(&self, id: &str, purge: bool) -> Result<()> {
+        let response = self.client.get_json(&self.page_url(id)?).await?;
+        if response.status().as_u16() == 404 {
+            anyhow::bail!(
+                "Page {id} not found or insufficient permissions. \
+                 Confluence returns 404 when the API user cannot see the page."
+            );
+        }
+        let page: ConfluencePageStatus = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence page response",
+        )
+        .await?;
+        let status = page.status.as_deref().unwrap_or("current");
+        match (status, purge) {
+            ("draft", _) => anyhow::bail!(
+                "Page {id} is a draft that has never been published, so it was not deleted: \
+                 Confluence deletes a draft permanently rather than moving it to the trash"
+            ),
+            ("trashed", false) => anyhow::bail!(
+                "Page {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
+                 permanently"
+            ),
+            ("trashed", true) => self.send_page_delete(id, Some("purge=true")).await,
+            (_, false) => self.send_page_delete(id, None).await,
+            (_, true) => {
+                self.send_page_delete(id, None).await?;
+                self.send_page_delete(id, Some("purge=true"))
+                    .await
+                    .with_context(|| format!("Page {id} was moved to the trash but not purged"))
+            }
+        }
+    }
+
+    /// `DELETE /wiki/api/v2/pages/{id}`, with `query` when given.
+    async fn send_page_delete(&self, id: &str, query: Option<&str>) -> Result<()> {
         let mut url = self.page_url(id)?;
-        if purge {
-            url.push_str("?purge=true");
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
         }
 
         let response = self.client.delete(&url).await?;
@@ -4143,45 +4188,94 @@ mod tests {
         assert!(msg.contains("Hint:"), "missing Hint line in: {msg}");
     }
 
-    #[tokio::test]
-    async fn delete_page_success() {
+    /// Mounts `GET /wiki/api/v2/pages/{id}` answering with `status`, and a
+    /// `DELETE` of it that succeeds, and returns the API.
+    async fn delete_site(id: &str, status: &str) -> (wiremock::MockServer, ConfluenceApi) {
         let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .respond_with(wiremock::ResponseTemplate::new(204))
-            .expect(1)
+        let path = format!("/wiki/api/v2/pages/{id}");
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path.clone()))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": id, "status": status})),
+            )
             .mount(&server)
             .await;
-
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        let result = api.delete_page("12345", false).await;
-        assert!(result.is_ok());
+        (server, ConfluenceApi::new(client))
+    }
+
+    /// The query of each `DELETE` the server received, in order.
+    async fn deletes(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.query().unwrap_or("").to_string())
+            .collect()
     }
 
     #[tokio::test]
-    async fn delete_page_with_purge() {
-        let server = wiremock::MockServer::start().await;
+    async fn delete_page_success() {
+        let (server, api) = delete_site("12345", "current").await;
+        api.delete_page("12345", false).await.unwrap();
+        assert_eq!(deletes(&server).await, [""]);
+    }
 
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param("purge", "true"))
-            .respond_with(wiremock::ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&server)
-            .await;
+    #[tokio::test]
+    async fn delete_page_with_purge_trashes_then_purges_a_current_page() {
+        // Issue #88: the v2 API purges only a page already in the trash.
+        let (server, api) = delete_site("12345", "current").await;
+        api.delete_page("12345", true).await.unwrap();
+        assert_eq!(deletes(&server).await, ["", "purge=true"]);
+    }
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        let result = api.delete_page("12345", true).await;
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn delete_page_with_purge_purges_a_trashed_page() {
+        let (server, api) = delete_site("12345", "trashed").await;
+        api.delete_page("12345", true).await.unwrap();
+        assert_eq!(deletes(&server).await, ["purge=true"]);
+    }
+
+    #[tokio::test]
+    async fn delete_page_without_purge_refuses_a_trashed_page() {
+        let (server, api) = delete_site("12345", "trashed").await;
+        let err = api.delete_page("12345", false).await.unwrap_err();
+        assert!(err.to_string().contains("already in the trash"), "{err}");
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_page_refuses_a_draft() {
+        // Issue #88: a draft was sent a plain DELETE, which the v2 API does
+        // not apply to a draft. Deleting one is permanent, so it is refused.
+        for purge in [false, true] {
+            let (server, api) = delete_site("12345", "draft").await;
+            let err = api.delete_page("12345", purge).await.unwrap_err();
+            assert!(err.to_string().contains("never been published"), "{err}");
+            assert!(deletes(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]
     async fn delete_page_not_found_hints_permissions() {
         let server = wiremock::MockServer::start().await;
 
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/99999"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "99999", "status": "current"})),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/99999"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
@@ -4198,9 +4292,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_page_of_a_page_that_cannot_be_read() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = api.delete_page("99999", false).await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("not found or insufficient permissions"));
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn delete_page_forbidden() {
         let server = wiremock::MockServer::start().await;
-
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "12345", "status": "current"})),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))

@@ -55,6 +55,19 @@ pub(crate) async fn mount_attachment_on_page(
     mount_page_attachments(server, page_id, serde_json::json!([attachment])).await;
 }
 
+/// Mocks the read of page `id` that precedes its deletion, answering that the
+/// page's status is `status`.
+pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, status: &str) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/wiki/api/v2/pages/{id}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": id, "status": status})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Process-wide mutex serialising every test in the crate that mutates the
 /// global `HOME` environment variable, or any credential env var whose
 /// resolution depends on it (`dirs::home_dir()` /

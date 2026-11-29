@@ -190,7 +190,9 @@ pub struct ConfluenceDeleteParams {
     pub id: String,
     /// Must be `true` to confirm this destructive operation.
     pub confirm: bool,
-    /// Permanently purges the page instead of moving to trash.
+    /// Deletes the page permanently instead of moving it to the trash. A page
+    /// not yet in the trash is moved there first; a page already there can
+    /// only be purged.
     /// Requires space admin permission.
     #[serde(default)]
     pub purge: Option<bool>,
@@ -1742,7 +1744,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a Confluence page. By default the page is moved to the space's \
                        trash, from which it can be restored; set `purge: true` to delete it \
-                       permanently instead (requires space admin). Requires `confirm: true` to \
+                       permanently instead (requires space admin; a page already in the trash \
+                       can only be purged, and a never-published draft is refused). Requires \
+                       `confirm: true` to \
                        prevent accidental deletions. Mirrors `jiraiya confluence delete --force`."
     )]
     pub async fn confluence_delete(
@@ -4073,6 +4077,7 @@ mod tests {
     async fn run_confluence_delete_success() {
         let _lock = env_lock();
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_status(&server, "12345", "current").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(wiremock::ResponseTemplate::new(204))
@@ -4092,6 +4097,7 @@ mod tests {
     async fn run_confluence_delete_purge_success() {
         let _lock = env_lock();
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_status(&server, "12345", "trashed").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .and(wiremock::matchers::query_param("purge", "true"))
@@ -5408,6 +5414,7 @@ mod tests {
     async fn confluence_delete_handler_success_message() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_status(&srv, "12345", "current").await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(wiremock::ResponseTemplate::new(204))
