@@ -490,15 +490,15 @@ Arguments:
 
 Options:
       --from <FROM>
-          `from` version reference. Accepts `latest`, `previous`, `v-N`, a numeric version, or an ISO 8601 date [default: previous]
+          `from` version reference. Accepts `latest`, `previous`, `v-N`, a numeric version, or an ISO 8601 date or timestamp, meaning the latest version at or before it. Without an offset it is UTC; a date alone is its midnight [default: previous]
       --to <TO>
           `to` version reference. Same accepted forms as `--from` [default: latest]
       --detail <DETAIL>
           Detail level: `summary`, `outline`, or `full` [default: outline] [possible values: summary, outline, full]
       --include <INCLUDE>
           Top-level fields to include. Comma-separated. Accepted values: `body`, `title`, `labels`, `metadata`. Defaults to `body,title,metadata` [default: body,title,metadata]
-      --ignore-whitespace
-          When set, runs of whitespace inside text nodes are collapsed to a single space before diffing
+      --ignore-whitespace[=<IGNORE_WHITESPACE>]
+          Collapses runs of whitespace inside text to a single space before diffing. Pass `--ignore-whitespace=false` to report whitespace changes [default: true] [possible values: true, false]
       --min-change-chars <MIN_CHANGE_CHARS>
           Drop section deltas with fewer than this many characters of total changed text. `0` disables the filter [default: 0]
       --filter-section <FILTER_SECTIONS>
@@ -631,7 +631,7 @@ Arguments:
   <ID>  Confluence page ID
 
 Options:
-      --since <SINCE>    Filter to versions at or after this point. Accepts a numeric version number (e.g. `5`) or an ISO 8601 date (e.g. `2026-01-01T00:00:00Z`)
+      --since <SINCE>    Filter to versions at or after this point. Accepts a numeric version number (e.g. `5`) or an ISO 8601 date or timestamp (e.g. `2026-01-01T00:00:00Z`). Without an offset it is UTC; a date alone is its midnight
       --limit <LIMIT>    Maximum number of versions to return. `0` means unlimited [default: 20]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')

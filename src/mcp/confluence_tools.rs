@@ -339,7 +339,9 @@ pub struct ConfluenceHistoryParams {
     /// Confluence page ID.
     pub id: String,
     /// Filter to versions at or after this point. Accepts a numeric version
-    /// number (e.g. `"5"`) or an ISO 8601 date (e.g. `"2026-01-01T00:00:00Z"`).
+    /// number (e.g. `"5"`) or an ISO 8601 date or timestamp (e.g.
+    /// `"2026-01-01T00:00:00Z"`). Without an offset it is UTC; a date alone is
+    /// its midnight.
     #[serde(default)]
     pub since: Option<String>,
     /// Maximum number of versions to return. `0` means unlimited. Defaults
@@ -667,8 +669,9 @@ pub struct ConfluenceCompareParams {
     /// Confluence page ID.
     pub id: String,
     /// `from` version reference. Accepts `"latest"`, `"previous"`,
-    /// `"v-N"` (e.g. `"v-2"`), a numeric version, or an ISO 8601 date.
-    /// Defaults to `"previous"`.
+    /// `"v-N"` (e.g. `"v-2"`), a numeric version, or an ISO 8601 date or
+    /// timestamp, meaning the latest version at or before it (UTC unless it has
+    /// an offset; a date alone is its midnight). Defaults to `"previous"`.
     #[serde(default)]
     pub from: Option<String>,
     /// `to` version reference. Same accepted forms as `from`. Defaults to
@@ -2514,10 +2517,13 @@ impl JiraiyaServer {
         description = "Compare two versions of a Confluence page. Returns a structurally-aware \
                        diff: walks the ADF tree, splits the document into heading-delimited \
                        sections, and reports per-block changes rather than character-level \
-                       deltas over a serialization. \
+                       deltas over a serialization. Changes that leave the text alone (a \
+                       link URL, bold, a panel type, a status colour, a task state, macro \
+                       parameters, the order of blocks or list items) are reported as \
+                       `formatting` deltas. \
                        \n\nVersion refs accept \"latest\", \"previous\", \"v-N\" (e.g. \
-                       \"v-2\"), a numeric version, or an ISO 8601 date. `previous` is \
-                       relative to `to`. \
+                       \"v-2\"), a numeric version, or an ISO 8601 date or timestamp (UTC \
+                       unless it has an offset). `previous` is relative to `to`. \
                        \n\nDetail levels: `summary` (counts only), `outline` (default — \
                        per-section change kind + drill-in cursors), `full` (embeds per-section \
                        deltas, budget-truncated). \
@@ -6807,6 +6813,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         }
         .encode()
         .unwrap();
@@ -6838,6 +6845,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         }
         .encode()
         .unwrap();
@@ -6885,6 +6893,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         }
         .encode()
         .unwrap();

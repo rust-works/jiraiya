@@ -22,7 +22,9 @@ pub struct HistoryCommand {
     pub id: String,
 
     /// Filter to versions at or after this point. Accepts a numeric version
-    /// number (e.g. `5`) or an ISO 8601 date (e.g. `2026-01-01T00:00:00Z`).
+    /// number (e.g. `5`) or an ISO 8601 date or timestamp (e.g.
+    /// `2026-01-01T00:00:00Z`). Without an offset it is UTC; a date alone is its
+    /// midnight.
     #[arg(long)]
     pub since: Option<String>,
 

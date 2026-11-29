@@ -16,7 +16,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::diff::{
-    ChangeKind, Diff, DiffStats, NodeDelta, NodeSnapshot, ParagraphDelta, SectionDiff,
+    aggregate_stats, ChangeKind, Diff, NodeDelta, NodeSnapshot, ParagraphDelta, SectionDiff,
 };
 
 /// Detail level for the compare output.
@@ -162,6 +162,8 @@ pub struct ByKind {
     pub paragraphs_modified: u32,
     /// Number of tables with at least one modified cell.
     pub tables_modified: u32,
+    /// Number of blocks whose marks, attributes or arrangement changed.
+    pub blocks_reformatted: u32,
 }
 
 /// Net character and word change counts across the entire diff.
@@ -236,6 +238,9 @@ pub struct Cursor {
     pub to_v: u32,
     /// Section path (e.g. `/h2#background`).
     pub section_path: String,
+    /// Whether whitespace-only changes are part of the comparison.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_whitespace: bool,
 }
 
 impl Cursor {
@@ -278,6 +283,9 @@ pub struct CompareContext {
     pub from_labels: Vec<String>,
     /// `to`-side labels.
     pub to_labels: Vec<String>,
+    /// Whether whitespace-only changes are part of the comparison. Carried in
+    /// the cursors so a drill-in compares the same way.
+    pub exact_whitespace: bool,
 }
 
 /// Approximate output budget, in bytes of YAML. The default of ~16 KiB
@@ -427,46 +435,11 @@ fn section_change_chars(s: &SectionDiff) -> u32 {
                 total += o.from_summary.chars().count() as u32;
                 total += o.to_summary.chars().count() as u32;
             }
+            // No text changed.
+            NodeDelta::Formatting(_) => {}
         }
     }
     total
-}
-
-fn aggregate_stats(sections: &[SectionDiff]) -> DiffStats {
-    let mut stats = DiffStats::default();
-    for s in sections {
-        match s.change {
-            ChangeKind::Added => stats.sections_added += 1,
-            ChangeKind::Removed => stats.sections_removed += 1,
-            ChangeKind::Modified => stats.sections_modified += 1,
-            ChangeKind::Moved => stats.sections_moved += 1,
-            ChangeKind::Unchanged => {}
-        }
-        for delta in &s.deltas {
-            accumulate_stats(&mut stats, delta);
-        }
-    }
-    stats
-}
-
-fn accumulate_stats(stats: &mut DiffStats, delta: &NodeDelta) {
-    match delta {
-        NodeDelta::Paragraph(p) => {
-            stats.paragraphs_modified += 1;
-            stats.words_added += p.words_added;
-            stats.words_removed += p.words_removed;
-        }
-        NodeDelta::Table(_) => stats.tables_modified += 1,
-        NodeDelta::Added(s) => {
-            stats.chars_added += s.text.chars().count() as u32;
-            stats.words_added += s.text.split_whitespace().count() as u32;
-        }
-        NodeDelta::Removed(s) => {
-            stats.chars_removed += s.text.chars().count() as u32;
-            stats.words_removed += s.text.split_whitespace().count() as u32;
-        }
-        NodeDelta::CodeBlock(_) | NodeDelta::List(_) | NodeDelta::Opaque(_) => {}
-    }
 }
 
 // ── Section record assembly ──────────────────────────────────────────
@@ -483,6 +456,7 @@ fn build_section_records(
             from_v: ctx.from_version.number,
             to_v: ctx.to_version.number,
             section_path: section.path.clone(),
+            exact_whitespace: ctx.exact_whitespace,
         }
         .encode()?;
         let summary = summarize_section(section);
@@ -540,6 +514,16 @@ fn summarize_delta(delta: &NodeDelta) -> String {
         NodeDelta::Added(s) => format!("+{}", truncate(&s.text, 60)),
         NodeDelta::Removed(s) => format!("-{}", truncate(&s.text, 60)),
         NodeDelta::Opaque(o) => format!("{} changed", o.node_type),
+        NodeDelta::Formatting(f) => {
+            let mut text = f.changes.first().map_or_else(
+                || format!("{} reformatted", f.node_type),
+                |c| truncate(c, 80),
+            );
+            if f.changes.len() > 1 {
+                text.push_str(&format!(" (+{} more)", f.changes.len() - 1));
+            }
+            text
+        }
     }
 }
 
@@ -606,7 +590,8 @@ fn build_compare_output(
             + stats.sections_modified
             + stats.sections_moved
             + stats.paragraphs_modified
-            + stats.tables_modified,
+            + stats.tables_modified
+            + stats.blocks_reformatted,
         by_kind: ByKind {
             sections_added: stats.sections_added,
             sections_removed: stats.sections_removed,
@@ -614,6 +599,7 @@ fn build_compare_output(
             sections_moved: stats.sections_moved,
             paragraphs_modified: stats.paragraphs_modified,
             tables_modified: stats.tables_modified,
+            blocks_reformatted: stats.blocks_reformatted,
         },
         net: NetCounts {
             chars_added: stats.chars_added,
@@ -763,6 +749,12 @@ fn push_unified_delta(delta: &NodeDelta, out: &mut String) {
                 out.push_str(&format!("+ {line}\n"));
             }
         }
+        NodeDelta::Formatting(f) => {
+            out.push_str(&format!("  ({} formatting changed)\n", f.node_type));
+            for change in &f.changes {
+                out.push_str(&format!("~ {change}\n"));
+            }
+        }
     }
 }
 
@@ -823,6 +815,12 @@ fn render_section_side_by_side(section: &SectionDiff) -> String {
             NodeDelta::Added(s) => push_columns("", &s.text, width, &mut out),
             NodeDelta::Removed(s) => push_columns(&s.text, "", width, &mut out),
             NodeDelta::Opaque(o) => push_columns(&o.from_summary, &o.to_summary, width, &mut out),
+            // A change description already names both sides.
+            NodeDelta::Formatting(f) => {
+                for change in &f.changes {
+                    out.push_str(&format!("~ {change}\n"));
+                }
+            }
         }
     }
     out
@@ -903,6 +901,12 @@ fn render_section_markdown_inline(section: &SectionDiff) -> String {
                     o.node_type, o.from_summary, o.to_summary
                 ));
             }
+            NodeDelta::Formatting(f) => {
+                for change in &f.changes {
+                    out.push_str(&format!("- _{change}_\n"));
+                }
+                out.push('\n');
+            }
         }
     }
     out
@@ -916,8 +920,8 @@ mod tests {
     use super::*;
     use crate::atlassian::adf::{AdfDocument, AdfNode};
     use crate::atlassian::diff::{
-        diff_documents, CellDelta, CodeBlockDelta, DiffOptions, ListDelta, OpaqueDelta,
-        ParagraphDelta, TableDelta,
+        diff_documents, CellDelta, CodeBlockDelta, DiffOptions, DiffStats, FormattingDelta,
+        ListDelta, OpaqueDelta, ParagraphDelta, TableDelta,
     };
 
     fn doc(content: Vec<AdfNode>) -> AdfDocument {
@@ -955,6 +959,7 @@ mod tests {
             to_title: "Spec v1.0".to_string(),
             from_labels: vec!["draft".to_string(), "wip".to_string()],
             to_labels: vec!["draft".to_string(), "approved".to_string()],
+            exact_whitespace: false,
         }
     }
 
@@ -965,6 +970,7 @@ mod tests {
             from_v: 4,
             to_v: 5,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let s = cur.encode().unwrap();
         let back = Cursor::decode(&s).unwrap();
@@ -1222,6 +1228,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#a".to_string(),
+            exact_whitespace: false,
         };
         let out = render_section(&diff, &cur, SectionFormat::Unified).unwrap();
         assert!(out.contains("- hello world"));
@@ -1239,6 +1246,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#a".to_string(),
+            exact_whitespace: false,
         };
         let out = render_section(&diff, &cur, SectionFormat::SideBySide).unwrap();
         assert!(out.contains("alpha"));
@@ -1256,6 +1264,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#a".to_string(),
+            exact_whitespace: false,
         };
         let out = render_section(&diff, &cur, SectionFormat::MarkdownInline).unwrap();
         assert!(out.contains("hello"));
@@ -1272,6 +1281,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#nope".to_string(),
+            exact_whitespace: false,
         };
         let err = render_section(&diff, &cur, SectionFormat::Unified).unwrap_err();
         assert!(err.to_string().contains("Section not found"));
@@ -1331,6 +1341,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#s".to_string(),
+            exact_whitespace: false,
         }
     }
 
@@ -1483,6 +1494,46 @@ mod tests {
     }
 
     #[test]
+    fn every_format_lists_formatting_changes() {
+        let change = r#"panel panelType: "info" → "warning""#;
+        let diff = diff_with_single_delta(NodeDelta::Formatting(FormattingDelta {
+            node_type: "panel".to_string(),
+            text: "note".to_string(),
+            changes: vec![change.to_string(), "strong added to \"x\"".to_string()],
+        }));
+        for format in [
+            SectionFormat::Unified,
+            SectionFormat::SideBySide,
+            SectionFormat::MarkdownInline,
+        ] {
+            let out = render_section(&diff, &cursor(), format).unwrap();
+            assert!(out.contains(change), "{format:?}: {out}");
+            assert!(out.contains("strong added"), "{format:?}: {out}");
+        }
+        assert_eq!(
+            summarize_section(&diff.sections[0]),
+            format!("{change} (+1 more)")
+        );
+    }
+
+    #[test]
+    fn cursor_carries_exact_whitespace_only_when_set() {
+        let mut exact = cursor();
+        exact.exact_whitespace = true;
+        let decoded = Cursor::decode(&exact.encode().unwrap()).unwrap();
+        assert!(decoded.exact_whitespace);
+
+        // The default leaves the cursor as it was before the field existed.
+        let json = serde_json::to_string(&cursor()).unwrap();
+        assert!(!json.contains("whitespace"), "{json}");
+        assert!(
+            !Cursor::decode(&cursor().encode().unwrap())
+                .unwrap()
+                .exact_whitespace
+        );
+    }
+
+    #[test]
     fn markdown_inline_uses_preamble_label_when_heading_empty() {
         let section = SectionDiff {
             heading: String::new(),
@@ -1504,6 +1555,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: String::new(),
+            exact_whitespace: false,
         };
         let out = render_section(&diff, &cur, SectionFormat::MarkdownInline).unwrap();
         assert!(out.contains("Preamble"));
@@ -1781,6 +1833,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#missing".to_string(),
+            exact_whitespace: false,
         };
         let err = render_section(&diff, &cur, SectionFormat::Unified).unwrap_err();
         assert!(err.to_string().contains("Section not found"));
@@ -1828,11 +1881,9 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_stats_handles_code_list_opaque_no_op_branch() {
-        // CodeBlock / List / Opaque deltas don't bump any per-block counter
-        // in `accumulate_stats`. Apply a filter that re-runs `aggregate_stats`
-        // over a section containing one of each, and verify the no-op arm
-        // is exercised (chars/words stay zero, sections_modified == 1).
+    fn filtering_counts_code_list_and_opaque_edits() {
+        // The filter recomputes the stats, so every kind of text edit has to
+        // be counted there.
         let mut diff = Diff {
             sections: vec![SectionDiff {
                 heading: "S".to_string(),
@@ -1863,8 +1914,9 @@ mod tests {
         assert_eq!(diff.stats.sections_modified, 1);
         assert_eq!(diff.stats.paragraphs_modified, 0);
         assert_eq!(diff.stats.tables_modified, 0);
-        assert_eq!(diff.stats.chars_added, 0);
-        assert_eq!(diff.stats.chars_removed, 0);
+        // "new", the item "x" and "b" added; "old" and "a" removed.
+        assert_eq!(diff.stats.chars_added, 5);
+        assert_eq!(diff.stats.chars_removed, 4);
     }
 
     #[test]
