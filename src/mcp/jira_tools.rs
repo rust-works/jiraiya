@@ -26,7 +26,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject};
+use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
@@ -353,6 +353,170 @@ pub(crate) async fn board_issues_yaml(
     serde_norway::to_string(&result).context("Failed to serialize board issues as YAML")
 }
 
+/// Parameters for the `jira_board_backlog` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoardBacklogParams {
+    /// Board ID.
+    pub board_id: u64,
+    /// Optional JQL to further filter issues. An `ORDER BY` replaces the rank
+    /// order.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// Maximum number of issues to return. `0` means unlimited (default 50).
+    #[serde(default = "default_limit_50")]
+    pub limit: u32,
+}
+
+/// Parameters for the `jira_board_config` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoardConfigParams {
+    /// Board ID.
+    pub board_id: u64,
+}
+
+/// Parameters for the `jira_board_add` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoardAddParams {
+    /// Board ID.
+    pub board_id: u64,
+    /// Issue keys or IDs to move from the board's backlog onto the board.
+    pub issue_keys: Vec<String>,
+    /// Rank the moved issues immediately before this issue.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Rank the moved issues immediately after this issue.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+pub(crate) async fn board_backlog_yaml(
+    client: &AtlassianClient,
+    board_id: u64,
+    jql: Option<&str>,
+    limit: u32,
+) -> Result<String> {
+    let result = client.get_board_backlog(board_id, jql, limit).await?;
+    serde_norway::to_string(&result).context("Failed to serialize board backlog as YAML")
+}
+
+pub(crate) async fn board_config_yaml(client: &AtlassianClient, board_id: u64) -> Result<String> {
+    let config = client.get_board_configuration(board_id).await?;
+    serde_norway::to_string(&config).context("Failed to serialize board configuration as YAML")
+}
+
+pub(crate) async fn board_add_yaml(
+    client: &AtlassianClient,
+    board_id: u64,
+    issue_keys: &[String],
+    before: Option<String>,
+    after: Option<String>,
+) -> Result<String> {
+    let issues = issue_refs(issue_keys)?;
+    let position = optional_rank_position(before, after)?;
+    let results = client
+        .move_issues_to_board(board_id, &issues, position.as_ref())
+        .await?;
+    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Backlog and rank tools
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Parameters for the `jira_backlog_add` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BacklogAddParams {
+    /// Issue keys or IDs to move to the backlog.
+    pub issue_keys: Vec<String>,
+    /// Move to this board's backlog (the issues must be on the board). Without
+    /// it, the issues just leave their active and future sprints.
+    #[serde(default)]
+    pub board_id: Option<u64>,
+    /// Rank the moved issues immediately before this issue (needs `board_id`).
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Rank the moved issues immediately after this issue (needs `board_id`).
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// Parameters for the `jira_issue_rank` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct IssueRankParams {
+    /// Issue keys or IDs, in the order they should end up.
+    pub issue_keys: Vec<String>,
+    /// Rank the issues immediately before this issue. Give this or `after`.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Rank the issues immediately after this issue. Give this or `before`.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// The issue list as `&str`s, refusing an empty one.
+fn issue_refs(issue_keys: &[String]) -> Result<Vec<&str>> {
+    let issues: Vec<&str> = issue_keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if issues.is_empty() {
+        return Err(anyhow!("`issue_keys` names no issue."));
+    }
+    Ok(issues)
+}
+
+/// The rank position named by `before` or `after`, refusing both.
+fn optional_rank_position(
+    before: Option<String>,
+    after: Option<String>,
+) -> Result<Option<RankPosition>> {
+    match (before, after) {
+        (Some(_), Some(_)) => Err(anyhow!("Give `before` or `after`, not both.")),
+        (Some(anchor), None) => Ok(Some(RankPosition::Before(anchor))),
+        (None, Some(anchor)) => Ok(Some(RankPosition::After(anchor))),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) async fn backlog_add_yaml(
+    client: &AtlassianClient,
+    issue_keys: &[String],
+    board_id: Option<u64>,
+    before: Option<String>,
+    after: Option<String>,
+) -> Result<String> {
+    let issues = issue_refs(issue_keys)?;
+    let position = optional_rank_position(before, after)?;
+    let results = match board_id {
+        Some(board_id) => {
+            client
+                .move_issues_to_board_backlog(board_id, &issues, position.as_ref())
+                .await?
+        }
+        None if position.is_some() => {
+            return Err(anyhow!(
+                "Ranking while moving to the backlog needs `board_id`."
+            ))
+        }
+        None => client.move_issues_to_backlog(&issues).await?,
+    };
+    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+}
+
+pub(crate) async fn issue_rank_yaml(
+    client: &AtlassianClient,
+    issue_keys: &[String],
+    before: Option<String>,
+    after: Option<String>,
+) -> Result<String> {
+    let issues = issue_refs(issue_keys)?;
+    let position = optional_rank_position(before, after)?
+        .ok_or_else(|| anyhow!("Give `before` or `after`: the issue to rank next to."))?;
+    let results = client.rank_issues(&issues, &position).await?;
+    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // Sprint tools
 // ─────────────────────────────────────────────────────────────────────────
@@ -368,6 +532,18 @@ pub struct SprintListParams {
     /// Maximum number of sprints to return. `0` means unlimited (default 50).
     #[serde(default = "default_limit_50")]
     pub limit: u32,
+}
+
+/// Parameters for the `jira_sprint_read` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SprintReadParams {
+    /// Sprint ID.
+    pub sprint_id: u64,
+}
+
+pub(crate) async fn sprint_read_yaml(client: &AtlassianClient, sprint_id: u64) -> Result<String> {
+    let sprint = client.get_sprint(sprint_id).await?;
+    serde_norway::to_string(&sprint).context("Failed to serialize sprint as YAML")
 }
 
 /// Parameters for the `jira_sprint_issues` tool.
@@ -1757,7 +1933,152 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
+    /// Tool: list a board's backlog.
+    #[tool(
+        description = "List a JIRA Software board's backlog in rank order: the incomplete \
+                       issues not in an active or future sprint. Accepts an optional JQL filter \
+                       (an ORDER BY replaces the rank order). Returns YAML. Mirrors `jiraiya \
+                       jira board backlog`."
+    )]
+    pub async fn jira_board_backlog(
+        &self,
+        Parameters(params): Parameters<BoardBacklogParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            board_backlog_yaml(
+                &client,
+                params.board_id,
+                params.jql.as_deref(),
+                params.limit,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: read a board's configuration.
+    #[tool(
+        description = "Read a JIRA agile board's configuration: its columns (with the status IDs \
+                       mapped to each and any min/max), saved filter ID, kanban sub-query, \
+                       estimation field and rank field. Returns YAML. Mirrors `jiraiya jira \
+                       board config`."
+    )]
+    pub async fn jira_board_config(
+        &self,
+        Parameters(params): Parameters<BoardConfigParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            board_config_yaml(&client, params.board_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: move issues from a board's backlog onto the board.
+    #[tool(
+        description = "Move issues from a JIRA board's backlog onto the board (for a kanban \
+                       board with a backlog, into its first column), optionally ranked `before` \
+                       or `after` another issue. Sends at most 50 issues per request. Returns \
+                       YAML `{succeeded, failed, issues: [{issue, ok, errors}]}`; check `failed`, \
+                       since Jira can move some issues and not others. Mirrors `jiraiya jira \
+                       board add`."
+    )]
+    pub async fn jira_board_add(
+        &self,
+        Parameters(params): Parameters<BoardAddParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            board_add_yaml(
+                &client,
+                params.board_id,
+                &params.issue_keys,
+                params.before,
+                params.after,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    // ── backlog and rank ───────────────────────────────────────────
+
+    /// Tool: move issues to the backlog.
+    #[tool(
+        description = "Move JIRA issues to the backlog. Without `board_id` the issues leave \
+                       their active and future sprints; with it they move to that board's \
+                       backlog and can be ranked `before` or `after` another issue. Sends at \
+                       most 50 issues per request. Returns YAML `{succeeded, failed, issues: \
+                       [{issue, ok, errors}]}`; check `failed`. Mirrors `jiraiya jira backlog \
+                       add`."
+    )]
+    pub async fn jira_backlog_add(
+        &self,
+        Parameters(params): Parameters<BacklogAddParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            backlog_add_yaml(
+                &client,
+                &params.issue_keys,
+                params.board_id,
+                params.before,
+                params.after,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: rank issues.
+    #[tool(
+        description = "Rank JIRA issues immediately `before` or `after` another issue (give \
+                       exactly one), keeping the order of `issue_keys`. Sends at most 50 issues \
+                       per request. Returns YAML `{succeeded, failed, issues: [{issue, ok, \
+                       errors}]}`; check `failed`, since Jira can rank some issues and not \
+                       others. Mirrors `jiraiya jira rank`."
+    )]
+    pub async fn jira_issue_rank(
+        &self,
+        Parameters(params): Parameters<IssueRankParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            issue_rank_yaml(&client, &params.issue_keys, params.before, params.after).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
     // ── sprints ────────────────────────────────────────────────────
+
+    /// Tool: read one sprint.
+    #[tool(
+        description = "Read one JIRA sprint by ID: name, state, dates and goal. Returns YAML. \
+                       Mirrors `jiraiya jira sprint read`."
+    )]
+    pub async fn jira_sprint_read(
+        &self,
+        Parameters(params): Parameters<SprintReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            sprint_read_yaml(&client, params.sprint_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
 
     /// Tool: list sprints on a board.
     #[tool(
@@ -3359,6 +3680,215 @@ mod tests {
     }
 
     // ── sprints ────────────────────────────────────────────────────
+
+    // ── backlog, board configuration, sprint read, move and rank ───
+
+    #[tokio::test]
+    async fn board_backlog_yaml_lists_the_backlog() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/board/3/backlog"))
+            .and(query_param("jql", "type = Bug"))
+            .and(query_param("maxResults", "10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"key": "PROJ-2", "fields": {"summary": "Second"}}],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = board_backlog_yaml(&mock_client(&server.uri()), 3, Some("type = Bug"), 10)
+            .await
+            .unwrap();
+        assert!(yaml.contains("key: PROJ-2"), "{yaml}");
+        assert!(yaml.contains("total: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn board_config_yaml_returns_the_configuration() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/3/configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 3, "name": "Team board",
+                "columnConfig": {"columns": [{"name": "To Do", "statuses": [{"id": "1"}]}]},
+                "ranking": {"rankCustomFieldId": 10019}
+            })))
+            .mount(&server)
+            .await;
+
+        let yaml = board_config_yaml(&mock_client(&server.uri()), 3)
+            .await
+            .unwrap();
+        assert!(yaml.contains("name: To Do"), "{yaml}");
+        assert!(yaml.contains("rank_field_id: 10019"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn sprint_read_yaml_returns_the_sprint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/37"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 37, "name": "Sprint 37", "state": "future"
+            })))
+            .mount(&server)
+            .await;
+
+        let yaml = sprint_read_yaml(&mock_client(&server.uri()), 37)
+            .await
+            .unwrap();
+        assert!(yaml.contains("state: future"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn board_add_yaml_moves_issues_onto_the_board() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/board/3/issue"))
+            .and(body_json(serde_json::json!({
+                "issues": ["PROJ-1"], "rankAfterIssue": "PROJ-2"
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = board_add_yaml(
+            &mock_client(&server.uri()),
+            3,
+            &["PROJ-1".into()],
+            None,
+            Some("PROJ-2".into()),
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("succeeded: 1"), "{yaml}");
+        assert!(yaml.contains("failed: 0"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn backlog_add_yaml_without_a_board_leaves_the_sprints() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/backlog/issue"))
+            .and(body_json(
+                serde_json::json!({"issues": ["PROJ-1", "PROJ-2"]}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = backlog_add_yaml(
+            &mock_client(&server.uri()),
+            &["PROJ-1".into(), " PROJ-2 ".into()],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("succeeded: 2"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn backlog_add_yaml_to_a_board_reports_partial_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/backlog/7/issue"))
+            .and(body_json(serde_json::json!({
+                "issues": ["PROJ-1", "PROJ-2"], "rankBeforeIssue": "PROJ-9"
+            })))
+            .respond_with(ResponseTemplate::new(207).set_body_json(serde_json::json!({
+                "entries": [
+                    {"issueKey": "PROJ-1", "status": 200},
+                    {"issueKey": "PROJ-2", "status": 400, "errors": ["Not on the board"]}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = backlog_add_yaml(
+            &mock_client(&server.uri()),
+            &["PROJ-1".into(), "PROJ-2".into()],
+            Some(7),
+            Some("PROJ-9".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("failed: 1"), "{yaml}");
+        assert!(yaml.contains("Not on the board"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn backlog_add_yaml_refuses_bad_input_without_calling_jira() {
+        let client = mock_client("http://127.0.0.1:1");
+        let rank_without_board = backlog_add_yaml(
+            &client,
+            &["PROJ-1".into()],
+            None,
+            Some("PROJ-2".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(rank_without_board.to_string().contains("needs `board_id`"));
+        let no_issues = backlog_add_yaml(&client, &[" ".into()], None, None, None)
+            .await
+            .unwrap_err();
+        assert!(no_issues.to_string().contains("names no issue"));
+        let both = backlog_add_yaml(
+            &client,
+            &["PROJ-1".into()],
+            Some(1),
+            Some("A".into()),
+            Some("B".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(both.to_string().contains("not both"));
+    }
+
+    #[tokio::test]
+    async fn issue_rank_yaml_ranks_before_an_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/agile/1.0/issue/rank"))
+            .and(body_json(serde_json::json!({
+                "issues": ["PROJ-3", "PROJ-1"], "rankBeforeIssue": "PROJ-2"
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = issue_rank_yaml(
+            &mock_client(&server.uri()),
+            &["PROJ-3".into(), "PROJ-1".into()],
+            Some("PROJ-2".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("succeeded: 2"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn issue_rank_yaml_needs_a_position() {
+        let err = issue_rank_yaml(
+            &mock_client("http://127.0.0.1:1"),
+            &["PROJ-1".into()],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("`before` or `after`"));
+    }
 
     #[tokio::test]
     async fn sprint_list_yaml_returns_yaml() {
