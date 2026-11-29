@@ -44,8 +44,10 @@ use crate::atlassian::confluence_types::{
     ConfluenceListing,
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
+    ConfluenceSpaceEntry,
     ConfluenceSpacePage,
     ConfluenceSpacePageEntry,
+    ConfluenceSpacePageSummaryEntry,
     ConfluenceSpacePagesSummaryResponse,
     ConfluenceSpaceResponse,
     ConfluenceSpacesResponse,
@@ -76,6 +78,18 @@ use crate::atlassian::request_url::{confluence_next_url, path_segment, query_lis
 
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;
+
+/// The largest page the v2 space, space-page and attachment listings return.
+const MAX_PAGE_LIMIT: u32 = 250;
+
+/// The page size to ask for to honour `limit`, where 0 asks for everything.
+const fn page_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        MAX_PAGE_LIMIT
+    } else {
+        limit
+    }
+}
 
 /// Builds an `anyhow::Error` for a non-success Confluence write/update/create
 /// response.
@@ -364,9 +378,9 @@ impl ConfluenceApi {
     /// Optional filters: `keys` (matches any of the given space keys; joined as
     /// a single comma-separated query parameter), `type` (one of `"global"`,
     /// `"personal"`, `"collaboration"`, `"knowledge_base"`), `status` (one of
-    /// `"current"`, `"archived"`). Pagination is *not* auto-drained: pass
-    /// [`ConfluenceSpacePage::next_cursor`] back as `cursor` to fetch the next
-    /// page.
+    /// `"current"`, `"archived"`). One page of up to `limit` spaces is
+    /// returned: pass [`ConfluenceSpacePage::next_cursor`] back as `cursor` to
+    /// fetch the next one. A `limit` of 0 returns every space from `cursor` on.
     pub async fn list_spaces(
         &self,
         keys: &[&str],
@@ -378,7 +392,7 @@ impl ConfluenceApi {
         let mut url = format!(
             "{}/wiki/api/v2/spaces?limit={}",
             self.client.instance_url(),
-            limit
+            page_limit(limit)
         );
         if !keys.is_empty() {
             url.push_str("&keys=");
@@ -395,6 +409,15 @@ impl ConfluenceApi {
         if let Some(c) = cursor {
             url.push_str("&cursor=");
             url.push_str(&query_value(c));
+        }
+
+        if limit == 0 {
+            let entries: Vec<ConfluenceSpaceEntry> =
+                self.drain_listing(url, "Confluence spaces").await?;
+            return Ok(ConfluenceSpacePage {
+                results: entries.into_iter().map(Into::into).collect(),
+                next_cursor: None,
+            });
         }
 
         let response = self
@@ -425,11 +448,12 @@ impl ConfluenceApi {
     /// Enumerates pages within a Confluence space (one response at a time).
     ///
     /// Optional filters are passed through to the Confluence v2 API verbatim:
-    /// `status` (e.g. `current`, `archived`, `draft`, `trashed`) and `sort`
+    /// `status` (`current`, `archived`, `trashed` or `deleted`) and `sort`
     /// (e.g. `id`, `-id`, `title`, `-title`, `created-date`, `-created-date`,
-    /// `modified-date`, `-modified-date`). Pagination is *not* auto-drained:
-    /// pass [`PageSummaryPage::next_cursor`] back as `cursor` to fetch the
-    /// next page.
+    /// `modified-date`, `-modified-date`). The `draft` status is refused here,
+    /// as the API cannot list drafts. One response of up to `limit` pages is
+    /// returned: pass [`PageSummaryPage::next_cursor`] back as `cursor` to
+    /// fetch the next one. A `limit` of 0 returns every page from `cursor` on.
     pub async fn list_space_pages(
         &self,
         space_id: &str,
@@ -438,11 +462,20 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<PageSummaryPage> {
+        if status.is_some_and(|s| {
+            s.split(',')
+                .any(|one| one.trim().eq_ignore_ascii_case("draft"))
+        }) {
+            anyhow::bail!(
+                "Confluence cannot list the drafts of a space: the page status must be current, \
+                 archived, trashed or deleted"
+            );
+        }
         let mut url = format!(
             "{}/wiki/api/v2/spaces/{}/pages?limit={}",
             self.client.instance_url(),
             path_segment("space ID", space_id)?,
-            limit
+            page_limit(limit)
         );
         if let Some(s) = status {
             url.push_str("&status=");
@@ -455,6 +488,15 @@ impl ConfluenceApi {
         if let Some(c) = cursor {
             url.push_str("&cursor=");
             url.push_str(&query_value(c));
+        }
+
+        if limit == 0 {
+            let entries: Vec<ConfluenceSpacePageSummaryEntry> =
+                self.drain_listing(url, "Confluence space pages").await?;
+            return Ok(PageSummaryPage {
+                results: entries.into_iter().map(PageSummary::from).collect(),
+                next_cursor: None,
+            });
         }
 
         let response = self
@@ -474,18 +516,7 @@ impl ConfluenceApi {
             .and_then(|l| l.next)
             .and_then(|next_path| extract_cursor_from_next(&next_path));
 
-        let results = resp
-            .results
-            .into_iter()
-            .map(|e| PageSummary {
-                id: e.id,
-                title: e.title,
-                status: e.status.unwrap_or_default(),
-                parent_id: e.parent_id,
-                author_id: e.author_id,
-                created_at: e.created_at,
-            })
-            .collect();
+        let results = resp.results.into_iter().map(PageSummary::from).collect();
 
         Ok(PageSummaryPage {
             results,
@@ -749,6 +780,19 @@ impl ConfluenceApi {
                 anyhow::bail!("Specify a user (--account-id) or a group (--group)")
             }
         }
+    }
+
+    /// Fails where [`Self::revoke_content_restriction`] would before sending
+    /// anything: for an unusable page ID, operation or subject.
+    pub(crate) fn check_restriction_subject(
+        &self,
+        content_id: &str,
+        operation: &str,
+        account_id: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<()> {
+        self.restriction_subject_url(content_id, operation, account_id, group)
+            .map(drop)
     }
 
     /// Grants a user or group a restriction for an operation (`read`/`update`)
@@ -1802,19 +1846,33 @@ impl ConfluenceApi {
 
     /// Lists attachments on a Confluence page (one page at a time).
     ///
-    /// Unlike other v2 list helpers in this module, this does *not*
-    /// auto-drain pagination: pass [`ConfluenceAttachmentPage::next_cursor`]
-    /// back as `cursor` to fetch the next page.
+    /// Unlike other v2 list helpers in this module, one response of up to
+    /// `limit` attachments is returned: pass
+    /// [`ConfluenceAttachmentPage::next_cursor`] back as `cursor` to fetch the
+    /// next one. A `limit` of 0 returns every attachment from `cursor` on.
     pub async fn list_attachments(
         &self,
         page_id: &str,
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
-        let mut url = format!("{}/attachments?limit={limit}", self.page_url(page_id)?);
+        let mut url = format!(
+            "{}/attachments?limit={}",
+            self.page_url(page_id)?,
+            page_limit(limit)
+        );
         if let Some(c) = cursor {
             url.push_str("&cursor=");
             url.push_str(&query_value(c));
+        }
+
+        if limit == 0 {
+            let entries: Vec<ConfluenceAttachmentEntry> =
+                self.drain_listing(url, "page attachments").await?;
+            return Ok(ConfluenceAttachmentPage {
+                results: entries.into_iter().map(Into::into).collect(),
+                next_cursor: None,
+            });
         }
 
         let response = self
@@ -4839,6 +4897,109 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let err = api.get_children("99999").await.unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    /// Mounts a two-response listing at `at`, each holding one of `entries`,
+    /// both asked for at the largest page size.
+    async fn mount_two_pages(
+        server: &wiremock::MockServer,
+        at: &str,
+        entries: [serde_json::Value; 2],
+    ) {
+        let [first, second] = entries;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(at))
+            .and(wiremock::matchers::query_param("limit", "250"))
+            .and(wiremock::matchers::query_param_is_missing("cursor"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [first],
+                    "_links": {"next": format!("{at}?limit=250&cursor=two")}
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(at))
+            .and(wiremock::matchers::query_param("cursor", "two"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [second] })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_lists_every_space() {
+        let server = wiremock::MockServer::start().await;
+        let space = |id: &str| serde_json::json!({"id": id, "key": "K", "name": "N"});
+        mount_two_pages(&server, "/wiki/api/v2/spaces", [space("1"), space("2")]).await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let page = ConfluenceApi::new(client)
+            .list_spaces(&[], None, None, None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.results.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_lists_every_page_of_a_space() {
+        let server = wiremock::MockServer::start().await;
+        let entry = |id: &str| serde_json::json!({"id": id, "title": "T", "status": "current"});
+        mount_two_pages(
+            &server,
+            "/wiki/api/v2/spaces/98765/pages",
+            [entry("1"), entry("2")],
+        )
+        .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let page = ConfluenceApi::new(client)
+            .list_space_pages("98765", None, None, None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.results.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_lists_every_attachment() {
+        let server = wiremock::MockServer::start().await;
+        let entry = |id: &str| serde_json::json!({"id": id, "title": "a.txt"});
+        mount_two_pages(
+            &server,
+            "/wiki/api/v2/pages/12345/attachments",
+            [entry("att1"), entry("att2")],
+        )
+        .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let page = ConfluenceApi::new(client)
+            .list_attachments("12345", None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.results.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["att1", "att2"]);
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn listing_the_drafts_of_a_space_is_refused_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        for status in ["draft", "DRAFT", "current, draft"] {
+            let err = api
+                .list_space_pages("98765", Some(status), None, None, 25)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("cannot list the drafts"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -198,7 +198,7 @@ Arguments:
 
 Options:
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
-      --limit <LIMIT>    Maximum number of attachments to return per page [default: 25]
+      --limit <LIMIT>    Maximum number of attachments to return per page (1-250), 0 for every attachment [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -596,7 +596,7 @@ Options:
       --space <SPACE>                Space key — downloads every top-level page in the space
       --output-dir <OUTPUT_DIR>      Output directory [default: .]
       --format <FORMAT>              Output format per page [default: jfm] [possible values: jfm, adf]
-      --concurrency <CONCURRENCY>    Maximum concurrent downloads [default: 8]
+      --concurrency <CONCURRENCY>    Maximum concurrent downloads, at least 1 [default: 8]
       --max-depth <MAX_DEPTH>        Maximum tree depth (0 = unlimited) [default: 0]
       --title-filter <TITLE_FILTER>  Only download pages whose title contains this substring (case-insensitive). Children of non-matching pages are still traversed
       --resume                       Use manifest for ID-aware resume (skip already-downloaded pages)
@@ -807,6 +807,8 @@ Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
       --group <GROUP>            Group name. Mutually exclusive with `--account-id`
+      --force                    Skips the confirmation prompt
+      --dry-run                  Prints what would be revoked without making any API calls
   -h, --help                     Print help (see more with '--help')
 
 
@@ -857,7 +859,7 @@ Options:
       --type <TYPE>      Filter by space type. Common values: `global`, `personal`, `collaboration`, `knowledge_base`, `onboarding`. Passed through to the Confluence v2 API verbatim — Atlassian adds template-derived types over time, so any string the server accepts is accepted here
       --status <STATUS>  Filter by space status. Common values: `current`, `archived`. Passed through to the Confluence v2 API verbatim
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
-      --limit <LIMIT>    Maximum number of spaces to return per page [default: 25]
+      --limit <LIMIT>    Maximum number of spaces to return per page (1-250), 0 for every space [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -874,10 +876,10 @@ Arguments:
   <KEY>  Space key whose pages to enumerate (e.g. `ENG`)
 
 Options:
-      --status <STATUS>  Filter by page status. Common values: `current`, `archived`, `draft`, `trashed`. Passed through to the Confluence v2 API verbatim
+      --status <STATUS>  Filter by page status: `current`, `archived`, `trashed` or `deleted`. Passed through to the Confluence v2 API, which cannot list drafts
       --sort <SORT>      Sort order. Common values: `id`, `-id`, `title`, `-title`, `created-date`, `-created-date`, `modified-date`, `-modified-date`. Passed through to the Confluence v2 API verbatim
       --cursor <CURSOR>  Pagination cursor (returned as `next_cursor` from a previous call)
-      --limit <LIMIT>    Maximum number of pages to return per response [default: 25]
+      --limit <LIMIT>    Maximum number of pages to return per response (1-250), 0 for every page [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -975,6 +977,8 @@ Arguments:
 
 Options:
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
+      --force                    Skips the confirmation prompt
+      --dry-run                  Prints what would be removed without making any API calls
   -h, --help                     Print help
 
 
@@ -1261,7 +1265,7 @@ Arguments:
   <KEYS>  Issue keys, comma-separated (e.g., PROJ-1 or PROJ-1,PROJ-2)
 
 Options:
-      --limit <LIMIT>    Maximum number of changelog entries per issue (default: 50) [default: 50]
+      --limit <LIMIT>    Maximum number of changelog entries per issue, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -1627,6 +1631,8 @@ Arguments:
 
 Options:
       --labels <LABELS>  Labels to remove (comma-separated)
+      --force            Skips the confirmation prompt
+      --dry-run          Prints what would be removed without making any API calls
   -h, --help             Print help
 
 
@@ -2398,8 +2404,8 @@ Arguments:
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
-      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `"-1"` triggers JIRA automatic assignment. Use `jiraiya jira user search` to resolve a name or email to an `accountId`
-      --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. Same conventions as `--assignee`
+      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user search` to resolve a name or email to an `accountId`
+      --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. Values are parsed as YAML scalars (numbers, bools) when possible, falling back to strings. Array fields (labels, components, versions) accept comma-separated values (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Overrides values from the frontmatter `custom_fields:` map for the same name
       --force                   Skips the confirmation prompt
       --dry-run                 Shows what would change without writing. With a document, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values. Otherwise no API calls are made

@@ -284,8 +284,8 @@ pub struct JiraWriteParams {
     /// resolve a name or email to an `accountId`.
     #[serde(default)]
     pub assignee: Option<String>,
-    /// Reporter `accountId`. Same conventions as `assignee` (`""` clears,
-    /// `"-1"` is JIRA automatic).
+    /// Reporter `accountId`. The empty string `""` clears it where the project
+    /// allows an issue without one; there is no automatic reporter.
     #[serde(default)]
     pub reporter: Option<String>,
     /// Additional `fields` keys merged into the issue update payload.
@@ -1452,9 +1452,9 @@ impl JiraiyaServer {
                        issue, are rejected. To set the parent for hierarchy \
                        (Epic → Story, Story → Sub-task) use the `jira_link_parent` tool — \
                        the canonical hierarchy surface. `assignee`/`reporter` \
-                       accept an `accountId` (use the empty string `\"\"` to clear, `\"-1\"` for \
-                       JIRA automatic assignment); call `jira_user_search` first if you only \
-                       have a name or email. `fields` is an escape hatch — a map of canonical \
+                       accept an `accountId` (use the empty string `\"\"` to clear, where the \
+                       project allows it; `\"-1\"` assigns automatically, for `assignee` only); \
+                       call `jira_user_search` first if you only have a name or email. `fields` is an escape hatch — a map of canonical \
                        JIRA field id to its API JSON value (e.g. `{\"priority\": {\"name\": \
                        \"High\"}}`) — for fields without a typed parameter. String values \
                        targeting rich-text custom fields (e.g. Acceptance Criteria) are \

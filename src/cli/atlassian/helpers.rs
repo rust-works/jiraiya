@@ -22,6 +22,7 @@ use crate::atlassian::document::{
 };
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
+use crate::cli::confirm::ask;
 
 use super::edit_session::{edit_and_apply, OpenEditor, ReadLine};
 use super::format::ContentFormat;
@@ -282,18 +283,13 @@ pub fn print_create_dry_run(
 }
 
 /// Asks whether to apply the changes just described, printing `Cancelled.` for
-/// any answer but `y`.
+/// any answer but `y`. Fails when standard input holds no answer (see [`ask`]).
 pub fn confirm_apply() -> Result<bool> {
-    print!("\nApply changes? [y/N] ");
-    io::stdout().flush()?;
-
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    let confirmed = answer.trim().eq_ignore_ascii_case("y");
-    if !confirmed {
-        println!("Cancelled.");
-    }
-    Ok(confirmed)
+    ask(
+        "\nApply changes? [y/N] ",
+        &mut io::stdin().lock(),
+        &mut io::stdout(),
+    )
 }
 
 /// Confirms and pushes content to the target.

@@ -169,6 +169,40 @@ fn binary_completions_powershell_succeeds() {
     );
 }
 
+/// A command whose reader has gone, as in `jiraiya ... | head -1`, stops
+/// without a panic and exits as a process ended by `SIGPIPE` is reported.
+#[test]
+fn binary_stops_quietly_when_its_output_is_closed() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    // One command that writes with `print!`, and one that returns write errors.
+    for args in [
+        ["resources", "show", "specs/jfm"].as_slice(),
+        &["help-all"],
+        &["completions", "bash"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+            .args(args)
+            .env("JIRAIYA_LOG_FILE", &log)
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+
+        let contents = fs::read_to_string(&log).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(contents.lines().last().unwrap()).unwrap();
+        assert_eq!(last["exit_code"], 141, "{args:?}");
+    }
+}
+
 #[test]
 fn binary_completions_unknown_shell_fails() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))

@@ -415,6 +415,19 @@ pub(crate) struct ConfluenceSpacePageSummaryEntry {
     pub(crate) created_at: Option<String>,
 }
 
+impl From<ConfluenceSpacePageSummaryEntry> for PageSummary {
+    fn from(entry: ConfluenceSpacePageSummaryEntry) -> Self {
+        Self {
+            id: entry.id,
+            title: entry.title,
+            status: entry.status.unwrap_or_default(),
+            parent_id: entry.parent_id,
+            author_id: entry.author_id,
+            created_at: entry.created_at,
+        }
+    }
+}
+
 /// The content type of a [`ChildPage`] that is a page.
 pub(crate) const PAGE_CONTENT_TYPE: &str = "page";
 

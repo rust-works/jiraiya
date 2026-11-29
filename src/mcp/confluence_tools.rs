@@ -187,7 +187,7 @@ pub struct ConfluenceWriteParams {
 pub struct ConfluenceDeleteParams {
     /// Confluence page ID.
     pub id: String,
-    /// Must be `true` to confirm this destructive, irreversible operation.
+    /// Must be `true` to confirm this destructive operation.
     pub confirm: bool,
     /// Permanently purges the page instead of moving to trash.
     /// Requires space admin permission.
@@ -300,7 +300,7 @@ pub struct ConfluenceDownloadParams {
     /// Only download pages whose title contains this substring (case-insensitive).
     #[serde(default)]
     pub title_filter: Option<String>,
-    /// Maximum number of concurrent fetches. Defaults to 8.
+    /// Maximum number of concurrent fetches, at least 1. Defaults to 8.
     #[serde(default)]
     pub concurrency: Option<usize>,
     /// Maximum tree depth. 0 = unlimited (default).
@@ -593,7 +593,8 @@ pub struct ConfluenceAttachmentListParams {
     /// Pagination cursor (use `next_cursor` from a previous call).
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Maximum number of attachments per page. Defaults to 25.
+    /// Maximum number of attachments per page (1-250), 0 for every attachment.
+    /// Defaults to 25.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -643,7 +644,8 @@ pub struct ConfluenceSpaceListParams {
     /// Pagination cursor (use `next_cursor` from a previous call).
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Maximum number of spaces per page. Defaults to 25.
+    /// Maximum number of spaces per page (1-250), 0 for every space. Defaults
+    /// to 25.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -653,8 +655,8 @@ pub struct ConfluenceSpaceListParams {
 pub struct ConfluenceSpacePagesParams {
     /// Space key whose pages to enumerate (e.g. `ENG`).
     pub space: String,
-    /// Filter by page status. Common values: `current`, `archived`, `draft`,
-    /// `trashed`. Passed through to the Confluence v2 API verbatim.
+    /// Filter by page status: `current`, `archived`, `trashed` or `deleted`.
+    /// Passed through to the Confluence v2 API, which cannot list drafts.
     #[serde(default)]
     pub status: Option<String>,
     /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
@@ -665,7 +667,8 @@ pub struct ConfluenceSpacePagesParams {
     /// Pagination cursor (use `next_cursor` from a previous call).
     #[serde(default)]
     pub cursor: Option<String>,
-    /// Maximum number of pages per response. Defaults to 25.
+    /// Maximum number of pages per response (1-250), 0 for every page.
+    /// Defaults to 25.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -1697,9 +1700,10 @@ impl JiraiyaServer {
 
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
     #[tool(
-        description = "Delete a Confluence page. IRREVERSIBLE. Requires the caller to pass `confirm: true` \
-                       to prevent accidental deletions. Set `purge: true` to permanently purge instead of \
-                       moving to trash (requires space admin). Mirrors `jiraiya confluence delete --force`."
+        description = "Delete a Confluence page. By default the page is moved to the space's \
+                       trash, from which it can be restored; set `purge: true` to delete it \
+                       permanently instead (requires space admin). Requires `confirm: true` to \
+                       prevent accidental deletions. Mirrors `jiraiya confluence delete --force`."
     )]
     pub async fn confluence_delete(
         &self,
@@ -2409,7 +2413,7 @@ impl JiraiyaServer {
     #[tool(
         description = "List attachments on a Confluence page (one page per call). \
                        Pass the returned `next_cursor` back as `cursor` to fetch the next \
-                       page. `limit` defaults to 25. Mirrors \
+                       page. `limit` defaults to 25; `0` returns every attachment. Mirrors \
                        `jiraiya confluence attachment list`."
     )]
     pub async fn confluence_attachment_list(
@@ -2460,8 +2464,8 @@ impl JiraiyaServer {
                        template-derived types Atlassian returns are also accepted), \
                        `status` (common values: `current`, `archived`). Filters \
                        combine as AND. Pass the returned `next_cursor` back as \
-                       `cursor` to fetch the next page. `limit` defaults to 25. \
-                       Mirrors `jiraiya confluence space list`."
+                       `cursor` to fetch the next page. `limit` defaults to 25; `0` \
+                       returns every space. Mirrors `jiraiya confluence space list`."
     )]
     pub async fn confluence_space_list(
         &self,
@@ -2492,13 +2496,13 @@ impl JiraiyaServer {
                        `confluence_children`. \
                        Returns summary records: `id`, `title`, `status`, `parentId`, \
                        `authorId`, `createdAt` — no page bodies. \
-                       Optional filters: `status` (common values: `current`, \
-                       `archived`, `draft`, `trashed`) and `sort` (common values: \
+                       Optional filters: `status` (`current`, `archived`, `trashed` or \
+                       `deleted`; drafts cannot be listed) and `sort` (common values: \
                        `id`, `-id`, `title`, `-title`, `created-date`, \
                        `-created-date`, `modified-date`, `-modified-date`) — both \
                        passed through to the Confluence v2 API verbatim. Pass the \
                        returned `next_cursor` back as `cursor` to fetch the next \
-                       page. `limit` defaults to 25. \
+                       page. `limit` defaults to 25; `0` returns every page. \
                        Mirrors `jiraiya confluence space pages`."
     )]
     pub async fn confluence_space_pages(
@@ -2920,7 +2924,7 @@ fn confluence_write_dry_run_preview(
 
 async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<()> {
     if !params.confirm {
-        anyhow::bail!("confluence_delete is irreversible — pass `confirm: true` to proceed.");
+        anyhow::bail!("confluence_delete deletes a page — pass `confirm: true` to proceed.");
     }
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);

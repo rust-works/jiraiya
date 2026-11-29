@@ -189,12 +189,17 @@ Other `confluence` subcommands: `edit`, `delete`, `move`, `copy`, `label`,
 `attachment`, `children`, `history`, `user`, `space`, `watcher` and
 `restriction`.
 
-Commands that overwrite or delete content ask for confirmation; pass
-`--force` to skip the prompt, or `--dry-run` (where offered) to preview. A dry
-run of a create or write makes the same read-only checks as the command itself
-(custom field names and option values, the target page or space), so it reads
-from the site when there is something to check; each command's `--help` says
-when.
+Commands that overwrite, delete or revoke something ask for confirmation; pass
+`--force` to skip the prompt, or `--dry-run` (where offered) to preview. In a
+script, where there is nobody to answer, such a command fails without `--force`
+and changes nothing. A dry run of a create or write makes the same read-only
+checks as the command itself (custom field names and option values, the target
+page or space), so it reads from the site when there is something to check; each
+command's `--help` says when.
+
+A command whose output is closed before it finishes, as in
+`jiraiya jira search --project PROJ | head -1`, stops and exits with status 141,
+as a shell reports a process ended by `SIGPIPE`.
 
 ### Offline conversion
 
