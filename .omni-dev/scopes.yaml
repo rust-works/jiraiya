@@ -1,0 +1,136 @@
+scopes:
+  - name: "ci"
+    description: "CI/CD pipelines and GitHub Actions workflows"
+    examples: ["ci: add commit validation workflow", "ci: fix release pipeline"]
+    file_patterns: [".github/**"]
+  - name: "claude"
+    description: "Claude AI client implementation and integration"
+    examples: ["claude: add contextual prompting", "claude: fix API error handling"]
+    file_patterns: ["src/claude.rs", "src/claude/**", "src/data/context.rs"]
+  - name: "atlassian"
+    description: "Atlassian JIRA/Confluence integration and API client"
+    examples: ["atlassian: add post_json to AtlassianClient", "atlassian: implement jira search"]
+    file_patterns: ["src/atlassian.rs", "src/atlassian/**", "src/cli/atlassian/**"]
+  - name: "datadog"
+    description: "Datadog monitoring integration and REST API client"
+    examples: ["datadog: add get_parsed to DatadogClient", "datadog: implement monitor search"]
+    file_patterns: ["src/datadog.rs", "src/datadog/**", "src/cli/datadog.rs", "src/cli/datadog/**"]
+  - name: "jev"
+    description: "TypeSafe Jev System One API client and CLI surface"
+    examples: ["jev: add system-one REST client", "jev: implement choice/score/noul commands"]
+    file_patterns: ["src/jev.rs", "src/jev/**", "src/cli/ai/jev.rs", "src/cli/ai/jev/**"]
+  - name: "gateway"
+    description: "Anthropic Messages gateway in front of OpenAI-protocol upstreams"
+    examples: ["gateway: add responses upstream", "gateway: map refusal stop reason"]
+    file_patterns: ["src/gateway.rs", "src/gateway/**", "src/cli/ai/gateway.rs", "src/bin/anthropic_api_drift.rs", "tests/fixtures/gateway/**"]
+  - name: "cli"
+    description: "Command-line interface and argument parsing"
+    examples: ["cli: add twiddle contextual options", "cli: improve help text"]
+    file_patterns: ["src/cli.rs", "src/cli/**", "src/main.rs"]
+  - name: "browser"
+    description: "Browser bridge: drive authenticated requests through a browser tab"
+    examples: ["browser: add WebSocket bridge", "browser: support binary response bodies"]
+    file_patterns: ["src/browser.rs", "src/browser/**", "src/cli/browser/**", "src/cli/browser.rs"]
+  - name: "snowflake"
+    description: "Snowflake query service: authenticate-once SSO sessions on the daemon"
+    examples: ["snowflake: add account-agnostic session engine", "snowflake: map arbitrary rows to JSON"]
+    file_patterns: ["src/snowflake.rs", "src/snowflake/**", "src/cli/snowflake.rs", "src/daemon/services/snowflake.rs"]
+  - name: "sessions"
+    description: "Claude Code sessions tracker: cross-window live session state on the daemon"
+    examples: ["sessions: add cross-window session registry", "sessions: map hook events to state"]
+    file_patterns: ["src/sessions.rs", "src/sessions/**", "src/cli/sessions.rs", "src/daemon/services/sessions.rs"]
+  - name: "daemon"
+    description: "Daemon supervisor: control socket, lifecycle, service registry, menu-bar tray"
+    examples: ["daemon: add service registry", "daemon: update tray menu items in place"]
+    file_patterns: ["src/daemon.rs", "src/daemon/**", "src/cli/daemon.rs", "src/cli/daemon/**"]
+  - name: "git"
+    description: "Git operations and repository analysis"
+    examples: ["git: enhance commit parsing", "git: add branch analysis"]
+    file_patterns: ["src/git.rs", "src/git/**"]
+  - name: "mcp"
+    description: "MCP server implementation and tool handlers"
+    examples: ["mcp: add git_view_commits tool", "mcp: wire up stdio transport"]
+    file_patterns: ["src/mcp/**", "src/mcp.rs", "src/mcp_server.rs"]
+  - name: "request-log"
+    description: "Local append-only invocation + HTTP request log and its reader"
+    examples: ["request-log: add append-only log writer", "request-log: add omni-dev log reader"]
+    file_patterns: ["src/request_log.rs", "src/cli/log.rs", "src/cli/log/**"]
+  - name: "resources"
+    description: "Embedded reference content registry shared by CLI and MCP"
+    examples: ["resources: add jfm spec entry", "resources: extract specs into shared registry"]
+    file_patterns: ["src/resources.rs"]
+  - name: "data"
+    description: "Data structures and serialization"
+    examples: ["data: add context structures", "data: improve YAML output"]
+    file_patterns: ["src/data.rs", "src/data/**"]
+  - name: "transcript"
+    description: "Transcript fetching and formatting: source retrieval and subtitle conversion"
+    examples: ["transcript: add youtube transcript source", "transcript: support vtt output format"]
+    file_patterns: ["src/transcript.rs", "src/transcript/**", "src/cli/transcript.rs", "src/cli/transcript/**"]
+  - name: "worktrees"
+    description: "Worktrees registry: cross-window repo/worktree tracking and window management on the daemon"
+    examples: ["worktrees: add close-worktree op", "worktrees: fix ahead/behind lazy fetch"]
+    file_patterns: ["src/worktrees.rs", "src/worktrees/**"]
+  - name: "docs"
+    description: "Documentation and planning"
+    examples: ["docs: update twiddle plan", "docs: add context intelligence spec"]
+    file_patterns: ["docs/**", "*.md", "README.md"]
+  - name: "changelog"
+    description: "Changelog fragments and CHANGELOG.md entries"
+    examples: ["changelog: document the backup-dir absolutize fix", "changelog: add v0.9.0 entry"]
+    file_patterns: ["CHANGELOG.md", "editors/vscode/CHANGELOG.md", "changelog.d/**"]
+  - name: "release"
+    description: "Release process, versioning, and publishing"
+    examples: ["release: bump version to 1.2.0", "release: update changelog"]
+    file_patterns: [".github/workflows/release.yml", "CHANGELOG.md", "Cargo.toml"]
+  - name: "scopes"
+    description: "Commit scope definitions and configuration"
+    examples: ["scopes: add release scope", "scopes: update file patterns"]
+    file_patterns: [".omni-dev/scopes.yaml"]
+  - name: "vscode"
+    description: "VS Code companion extension for the worktrees service"
+    examples: ["vscode: add worktrees tree view", "vscode: add close-worktree menu"]
+    file_patterns: ["editors/vscode/**", "editors/**"]
+  - name: "website"
+    description: "Project promo site sources under website/"
+    examples: ["website: add landing page", "website: tweak SCSS theme"]
+    file_patterns: ["website/**"]
+  - name: "workflows"
+    description: "GitHub Actions workflow files"
+    examples: ["workflows: add commit check on push", "workflows: fix release permissions"]
+    file_patterns: [".github/workflows/**"]
+
+# Paths that legitimately belong to no scope, per the `lib` convention:
+# generic/shared utilities and top-level entry points that don't belong to
+# any single subsystem. Checked by `omni-dev config scopes lint` (#1475) and
+# guarded by `binary_config_scopes_lint_reports_a_clean_run` (#1469).
+#
+# Every entry needs a one-line justification. This list can rot — an entry
+# added to silence a failure looks just like a correct one — so keep it
+# small, and prefer adding a scope or extending a `file_patterns` entry.
+allow:
+  # Shared helpers (env, secrets, settings, HTTP) with no single owner.
+  - "src/utils.rs"
+  - "src/utils/**"
+  # Crate root and module declarations — spans every subsystem.
+  - "src/lib.rs"
+  # Fixtures shared by every subsystem's unit tests.
+  - "src/test_support.rs"
+  # Standalone helper binaries (ADF schema codegen/drift), not a subsystem.
+  - "src/bin/**"
+  # Embedded prompt/config templates consumed by many subsystems.
+  - "src/templates/**"
+  # Build-time git provenance constants; read by version reporting, no subsystem.
+  - "src/build_info.rs"
+  # Provider-neutral GitHub issue fetch + cache shared by jev route/verify-decision.
+  - "src/github_issues.rs"
+  - "src/github_issues/**"
+  # `gh` invocation counting (`run_gh`), shared by every GitHub call site.
+  - "src/github_metrics.rs"
+  - "src/github_metrics/**"
+  # `gh api rate_limit` resolution engine for the daemon budget monitor.
+  - "src/github_rate_limit.rs"
+  # PR check-badge resolution engine for the daemon worktrees poller.
+  - "src/pr_status.rs"
+  # Provider-neutral issue types (`GitProvider`, `IssueDoc`); GitHub-only slice.
+  - "src/provider.rs"

@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Crate releases only. The '!vscode-*' exclusion keeps the extension's own
+      # `vscode-v*` tags (handled by vscode-extension-release.yml) from also
+      # matching 'v*' and misfiring a crate release + cargo publish.
+      - 'v*'
+      - '!vscode-*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # The oldest glibc the Linux release binaries are allowed to need (#2178). The
+  # binaries link dynamically against the glibc of the image that builds them,
+  # so that image decides the oldest host they run on: 2.35 is Ubuntu 22.04. The
+  # Linux legs fail if a binary needs more, so a runner-image change is a failed
+  # build and not an archive that downloads fine and dies in the loader. Raise
+  # it on purpose, and update the floor stated in README.md and docs/RELEASE.md.
+  GLIBC_FLOOR: '2.35'
+
+jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    outputs:
+      upload_url: ${{ steps.create_release.outputs.upload_url }}
+      release_version: ${{ env.RELEASE_VERSION }}
+    steps:
+    - name: Get the release version from the tag
+      shell: bash
+      if: env.RELEASE_VERSION == ''
+      run: |
+        echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+        echo "version is: ${{ env.RELEASE_VERSION }}"
+    - name: Create GitHub release
+      id: create_release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ env.RELEASE_VERSION }}
+        release_name: ${{ env.RELEASE_VERSION }}
+        draft: false
+        prerelease: false
+
+  build-release:
+    name: Build Release
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [linux, linux-arm64, macos, win-msvc]
+        include:
+        # The Linux legs build on the image that sets GLIBC_FLOOR, never on a
+        # moving label such as `ubuntu-latest`, which would raise the floor
+        # unannounced when GitHub moves it to the next Ubuntu.
+        - build: linux
+          os: ubuntu-22.04
+          rust: stable
+          target: x86_64-unknown-linux-gnu
+          archive-name: omni-dev-linux.tar.gz
+        # Built natively on GitHub's hosted ARM64 runner (free for public
+        # repos) rather than cross-compiled, so the C dependencies need no
+        # cross linker or sysroot. `omni-dev-linux.tar.gz` stays x86_64.
+        - build: linux-arm64
+          os: ubuntu-22.04-arm
+          rust: stable
+          target: aarch64-unknown-linux-gnu
+          archive-name: omni-dev-linux-arm64.tar.gz
+        - build: macos
+          os: macos-latest
+          rust: stable
+          target: aarch64-apple-darwin
+          archive-name: omni-dev-macos-arm64.tar.gz
+        - build: win-msvc
+          os: windows-latest
+          rust: stable
+          target: x86_64-pc-windows-msvc
+          archive-name: omni-dev-windows.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ matrix.rust }}
+        target: ${{ matrix.target }}
+
+    - name: Build release binaries
+      run: cargo build --verbose --release --target ${{ matrix.target }} --features mcp --bin omni-dev --bin omni-dev-mcp
+
+    - name: Strip release binaries (everything but windows)
+      if: matrix.build != 'win-msvc'
+      run: |
+        strip "target/${{ matrix.target }}/release/omni-dev"
+        strip "target/${{ matrix.target }}/release/omni-dev-mcp"
+
+    - name: Check the glibc floor (linux only)
+      if: startsWith(matrix.build, 'linux')
+      run: |
+        python3 scripts/check_glibc_floor.py --floor "$GLIBC_FLOOR" \
+          "target/${{ matrix.target }}/release/omni-dev" \
+          "target/${{ matrix.target }}/release/omni-dev-mcp"
+
+    - name: Build archive
+      shell: bash
+      run: |
+        mkdir archive
+        cp LICENSE README.md archive/
+        if [ "${{ matrix.build }}" = "win-msvc" ]; then
+          cp "target/${{ matrix.target }}/release/omni-dev.exe" archive/
+          cp "target/${{ matrix.target }}/release/omni-dev-mcp.exe" archive/
+          cd archive
+          7z a "${{ matrix.archive-name }}" *
+        else
+          cp "target/${{ matrix.target }}/release/omni-dev" archive/
+          cp "target/${{ matrix.target }}/release/omni-dev-mcp" archive/
+          cd archive
+          tar czf "${{ matrix.archive-name }}" *
+        fi
+
+    - name: Upload release archive
+      uses: actions/upload-release-asset@v1.0.2
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ needs.create-release.outputs.upload_url }}
+        asset_path: archive/${{ matrix.archive-name }}
+        asset_name: ${{ matrix.archive-name }}
+        asset_content_type: application/octet-stream
+
+  publish-crates:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    needs: [create-release, build-release]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Publish
+      run: cargo publish --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
