@@ -144,8 +144,8 @@ The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-docum
 ## Rate limits and timeouts
 
 A request answered `429 Too Many Requests` is retried up to three times, waiting
-as the server asks; attachment uploads are not retried. If requests time out on a
-slow connection, raise `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` or
+as the server asks. If requests time out on a slow connection, raise
+`JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` or
 `JIRAIYA_HTTP_READ_TIMEOUT_SECS` (see
 [HTTP timeouts](configuration.md#http-timeouts)).
 
