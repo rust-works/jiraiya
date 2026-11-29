@@ -20,6 +20,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{
+    parse_version_date,
     ChildPage,
     CommentKind,
     ConfluenceAddCommentRequest,
@@ -2111,8 +2112,9 @@ fn percent_decode(s: &str) -> String {
 /// - `"previous"` — the version immediately before `relative_to`.
 /// - `"v-N"` (e.g. `"v-2"`) — the version `relative_to - N`.
 /// - Numeric (`"5"`) — that exact version; must be present in `versions`.
-/// - ISO 8601 date — the most recent version whose `created_at <=` the
-///   given date. Detected when the input contains `-` or `T`.
+/// - ISO 8601 date or timestamp — the most recent version created at or before
+///   it. Detected when the input contains `-` or `T`; see
+///   [`parse_version_date`] for how one without a time or offset is read.
 ///
 /// `relative_to` anchors `"previous"` and `"v-N"`. Pass the resolved `to`
 /// version when resolving `from`, so `previous` always means "one before
@@ -2157,10 +2159,11 @@ pub fn resolve_version(raw: &str, versions: &[PageVersion], relative_to: u32) ->
         return Ok(n);
     }
     if trimmed.contains('-') || trimmed.contains('T') {
-        // ISO 8601 date: pick the latest version with created_at <= date.
+        // ISO 8601 date: pick the latest version created at or before it.
         // `versions` is newest-first, so the first match wins.
+        let bound = parse_version_date(trimmed)?;
         for v in versions {
-            if !v.created_at.is_empty() && v.created_at.as_str() <= trimmed {
+            if v.created_instant().is_some_and(|at| at <= bound) {
                 return Ok(v.number);
             }
         }
@@ -5518,10 +5521,11 @@ mod tests {
     #[test]
     fn since_filter_parse_iso_date() {
         let f = SinceFilter::parse("2026-01-01T00:00:00Z").unwrap();
-        assert_eq!(
-            f,
-            SinceFilter::CreatedAt("2026-01-01T00:00:00Z".to_string())
-        );
+        assert_eq!(f, created_at("2026-01-01T00:00:00Z"));
+    }
+
+    fn created_at(timestamp: &str) -> SinceFilter {
+        SinceFilter::CreatedAt(timestamp.parse().unwrap())
     }
 
     // ── attachments ───────────────────────────────────────────────
@@ -5543,7 +5547,45 @@ mod tests {
     #[test]
     fn since_filter_parse_iso_date_no_time() {
         let f = SinceFilter::parse("2026-01-01").unwrap();
-        assert_eq!(f, SinceFilter::CreatedAt("2026-01-01".to_string()));
+        assert_eq!(f, created_at("2026-01-01T00:00:00Z"));
+    }
+
+    /// Timestamps are compared as instants, however they are written. The
+    /// API's own carry milliseconds.
+    #[test]
+    fn since_filter_compares_instants() {
+        let v = PageVersion {
+            number: 1,
+            created_at: "2026-05-01T10:00:00.250Z".to_string(),
+            author_id: String::new(),
+            message: String::new(),
+            minor_edit: false,
+        };
+        for at_or_before in [
+            "2026-05-01",
+            "2026-05-01T10:00:00Z",
+            "2026-05-01T10:00Z",
+            "2026-05-01T10:00:00",
+            "2026-05-01T21:00:00+11:00",
+            "2026-05-01T05:00:00-05:00",
+            "2026-05-01T10:00:00.250Z",
+        ] {
+            let filter = SinceFilter::parse(at_or_before).unwrap();
+            assert!(filter.matches(&v), "{at_or_before}");
+        }
+        for after in [
+            "2026-05-02",
+            "2026-05-01T10:00:01Z",
+            "2026-05-01T09:00:00-02:00",
+            "2026-05-01T10:00:00.251Z",
+        ] {
+            let filter = SinceFilter::parse(after).unwrap();
+            assert!(!filter.matches(&v), "{after}");
+        }
+        for invalid in ["2026-13-01", "2026-05-01T99:00:00Z", "last-week"] {
+            let err = SinceFilter::parse(invalid).unwrap_err();
+            assert!(err.to_string().contains("ISO 8601"), "{err}");
+        }
     }
 
     #[test]
@@ -5596,9 +5638,9 @@ mod tests {
             message: String::new(),
             minor_edit: false,
         };
-        assert!(SinceFilter::CreatedAt("2026-04-01T00:00:00Z".to_string()).matches(&v));
-        assert!(SinceFilter::CreatedAt("2026-05-01T00:00:00Z".to_string()).matches(&v));
-        assert!(!SinceFilter::CreatedAt("2026-06-01T00:00:00Z".to_string()).matches(&v));
+        assert!(created_at("2026-04-01T00:00:00Z").matches(&v));
+        assert!(created_at("2026-05-01T00:00:00Z").matches(&v));
+        assert!(!created_at("2026-06-01T00:00:00Z").matches(&v));
     }
 
     #[test]
@@ -5610,7 +5652,7 @@ mod tests {
             message: String::new(),
             minor_edit: false,
         };
-        assert!(!SinceFilter::CreatedAt("2026-01-01".to_string()).matches(&v));
+        assert!(!created_at("2026-01-01T00:00:00Z").matches(&v));
     }
 
     // ── ConfluenceVersionEntry deserialization ────────────────────
@@ -7261,11 +7303,33 @@ mod tests {
         // so the latest version at-or-before is v4.
         assert_eq!(resolve_version("2026-05-08T11:00:00Z", &v, 5).unwrap(), 4);
         assert_eq!(resolve_version("2026-05-09T10:00:00Z", &v, 5).unwrap(), 5);
-        // Date-only: Confluence returns full timestamps; lexicographic
-        // compare against `2026-05-07` matches versions with empty
-        // created_at NOT, but matches v with `2026-05-07T...` only when
-        // the timestamp is `<= "2026-05-07"`. Use a clearly past value.
+        // A date alone is its midnight, before that day's version.
         assert_eq!(resolve_version("2026-05-06", &v, 5).unwrap(), 1);
+    }
+
+    #[test]
+    fn resolve_version_compares_instants_not_strings() {
+        let v = vec![
+            version_at(2, "2026-05-08T10:00:00.500Z"),
+            version_at(1, "2026-05-07T10:00:00.500Z"),
+        ];
+        // 20:00 at +11:00 is 09:00 UTC, an hour before version 2.
+        for (reference, expected) in [
+            ("2026-05-08T20:00:00+11:00", 1),
+            ("2026-05-08T22:00:00+11:00", 2),
+            ("2026-05-08T06:00:00-05:00", 2),
+            ("2026-05-08T10:00:00Z", 1),
+            ("2026-05-08T10:00:01Z", 2),
+            ("2026-05-08T10:00:00.500Z", 2),
+        ] {
+            assert_eq!(
+                resolve_version(reference, &v, 2).unwrap(),
+                expected,
+                "{reference}"
+            );
+        }
+        let err = resolve_version("2026-05-99", &v, 2).unwrap_err();
+        assert!(err.to_string().contains("ISO 8601"), "{err}");
     }
 
     #[test]

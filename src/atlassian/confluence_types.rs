@@ -722,15 +722,36 @@ pub struct PageVersion {
     pub minor_edit: bool,
 }
 
+impl PageVersion {
+    /// When the version was created, if the API said.
+    pub(crate) fn created_instant(&self) -> Option<jiff::Timestamp> {
+        self.created_at.parse().ok()
+    }
+}
+
+/// Parses an ISO 8601 date or timestamp as an instant. A timestamp without an
+/// offset is in UTC, and a date alone is its midnight in UTC.
+pub(crate) fn parse_version_date(raw: &str) -> Result<jiff::Timestamp> {
+    raw.parse::<jiff::Timestamp>()
+        .or_else(|_| {
+            raw.parse::<jiff::civil::DateTime>()
+                .and_then(|local| jiff::tz::Offset::UTC.to_timestamp(local))
+        })
+        .with_context(|| {
+            format!(
+                "Invalid ISO 8601 date \"{raw}\"; expected e.g. \"2026-01-31\" or \
+                 \"2026-01-31T12:00:00Z\""
+            )
+        })
+}
+
 /// Filter applied to a version listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinceFilter {
     /// Keep versions whose `number >= n`.
     Version(u32),
-    /// Keep versions whose `created_at >= iso` (lexicographic compare on
-    /// ISO 8601 strings — ordering is correct as long as the timestamps
-    /// are fully qualified with offsets, which Confluence's API guarantees).
-    CreatedAt(String),
+    /// Keep versions created at or after this instant.
+    CreatedAt(jiff::Timestamp),
 }
 
 impl SinceFilter {
@@ -749,7 +770,7 @@ impl SinceFilter {
             return Ok(Self::Version(n));
         }
         if trimmed.contains('-') || trimmed.contains('T') {
-            return Ok(Self::CreatedAt(trimmed.to_string()));
+            return parse_version_date(trimmed).map(Self::CreatedAt);
         }
         anyhow::bail!(
             "`since` must be a numeric version (e.g. \"5\") or ISO 8601 date \
@@ -761,14 +782,8 @@ impl SinceFilter {
     pub(crate) fn matches(&self, version: &PageVersion) -> bool {
         match self {
             Self::Version(min) => version.number >= *min,
-            Self::CreatedAt(min) => {
-                if version.created_at.is_empty() {
-                    // Tolerate missing timestamps: treat as too-old.
-                    false
-                } else {
-                    version.created_at.as_str() >= min.as_str()
-                }
-            }
+            // A missing timestamp is treated as too old.
+            Self::CreatedAt(min) => version.created_instant().is_some_and(|at| at >= *min),
         }
     }
 }

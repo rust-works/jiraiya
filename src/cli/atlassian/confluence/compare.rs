@@ -26,8 +26,10 @@ pub struct CompareCommand {
     /// Confluence page ID.
     pub id: String,
 
-    /// `from` version reference. Accepts `latest`, `previous`, `v-N`,
-    /// a numeric version, or an ISO 8601 date.
+    /// `from` version reference. Accepts `latest`, `previous`, `v-N`, a
+    /// numeric version, or an ISO 8601 date or timestamp, meaning the latest
+    /// version at or before it. Without an offset it is UTC; a date alone is
+    /// its midnight.
     #[arg(long, default_value = "previous")]
     pub from: String,
 
@@ -44,9 +46,16 @@ pub struct CompareCommand {
     #[arg(long, default_value = "body,title,metadata")]
     pub include: String,
 
-    /// When set, runs of whitespace inside text nodes are collapsed to a
-    /// single space before diffing.
-    #[arg(long, default_value_t = true)]
+    /// Collapses runs of whitespace inside text to a single space before
+    /// diffing. Pass `--ignore-whitespace=false` to report whitespace changes.
+    #[arg(
+        long,
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        require_equals = true,
+        action = clap::ArgAction::Set
+    )]
     pub ignore_whitespace: bool,
 
     /// Drop section deltas with fewer than this many characters of total
@@ -241,6 +250,7 @@ pub async fn run_compare(
         to_title: to_item.title,
         from_labels: Vec::new(),
         to_labels: Vec::new(),
+        exact_whitespace: !cmd.ignore_whitespace,
     };
 
     // 7. Build filter and renderer arguments.
@@ -339,7 +349,7 @@ pub async fn run_compare_section(
     let from_doc = adf_from_item_body(&from_item, "from")?;
     let to_doc = adf_from_item_body(&to_item, "to")?;
     let opts = DiffOptions {
-        ignore_whitespace: true,
+        ignore_whitespace: !cur.exact_whitespace,
     };
     let diff = diff_documents(&from_doc, &to_doc, &opts);
     render_section(&diff, cur, format)
@@ -436,6 +446,45 @@ mod tests {
         assert_eq!(Detail::from(DetailArg::Summary), Detail::Summary);
         assert_eq!(Detail::from(DetailArg::Outline), Detail::Outline);
         assert_eq!(Detail::from(DetailArg::Full), Detail::Full);
+    }
+
+    #[test]
+    fn ignore_whitespace_is_on_by_default_and_can_be_turned_off() {
+        let parse = |args: &[&str]| {
+            let argv = std::iter::once(&"run").chain(args);
+            CompareCommand::try_parse_from(argv).unwrap()
+        };
+        assert!(parse(&["12"]).ignore_whitespace);
+        assert!(parse(&["--ignore-whitespace", "12"]).ignore_whitespace);
+        assert!(parse(&["--ignore-whitespace=true", "12"]).ignore_whitespace);
+        let off = parse(&["--ignore-whitespace=false", "12"]);
+        assert!(!off.ignore_whitespace);
+        assert_eq!(off.id, "12");
+    }
+
+    /// A drill-in compares whitespace as the run that made its cursor did.
+    #[tokio::test]
+    async fn run_compare_section_keeps_the_runs_whitespace_setting() {
+        let (server, api) = setup_api().await;
+        mount_versions(&server, "12", json!([{"number": 2}, {"number": 1}])).await;
+        mount_page(&server, "12", 1, "T", "a b").await;
+        mount_page(&server, "12", 2, "T", "a  b").await;
+        mount_space(&server).await;
+
+        for (ignore_whitespace, change) in [(true, "unchanged"), (false, "modified")] {
+            let mut command = cmd("12");
+            command.ignore_whitespace = ignore_whitespace;
+            let out = run_compare(&api, &server.uri(), &command).await.unwrap();
+            assert_eq!(
+                out.summary.by_kind.sections_modified,
+                u32::from(!ignore_whitespace)
+            );
+            let cursor = Cursor::decode(&out.sections[0].cursor).unwrap();
+            let text = run_compare_section(&api, &cursor, SectionFormat::Unified)
+                .await
+                .unwrap();
+            assert!(text.contains(change), "{text}");
+        }
     }
 
     #[test]
@@ -541,6 +590,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let text = run_compare_section(&api, &cur, SectionFormat::Unified)
             .await
@@ -850,6 +900,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let text = run_compare_section(&api, &cur, SectionFormat::Unified)
             .await
@@ -910,6 +961,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let cmd = CompareSectionCommand {
             cursor: cur.encode().unwrap(),
@@ -977,6 +1029,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let cmd = CompareSectionCommand {
             cursor: cur.encode().unwrap(),
@@ -1124,6 +1177,7 @@ mod tests {
             from_v: 1,
             to_v: 2,
             section_path: "/h2#background".to_string(),
+            exact_whitespace: false,
         };
         let group = CompareCommandGroup {
             command: CompareSubcommands::Section(CompareSectionCommand {

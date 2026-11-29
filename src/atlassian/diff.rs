@@ -6,16 +6,22 @@
 //! sections, and emits per-block change records rather than character-level
 //! deltas over a serialization. See the design notes in issue #706.
 //!
+//! A block changes when its text does, and also when only its marks,
+//! attributes or the arrangement of its children do: a link's URL, bold, a
+//! panel's type, a status colour, a task's state or a macro's parameters. The
+//! `localId`s that Confluence assigns are not part of a block's content.
+//!
 //! Node identity uses a three-tier matcher:
 //!
 //! 1. **Natural-key**: `attrs.localId` for `table` / `tableRow` / `tableCell`,
 //!    `attrs.id` for `media` / `mention`, `attrs.url` for `inlineCard` /
 //!    `blockCard`, top-level `localId` for `expand` / `nestedExpand`.
 //! 2. **Content-hash**: stable hash of the canonicalized subtree, bucketed
-//!    by node type. Catches "moved without edit" cases.
+//!    by node type. Catches "moved without edit" cases. Blocks that match
+//!    exactly are paired before blocks that share only their text.
 //! 3. **Positional**: index-based pairing of the residual.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use serde::Serialize;
@@ -50,6 +56,8 @@ pub struct DiffStats {
     pub paragraphs_modified: u32,
     /// Table edits (one or more cell changes).
     pub tables_modified: u32,
+    /// Blocks whose marks, attributes or arrangement changed.
+    pub blocks_reformatted: u32,
     /// Total characters added across all prose deltas.
     pub chars_added: u32,
     /// Total characters removed across all prose deltas.
@@ -108,6 +116,20 @@ pub enum NodeDelta {
     List(ListDelta),
     /// A block changed but no specialized renderer is wired up.
     Opaque(OpaqueDelta),
+    /// Marks, attributes or the arrangement of a block changed. It stands
+    /// alone when the text is the same, and otherwise follows the text delta.
+    Formatting(FormattingDelta),
+}
+
+/// Changes to a block that its text does not show.
+#[derive(Debug, Clone, Serialize)]
+pub struct FormattingDelta {
+    /// ADF node type that changed.
+    pub node_type: String,
+    /// Plain text of the block, from the `to` side.
+    pub text: String,
+    /// One description per change.
+    pub changes: Vec<String>,
 }
 
 /// Snapshot of a block as plain text, used for added/removed entries.
@@ -212,22 +234,20 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
     }
 
     let mut sections: Vec<SectionDiff> = Vec::new();
-    let mut stats = DiffStats::default();
     let mut matched_from: HashSet<usize> = HashSet::new();
 
     for (to_idx, to_section) in to_sections.iter().enumerate() {
         if let Some(&from_idx) = from_by_path.get(&to_section.path) {
             matched_from.insert(from_idx);
             let from_section = &from_sections[from_idx];
-            let deltas = diff_blocks(&from_section.blocks, &to_section.blocks, opts);
-            for delta in &deltas {
-                accumulate_delta(&mut stats, delta);
-            }
+            let mut deltas = match (&from_section.heading_node, &to_section.heading_node) {
+                (Some(from_heading), Some(to_heading)) => diff_node(from_heading, to_heading, opts),
+                _ => Vec::new(),
+            };
+            deltas.extend(diff_blocks(&from_section.blocks, &to_section.blocks, opts));
             let change = if !deltas.is_empty() {
-                stats.sections_modified += 1;
                 ChangeKind::Modified
             } else if from_idx != to_idx {
-                stats.sections_moved += 1;
                 ChangeKind::Moved
             } else {
                 ChangeKind::Unchanged
@@ -239,12 +259,11 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
                 deltas,
             });
         } else {
-            stats.sections_added += 1;
             sections.push(SectionDiff {
                 heading: to_section.heading.clone(),
                 path: to_section.path.clone(),
                 change: ChangeKind::Added,
-                deltas: snapshot_blocks(&to_section.blocks),
+                deltas: snapshot_blocks(&to_section.blocks, NodeDelta::Added),
             });
         }
     }
@@ -252,16 +271,16 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
     // Append removed sections in their original order.
     for (from_idx, from_section) in from_sections.iter().enumerate() {
         if !matched_from.contains(&from_idx) {
-            stats.sections_removed += 1;
             sections.push(SectionDiff {
                 heading: from_section.heading.clone(),
                 path: from_section.path.clone(),
                 change: ChangeKind::Removed,
-                deltas: snapshot_blocks(&from_section.blocks),
+                deltas: snapshot_blocks(&from_section.blocks, NodeDelta::Removed),
             });
         }
     }
 
+    let stats = aggregate_stats(&sections);
     Diff { sections, stats }
 }
 
@@ -427,6 +446,379 @@ fn normalize_whitespace(s: &str) -> String {
     out.trim().to_string()
 }
 
+// ── Shapes: everything a block says ─────────────────────────────────
+
+/// Longest attribute value or marked text quoted in a change description.
+const QUOTE_CHARS: usize = 60;
+
+/// Most change descriptions reported for one block.
+const MAX_CHANGES: usize = 10;
+
+/// The content of a node in a form that compares equal exactly when two nodes
+/// say the same thing: without `localId`s, with marks and attributes in a fixed
+/// order, and with adjacent text of the same marks joined.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Shape {
+    node_type: String,
+    /// Attribute values as JSON, keyed by dotted path.
+    attrs: BTreeMap<String, String>,
+    /// Marks on the node itself.
+    marks: BTreeSet<String>,
+    children: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Part {
+    Text {
+        marks: BTreeSet<String>,
+        text: String,
+    },
+    Node(Shape),
+}
+
+fn shapes(nodes: &[AdfNode], opts: &DiffOptions) -> Vec<Shape> {
+    nodes.iter().map(|node| shape_of(node, opts)).collect()
+}
+
+fn shape_of(node: &AdfNode, opts: &DiffOptions) -> Shape {
+    let mut attrs = BTreeMap::new();
+    if let Some(value) = &node.attrs {
+        flatten_attrs("", value, &mut attrs);
+    }
+    if let Some(value) = &node.parameters {
+        flatten_attrs("parameters", value, &mut attrs);
+    }
+
+    let mut runs: Vec<Part> = Vec::new();
+    if let Some(text) = &node.text {
+        push_text(&mut runs, BTreeSet::new(), text);
+    }
+    for child in node.content.iter().flatten() {
+        if child.node_type == "text" {
+            let text = child.text.as_deref().unwrap_or_default();
+            push_text(&mut runs, mark_signatures(child), text);
+        } else if !(opts.ignore_whitespace && child.node_type == "hardBreak") {
+            runs.push(Part::Node(shape_of(child, opts)));
+        }
+    }
+
+    let children = if opts.ignore_whitespace {
+        // Joined again, since a run of whitespace alone leaves its neighbours
+        // side by side.
+        let mut normalized = Vec::with_capacity(runs.len());
+        for part in runs {
+            match part {
+                Part::Text { marks, text } => {
+                    let text = normalize_whitespace(&text);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    match normalized.last_mut() {
+                        Some(Part::Text {
+                            marks: last,
+                            text: joined,
+                        }) if *last == marks => {
+                            joined.push(' ');
+                            joined.push_str(&text);
+                        }
+                        _ => normalized.push(Part::Text { marks, text }),
+                    }
+                }
+                node @ Part::Node(_) => normalized.push(node),
+            }
+        }
+        normalized
+    } else {
+        runs
+    };
+
+    Shape {
+        node_type: node.node_type.clone(),
+        attrs,
+        marks: mark_signatures(node),
+        children,
+    }
+}
+
+/// Appends `text`, joining it to a preceding run with the same marks.
+fn push_text(parts: &mut Vec<Part>, marks: BTreeSet<String>, text: &str) {
+    match parts.last_mut() {
+        Some(Part::Text {
+            marks: last,
+            text: joined,
+        }) if *last == marks => joined.push_str(text),
+        _ => parts.push(Part::Text {
+            marks,
+            text: text.to_string(),
+        }),
+    }
+}
+
+fn flatten_attrs(path: &str, value: &serde_json::Value, out: &mut BTreeMap<String, String>) {
+    match value {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if key == "localId" {
+                    continue;
+                }
+                let path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                flatten_attrs(&path, value, out);
+            }
+        }
+        other => {
+            out.insert(path.to_string(), other.to_string());
+        }
+    }
+}
+
+/// Each mark of a node as `type` or `type(key="value", ...)`.
+fn mark_signatures(node: &AdfNode) -> BTreeSet<String> {
+    node.marks
+        .iter()
+        .flatten()
+        .map(|mark| {
+            let mut attrs = BTreeMap::new();
+            if let Some(value) = &mark.attrs {
+                flatten_attrs("", value, &mut attrs);
+            }
+            if attrs.is_empty() {
+                return mark.mark_type.clone();
+            }
+            let attrs: Vec<String> = attrs
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            format!("{}({})", mark.mark_type, attrs.join(", "))
+        })
+        .collect()
+}
+
+/// Describes how `to` differs from `from`, for two blocks with the same text.
+fn describe_changes(from: &Shape, to: &Shape) -> Vec<String> {
+    let mut changes = Vec::new();
+    describe_into(from, to, &mut changes);
+    if changes.is_empty() {
+        changes.push(format!("{}: content rearranged", to.node_type));
+    }
+    limit_changes(changes)
+}
+
+fn describe_into(from: &Shape, to: &Shape, out: &mut Vec<String>) {
+    if from == to {
+        return;
+    }
+    let name = &to.node_type;
+    let new_keys = to.attrs.keys().filter(|key| !from.attrs.contains_key(*key));
+    for key in from.attrs.keys().chain(new_keys) {
+        let (before, after) = (from.attrs.get(key), to.attrs.get(key));
+        if before != after {
+            let show = |value: Option<&String>| {
+                value.map_or_else(|| "unset".to_string(), |v| quote_limit(v))
+            };
+            out.push(format!("{name} {key}: {} → {}", show(before), show(after)));
+        }
+    }
+    for mark in from.marks.difference(&to.marks) {
+        out.push(format!("{name} mark {} removed", quote_limit(mark)));
+    }
+    for mark in to.marks.difference(&from.marks) {
+        out.push(format!("{name} mark {} added", quote_limit(mark)));
+    }
+
+    let (before, after) = (marked_text(from), marked_text(to));
+    let new_marks = after.keys().filter(|mark| !before.contains_key(*mark));
+    for mark in before.keys().chain(new_marks) {
+        let label = quote_limit(mark);
+        match (before.get(mark), after.get(mark)) {
+            (Some(old), None) => {
+                out.push(format!("{label} removed from \"{}\"", quote_limit(old)));
+            }
+            (None, Some(new)) => {
+                out.push(format!("{label} added to \"{}\"", quote_limit(new)));
+            }
+            (Some(old), Some(new)) if old != new => out.push(format!(
+                "{label} moved from \"{}\" to \"{}\"",
+                quote_limit(old),
+                quote_limit(new)
+            )),
+            _ => {}
+        }
+    }
+
+    let (before, after) = (child_nodes(from), child_nodes(to));
+    let types =
+        |nodes: &[&Shape]| -> Vec<String> { nodes.iter().map(|n| n.node_type.clone()).collect() };
+    if types(&before) != types(&after) {
+        out.push(format!(
+            "{name} children: [{}] → [{}]",
+            types(&before).join(", "),
+            types(&after).join(", ")
+        ));
+        return;
+    }
+    let sorted = |nodes: &[&Shape]| {
+        let mut nodes: Vec<Shape> = nodes.iter().copied().cloned().collect();
+        nodes.sort();
+        nodes
+    };
+    if before != after && sorted(&before) == sorted(&after) {
+        out.push(format!("{name}: children reordered"));
+        return;
+    }
+    for (from, to) in before.iter().zip(after) {
+        describe_into(from, to, out);
+    }
+}
+
+/// The text each mark covers among the direct children of a node.
+fn marked_text(shape: &Shape) -> BTreeMap<&str, String> {
+    let mut covered: BTreeMap<&str, String> = BTreeMap::new();
+    for part in &shape.children {
+        if let Part::Text { marks, text } = part {
+            for mark in marks {
+                covered.entry(mark).or_default().push_str(text);
+            }
+        }
+    }
+    covered
+}
+
+fn child_nodes(shape: &Shape) -> Vec<&Shape> {
+    shape
+        .children
+        .iter()
+        .filter_map(|part| match part {
+            Part::Node(node) => Some(node),
+            Part::Text { .. } => None,
+        })
+        .collect()
+}
+
+/// Describes the marks and attributes that appeared or disappeared anywhere
+/// in a block whose text changed too. Text moving under an unchanged mark is
+/// part of the text delta.
+fn feature_changes(from: &Shape, to: &Shape) -> Vec<String> {
+    let (mut before, mut after) = (BTreeSet::new(), BTreeSet::new());
+    collect_features(from, &mut before);
+    collect_features(to, &mut after);
+    let removed = before
+        .difference(&after)
+        .map(|feature| format!("{} removed", quote_limit(feature)));
+    let added = after
+        .difference(&before)
+        .map(|feature| format!("{} added", quote_limit(feature)));
+    limit_changes(removed.chain(added).collect())
+}
+
+fn collect_features(shape: &Shape, out: &mut BTreeSet<String>) {
+    for (key, value) in &shape.attrs {
+        out.insert(format!("{} {key}={value}", shape.node_type));
+    }
+    for mark in &shape.marks {
+        out.insert(format!("{} mark {mark}", shape.node_type));
+    }
+    for part in &shape.children {
+        match part {
+            Part::Text { marks, .. } => out.extend(marks.iter().cloned()),
+            Part::Node(node) => collect_features(node, out),
+        }
+    }
+}
+
+/// Drops repeated descriptions and keeps the list short.
+fn limit_changes(changes: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut changes: Vec<String> = changes
+        .into_iter()
+        .filter(|change| seen.insert(change.clone()))
+        .collect();
+    if changes.len() > MAX_CHANGES {
+        let more = changes.len() - MAX_CHANGES;
+        changes.truncate(MAX_CHANGES);
+        changes.push(format!("(+{more} more)"));
+    }
+    changes
+}
+
+fn quote_limit(value: &str) -> String {
+    match value.char_indices().nth(QUOTE_CHARS) {
+        Some((end, _)) => format!("{}…", &value[..end]),
+        None => value.to_string(),
+    }
+}
+
+/// What changed besides the text in a table that has cell edits.
+fn table_formatting_changes(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Vec<String> {
+    let mut changes = own_changes(from, to, opts);
+    for (from_row, to_row) in table_rows(from).iter().zip(table_rows(to)) {
+        for (from_cell, to_cell) in from_row.iter().zip(to_row) {
+            changes.extend(paired_changes(from_cell, to_cell, opts));
+        }
+    }
+    limit_changes(changes)
+}
+
+/// What changed besides the text in a list that has item edits. Items are
+/// paired as [`diff_list`] pairs them: equal text first, then by position.
+fn list_formatting_changes(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Vec<String> {
+    let mut changes = own_changes(from, to, opts);
+    let mut from_left: Vec<&AdfNode> = from.content.iter().flatten().collect();
+    let mut to_left: Vec<&AdfNode> = to.content.iter().flatten().collect();
+    // Items that are the same in every respect have nothing to report, and
+    // pairing them first keeps equal texts from being crossed.
+    from_left.retain(|item| {
+        let shape = shape_of(item, opts);
+        match to_left.iter().position(|t| shape_of(t, opts) == shape) {
+            Some(pos) => {
+                to_left.remove(pos);
+                false
+            }
+            None => true,
+        }
+    });
+    from_left.retain(|item| {
+        let text = extract_text(item, opts);
+        match to_left.iter().position(|t| extract_text(t, opts) == text) {
+            Some(pos) => {
+                changes.extend(paired_changes(item, to_left.remove(pos), opts));
+                false
+            }
+            None => true,
+        }
+    });
+    for (from_item, to_item) in from_left.into_iter().zip(to_left) {
+        changes.extend(paired_changes(from_item, to_item, opts));
+    }
+    limit_changes(changes)
+}
+
+/// Changes to the attributes and marks of a container itself.
+fn own_changes(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Vec<String> {
+    let bare = |node: &AdfNode| Shape {
+        children: Vec::new(),
+        ..shape_of(node, opts)
+    };
+    let mut changes = Vec::new();
+    describe_into(&bare(from), &bare(to), &mut changes);
+    changes
+}
+
+fn paired_changes(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Vec<String> {
+    let (before, after) = (shape_of(from, opts), shape_of(to, opts));
+    if extract_text(from, opts) == extract_text(to, opts) {
+        let mut changes = Vec::new();
+        describe_into(&before, &after, &mut changes);
+        changes
+    } else {
+        feature_changes(&before, &after)
+    }
+}
+
 // ── Block-level diff with three-tier matching ───────────────────────
 
 fn diff_blocks(from: &[AdfNode], to: &[AdfNode], opts: &DiffOptions) -> Vec<NodeDelta> {
@@ -436,9 +828,7 @@ fn diff_blocks(from: &[AdfNode], to: &[AdfNode], opts: &DiffOptions) -> Vec<Node
     for pair in pairs {
         match pair {
             MatchPair::Both(fi, ti) => {
-                if let Some(delta) = diff_node(&from[fi], &to[ti], opts) {
-                    deltas.push(delta);
-                }
+                deltas.extend(diff_node(&from[fi], &to[ti], opts));
             }
             MatchPair::OnlyFrom(fi) => {
                 deltas.push(NodeDelta::Removed(snapshot_node(&from[fi], opts)));
@@ -447,6 +837,14 @@ fn diff_blocks(from: &[AdfNode], to: &[AdfNode], opts: &DiffOptions) -> Vec<Node
                 deltas.push(NodeDelta::Added(snapshot_node(&to[ti], opts)));
             }
         }
+    }
+    // Every block found its equal, so any difference left is one of order.
+    if deltas.is_empty() && shapes(from, opts) != shapes(to, opts) {
+        deltas.push(NodeDelta::Formatting(FormattingDelta {
+            node_type: "section".to_string(),
+            text: String::new(),
+            changes: vec!["blocks reordered".to_string()],
+        }));
     }
     deltas
 }
@@ -487,27 +885,30 @@ fn match_nodes(from: &[AdfNode], to: &[AdfNode]) -> Vec<MatchPair> {
         }
     }
 
-    // Tier 2: content-hash match on the residual, bucketed by node type.
-    let mut from_hashes: HashMap<(String, u64), Vec<usize>> = HashMap::new();
-    for (i, n) in from.iter().enumerate() {
-        if from_used[i] {
-            continue;
+    // Tier 2: content-hash match on the residual, bucketed by node type:
+    // first the blocks that are the same in every respect, then those with the
+    // same text.
+    for hash in [content_hash, text_hash] {
+        let mut from_hashes: HashMap<(String, u64), Vec<usize>> = HashMap::new();
+        for (i, n) in from.iter().enumerate() {
+            if from_used[i] {
+                continue;
+            }
+            from_hashes
+                .entry((n.node_type.clone(), hash(n)))
+                .or_default()
+                .push(i);
         }
-        from_hashes
-            .entry((n.node_type.clone(), content_hash(n)))
-            .or_default()
-            .push(i);
-    }
-    for (i, n) in to.iter().enumerate() {
-        if to_used[i] {
-            continue;
-        }
-        let h = content_hash(n);
-        if let Some(slots) = from_hashes.get_mut(&(n.node_type.clone(), h)) {
-            if let Some(fi) = slots.pop() {
-                pairs.push(MatchPair::Both(fi, i));
-                from_used[fi] = true;
-                to_used[i] = true;
+        for (i, n) in to.iter().enumerate() {
+            if to_used[i] {
+                continue;
+            }
+            if let Some(slots) = from_hashes.get_mut(&(n.node_type.clone(), hash(n))) {
+                if let Some(fi) = slots.pop() {
+                    pairs.push(MatchPair::Both(fi, i));
+                    from_used[fi] = true;
+                    to_used[i] = true;
+                }
             }
         }
     }
@@ -577,7 +978,15 @@ fn natural_key(node: &AdfNode) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Hash of everything a block says.
 fn content_hash(node: &AdfNode) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    shape_of(node, &DiffOptions::default()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Hash of a block's node types and text only.
+fn text_hash(node: &AdfNode) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hash_node(node, &mut hasher);
     hasher.finish()
@@ -597,14 +1006,36 @@ fn hash_node(node: &AdfNode, hasher: &mut impl Hasher) {
 
 // ── Per-node diff dispatch ──────────────────────────────────────────
 
-fn diff_node(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Option<NodeDelta> {
-    match from.node_type.as_str() {
+/// The deltas between two paired blocks: what happened to the text, then what
+/// happened besides.
+fn diff_node(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Vec<NodeDelta> {
+    let text_delta = match from.node_type.as_str() {
         "paragraph" | "blockquote" => diff_paragraph(from, to, opts),
         "codeBlock" => diff_code_block(from, to, opts),
         "table" => diff_table(from, to, opts),
         "bulletList" | "orderedList" | "taskList" => diff_list(from, to, opts),
         _ => diff_opaque(from, to, opts),
-    }
+    };
+    let (before, after) = (shape_of(from, opts), shape_of(to, opts));
+    let changes = if before == after {
+        Vec::new()
+    } else if text_delta.is_none() {
+        describe_changes(&before, &after)
+    } else {
+        match from.node_type.as_str() {
+            "table" => table_formatting_changes(from, to, opts),
+            "bulletList" | "orderedList" | "taskList" => list_formatting_changes(from, to, opts),
+            _ => feature_changes(&before, &after),
+        }
+    };
+    let formatting = (!changes.is_empty()).then(|| {
+        NodeDelta::Formatting(FormattingDelta {
+            node_type: to.node_type.clone(),
+            text: extract_text(to, opts),
+            changes,
+        })
+    });
+    text_delta.into_iter().chain(formatting).collect()
 }
 
 fn diff_paragraph(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Option<NodeDelta> {
@@ -753,7 +1184,7 @@ fn list_items(node: &AdfNode, opts: &DiffOptions) -> Vec<String> {
 fn diff_opaque(from: &AdfNode, to: &AdfNode, opts: &DiffOptions) -> Option<NodeDelta> {
     let from_text = extract_text(from, opts);
     let to_text = extract_text(to, opts);
-    if from_text == to_text && content_hash(from) == content_hash(to) {
+    if from_text == to_text {
         return None;
     }
     Some(NodeDelta::Opaque(OpaqueDelta {
@@ -772,12 +1203,14 @@ fn snapshot_node(node: &AdfNode, opts: &DiffOptions) -> NodeSnapshot {
     }
 }
 
-fn snapshot_blocks(blocks: &[AdfNode]) -> Vec<NodeDelta> {
+/// The blocks of a section that exists on one side only, each as `delta`
+/// (added or removed).
+fn snapshot_blocks(blocks: &[AdfNode], delta: fn(NodeSnapshot) -> NodeDelta) -> Vec<NodeDelta> {
     // Snapshots use no normalization — we just want plain text.
     let opts = DiffOptions::default();
     blocks
         .iter()
-        .map(|n| NodeDelta::Added(snapshot_node(n, &opts)))
+        .map(|n| delta(snapshot_node(n, &opts)))
         .collect()
 }
 
@@ -803,34 +1236,64 @@ fn word_counts(from: &str, to: &str) -> (u32, u32) {
 
 // ── Stats accumulation ───────────────────────────────────────────────
 
+/// Totals the changes of `sections`.
+pub(crate) fn aggregate_stats(sections: &[SectionDiff]) -> DiffStats {
+    let mut stats = DiffStats::default();
+    for section in sections {
+        match section.change {
+            ChangeKind::Added => stats.sections_added += 1,
+            ChangeKind::Removed => stats.sections_removed += 1,
+            ChangeKind::Modified => stats.sections_modified += 1,
+            ChangeKind::Moved => stats.sections_moved += 1,
+            ChangeKind::Unchanged => {}
+        }
+        for delta in &section.deltas {
+            accumulate_delta(&mut stats, delta);
+        }
+    }
+    stats
+}
+
 fn accumulate_delta(stats: &mut DiffStats, delta: &NodeDelta) {
     match delta {
         NodeDelta::Paragraph(p) => {
             stats.paragraphs_modified += 1;
-            stats.words_added += p.words_added;
-            stats.words_removed += p.words_removed;
-            let (ca, cr) = char_counts(&p.from_text, &p.to_text);
-            stats.chars_added += ca;
-            stats.chars_removed += cr;
+            count_text(stats, &p.from_text, &p.to_text);
         }
-        NodeDelta::CodeBlock(c) => {
-            let (ca, cr) = char_counts(&c.from_text, &c.to_text);
-            stats.chars_added += ca;
-            stats.chars_removed += cr;
-        }
-        NodeDelta::Table(_) => {
+        NodeDelta::CodeBlock(c) => count_text(stats, &c.from_text, &c.to_text),
+        NodeDelta::Table(t) => {
             stats.tables_modified += 1;
+            for cell in &t.cells {
+                count_text(stats, &cell.from_text, &cell.to_text);
+            }
         }
-        NodeDelta::Added(s) => {
-            stats.chars_added += s.text.chars().count() as u32;
-            stats.words_added += s.text.split_whitespace().count() as u32;
+        NodeDelta::List(l) => {
+            for item in &l.items_added {
+                count_text(stats, "", item);
+            }
+            for item in &l.items_removed {
+                count_text(stats, item, "");
+            }
+            for (from, to) in &l.items_modified {
+                count_text(stats, from, to);
+            }
         }
-        NodeDelta::Removed(s) => {
-            stats.chars_removed += s.text.chars().count() as u32;
-            stats.words_removed += s.text.split_whitespace().count() as u32;
-        }
-        NodeDelta::List(_) | NodeDelta::Opaque(_) => {}
+        NodeDelta::Added(s) => count_text(stats, "", &s.text),
+        NodeDelta::Removed(s) => count_text(stats, &s.text, ""),
+        NodeDelta::Opaque(o) => count_text(stats, &o.from_summary, &o.to_summary),
+        NodeDelta::Formatting(_) => stats.blocks_reformatted += 1,
     }
+}
+
+/// Adds the characters and words that turning `from` into `to` adds and
+/// removes.
+fn count_text(stats: &mut DiffStats, from: &str, to: &str) {
+    let (chars_added, chars_removed) = char_counts(from, to);
+    stats.chars_added += chars_added;
+    stats.chars_removed += chars_removed;
+    let (words_added, words_removed) = word_counts(from, to);
+    stats.words_added += words_added;
+    stats.words_removed += words_removed;
 }
 
 fn char_counts(from: &str, to: &str) -> (u32, u32) {
@@ -1369,11 +1832,255 @@ mod tests {
     #[test]
     fn snapshot_blocks_renders_each_block_as_added_delta() {
         let blocks = vec![p("alpha"), p("beta")];
-        let snaps = snapshot_blocks(&blocks);
+        let snaps = snapshot_blocks(&blocks, NodeDelta::Added);
         assert_eq!(snaps.len(), 2);
         for s in snaps {
             assert!(matches!(s, NodeDelta::Added(_)));
         }
+    }
+
+    // ── Changes the text does not show (issue 25) ─────────────────
+
+    fn node(value: serde_json::Value) -> AdfNode {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn paragraph(content: serde_json::Value) -> AdfNode {
+        node(json!({"type": "paragraph", "content": content}))
+    }
+
+    /// The change descriptions of the one formatting delta between two blocks
+    /// that have the same text.
+    fn reformatting(from: AdfNode, to: AdfNode) -> Vec<String> {
+        let diff = diff_documents(
+            &doc(vec![from]),
+            &doc(vec![to]),
+            &DiffOptions {
+                ignore_whitespace: true,
+            },
+        );
+        assert_eq!(diff.sections[0].change, ChangeKind::Modified);
+        assert_eq!(diff.stats.sections_modified, 1);
+        assert_eq!(diff.stats.blocks_reformatted, 1);
+        assert_eq!((diff.stats.chars_added, diff.stats.chars_removed), (0, 0));
+        match diff.sections[0].deltas.as_slice() {
+            [NodeDelta::Formatting(f)] => f.changes.clone(),
+            other => panic!("expected one formatting delta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changed_link_url_and_mark_are_reported() {
+        let linked = |href: &str| {
+            paragraph(json!([{"type": "text", "text": "docs", "marks": [
+                {"type": "link", "attrs": {"href": href}}
+            ]}]))
+        };
+        assert_eq!(
+            reformatting(linked("https://a.test"), linked("https://b.test")),
+            [
+                r#"link(href="https://a.test") removed from "docs""#,
+                r#"link(href="https://b.test") added to "docs""#,
+            ]
+        );
+
+        let plain = paragraph(json!([{"type": "text", "text": "some plain words"}]));
+        let bold = paragraph(json!([
+            {"type": "text", "text": "some "},
+            {"type": "text", "text": "plain", "marks": [{"type": "strong"}]},
+            {"type": "text", "text": " words"}
+        ]));
+        assert_eq!(reformatting(plain, bold), [r#"strong added to "plain""#]);
+    }
+
+    #[test]
+    fn changed_attributes_are_reported() {
+        let panel = |kind: &str| {
+            node(json!({"type": "panel", "attrs": {"panelType": kind},
+                        "content": [{"type": "paragraph",
+                                     "content": [{"type": "text", "text": "x"}]}]}))
+        };
+        assert_eq!(
+            reformatting(panel("info"), panel("warning")),
+            [r#"panel panelType: "info" → "warning""#]
+        );
+
+        let status = |color: &str| {
+            paragraph(json!([{"type": "status", "attrs": {"text": "OPEN", "color": color}}]))
+        };
+        assert_eq!(
+            reformatting(status("neutral"), status("green")),
+            [r#"status color: "neutral" → "green""#]
+        );
+
+        let task = |state: &str| {
+            node(json!({"type": "taskList", "content": [
+                {"type": "taskItem", "attrs": {"state": state},
+                 "content": [{"type": "text", "text": "task"}]}
+            ]}))
+        };
+        assert_eq!(
+            reformatting(task("TODO"), task("DONE")),
+            [r#"taskItem state: "TODO" → "DONE""#]
+        );
+
+        let toc = |level: &str| {
+            node(json!({"type": "extension", "attrs": {
+                "extensionKey": "toc",
+                "parameters": {"macroParams": {"maxLevel": {"value": level}}}
+            }}))
+        };
+        assert_eq!(
+            reformatting(toc("2"), toc("3")),
+            [r#"extension parameters.macroParams.maxLevel.value: "2" → "3""#]
+        );
+    }
+
+    #[test]
+    fn reordered_blocks_and_items_are_reported() {
+        let diff = diff_documents(
+            &doc(vec![p("one"), p("two")]),
+            &doc(vec![p("two"), p("one")]),
+            &DiffOptions::default(),
+        );
+        assert_eq!(diff.sections[0].change, ChangeKind::Modified);
+
+        let list = |items: [&str; 2]| {
+            AdfNode::bullet_list(
+                items
+                    .iter()
+                    .map(|item| AdfNode::list_item(vec![p(item)]))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            reformatting(list(["a", "b"]), list(["b", "a"])),
+            ["bulletList: children reordered"]
+        );
+    }
+
+    #[test]
+    fn local_ids_and_run_splits_are_not_changes() {
+        let from = paragraph(json!([{"type": "text", "text": "one two"}]));
+        let to = node(json!({
+            "type": "paragraph",
+            "attrs": {"localId": "abc"},
+            "content": [{"type": "text", "text": "one "}, {"type": "text", "text": "two"}]
+        }));
+        for ignore_whitespace in [true, false] {
+            let diff = diff_documents(
+                &doc(vec![from.clone()]),
+                &doc(vec![to.clone()]),
+                &DiffOptions { ignore_whitespace },
+            );
+            assert_eq!(diff.sections[0].change, ChangeKind::Unchanged);
+        }
+    }
+
+    #[test]
+    fn whitespace_alone_counts_only_when_not_ignored() {
+        let bold = |text: &str, tail: &str| {
+            paragraph(json!([
+                {"type": "text", "text": text, "marks": [{"type": "strong"}]},
+                {"type": "text", "text": tail}
+            ]))
+        };
+        let (from, to) = (bold("a  b ", "c"), bold("a b", " c"));
+        for (ignore_whitespace, expected) in
+            [(true, ChangeKind::Unchanged), (false, ChangeKind::Modified)]
+        {
+            let diff = diff_documents(
+                &doc(vec![from.clone()]),
+                &doc(vec![to.clone()]),
+                &DiffOptions { ignore_whitespace },
+            );
+            assert_eq!(diff.sections[0].change, expected);
+        }
+    }
+
+    #[test]
+    fn formatting_follows_a_text_change_in_the_same_block() {
+        let linked = |text: &str, href: &str| {
+            paragraph(json!([{"type": "text", "text": text, "marks": [
+                {"type": "link", "attrs": {"href": href}}
+            ]}]))
+        };
+        let tasks = |second: &str, state: &str| {
+            node(json!({"type": "taskList", "content": [
+                {"type": "taskItem", "attrs": {"state": state},
+                 "content": [{"type": "text", "text": "first"}]},
+                {"type": "taskItem", "attrs": {"state": "TODO"},
+                 "content": [{"type": "text", "text": second}]}
+            ]}))
+        };
+        let diff = diff_documents(
+            &doc(vec![
+                linked("old", "https://a.test"),
+                tasks("second", "TODO"),
+            ]),
+            &doc(vec![
+                linked("new", "https://b.test"),
+                tasks("changed", "DONE"),
+            ]),
+            &DiffOptions::default(),
+        );
+        match diff.sections[0].deltas.as_slice() {
+            [NodeDelta::Paragraph(_), NodeDelta::Formatting(link), NodeDelta::List(_), NodeDelta::Formatting(task)] =>
+            {
+                assert!(link.changes[0].contains("a.test"), "{link:?}");
+                assert!(link.changes[1].contains("b.test"), "{link:?}");
+                assert_eq!(task.changes, [r#"taskItem state: "TODO" → "DONE""#]);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Editing text under an unchanged mark is the text delta alone.
+        let diff = diff_documents(
+            &doc(vec![linked("old", "https://a.test")]),
+            &doc(vec![linked("new", "https://a.test")]),
+            &DiffOptions::default(),
+        );
+        assert!(matches!(
+            diff.sections[0].deltas.as_slice(),
+            [NodeDelta::Paragraph(_)]
+        ));
+    }
+
+    #[test]
+    fn heading_changes_modify_their_section() {
+        let heading = |marks: serde_json::Value| {
+            node(json!({"type": "heading", "attrs": {"level": 2},
+                        "content": [{"type": "text", "text": "Title", "marks": marks}]}))
+        };
+        let diff = diff_documents(
+            &doc(vec![heading(json!([]))]),
+            &doc(vec![heading(json!([{"type": "em"}]))]),
+            &DiffOptions::default(),
+        );
+        assert_eq!(diff.sections[0].change, ChangeKind::Modified);
+    }
+
+    #[test]
+    fn removed_sections_are_removals_and_every_edit_is_counted() {
+        let code = |text: &str| AdfNode::code_block(Some("rust"), text);
+        let list = |text: &str| AdfNode::bullet_list(vec![AdfNode::list_item(vec![p(text)])]);
+        let from = doc(vec![
+            p("abc"),
+            code("x"),
+            list("li"),
+            h(2, "Gone"),
+            p("four more"),
+        ]);
+        let to = doc(vec![p("abcde"), code("xyz"), list("list")]);
+        let diff = diff_documents(&from, &to, &DiffOptions::default());
+
+        let removed = diff.sections.last().unwrap();
+        assert_eq!(removed.change, ChangeKind::Removed);
+        assert!(matches!(removed.deltas.as_slice(), [NodeDelta::Removed(_)]));
+        // "de", "yz" and "st" added; "four more" removed.
+        assert_eq!(diff.stats.chars_added, 6);
+        assert_eq!(diff.stats.chars_removed, 9);
+        assert_eq!(diff.stats.words_removed, 5);
     }
 
     // ── Word/char counters ────────────────────────────────────────
