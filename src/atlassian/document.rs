@@ -21,6 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::fence::{classify_lines, FenceLine};
 use crate::atlassian::jira_types::{JiraCustomField, JiraIssue};
 
 /// A JFM document consisting of YAML frontmatter and a markdown body.
@@ -319,15 +320,25 @@ pub struct CustomFieldSection {
 /// `<!-- field: <name> (<id>) -->`. Everything before the first such
 /// separator is the primary body; each subsequent separator starts a new
 /// section whose content runs up to the next separator (or end of input).
+/// Lines inside a fenced code block are never separators.
 pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSection>) {
     // (marker_start, content_start, name, id)
     let mut markers: Vec<(usize, usize, String, String)> = Vec::new();
     let mut cursor = 0;
+    // Where the current section's content starts, and which of its lines are
+    // code: a marker quoted in a code block separates nothing.
+    let mut section_start = 0;
+    let mut kinds = classify_body(body);
 
     while cursor < body.len() {
         let Some(marker_start) = find_next_marker(body, cursor) else {
             break;
         };
+        let line = body[section_start..marker_start].matches('\n').count();
+        if kinds.get(line).is_some_and(|kind| *kind != FenceLine::Text) {
+            cursor = marker_start + 3;
+            continue;
+        }
 
         // Require exactly "---" on its own line, followed by "\n" (or "\r\n").
         let after_dashes = marker_start + 3;
@@ -343,6 +354,8 @@ pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSecti
         if let Some((name, id, content_start)) = parse_field_tag_line(body, after_nl) {
             markers.push((marker_start, content_start, name, id));
             cursor = content_start;
+            section_start = content_start;
+            kinds = classify_body(&body[section_start..]);
         } else {
             cursor = after_nl;
         }
@@ -369,6 +382,12 @@ pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSecti
     }
 
     (main_body, sections)
+}
+
+/// Classifies the lines of a body, or of the rest of one, by whether they are
+/// code.
+fn classify_body(body: &str) -> Vec<FenceLine> {
+    classify_lines(&body.split('\n').collect::<Vec<_>>())
 }
 
 /// Finds the next line-anchored `---` at or after `from`. A marker is
@@ -1177,6 +1196,32 @@ mod tests {
         assert_eq!(sections[0].name, "Acceptance Criteria");
         assert_eq!(sections[0].id, "customfield_10088");
         assert_eq!(sections[0].body, "- Item 1\n- Item 2");
+    }
+
+    /// Issue #6: a marker quoted in a code block is code, in the main body and
+    /// in a section.
+    #[test]
+    fn split_custom_sections_ignores_markers_in_code_blocks() {
+        let quoted = "```\n---\n<!-- field: Quoted (customfield_9) -->\n```";
+        let input = format!(
+            "{quoted}\n\n---\n<!-- field: AC (customfield_1) -->\n\n{quoted}\n\n---\n<!-- field: Notes (customfield_2) -->\n\nNotes body\n"
+        );
+        let (body, sections) = split_custom_sections(&input);
+        assert_eq!(body, quoted);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].id, "customfield_1");
+        assert_eq!(sections[0].body, quoted);
+        assert_eq!(sections[1].id, "customfield_2");
+        assert_eq!(sections[1].body, "Notes body");
+    }
+
+    /// A fence that is never closed does not hide the sections after it.
+    #[test]
+    fn split_custom_sections_ignores_unclosed_fences() {
+        let input = "```\n\n---\n<!-- field: AC (customfield_1) -->\n\nAC body\n";
+        let (body, sections) = split_custom_sections(input);
+        assert_eq!(body, "```");
+        assert_eq!(sections.len(), 1);
     }
 
     #[test]
