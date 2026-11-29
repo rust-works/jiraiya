@@ -3146,9 +3146,13 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
         );
     }
     let made = api.send_version_restore(&restore).await?;
+    let title = if params.restore_title {
+        " and its title"
+    } else {
+        ""
+    };
     Ok(format!(
-        "Restored version {version} of page {id} ({}) as version {made}.",
-        restore.title
+        "Restored version {version}{title} of page {id} as version {made}."
     ))
 }
 
@@ -8298,7 +8302,7 @@ mod tests {
         let text = restore_text(&api, &params).await.unwrap();
         assert_eq!(
             text,
-            "Restored version 2 of page 12345 (Plan) as version 4."
+            "Restored version 2 and its title of page 12345 as version 4."
         );
         let body: serde_json::Value = received_with(&server, "POST").await[0].body_json().unwrap();
         assert_eq!(
