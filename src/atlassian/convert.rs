@@ -3391,12 +3391,7 @@ pub fn adf_to_markdown_with_options(doc: &AdfDocument, opts: &RenderOptions) -> 
 
 /// Flattens an ADF document to plain text by concatenating all `text` nodes.
 ///
-/// Block boundaries (paragraph, heading, list item, table cell, etc.) are
-/// separated by a single space so a multi-paragraph anchor selection matches
-/// when the user copies the text without trailing/leading whitespace.
-///
-/// Used by [`crate::atlassian::confluence_api::ConfluenceApi::resolve_anchor`]
-/// to count occurrences of an inline-comment anchor on the live page body.
+/// Top-level blocks are separated by a single space.
 #[must_use]
 pub fn adf_to_plain_text(doc: &AdfDocument) -> String {
     let mut out = String::new();
