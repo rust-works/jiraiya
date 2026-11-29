@@ -845,6 +845,24 @@ comment system. JFM preserves these marks for round-trip fidelity:
 - A bracket of the highlighted text that has no partner is escaped, as in any
   bracketed or `:span` wrapper: `[item 12\] in the list]{annotation-id=...}`
 
+## Decision Lists
+
+```markdown
+:::decisions
+- <> Use PostgreSQL {localId=d-1}
+- <> Which queue? {localId=d-2 state=UNDECIDED}
+- <> Adopt the new API\
+  from the next release {localId=d-3}
+:::
+{localId=list-1}
+```
+
+Each item is one `- <>` line holding inline content. The text after a hard break
+goes on the next line, indented two spaces. A `{...}` block that the item's text
+ends with holds its `localId` and its `state`, which is `DECIDED` when absent.
+Braces that are text there are written `\{...}` when they could be taken for it.
+Any other line inside `:::decisions` is an error.
+
 ## Table Rendering Modes
 
 Tables use one of two rendering modes depending on cell complexity:
