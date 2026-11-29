@@ -207,7 +207,7 @@ ADF v1.
 |-------------------|----------------------------------------------------------|
 | `heading`         | `# H1` through `###### H6`                               |
 | `paragraph`       | Plain text                                               |
-| `codeBlock`       | Fenced code blocks (`` ``` ``)                           |
+| `codeBlock`       | Fenced code blocks (see [Code Blocks](#code-blocks))     |
 | `bulletList`      | `- item` or `* item`                                     |
 | `orderedList`     | `1. item`                                                |
 | `taskList`        | `- [ ] todo` / `- [x] done`                              |
@@ -313,6 +313,39 @@ code blocks with language `adf-unsupported`:
 On conversion back to ADF, these blocks are deserialized and restored to
 their original ADF structure, enabling lossless round-trips for unsupported
 content.
+
+A `codeBlock` that a fence cannot hold exactly is preserved the same way:
+one whose code contains a carriage return, or whose language has surrounding
+whitespace or a line break, or is literally `""` or `adf-unsupported`.
+
+## Code Blocks
+
+Code fences follow CommonMark:
+
+- A fence is three or more backticks (`` ``` ``) or tildes (`~~~`), indented
+  at most three spaces (relative to the list item it is in).
+- It is closed by a fence of the same character, at least as long, with nothing
+  after it. A block that is never closed runs to the end of the document, or of
+  the container around it.
+- The text after the opening fence is the language. A backtick fence cannot have
+  a backtick in it, so a line such as ```` ```inline``` ```` is an inline code
+  span. An empty language attribute is written ```` ```"" ````.
+- A fence's own indentation is removed from each line of the code.
+
+Directive fences (`:::`) inside a code block are code: they neither open nor
+close a container.
+
+ADF to JFM conversion writes three backticks, or a longer fence when the code
+itself contains a run of three or more, so that nothing in the code can close
+it. It uses tildes when the language contains a backtick.
+
+````markdown
+~~~markdown
+```shell
+echo hi
+```
+~~~
+````
 
 ## Content Model Constraints
 
@@ -540,7 +573,7 @@ The converter uses a line-oriented parser that processes blocks in order:
 1. Headings (`# ` through `###### `)
 2. Horizontal rules (`---`, `***`, `___`)
 3. Container directives (`:::name{attrs}` ... `:::`)
-4. Fenced code blocks (`` ``` ``)
+4. Fenced code blocks (`` ``` `` or `~~~`)
 5. Tables (pipe-delimited with separator row)
 6. Blockquotes (`> `)
 7. Lists (`- `, `* `, `1. `, `- [ ] `, `- [x] `)
@@ -810,6 +843,8 @@ specific ambiguity:
 |------------------------|---------------------------|-------------------------------------------|
 | `*` in text            | `\*`                      | Spurious bold/italic                      |
 | `` ` `` in text        | `` \` ``                  | Spurious code spans                       |
+| `~~~` in text          | `\~\~\~`                  | Spurious code fences                      |
+| `~` in struck text     | `\~`                      | Early end of the strikethrough            |
 | `[` `]` in link text   | `\[` `\]`                 | Link syntax ambiguity                     |
 | `http://` `https://`   | `\http://`                | Auto-link / inlineCard detection          |
 | `:name:` in text       | `\:name:`                 | Emoji shortcode parsing                   |

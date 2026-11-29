@@ -13,6 +13,7 @@ use crate::atlassian::directive::{
     is_container_close, try_parse_container_open, try_parse_inline_directive,
     try_parse_leaf_directive,
 };
+use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
 
@@ -89,6 +90,33 @@ fn is_sibling_marker(line: &str, content_indent: usize) -> bool {
     is_list_start(line) && leading_spaces(line) < content_indent
 }
 
+/// Returns the index of the line that closes a container directive whose
+/// content starts at `lines[start]`, or `None` if it is never closed.
+///
+/// Nested containers are counted, and lines of code are skipped: a `:::`
+/// inside a code block neither opens nor closes anything.
+fn find_container_end(lines: &[&str], start: usize, colon_count: usize) -> Option<usize> {
+    let mut fences = FenceScanner::default();
+    let mut depth: usize = 0;
+    let mut i = start;
+    while i < lines.len() {
+        if let Some(block) = fences.skip_block(lines, i) {
+            i = block.end;
+            continue;
+        }
+        let line = lines[i];
+        if try_parse_container_open(line).is_some() {
+            depth += 1;
+        } else if depth == 0 && is_container_close(line, colon_count) {
+            return Some(i);
+        } else if depth > 0 && is_container_close(line, 3) {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Line-oriented state machine for parsing markdown into ADF block nodes.
 struct MarkdownParser<'a> {
     lines: Vec<&'a str>,
@@ -152,6 +180,11 @@ impl<'a> MarkdownParser<'a> {
         full_text: &mut String,
         marker_indent: usize,
     ) {
+        // The first line of a code block ends in no hardBreak, whatever its
+        // info string ends in.
+        if CodeFence::open(full_text).is_some() {
+            return;
+        }
         self.collect_hardbreak_continuations_with_content_indent(full_text, marker_indent + 2);
     }
 
@@ -247,7 +280,12 @@ impl<'a> MarkdownParser<'a> {
     /// that nested content applies this same rule to *its own* leading run
     /// when it recurses, so multi-level surplus is removed by induction one
     /// level at a time.
-    fn collect_item_sub_lines(&mut self, marker_indent: usize) -> Vec<String> {
+    ///
+    /// Lines of code say nothing about the item's structure: they neither set
+    /// the surplus nor end the leading run, and lose at most the surplus their
+    /// own fence loses.  `first_line` is the text on the marker line, which may
+    /// be the opening fence of a code block.
+    fn collect_item_sub_lines(&mut self, marker_indent: usize, first_line: &str) -> Vec<String> {
         let mut sub_lines: Vec<String> = Vec::new();
         while !self.at_end() {
             let next = self.current_line();
@@ -283,21 +321,26 @@ impl<'a> MarkdownParser<'a> {
         // Dedent the surplus indentation ahead of the first nested marker
         // (issue #1735); see the doc comment above for why the dedent stops
         // there instead of covering the whole block.
+        let item_lines: Vec<&str> = std::iter::once(first_line)
+            .chain(sub_lines.iter().map(String::as_str))
+            .collect();
+        let kinds = classify_lines(&item_lines).split_off(1);
         let boundary = sub_lines
             .iter()
-            .position(|l| is_list_start(l))
+            .zip(&kinds)
+            .position(|(l, kind)| *kind == FenceLine::Text && is_list_start(l))
             .unwrap_or(sub_lines.len());
         let extra = sub_lines[..boundary]
             .iter()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| leading_spaces(l))
+            .zip(&kinds)
+            .filter(|(l, kind)| **kind != FenceLine::Content && !l.trim().is_empty())
+            .map(|(l, _)| leading_spaces(l))
             .min()
             .unwrap_or(0);
         if extra > 0 {
             for line in &mut sub_lines[..boundary] {
-                if !line.trim().is_empty() {
-                    line.replace_range(..extra, "");
-                }
+                let surplus = extra.min(leading_spaces(line));
+                line.replace_range(..surplus, "");
             }
         }
 
@@ -402,19 +445,17 @@ impl<'a> MarkdownParser<'a> {
     }
 
     fn try_code_block(&mut self) -> Result<Option<AdfNode>> {
-        let line = self.current_line();
-        if !is_code_fence_opener(line) {
+        let Some((fence, info)) = CodeFence::open(self.current_line()) else {
             return Ok(None);
-        }
+        };
 
-        let language = line[3..].trim();
-        let language = if language == "\"\"" {
+        let language = if info == "\"\"" {
             // Explicit empty language attr encoded as ```""
             Some(String::new())
-        } else if language.is_empty() {
+        } else if info.is_empty() {
             None
         } else {
-            Some(language.to_string())
+            Some(info.to_string())
         };
 
         self.advance();
@@ -422,11 +463,11 @@ impl<'a> MarkdownParser<'a> {
 
         while !self.at_end() {
             let line = self.current_line();
-            if line.starts_with("```") {
+            if fence.is_closed_by(line) {
                 self.advance();
                 break;
             }
-            code_lines.push(line);
+            code_lines.push(fence.strip_indent(line));
             self.advance();
         }
 
@@ -439,7 +480,12 @@ impl<'a> MarkdownParser<'a> {
             }
         }
 
-        Ok(Some(AdfNode::code_block(language.as_deref(), &code_text)))
+        let mut node = AdfNode::code_block(language.as_deref(), &code_text);
+        if code_text.is_empty() {
+            // ADF text nodes cannot be empty: an empty code block has none.
+            node.content = None;
+        }
+        Ok(Some(node))
     }
 
     fn try_blockquote(&mut self) -> Result<Option<AdfNode>> {
@@ -630,7 +676,7 @@ impl<'a> MarkdownParser<'a> {
                 // Collect indented sub-content (e.g. nested task lists
                 // from malformed ADF where taskItem contains taskItem
                 // children directly — issue #489).
-                let sub_lines = self.collect_item_sub_lines(leading_spaces(line));
+                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), "");
                 if !sub_lines.is_empty() {
                     let sub_text = sub_lines.join("\n");
                     let mut nested =
@@ -689,7 +735,7 @@ impl<'a> MarkdownParser<'a> {
                 // Collect indented sub-content lines (2-space prefix).
                 // This captures both nested lists and continuation
                 // paragraphs that belong to the same list item.
-                let sub_lines = self.collect_item_sub_lines(leading_spaces(line));
+                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), item_text);
                 let item_content = parse_list_item_first_line(
                     item_text,
                     sub_lines,
@@ -745,7 +791,7 @@ impl<'a> MarkdownParser<'a> {
                 self.collect_item_hardbreak_continuations(&mut full_text, leading_spaces(line));
                 let (item_text, local_id, para_local_id) = extract_trailing_local_id(&full_text);
                 // Collect indented sub-content lines (2-space prefix).
-                let sub_lines = self.collect_item_sub_lines(leading_spaces(line));
+                let sub_lines = self.collect_item_sub_lines(leading_spaces(line), item_text);
                 let item_content = parse_list_item_first_line(
                     item_text,
                     sub_lines,
@@ -839,25 +885,12 @@ impl<'a> MarkdownParser<'a> {
         self.advance(); // past opening fence
 
         // Collect inner lines until the matching close fence, tracking nesting
-        let mut inner_lines = Vec::new();
-        let mut depth: usize = 0;
-        let mut closed = false;
-        while !self.at_end() {
-            let current = self.current_line();
-            if try_parse_container_open(current).is_some() {
-                depth += 1;
-            } else if depth == 0 && is_container_close(current, colon_count) {
-                self.advance(); // past closing fence
-                closed = true;
-                break;
-            } else if depth > 0 && is_container_close(current, 3) {
-                depth -= 1;
-            }
-            inner_lines.push(current.to_string());
-            self.advance();
-        }
-
-        let inner_text = inner_lines.join("\n");
+        let close = find_container_end(&self.lines, self.pos, colon_count);
+        let closed = close.is_some();
+        let end = close.unwrap_or(self.lines.len());
+        let inner_text = self.lines[self.pos..end].join("\n");
+        // Move past the closing fence, if there is one.
+        self.pos = end + usize::from(closed);
 
         let node = match d.name.as_str() {
             "panel" => {
@@ -990,9 +1023,18 @@ impl<'a> MarkdownParser<'a> {
         let mut depth: usize = 0;
 
         let lines: Vec<&str> = inner_text.lines().collect();
+        let mut fences = FenceScanner::default();
         let mut i = 0;
 
         while i < lines.len() {
+            if let Some(block) = fences.skip_block(&lines, i) {
+                if in_column {
+                    current_column_lines
+                        .extend(lines[i..block.end].iter().map(|l| (*l).to_string()));
+                }
+                i = block.end;
+                continue;
+            }
             let line = lines[i];
             if let Some((col_d, _)) = try_parse_container_open(line) {
                 if col_d.name == "column" && depth == 0 {
@@ -1067,9 +1109,14 @@ impl<'a> MarkdownParser<'a> {
         );
         let mut rows = Vec::new();
         let lines: Vec<&str> = inner_text.lines().collect();
+        let mut fences = FenceScanner::default();
         let mut i = 0;
 
         while i < lines.len() {
+            if let Some(block) = fences.skip_block(&lines, i) {
+                i = block.end;
+                continue;
+            }
             let line = lines[i];
             if let Some((d, _)) = try_parse_container_open(line) {
                 if d.name == "tr" {
@@ -1116,10 +1163,15 @@ impl<'a> MarkdownParser<'a> {
     /// Parses cells within a `:::tr` container until its closing fence.
     fn parse_directive_table_row(&self, lines: &[&str], start: usize) -> Result<(AdfNode, usize)> {
         let mut cells = Vec::new();
+        let mut fences = FenceScanner::default();
         let mut i = start;
         let mut depth: usize = 0;
 
         while i < lines.len() {
+            if let Some(block) = fences.skip_block(lines, i) {
+                i = block.end;
+                continue;
+            }
             let line = lines[i];
             if is_container_close(line, 3) {
                 if depth == 0 {
@@ -1167,26 +1219,12 @@ impl<'a> MarkdownParser<'a> {
         is_header: bool,
         cell_attrs: Option<crate::atlassian::attrs::Attrs>,
     ) -> Result<(AdfNode, usize)> {
-        let mut cell_lines = Vec::new();
-        let mut i = start;
-        let mut depth: usize = 0;
+        let close = find_container_end(lines, start, 3);
+        let end = close.unwrap_or(lines.len());
+        // The index of the first line after the cell's closing fence.
+        let i = end + usize::from(close.is_some());
 
-        while i < lines.len() {
-            let line = lines[i];
-            if try_parse_container_open(line).is_some() {
-                depth += 1;
-            } else if is_container_close(line, 3) {
-                if depth == 0 {
-                    i += 1;
-                    break;
-                }
-                depth -= 1;
-            }
-            cell_lines.push(line.to_string());
-            i += 1;
-        }
-
-        let cell_text = cell_lines.join("\n");
+        let cell_text = lines[start..end].join("\n");
         let blocks = MarkdownParser::with_depth(&cell_text, self.depth + 1).parse_blocks()?;
 
         let adf_attrs = cell_attrs.as_ref().map(build_cell_attrs);
@@ -1459,22 +1497,22 @@ impl<'a> MarkdownParser<'a> {
             // marker (trailing backslash or two trailing spaces) is a
             // continuation, not a paragraph break.  Let it fall through to
             // the `is_hardbreak_cont` check below.
+            let is_hardbreak_cont = !lines.is_empty()
+                && line.starts_with("  ")
+                && lines
+                    .last()
+                    .is_some_and(|prev| has_trailing_hard_break(prev));
             if (line.trim().is_empty()
                 && !lines
                     .last()
                     .is_some_and(|prev| has_trailing_hard_break(prev)))
-                || is_code_fence_opener(line)
+                || (!is_hardbreak_cont && CodeFence::open(line).is_some())
                 || (is_horizontal_rule(line) && !lines.is_empty())
             {
                 break;
             }
             // Strip 2-space indent from hardBreak continuation lines so
             // the content round-trips correctly (issue #455).
-            let is_hardbreak_cont = !lines.is_empty()
-                && line.starts_with("  ")
-                && lines
-                    .last()
-                    .is_some_and(|prev| has_trailing_hard_break(prev));
             if is_hardbreak_cont {
                 lines.push(&line[2..]);
                 self.advance();
@@ -1680,10 +1718,10 @@ fn has_trailing_hard_break(line: &str) -> bool {
 /// in `collect_hardbreak_continuations`.
 ///
 /// Covers mediaSingle (`![` — issue #490), fenced code blocks (```` ``` ````
-/// — issue #552), and container directives (`:::`).  The caller is expected
+/// or `~~~` — issue #552), and container directives (`:::`).  The caller is expected
 /// to have already stripped leading whitespace.
 fn is_block_level_continuation_marker(trimmed: &str) -> bool {
-    trimmed.starts_with("![") || trimmed.starts_with("```") || trimmed.starts_with(":::")
+    trimmed.starts_with("![") || CodeFence::open(trimmed).is_some() || trimmed.starts_with(":::")
 }
 
 /// Checks if a line starts a list item.
@@ -1841,6 +1879,16 @@ fn render_inline_code(text: &str, output: &mut String) {
     }
 }
 
+/// Escapes tildes that would otherwise be read as a `~~~` code fence, or would
+/// end the strikethrough they are inside.
+fn escape_tilde_runs(text: &str, in_strike: bool) -> String {
+    if text.contains("~~~") || (in_strike && text.contains('~')) {
+        text.replace('~', "\\~")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Escapes pipe characters in text that appears inside a GFM pipe table cell.
 ///
 /// Without this, a literal `|` in cell content (including inside inline code
@@ -1979,19 +2027,6 @@ fn escape_list_marker(line: &str) -> String {
         }
     }
     line.to_string()
-}
-
-/// Checks if a line is a valid fenced code block opener.
-///
-/// Per CommonMark: the opener is a sequence of three or more backticks
-/// followed by an info string that must not contain any backtick
-/// character, otherwise some inline code spans would be misinterpreted
-/// as the beginning of a fenced code block.
-fn is_code_fence_opener(line: &str) -> bool {
-    if !line.starts_with("```") {
-        return false;
-    }
-    !line[3..].contains('`')
 }
 
 /// Checks if a line is a horizontal rule.
@@ -2758,7 +2793,7 @@ fn try_parse_strikethrough(text: &str, i: usize) -> Option<(usize, &str)> {
         return None;
     }
     let after = &rest[2..];
-    let close = after.find("~~")?;
+    let close = find_unescaped(after, "~~")?;
     if close == 0 {
         return None;
     }
@@ -3337,8 +3372,8 @@ fn extract_trailing_local_id(text: &str) -> (&str, Option<String>, Option<String
 /// and a `paraLocalId` on its first paragraph child.
 /// Parses the first line of a list item and any indented sub-content into
 /// an `AdfNode::list_item`.  When the first line is a code fence opener
-/// (`` ``` ``), the line is folded into the sub-content so the block-level
-/// code fence parser handles it correctly (issue #511).
+/// (`` ``` `` or `~~~`), the line is folded into the sub-content so the
+/// block-level code fence parser handles it correctly (issue #511).
 ///
 /// `depth` is the nesting depth for parsers spawned on the sub-content —
 /// callers pass their own depth plus one.
@@ -3349,7 +3384,7 @@ fn parse_list_item_first_line(
     para_local_id: Option<String>,
     depth: usize,
 ) -> Result<AdfNode> {
-    if item_text.starts_with("```") {
+    if CodeFence::open(item_text).is_some() {
         // Treat the code fence opener + indented body as block content.
         let mut all_lines = vec![item_text.to_string()];
         all_lines.extend(sub_lines);
@@ -3641,27 +3676,12 @@ fn render_block_node_separated(
             output.push('\n');
         }
         "codeBlock" => {
-            let language_value = node.attrs.as_ref().and_then(|a| a.get("language"));
-            let language = language_value
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            output.push_str("```");
-            if language.is_empty() && language_value.is_some() {
-                // Explicit empty language attr: encode as ```"" to distinguish
-                // from a codeBlock with no attrs at all (plain ```).
-                output.push_str("\"\"");
-            } else {
-                output.push_str(language);
+            if !render_code_block(node, output) {
+                // The JSON carries the node's marks and attributes, so no
+                // trailing attrs line follows it.
+                render_unsupported_block(node, output);
+                return;
             }
-            output.push('\n');
-            if let Some(ref content) = node.content {
-                for child in content {
-                    if let Some(ref text) = child.text {
-                        output.push_str(text);
-                    }
-                }
-            }
-            output.push_str("\n```\n");
         }
         "blockquote" => {
             if let Some(ref content) = node.content {
@@ -3982,12 +4002,8 @@ fn render_block_node_separated(
             }
         }
         _ => {
-            // Preserve unsupported nodes as JSON in adf-unsupported code blocks
-            if let Ok(json) = serde_json::to_string_pretty(node) {
-                output.push_str("```adf-unsupported\n");
-                output.push_str(&json);
-                output.push_str("\n```\n");
-            }
+            render_unsupported_block(node, output);
+            return;
         }
     }
 
@@ -4077,6 +4093,63 @@ fn render_block_node_separated(
     }
     if !parts.is_empty() {
         output.push_str(&format!("{{{}}}\n", parts.join(" ")));
+    }
+}
+
+/// Renders a `codeBlock` as a fenced code block.
+///
+/// Returns `false`, writing nothing, for the rare block a fence cannot hold
+/// exactly: a carriage return in the code (lines end at either character), a
+/// child that is not text, or a language the info string would not give back.
+fn render_code_block(node: &AdfNode, output: &mut String) -> bool {
+    let language_value = node.attrs.as_ref().and_then(|a| a.get("language"));
+    let language = language_value
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    let mut code = String::new();
+    for child in node.content.iter().flatten() {
+        let Some(ref text) = child.text else {
+            return false;
+        };
+        code.push_str(text);
+    }
+
+    let info = if language.is_empty() && language_value.is_some() {
+        // Explicit empty language attr: encode as ```"" to distinguish
+        // from a codeBlock with no attrs at all (plain ```).
+        "\"\""
+    } else if language == "\"\"" || language == "adf-unsupported" {
+        return false;
+    } else {
+        language
+    };
+    if info != info.trim() || info.contains(['\n', '\r']) || code.contains('\r') {
+        return false;
+    }
+
+    let fence = CodeFence::delimiter_for(&code, info);
+    let opening = format!("{fence}{info}");
+    // A language starting with the fence character would lengthen the fence.
+    if CodeFence::open(&opening).map(|(_, read)| read) != Some(info) {
+        return false;
+    }
+
+    output.push_str(&opening);
+    output.push('\n');
+    output.push_str(&code);
+    output.push('\n');
+    output.push_str(&fence);
+    output.push('\n');
+    true
+}
+
+/// Preserves a node that has no JFM form as JSON in an `adf-unsupported` code
+/// block.
+fn render_unsupported_block(node: &AdfNode, output: &mut String) {
+    if let Ok(json) = serde_json::to_string_pretty(node) {
+        let fence = CodeFence::delimiter_for(&json, "adf-unsupported");
+        output.push_str(&format!("{fence}adf-unsupported\n{json}\n{fence}\n"));
     }
 }
 
@@ -5100,6 +5173,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
         let escaped = escape_emphasis_markers(text);
         let escaped = escape_emoji_shortcodes(&escaped);
         let escaped = escape_backticks(&escaped);
+        let escaped = escape_tilde_runs(&escaped, false);
         let escaped = escape_bare_urls(&escaped);
         output.push_str("***");
         output.push_str(&escaped);
@@ -5121,6 +5195,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
     };
     let escaped = escape_emoji_shortcodes(&escaped);
     let escaped = escape_backticks(&escaped);
+    let escaped = escape_tilde_runs(&escaped, marks.iter().any(|m| m.mark_type == "strike"));
     // Always escape bare URLs so they are not re-parsed as `inlineCard`
     // nodes on round-trip.  When the text carries a link mark, also escape
     // `[` and `]` so they do not terminate the enclosing `[…]` link syntax
@@ -5710,6 +5785,168 @@ mod tests {
         assert_eq!(doc.content[0].node_type, "codeBlock");
         let attrs = doc.content[0].attrs.as_ref().unwrap();
         assert_eq!(attrs["language"], "");
+    }
+
+    // ── issue #6: CommonMark code fences ────────────────────────────
+
+    /// The only block of `md`, which must be a code block: `(language, text)`.
+    fn only_code_block(md: &str) -> (Option<String>, String) {
+        let doc = markdown_to_adf(md).unwrap();
+        assert_eq!(doc.content.len(), 1, "{md:?} gave {:?}", doc.content);
+        let node = &doc.content[0];
+        assert_eq!(node.node_type, "codeBlock", "{md:?}");
+        let language = node
+            .attrs
+            .as_ref()
+            .and_then(|a| a["language"].as_str())
+            .map(str::to_string);
+        let text = node
+            .content
+            .iter()
+            .flatten()
+            .filter_map(|n| n.text.as_deref())
+            .collect();
+        (language, text)
+    }
+
+    #[test]
+    fn four_backtick_fence_holds_a_three_backtick_block() {
+        let md = "````markdown\n```shell\necho hi\n```\n````\n";
+        assert_eq!(
+            only_code_block(md),
+            (
+                Some("markdown".to_string()),
+                "```shell\necho hi\n```".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn tilde_fence_is_a_code_block() {
+        assert_eq!(
+            only_code_block("~~~\nx ``` y\n```\n~~~\n"),
+            (None, "x ``` y\n```".to_string())
+        );
+        assert_eq!(
+            only_code_block("~~~~ a`b\n~~~\n~~~~~\n"),
+            (Some("a`b".to_string()), "~~~".to_string())
+        );
+    }
+
+    #[test]
+    fn closing_fence_has_no_info_string() {
+        assert_eq!(
+            only_code_block("```\n```rust\n``` x\n  ```  \n").1,
+            "```rust\n``` x"
+        );
+    }
+
+    #[test]
+    fn indented_fence_removes_its_own_indentation() {
+        assert_eq!(
+            only_code_block("  ```\n    two\n one\nzero\n   ```\n").1,
+            "  two\none\nzero"
+        );
+    }
+
+    #[test]
+    fn fence_interrupts_a_paragraph() {
+        for md in ["text\n~~~\ncode\n~~~", "text\n   ```\ncode\n```"] {
+            let doc = markdown_to_adf(md).unwrap();
+            let types: Vec<_> = doc.content.iter().map(|n| n.node_type.as_str()).collect();
+            assert_eq!(types, ["paragraph", "codeBlock"], "{md:?}");
+        }
+    }
+
+    #[test]
+    fn four_spaces_do_not_open_a_fence() {
+        let doc = markdown_to_adf("    ```\nx\n").unwrap();
+        assert_eq!(doc.content[0].node_type, "paragraph");
+    }
+
+    #[test]
+    fn directive_fences_inside_code_are_code() {
+        let code = "~~~\n:::\n::::\n:::panel\n~~~";
+        for md in [
+            format!(":::panel{{type=info}}\n{code}\n:::\nafter"),
+            format!(
+                ":::expand\n- item\n  {}\n:::\nafter",
+                code.replace('\n', "\n  ")
+            ),
+            format!("::::layout\n:::column\n{code}\n:::\n::::\nafter"),
+            format!("::::table\n:::tr\n:::td\n{code}\n:::\n:::\n::::\nafter"),
+        ] {
+            let doc = markdown_to_adf(&md).unwrap();
+            assert_eq!(doc.content.len(), 2, "{md:?} gave {:?}", doc.content);
+            let json = serde_json::to_string(&doc.content[0]).unwrap();
+            assert!(json.contains(r":::\n::::\n:::panel"), "{md:?} gave {json}");
+        }
+    }
+
+    #[test]
+    fn unclosed_fence_leaves_the_container_closable() {
+        let doc = markdown_to_adf(":::panel\n```\ncode\n:::\nafter").unwrap();
+        let types: Vec<_> = doc.content.iter().map(|n| n.node_type.as_str()).collect();
+        assert_eq!(types, ["panel", "paragraph"]);
+    }
+
+    #[test]
+    fn list_item_code_keeps_indentation_around_list_markers() {
+        // Code that looks like a list must not set the item's indentation.
+        let doc = markdown_to_adf("- ```\n      deep\n  - x\n  ```\n").unwrap();
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains(r#""    deep\n- x""#), "{json}");
+        // A fence written at the content column of an ordered item.
+        let doc = markdown_to_adf("1. ```\n   code\n     more\n   ```\n").unwrap();
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains(r#""code\n  more""#), "{json}");
+    }
+
+    #[test]
+    fn list_item_fence_with_trailing_spaces_is_still_a_fence() {
+        let doc = markdown_to_adf("- ```rust  \n  code\n  ```\n").unwrap();
+        let item = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(item.content.as_ref().unwrap()[0].node_type, "codeBlock");
+    }
+
+    #[test]
+    fn empty_code_block_has_no_text_node() {
+        for md in ["```\n```", "```\n\n```"] {
+            let doc = markdown_to_adf(md).unwrap();
+            assert_eq!(doc.content[0].content, None, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn render_picks_a_fence_longer_than_the_code_holds() {
+        let render = |language, text| {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![AdfNode::code_block(language, text)];
+            adf_to_markdown(&doc).unwrap()
+        };
+        assert_eq!(render(None, "x `` y"), "```\nx `` y\n```\n");
+        assert_eq!(
+            render(Some("md"), "```\nx\n```"),
+            "````md\n```\nx\n```\n````\n"
+        );
+        assert_eq!(render(None, "a ````` b"), "``````\na ````` b\n``````\n");
+        assert_eq!(render(Some("a`b"), "~~~"), "~~~~a`b\n~~~\n~~~~\n");
+    }
+
+    #[test]
+    fn literal_tildes_are_not_a_fence() {
+        for text in ["~~~", "~~~~ not code", "before ~~~ after"] {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![
+                AdfNode::paragraph(vec![AdfNode::text(text)]),
+                AdfNode::paragraph(vec![AdfNode::text_with_marks(
+                    text,
+                    vec![AdfMark::strike()],
+                )]),
+            ];
+            let md = adf_to_markdown(&doc).unwrap();
+            assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md:?}");
+        }
     }
 
     #[test]
@@ -8448,16 +8685,6 @@ mod tests {
     fn try_parse_inline_code_no_match_returns_none() {
         assert!(try_parse_inline_code("``unmatched", 0).is_none());
         assert!(try_parse_inline_code("plain text", 0).is_none());
-    }
-
-    #[test]
-    fn is_code_fence_opener_rejects_info_with_backtick() {
-        assert!(is_code_fence_opener("```"));
-        assert!(is_code_fence_opener("```rust"));
-        assert!(is_code_fence_opener("```\"\""));
-        assert!(!is_code_fence_opener("```x `` y```"));
-        assert!(!is_code_fence_opener("``not-enough"));
-        assert!(!is_code_fence_opener("no fence"));
     }
 
     #[test]
