@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::create::resolve_confluence_create;
@@ -36,7 +37,8 @@ pub struct CreateCommand {
     #[arg(long)]
     pub parent: Option<String>,
 
-    /// Shows what would be sent without creating.
+    /// Shows what would be sent without creating. Reads the space to check
+    /// that it exists.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -54,14 +56,23 @@ struct CreateParams {
 impl CreateCommand {
     /// Executes the create command.
     pub async fn execute(self) -> Result<()> {
+        self.dispatch(|| create_client().map(|(client, _)| client))
+            .await
+    }
+
+    /// Runs the command, building a client with `make_client` only once the
+    /// input has passed every check that needs no request.
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
         let params = self.resolve_params()?;
 
         if self.dry_run {
-            return print_create_dry_run(&params);
+            return dry_run(&params, make_client).await;
         }
 
-        let (client, _instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
+        let api = ConfluenceApi::new(make_client()?);
         run_create(&api, &params).await
     }
 
@@ -138,10 +149,35 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     Ok(())
 }
 
-/// Prints a dry-run summary for page creation.
-fn print_create_dry_run(params: &CreateParams) -> Result<()> {
+/// Shows the page that would be created, after looking up its space as the
+/// create does.
+async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
+where
+    F: FnOnce() -> Result<AtlassianClient>,
+{
+    let space_id = match make_client() {
+        Ok(client) => Some(
+            ConfluenceApi::new(client)
+                .resolve_space_id(&params.space)
+                .await?,
+        ),
+        // The input can still be checked offline.
+        Err(err) => {
+            eprintln!("warning: the space was not read ({err:#}); checking the input alone");
+            None
+        }
+    };
+    print_create_dry_run(params, space_id.as_deref())
+}
+
+/// Prints a dry-run summary for page creation. `space_id` is `None` when the
+/// space was not read.
+fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result<()> {
     println!("Dry run — would create page:");
-    println!("  Space:      {}", params.space);
+    match space_id {
+        Some(id) => println!("  Space:      {} (ID {id})", params.space),
+        None => println!("  Space:      {}", params.space),
+    }
     println!("  Title:      {}", params.title);
     if let Some(ref parent) = params.parent_id {
         println!("  Parent ID:  {parent}");
@@ -347,8 +383,9 @@ mod tests {
             dry_run: true,
         };
 
+        // Without credentials the dry run still previews the input.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
+        let result = rt.block_on(cmd.dispatch(|| anyhow::bail!("no credentials configured")));
         assert!(result.is_ok());
     }
 
@@ -367,9 +404,61 @@ mod tests {
             dry_run: true,
         };
 
+        // Without credentials the dry run still previews the input.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(cmd.execute());
+        let result = rt.block_on(cmd.dispatch(|| anyhow::bail!("no credentials configured")));
         assert!(result.is_ok());
+    }
+
+    /// Runs a dry run against a site whose space lookup returns `spaces`, and
+    /// returns its result with the requests it made.
+    async fn dry_run_against(spaces: serde_json::Value) -> (Result<()>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": spaces })),
+            )
+            .mount(&server)
+            .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("body.json");
+        fs::write(&file_path, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Adf,
+            space: Some("ENG".to_string()),
+            title: Some("Test".to_string()),
+            parent: None,
+            dry_run: true,
+        };
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        let result = cmd.dispatch(move || Ok(client)).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn dry_run_looks_up_the_space_and_creates_nothing() {
+        let (result, requests) = dry_run_against(serde_json::json!([
+            { "id": "98765", "key": "ENG", "name": "Engineering" }
+        ]))
+        .await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "GET");
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_a_space_that_does_not_exist() {
+        let (result, requests) = dry_run_against(serde_json::json!([])).await;
+        let err = result.unwrap_err();
+        assert_eq!(err.to_string(), "Space with key \"ENG\" not found");
+        assert_eq!(requests.len(), 1);
     }
 
     // ── print_create_dry_run ───────────────────────────────────────
@@ -383,7 +472,7 @@ mod tests {
             status: PageStatus::Draft,
             adf: ValidatedAdfDocument::empty(),
         };
-        assert!(print_create_dry_run(&params).is_ok());
+        assert!(print_create_dry_run(&params, None).is_ok());
     }
 
     #[test]
@@ -395,7 +484,7 @@ mod tests {
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
         };
-        assert!(print_create_dry_run(&params).is_ok());
+        assert!(print_create_dry_run(&params, None).is_ok());
     }
 
     // ── struct fields ──────────────────────────────────────────────

@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraWatcherList;
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -132,6 +133,7 @@ impl RemoveCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("issue key", &self.key)?;
         let prompt = format!("Remove watcher {} from {}? [y/N] ", self.user, self.key);
         let dry_run_message = format!("Would remove watcher {} from {}.", self.user, self.key);
 

@@ -18,7 +18,9 @@ use crate::atlassian::adf_validated::{
     body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
 };
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::create::{create_resolved_jira_issue, prepend_warnings, resolve_jira_create};
+use crate::atlassian::create::{
+    create_resolved_jira_issue, prepend_warnings, resolve_create_custom_fields, resolve_jira_create,
+};
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
 };
@@ -660,12 +662,8 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         return Ok(preview);
     }
 
-    let resolved = if custom_scalars.is_empty() {
-        std::collections::BTreeMap::new()
-    } else {
-        let createmeta = client.get_createmeta(project, issue_type).await?;
-        resolve_custom_fields(&custom_scalars, &[], &createmeta)?
-    };
+    let resolved =
+        resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
 
     let created = client
         .create_issue_with_custom_fields(project, issue_type, summary, adf.as_ref(), &[], &resolved)
@@ -835,12 +833,9 @@ async fn jira_create_dry_run_preview(
     custom_scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
     custom_sections: &[CustomFieldSection],
 ) -> Result<String> {
-    let custom_fields = if custom_scalars.is_empty() && custom_sections.is_empty() {
-        std::collections::BTreeMap::new()
-    } else {
-        let createmeta = client.get_createmeta(project, issue_type).await?;
-        resolve_custom_fields(custom_scalars, custom_sections, &createmeta)?
-    };
+    let custom_fields =
+        resolve_create_custom_fields(client, project, issue_type, custom_scalars, custom_sections)
+            .await?;
 
     let mut fields = serde_json::Map::new();
     fields.insert("project".to_string(), serde_json::json!({ "key": project }));

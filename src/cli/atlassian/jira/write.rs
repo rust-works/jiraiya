@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 
+use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
@@ -14,9 +15,9 @@ use crate::atlassian::jira_types::EditMeta;
 use crate::atlassian::jira_write::{plan_document_fields, JiraDocument};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
-    create_client, prepare_write, print_jira_document_dry_run,
-    print_jira_dry_run_with_custom_fields, print_jira_offline_dry_run, read_input, run_write,
-    run_write_jira_document, run_write_jira_with_resolved_fields,
+    create_client, prepare_write, print_jira_document_dry_run, print_jira_fields_dry_run,
+    print_jira_offline_dry_run, read_input, run_write, run_write_jira_document,
+    run_write_jira_with_resolved_fields, FieldPreview,
 };
 
 /// `--set-field` values keyed by the field name or ID they were given for.
@@ -72,8 +73,9 @@ pub struct WriteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Shows what would change without writing. Reads the issue to compare it
-    /// with the document.
+    /// Shows what would change without writing. With a document, reads the
+    /// issue to compare it; with `--set-field`, reads its edit screen to check
+    /// the values. Otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -139,15 +141,9 @@ impl WriteCommand {
         };
 
         if self.dry_run {
-            return print_jira_dry_run_with_custom_fields(
-                &self.key,
-                body_adf.as_ref(),
-                "",
-                self.assignee.as_deref(),
-                self.reporter.as_deref(),
-                &scalars,
-                &[],
-            );
+            return self
+                .dry_run_without_document(body_adf.as_ref(), &scalars, make_client)
+                .await;
         }
 
         let client = make_client()?;
@@ -176,6 +172,63 @@ impl WriteCommand {
             &client,
         )
         .await
+    }
+
+    /// Shows a write that carries no document. `--set-field` values are
+    /// resolved against the issue's edit screen, as the write would resolve
+    /// them; without them nothing is read.
+    async fn dry_run_without_document<F>(
+        &self,
+        body_adf: Option<&AdfDocument>,
+        scalars: &Scalars,
+        make_client: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let resolved = if scalars.is_empty() {
+            Some(std::collections::BTreeMap::new())
+        } else {
+            match make_client() {
+                Ok(client) => Some(self.explicit_fields(&client, scalars, &mut None).await?),
+                // The rest of the input can still be checked offline.
+                Err(err) => {
+                    eprintln!(
+                        "warning: the issue was not read ({err:#}); --set-field values were not \
+                         validated"
+                    );
+                    None
+                }
+            }
+        };
+        let fields = match &resolved {
+            Some(fields) => {
+                // The user fields have lines of their own.
+                let mut fields = fields.clone();
+                if self.assignee.is_some() {
+                    fields.remove("assignee");
+                }
+                if self.reporter.is_some() {
+                    fields.remove("reporter");
+                }
+                fields
+            }
+            None => std::collections::BTreeMap::new(),
+        };
+        print_jira_fields_dry_run(
+            &self.key,
+            body_adf,
+            self.assignee.as_deref(),
+            self.reporter.as_deref(),
+            if resolved.is_some() {
+                FieldPreview::Resolved(&fields)
+            } else {
+                FieldPreview::Unchecked {
+                    scalars,
+                    sections: &[],
+                }
+            },
+        )
     }
 
     /// Writes a JFM document: its body as the description, plus every writable
@@ -370,6 +423,85 @@ mod tests {
 
     fn no_credentials() -> Result<AtlassianClient> {
         anyhow::bail!("no credentials configured")
+    }
+
+    /// Runs a fields-only dry run against an edit screen with one option
+    /// field, and returns its result with the requests made.
+    async fn fields_only_dry_run(field: &str) -> (Result<()>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "fields": {
+                    "customfield_10001": {
+                        "name": "Flagged",
+                        "schema": {"type": "array", "items": "option"},
+                        "allowedValues": [{"value": "Impediment"}]
+                    }
+                }}),
+            ))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        let mut c = cmd("PROJ-1");
+        c.set_fields = vec![field.to_string()];
+        c.assignee = Some("abc123".to_string());
+        c.force = false;
+        c.dry_run = true;
+        let result = c.execute_with_client(client).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn fields_only_dry_run_checks_set_fields_against_the_edit_screen() {
+        let (result, requests) = fields_only_dry_run("Flagged=Impediment").await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "GET");
+    }
+
+    #[tokio::test]
+    async fn fields_only_dry_run_rejects_what_the_write_would_reject() {
+        for (field, wanted) in [
+            ("Flagged=Bogus", "'Bogus' is not an allowed option"),
+            ("Nope=1", "Unknown custom field 'Nope'"),
+        ] {
+            let (result, requests) = fields_only_dry_run(field).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains(wanted), "{field}: {err}");
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_only_user_fields_reads_nothing() {
+        let mut c = cmd("PROJ-1");
+        c.assignee = Some("abc123".to_string());
+        c.dry_run = true;
+        c.dispatch(|| panic!("no value needs the site to check it"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn adf_dry_run_rejects_a_description_the_write_would_reject() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("bad.json");
+        fs::write(
+            &file_path,
+            r#"{"version":1,"type":"doc","content":[{"type":"panel","attrs":{"panelType":"info"},"content":[{"type":"expand","attrs":{},"content":[{"type":"paragraph"}]}]}]}"#,
+        )
+        .unwrap();
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(file_path.to_str().unwrap().to_string());
+        c.format = ContentFormat::Adf;
+        c.dry_run = true;
+        let err = c.dispatch(no_credentials).await.unwrap_err();
+        assert!(err.to_string().contains("ADF validation failed"), "{err}");
     }
 
     #[test]

@@ -190,7 +190,11 @@ Other `confluence` subcommands: `edit`, `delete`, `move`, `copy`, `label`,
 `restriction`.
 
 Commands that overwrite or delete content ask for confirmation; pass
-`--force` to skip the prompt, or `--dry-run` (where offered) to preview.
+`--force` to skip the prompt, or `--dry-run` (where offered) to preview. A dry
+run of a create or write makes the same read-only checks as the command itself
+(custom field names and option values, the target page or space), so it reads
+from the site when there is something to check; each command's `--help` says
+when.
 
 ### Offline conversion
 

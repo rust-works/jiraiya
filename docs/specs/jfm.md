@@ -202,7 +202,9 @@ Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
 `assignee`, `reporter` and `fields` parameters) take precedence over the
 document, with a warning. A dry run lists the field changes and warnings. When
 the CLI has no credentials, `jira write --dry-run` only validates the document
-and prints its values.
+and prints its values. Without a document, `jira write --set-field ... --dry-run`
+checks each value against the issue's edit screen and shows what would be sent;
+without credentials it says that the values were not validated.
 
 `jira write` compares with the issue as it is now, so writing a document that
 was read some time ago restores its older values; `jira edit` compares with
@@ -227,6 +229,11 @@ body and/or frontmatter, and send the whole document back as a create.
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft. The `historical` status of an older version publishes
 too. Any other status, such as `trashed`, is an error.
+
+A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would
+check before writing: JIRA custom fields are resolved against the create screen,
+and a Confluence space is looked up. Without credentials it says that these were
+not checked.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an

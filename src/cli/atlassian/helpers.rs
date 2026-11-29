@@ -1,5 +1,6 @@
 //! Shared helpers for JIRA and Confluence CLI commands.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 
@@ -16,7 +17,8 @@ use crate::atlassian::confluence_write::{
 };
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
-    content_item_to_document, issue_to_jfm_document, JfmDocument, JfmFrontmatter,
+    content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
+    JfmFrontmatter,
 };
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
@@ -196,6 +198,65 @@ fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<(
     }
 }
 
+/// The values a dry run shows for `--set-field` and custom fields.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldPreview<'a> {
+    /// Resolved against the site and keyed by field ID: what would be sent.
+    Resolved(&'a BTreeMap<String, serde_json::Value>),
+    /// As given, because the site could not be read to check them.
+    Unchecked {
+        /// Values keyed by the field name or ID they were given for.
+        scalars: &'a BTreeMap<String, serde_norway::Value>,
+        /// Rich-text custom field sections of the document body.
+        sections: &'a [CustomFieldSection],
+    },
+}
+
+impl FieldPreview<'_> {
+    /// Renders the preview; empty when there are no fields.
+    fn describe(&self) -> Result<String> {
+        let mut out = String::new();
+        match self {
+            Self::Resolved(fields) => {
+                if !fields.is_empty() {
+                    out.push_str("Fields to send:\n");
+                    out.push_str(
+                        &serde_json::to_string_pretty(fields)
+                            .context("Failed to serialize fields")?,
+                    );
+                    out.push('\n');
+                }
+            }
+            Self::Unchecked { scalars, sections } => {
+                if !scalars.is_empty() {
+                    out.push_str("Field values (not validated):\n");
+                    for (name, value) in *scalars {
+                        let rendered = serde_norway::to_string(value)
+                            .context("Failed to serialize scalar as YAML")?;
+                        out.push_str(&format!("  {name}: {}\n", rendered.trim()));
+                    }
+                }
+                if !sections.is_empty() {
+                    out.push_str("Custom field sections (not validated):\n");
+                    for section in *sections {
+                        out.push_str(&format!("  - {} ({})\n", section.name, section.id));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Prints the preview after a blank line, when there are fields.
+    fn print(&self) -> Result<()> {
+        let description = self.describe()?;
+        if !description.is_empty() {
+            print!("\n{description}");
+        }
+        Ok(())
+    }
+}
+
 /// Prints a dry-run summary for issue creation.
 pub fn print_create_dry_run(
     project: &str,
@@ -203,6 +264,7 @@ pub fn print_create_dry_run(
     summary: &str,
     adf: &ValidatedAdfDocument,
     labels: &[String],
+    fields: FieldPreview<'_>,
 ) -> Result<()> {
     println!("Dry run — would create issue:");
     println!("  Project:    {project}");
@@ -211,6 +273,7 @@ pub fn print_create_dry_run(
     if !labels.is_empty() {
         println!("  Labels:     {}", labels.join(", "));
     }
+    fields.print()?;
     println!(
         "\nADF body:\n{}",
         serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
@@ -300,61 +363,39 @@ pub async fn run_write_jira_with_resolved_fields(
     Ok(())
 }
 
-/// Prints a dry-run summary including the resolved custom fields payload.
+/// Prints the dry run of a JIRA write that carries no document: the
+/// description, if one was given, and the fields the flags ask for.
+///
 /// `adf` of `None` indicates the description will not be updated.
 /// `assignee` / `reporter` of `None` indicate the field will not be updated;
-/// `Some("")` indicates it will be cleared.
-pub fn print_jira_dry_run_with_custom_fields(
+/// `Some("")` indicates it will be cleared. Fails when the description does
+/// not validate, as the write would.
+pub fn print_jira_fields_dry_run(
     key: &str,
     adf: Option<&AdfDocument>,
-    title: &str,
     assignee: Option<&str>,
     reporter: Option<&str>,
-    scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
-    sections: &[crate::atlassian::document::CustomFieldSection],
+    fields: FieldPreview<'_>,
 ) -> Result<()> {
     println!("Dry run for {key}:");
-    if !title.is_empty() {
-        println!("  Title: {title}");
+    for (label, value) in [("Assignee", assignee), ("Reporter", reporter)] {
+        if let Some(value) = value {
+            let rendered = if value.is_empty() {
+                "<unassign>"
+            } else {
+                value
+            };
+            println!("  {label}: {rendered}");
+        }
     }
-    if let Some(value) = assignee {
-        let rendered = if value.is_empty() {
-            "<unassign>".to_string()
-        } else {
-            value.to_string()
-        };
-        println!("  Assignee: {rendered}");
+    if adf.is_none() {
+        println!("  Description: (unchanged)");
     }
-    if let Some(value) = reporter {
-        let rendered = if value.is_empty() {
-            "<unassign>".to_string()
-        } else {
-            value.to_string()
-        };
-        println!("  Reporter: {rendered}");
-    }
+    fields.print()?;
     match adf {
-        Some(adf) => println!(
-            "\nADF output:\n{}",
-            serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
-        ),
-        None => println!("  Description: (unchanged)"),
+        Some(adf) => print_adf_and_validation(adf, None),
+        None => Ok(()),
     }
-    if !scalars.is_empty() {
-        println!("\nCustom field scalars (frontmatter):");
-        for (name, value) in scalars {
-            let rendered =
-                serde_norway::to_string(value).context("Failed to serialize scalar as YAML")?;
-            println!("  {name}: {}", rendered.trim());
-        }
-    }
-    if !sections.is_empty() {
-        println!("\nCustom field sections (body):");
-        for section in sections {
-            println!("  - {} ({})", section.name, section.id);
-        }
-    }
-    Ok(())
 }
 
 /// Renders the field changes and description effect of a JIRA document write.
@@ -1275,14 +1316,28 @@ mod tests {
     fn print_create_dry_run_with_labels() {
         let adf = ValidatedAdfDocument::empty();
         let labels = vec!["backend".to_string(), "urgent".to_string()];
-        let result = print_create_dry_run("PROJ", "Bug", "Fix login", &adf, &labels);
+        let result = print_create_dry_run(
+            "PROJ",
+            "Bug",
+            "Fix login",
+            &adf,
+            &labels,
+            FieldPreview::Resolved(&BTreeMap::new()),
+        );
         assert!(result.is_ok());
     }
 
     #[test]
     fn print_create_dry_run_without_labels() {
         let adf = ValidatedAdfDocument::empty();
-        let result = print_create_dry_run("PROJ", "Task", "Add feature", &adf, &[]);
+        let result = print_create_dry_run(
+            "PROJ",
+            "Task",
+            "Add feature",
+            &adf,
+            &[],
+            FieldPreview::Resolved(&BTreeMap::new()),
+        );
         assert!(result.is_ok());
     }
 
@@ -1512,106 +1567,96 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn print_jira_dry_run_with_scalars_and_sections() {
-        use crate::atlassian::document::CustomFieldSection;
-        let adf = ValidatedAdfDocument::empty();
-        let mut scalars = std::collections::BTreeMap::new();
-        scalars.insert(
+    fn scalar_values() -> BTreeMap<String, serde_norway::Value> {
+        BTreeMap::from([(
             "Planned / Unplanned Work".to_string(),
             serde_norway::Value::String("Unplanned".to_string()),
-        );
+        )])
+    }
+
+    #[test]
+    fn field_preview_shows_resolved_values_by_field_id() {
+        let fields = BTreeMap::from([(
+            "customfield_10001".to_string(),
+            serde_json::json!({ "value": "Unplanned" }),
+        )]);
+        let text = FieldPreview::Resolved(&fields).describe().unwrap();
+        assert!(text.starts_with("Fields to send:\n"), "{text}");
+        assert!(text.contains("customfield_10001"), "{text}");
+        assert!(text.contains("\"value\": \"Unplanned\""), "{text}");
+        assert!(!text.contains("not validated"), "{text}");
+    }
+
+    #[test]
+    fn field_preview_says_unchecked_values_were_not_validated() {
         let sections = [CustomFieldSection {
             name: "Acceptance Criteria".to_string(),
             id: "customfield_10088".to_string(),
             body: "- item".to_string(),
         }];
-        let result = print_jira_dry_run_with_custom_fields(
-            "ACME-1",
-            Some(&adf),
-            "T",
-            None,
-            None,
-            &scalars,
-            &sections,
+        let text = FieldPreview::Unchecked {
+            scalars: &scalar_values(),
+            sections: &sections,
+        }
+        .describe()
+        .unwrap();
+        assert!(
+            text.contains("Field values (not validated):\n  Planned / Unplanned Work: Unplanned")
         );
-        assert!(result.is_ok());
+        assert!(text.contains("Custom field sections (not validated):"));
+        assert!(text.contains("Acceptance Criteria (customfield_10088)"));
     }
 
     #[test]
-    fn print_jira_dry_run_without_extras_still_prints_description() {
+    fn field_preview_without_fields_is_empty() {
+        assert_eq!(
+            FieldPreview::Resolved(&BTreeMap::new()).describe().unwrap(),
+            ""
+        );
+        let unchecked = FieldPreview::Unchecked {
+            scalars: &BTreeMap::new(),
+            sections: &[],
+        };
+        assert_eq!(unchecked.describe().unwrap(), "");
+    }
+
+    #[test]
+    fn print_jira_fields_dry_run_accepts_every_combination() {
         let adf = ValidatedAdfDocument::empty();
-        let scalars = std::collections::BTreeMap::new();
-        let result = print_jira_dry_run_with_custom_fields(
+        let none = BTreeMap::new();
+        for (body, assignee, reporter) in [
+            (Some(&*adf), None, None),
+            (None, Some("abc123"), None),
+            (None, Some(""), None),
+            (None, None, Some("rep123")),
+            (None, None, Some("")),
+        ] {
+            let result = print_jira_fields_dry_run(
+                "ACME-1",
+                body,
+                assignee,
+                reporter,
+                FieldPreview::Resolved(&none),
+            );
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn print_jira_fields_dry_run_rejects_an_invalid_description() {
+        let adf = AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[{"type":"panel","attrs":{"panelType":"info"},"content":[{"type":"expand","attrs":{},"content":[{"type":"paragraph"}]}]}]}"#,
+        )
+        .unwrap();
+        let err = print_jira_fields_dry_run(
             "ACME-1",
             Some(&adf),
-            "",
             None,
             None,
-            &scalars,
-            &[],
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn print_jira_dry_run_with_assignee_and_no_content() {
-        let scalars = std::collections::BTreeMap::new();
-        let result = print_jira_dry_run_with_custom_fields(
-            "ACME-1",
-            None,
-            "",
-            Some("abc123"),
-            None,
-            &scalars,
-            &[],
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn print_jira_dry_run_with_empty_assignee_renders_unassign() {
-        let scalars = std::collections::BTreeMap::new();
-        let result = print_jira_dry_run_with_custom_fields(
-            "ACME-1",
-            None,
-            "",
-            Some(""),
-            None,
-            &scalars,
-            &[],
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn print_jira_dry_run_with_reporter_renders_value() {
-        let scalars = std::collections::BTreeMap::new();
-        let result = print_jira_dry_run_with_custom_fields(
-            "ACME-1",
-            None,
-            "",
-            None,
-            Some("rep123"),
-            &scalars,
-            &[],
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn print_jira_dry_run_with_empty_reporter_renders_unassign() {
-        let scalars = std::collections::BTreeMap::new();
-        let result = print_jira_dry_run_with_custom_fields(
-            "ACME-1",
-            None,
-            "",
-            None,
-            Some(""),
-            &scalars,
-            &[],
-        );
-        assert!(result.is_ok());
+            FieldPreview::Resolved(&BTreeMap::new()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ADF validation failed"), "{err}");
     }
 
     #[tokio::test]

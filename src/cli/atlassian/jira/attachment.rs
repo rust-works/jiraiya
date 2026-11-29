@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraAttachment;
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::utils::path::attachment_filename;
@@ -122,6 +123,7 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("attachment ID", &self.attachment_id)?;
         if !self.force || self.dry_run {
             let prompt = format_delete_prompt(&self.attachment_id);
             let dry_run_message = format!("Would delete attachment {}.", self.attachment_id);

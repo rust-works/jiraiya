@@ -8,6 +8,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityType};
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -197,6 +198,8 @@ impl DeleteCommand {
         reader: &mut (dyn std::io::BufRead + Send),
         writer: &mut (dyn std::io::Write + Send),
     ) -> Result<()> {
+        path_segment("issue key", &self.key)?;
+        path_segment("comment ID", &self.comment_id)?;
         if !self.force || self.dry_run {
             let prompt = format!("Delete comment {} on {}? [y/N] ", self.comment_id, self.key);
             let dry_run_message =

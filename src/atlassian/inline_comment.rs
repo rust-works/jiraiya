@@ -32,7 +32,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::ConfluenceComment;
+use crate::atlassian::confluence_types::{ConfluenceComment, PageStatus};
 
 // ── Drift classification ────────────────────────────────────────────
 
@@ -121,7 +121,7 @@ pub async fn audit_inline_comments(
     api: &ConfluenceApi,
     page_id: &str,
 ) -> Result<Vec<CommentDrift>> {
-    let (doc, _) = fetch_page_adf(api, page_id).await?;
+    let doc = fetch_page_adf(api, page_id).await?.doc;
     let comments = api.get_page_inline_comments(page_id).await?;
     let mut originals = original_selections(api, page_id, &comments).await?;
 
@@ -176,6 +176,7 @@ pub async fn audit_inline_comments(
 /// When `dry_run` is true, the page is fetched, the move is computed, and the
 /// resulting ADF is validated, but no write is performed — so callers can
 /// preview (and surface anchor/validation errors) without mutating the page.
+/// A trashed or archived page is refused either way.
 ///
 /// Operates entirely on ADF (`atlas_doc_format`); it never round-trips through
 /// JFM, which would discard the annotation marks the anchor depends on.
@@ -207,7 +208,13 @@ pub async fn reanchor_inline_comment(
             |mut selections| selections.remove(comment_id),
         );
 
-    let (mut doc, version) = fetch_page_adf(api, page_id).await?;
+    let FetchedPage {
+        mut doc,
+        version,
+        status,
+    } = fetch_page_adf(api, page_id).await?;
+    // The write refuses a trashed or archived page; so does a dry run.
+    PageStatus::of_page(page_id, status.as_deref())?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {
@@ -246,15 +253,31 @@ fn page_adf(body: Option<serde_json::Value>) -> Result<AdfDocument> {
     }
 }
 
+/// The current version of a page, as the re-anchor and audit read it.
+struct FetchedPage {
+    /// The body; empty when there is none.
+    doc: AdfDocument,
+    /// The version number.
+    version: Option<u32>,
+    /// The status Confluence reports, such as `current` or `trashed`.
+    status: Option<String>,
+}
+
 /// Fetches the current-version ADF of `page_id` as a typed [`AdfDocument`],
-/// with that version's number.
-async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<(AdfDocument, Option<u32>)> {
+/// with that version's number and status.
+async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<FetchedPage> {
     let page = api.get_content(page_id).await?;
-    let version = match page.metadata {
-        ContentMetadata::Confluence { version, .. } => version,
-        ContentMetadata::Jira { .. } => None,
+    let (version, status) = match page.metadata {
+        ContentMetadata::Confluence {
+            version, status, ..
+        } => (version, status),
+        ContentMetadata::Jira { .. } => (None, None),
     };
-    Ok((page_adf(page.body_adf)?, version))
+    Ok(FetchedPage {
+        doc: page_adf(page.body_adf)?,
+        version,
+        status,
+    })
 }
 
 /// The text each comment was put on, keyed by comment ID.
@@ -1478,6 +1501,42 @@ mod tests {
         assert!(!requests
             .iter()
             .any(|r| r.method == wiremock::http::Method::PUT));
+    }
+
+    #[tokio::test]
+    async fn reanchor_dry_run_refuses_a_page_the_write_would_refuse() {
+        for status in ["trashed", "archived"] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "title": "Mock", "status": status, "spaceId": "98",
+                        "version": {"number": 2},
+                        "body": {"atlas_doc_format": {"value":
+                            "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            mount_inline_comments(
+                &server,
+                "12345",
+                serde_json::json!({
+                    "results": [
+                        {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                         "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                    ]
+                }),
+            )
+            .await;
+
+            let api = mock_api(&server);
+            let err = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(status), "{err}");
+        }
     }
 
     #[tokio::test]
