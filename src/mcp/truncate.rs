@@ -62,6 +62,15 @@ pub(crate) fn build_truncated_result(text: String) -> CallToolResult {
     build_truncated_result_with(text, limit)
 }
 
+/// Wraps a document that the caller may edit and write back — the output of
+/// `jira_read`, `confluence_read` and `atlassian_convert` — in a
+/// `CallToolResult` without the response cap: a document cut short would, once
+/// written back, delete the rest of the issue or page. `output_file` keeps a
+/// large one out of the caller's context instead.
+pub(crate) fn whole_document_result(text: String) -> CallToolResult {
+    CallToolResult::success(vec![Content::text(text)])
+}
+
 /// Cap-parameterised core of [`build_truncated_result`], split out so the
 /// truncation contract can be unit-tested against an explicit `limit` without
 /// reading `settings.json` from the caller's real home directory.
@@ -84,6 +93,28 @@ fn build_truncated_result_with(text: String, limit: usize) -> CallToolResult {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Issue #88: only `log_search` applied `max_response_bytes`, so a
+    /// `jira_search` answer could exceed it. Every tool's text answer goes
+    /// through [`build_truncated_result`], or for a document the caller may
+    /// write back, [`whole_document_result`].
+    #[test]
+    fn every_tool_answer_is_capped() {
+        for (file, source) in [
+            ("atlassian_tools.rs", include_str!("atlassian_tools.rs")),
+            ("config_tools.rs", include_str!("config_tools.rs")),
+            ("confluence_tools.rs", include_str!("confluence_tools.rs")),
+            ("jira_core_tools.rs", include_str!("jira_core_tools.rs")),
+            ("jira_tools.rs", include_str!("jira_tools.rs")),
+            ("log_tools.rs", include_str!("log_tools.rs")),
+        ] {
+            let uncapped = ["CallToolResult", "::success("].concat();
+            assert!(
+                !source.contains(&uncapped),
+                "{file} builds a tool answer without the response cap"
+            );
+        }
+    }
 
     #[test]
     fn short_text_is_unchanged() {

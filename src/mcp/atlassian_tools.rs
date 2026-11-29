@@ -5,11 +5,11 @@
 //! that talks to the Atlassian Cloud API belongs in `jira_tools.rs` or
 //! `confluence_tools.rs`.
 
+use super::truncate::whole_document_result;
 use anyhow::{Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::Deserialize;
 
@@ -60,7 +60,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<AtlassianConvertParams>,
     ) -> Result<CallToolResult, McpError> {
         let output = run_convert(&params).map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(output)]))
+        Ok(whole_document_result(output))
     }
 }
 

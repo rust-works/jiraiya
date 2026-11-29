@@ -10,14 +10,14 @@
 //! filesystem; the `*_yaml` helpers accept an [`AtlassianClient`] directly so
 //! tests can wire one to a `wiremock::MockServer`.
 
+use super::truncate::build_truncated_result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1487,7 +1487,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: download only image attachments on an issue and return YAML
@@ -1511,7 +1511,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: upload one or more local files as attachments to an issue.
@@ -1532,7 +1532,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a JIRA attachment by ID. **Irreversible** — caller must
@@ -1562,7 +1562,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── boards ─────────────────────────────────────────────────────
@@ -1591,7 +1591,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list issues on an agile board.
@@ -1617,7 +1617,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── sprints ────────────────────────────────────────────────────
@@ -1644,7 +1644,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list issues in a sprint.
@@ -1670,7 +1670,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: add issues to a sprint.
@@ -1688,7 +1688,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a sprint.
@@ -1714,7 +1714,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: update sprint metadata or state.
@@ -1742,7 +1742,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a sprint.
@@ -1761,7 +1761,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── project versions ───────────────────────────────────────────
@@ -1782,7 +1782,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a project version.
@@ -1811,7 +1811,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: mark a project version as released.
@@ -1831,7 +1831,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: archive a project version.
@@ -1850,7 +1850,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: rename a project version.
@@ -1875,7 +1875,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a project version.
@@ -1904,7 +1904,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── components ─────────────────────────────────────────────────
@@ -1924,7 +1924,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a project component.
@@ -1949,7 +1949,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: update a component's name/description.
@@ -1974,7 +1974,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a component.
@@ -2001,7 +2001,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── watchers ───────────────────────────────────────────────────
@@ -2021,7 +2021,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: add a watcher to an issue.
@@ -2040,7 +2040,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: remove a watcher from an issue.
@@ -2062,7 +2062,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── links ──────────────────────────────────────────────────────
@@ -2083,7 +2083,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list the configured issue link-type catalogue.
@@ -2104,7 +2104,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: remove an issue link by its link ID.
@@ -2127,7 +2127,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list remote (external URL) links on an issue.
@@ -2148,7 +2148,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: add a remote (external URL) link to an issue.
@@ -2180,7 +2180,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a remote (external URL) link from an issue.
@@ -2209,7 +2209,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a typed link between two issues.
@@ -2240,7 +2240,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: set an issue's parent (hierarchy link).
@@ -2263,7 +2263,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── worklogs ───────────────────────────────────────────────────
@@ -2283,7 +2283,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: log time on an issue.
@@ -2309,7 +2309,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: edit a worklog entry on an issue.
@@ -2338,7 +2338,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: delete a worklog entry from an issue.
@@ -2358,7 +2358,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── labels ─────────────────────────────────────────────────────
@@ -2380,7 +2380,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: remove labels from an issue incrementally.
@@ -2399,7 +2399,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── fields ─────────────────────────────────────────────────────
@@ -2424,7 +2424,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: list options for a custom field.
@@ -2444,7 +2444,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── projects ───────────────────────────────────────────────────
@@ -2465,7 +2465,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: introspect the create screen for a project + issue type.
@@ -2487,7 +2487,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── changelog ──────────────────────────────────────────────────
@@ -2509,7 +2509,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     // ── delete (destructive) ───────────────────────────────────────
@@ -2540,7 +2540,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 }
 

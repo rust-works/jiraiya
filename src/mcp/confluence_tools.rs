@@ -5,15 +5,15 @@
 //! `src/cli/atlassian/confluence/`, so the MCP surface and the CLI share a
 //! single implementation.
 
+use super::truncate::{build_truncated_result, whole_document_result};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1633,7 +1633,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(rendered)]))
+        Ok(whole_document_result(rendered))
     }
 
     /// Tool: search Confluence pages by CQL.
@@ -1652,7 +1652,7 @@ impl JiraiyaServer {
         let yaml = run_confluence_search(&params.cql, params.limit.unwrap_or(20))
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: create a new Confluence page.
@@ -1681,7 +1681,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceCreateParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = run_confluence_create(&params).await.map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(build_truncated_result(text))
     }
 
     /// Tool: update a Confluence page's body (and optionally title).
@@ -1737,7 +1737,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(build_truncated_result(text))
     }
 
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
@@ -1754,10 +1754,10 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
         run_confluence_delete(&params).await.map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(format!(
+        Ok(build_truncated_result(format!(
             "Deleted page {}",
             params.id
-        ))]))
+        )))
     }
 
     /// Tool: move/reparent a Confluence page within its current space.
@@ -1774,7 +1774,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceMoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = run_confluence_move(&params).await.map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: copy a Confluence page under a destination parent.
@@ -1798,7 +1798,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: report whether a user watches a Confluence page.
@@ -1821,7 +1821,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: add a watcher to a Confluence page.
@@ -1843,7 +1843,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: remove a watcher from a Confluence page.
@@ -1869,7 +1869,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: show a Confluence page's restrictions.
@@ -1890,7 +1890,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: grant a user/group a restriction for an operation.
@@ -1918,7 +1918,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: revoke a user/group restriction for an operation.
@@ -1948,7 +1948,7 @@ impl JiraiyaServer {
         })
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Tool: recursively download a Confluence page tree.
@@ -1970,7 +1970,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceDownloadParams>,
     ) -> Result<CallToolResult, McpError> {
         let summary = run_confluence_download(params).await.map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(summary)]))
+        Ok(build_truncated_result(summary))
     }
 
     /// Lists children of a Confluence page, or top-level pages in a space,
@@ -2000,7 +2000,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists version history (metadata only) for a Confluence page.
@@ -2029,7 +2029,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists comments on a Confluence page.
@@ -2060,7 +2060,7 @@ impl JiraiyaServer {
         let yaml = list_comments_yaml(&api, &params.id, kind, params.limit.unwrap_or(25))
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Posts a footer comment to a Confluence page.
@@ -2088,7 +2088,7 @@ impl JiraiyaServer {
         let yaml = add_comment_result(&api, &params.id, &content)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Posts an inline (anchored) comment to a Confluence page.
@@ -2125,7 +2125,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Edits an existing Confluence comment's body.
@@ -2160,7 +2160,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Deletes a Confluence comment.
@@ -2179,7 +2179,7 @@ impl JiraiyaServer {
         let yaml = delete_comment_result(&api, &params.comment_id, kind, params.confirm)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Resolves an inline Confluence comment.
@@ -2198,7 +2198,7 @@ impl JiraiyaServer {
         let yaml = set_comment_resolved_result(&api, &params.comment_id, true)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Reopens a resolved inline Confluence comment.
@@ -2217,7 +2217,7 @@ impl JiraiyaServer {
         let yaml = set_comment_resolved_result(&api, &params.comment_id, false)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists the replies of a Confluence comment.
@@ -2239,7 +2239,7 @@ impl JiraiyaServer {
             list_comment_replies_yaml(&api, &params.comment_id, kind, params.limit.unwrap_or(25))
                 .await
                 .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Audits inline comments on a page for anchor drift.
@@ -2266,7 +2266,7 @@ impl JiraiyaServer {
         let yaml = audit_comments_yaml(&api, &params.id)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Moves an inline comment's anchor to a new text run.
@@ -2298,7 +2298,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists labels on a Confluence page.
@@ -2314,7 +2314,7 @@ impl JiraiyaServer {
         let yaml = list_labels_yaml(&api, &params.id, params.limit.unwrap_or(0))
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Adds labels to a Confluence page.
@@ -2329,7 +2329,7 @@ impl JiraiyaServer {
         let yaml = add_labels_result(&api, &params.id, &params.labels)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Removes labels from a Confluence page.
@@ -2348,7 +2348,7 @@ impl JiraiyaServer {
         let yaml = remove_labels_result(&api, &params.id, &params.labels, params.confirm)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Searches Confluence users by display name.
@@ -2366,7 +2366,7 @@ impl JiraiyaServer {
         let yaml = search_users_yaml(&client, &params.query, params.limit.unwrap_or(25))
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Resolves Confluence account IDs to user records.
@@ -2389,7 +2389,7 @@ impl JiraiyaServer {
         let yaml = get_users_yaml(&client, &params.account_ids)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Uploads a file as an attachment to a Confluence page.
@@ -2420,7 +2420,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Uploads a new binary version of an existing attachment.
@@ -2453,7 +2453,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists attachments on a Confluence page (paginated).
@@ -2477,7 +2477,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Downloads an attachment binary by ID to disk.
@@ -2504,7 +2504,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Lists Confluence spaces (paginated).
@@ -2538,7 +2538,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Enumerates pages within a Confluence space (paginated).
@@ -2573,7 +2573,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Deletes an attachment by ID.
@@ -2597,7 +2597,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Diffs two versions of a Confluence page.
@@ -2626,7 +2626,7 @@ impl JiraiyaServer {
         let yaml = fetch_compare_yaml(&api, &instance_url, &params)
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+        Ok(build_truncated_result(yaml))
     }
 
     /// Drills into a single section diff using a cursor from a prior compare call.
@@ -2644,7 +2644,7 @@ impl JiraiyaServer {
         let text = fetch_compare_section_text(&api, &params.cursor, params.format.as_deref())
             .await
             .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(text)]))
+        Ok(build_truncated_result(text))
     }
 }
 

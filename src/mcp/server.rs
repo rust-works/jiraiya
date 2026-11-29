@@ -108,8 +108,9 @@ impl ServerHandler for JiraiyaServer {
         ))
         .with_protocol_version(ProtocolVersion::V_2024_11_05)
         .with_instructions(
-            "jiraiya MCP server. Provides tools for git analysis, commit \
-             improvement, and Atlassian integration. Resources expose \
+            "jiraiya MCP server. Provides tools to read, search and write Jira \
+             issues and Confluence pages as JFM (JIRA-Flavoured Markdown), \
+             and to search the local request log. Resources expose \
              URI-addressable content via `jira://`, `confluence://`, and \
              `jiraiya://` (e.g. `jiraiya://specs/jfm` for the \
              JIRA-Flavoured Markdown reference — fetch before writing JIRA or \
@@ -161,6 +162,11 @@ mod tests {
         assert!(info.capabilities.resources.is_some());
         assert_eq!(info.server_info.name, "jiraiya-mcp");
         assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
+        // Issue #88: the instructions still described omni-dev's git tools.
+        let instructions = info.instructions.unwrap();
+        assert!(instructions.contains("Confluence"), "{instructions}");
+        assert!(!instructions.contains("git"), "{instructions}");
+        assert!(!instructions.contains("commit"), "{instructions}");
     }
 
     /// Every tool that deletes, removes or revokes takes a `confirm` boolean

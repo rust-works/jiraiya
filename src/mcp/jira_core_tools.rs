@@ -6,11 +6,11 @@
 //! ADR-0021). Errors from the client — including missing credentials — are
 //! surfaced via [`super::error::tool_error`] rather than panicking.
 
+use super::truncate::{build_truncated_result, whole_document_result};
 use anyhow::{Context, Result};
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock as Content},
-    schemars, tool, tool_router, ErrorData as McpError,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
+    ErrorData as McpError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -494,7 +494,7 @@ fn yaml_result<T: serde::Serialize>(data: &T) -> Result<String> {
 }
 
 fn ok_text(text: String) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![Content::text(text)]))
+    Ok(build_truncated_result(text))
 }
 
 // ── internal `run_*` implementations ───────────────────────────────────────
@@ -1305,7 +1305,7 @@ impl JiraiyaServer {
         )
         .await
         .map_err(tool_error)?;
-        ok_text(text)
+        Ok(whole_document_result(text))
     }
 
     /// Tool: search JIRA issues by JQL.
