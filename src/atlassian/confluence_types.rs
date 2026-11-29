@@ -1009,6 +1009,11 @@ pub(crate) struct ConfluenceUpdateVersion {
 
 // ── Page status ────────────────────────────────────────────────────
 
+/// The status Confluence reports for a superseded version of a page, such as
+/// one read with `--version`. It describes that snapshot, not the page, so a
+/// document carrying it asks for no particular status.
+pub(crate) const HISTORICAL_STATUS: &str = "historical";
+
 /// A status in which a page's content can be written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PageStatus {

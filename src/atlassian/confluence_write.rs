@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_types::PageStatus;
+use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
@@ -372,7 +372,9 @@ fn check_metadata(
 
     if let (Some(wanted), Some(status)) = (frontmatter.status.as_deref(), status.as_deref()) {
         let wanted = wanted.trim();
-        if !wanted.is_empty() && !wanted.eq_ignore_ascii_case(status) {
+        // A document read at an older version is left to the version check.
+        let asks_for_status = !wanted.is_empty() && !wanted.eq_ignore_ascii_case(HISTORICAL_STATUS);
+        if asks_for_status && !wanted.eq_ignore_ascii_case(status) {
             refused.push(format!(
                 "`status` is {wanted} but the page is {status}; a write does not change a page's \
                  status"
@@ -771,6 +773,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_historical_version_is_stale_rather_than_a_status_change() {
+        // As `confluence read --version 1` renders it.
+        let old = content(
+            "status: current\nversion: 3\nparent_id: '100'\n",
+            "status: historical\nversion: 1\n",
+        );
+        let message = plan(&old, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(message.starts_with("Version conflict"), "{message}");
+
+        let plan = plan_page_write(
+            &old,
+            "12345",
+            &page(),
+            SITE,
+            OnMismatch::Refuse(None),
+            OnStaleVersion::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(plan.status, PageStatus::Current);
+        assert_eq!(plan.next_version(), Some(4));
     }
 
     #[test]
