@@ -366,14 +366,18 @@ pub(crate) fn split_custom_sections(body: &str) -> (String, Vec<CustomFieldSecti
     }
 
     let first_marker = markers[0].0;
-    let main_body = body[..first_marker].trim_end_matches('\n').to_string();
+    // Line endings are trimmed whole: a `\r` left on its own would end up in the
+    // text.
+    let main_body = body[..first_marker]
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
 
     let mut sections = Vec::with_capacity(markers.len());
     for i in 0..markers.len() {
         let (_marker, content_start, name, id) = &markers[i];
         let content_end = markers.get(i + 1).map_or(body.len(), |next| next.0);
         let raw = &body[*content_start..content_end];
-        let trimmed = raw.trim_matches('\n').to_string();
+        let trimmed = raw.trim_matches(['\r', '\n']).to_string();
         sections.push(CustomFieldSection {
             name: name.clone(),
             id: id.clone(),
@@ -535,43 +539,110 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
     Ok(JfmDocument { frontmatter, body })
 }
 
+/// Byte-order mark some editors put at the start of a UTF-8 file.
+const BOM: char = '\u{feff}';
+
+/// Removes a leading byte-order mark.
+pub(crate) fn strip_bom(input: &str) -> &str {
+    input.strip_prefix(BOM).unwrap_or(input)
+}
+
+/// Returns what follows the `---` line that opens a frontmatter block, or
+/// `None` when the first line that is not blank is something else.
+fn after_opening_delimiter(input: &str) -> Option<&str> {
+    let trimmed = input.trim_start_matches(|c: char| c.is_whitespace() || c == BOM);
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    (first.trim_end() == "---").then_some(rest)
+}
+
+/// Whether `input` opens with a `---` line, and so has to be read as a document
+/// wherever one is accepted. A byte-order mark and blank lines before it are
+/// ignored.
+pub(crate) fn opens_frontmatter(input: &str) -> bool {
+    after_opening_delimiter(input).is_some()
+}
+
+/// Whether `input` opens with frontmatter that is recognisably JFM: it has a
+/// `type: jira` or `type: confluence` line, or an `instance:` URL.
+///
+/// Anything else that starts with `---` is markdown that starts with a
+/// horizontal rule.
+fn declares_jfm_frontmatter(input: &str) -> bool {
+    let Some(rest) = after_opening_delimiter(input) else {
+        return false;
+    };
+    rest.lines()
+        .take_while(|line| line.trim_end() != "---")
+        .any(|line| {
+            let Some((key, value)) = line.split_once(':') else {
+                return false;
+            };
+            let value = value.split(" #").next().unwrap_or_default();
+            let value = value.trim().trim_matches(['"', '\'']);
+            match key {
+                "type" => matches!(value, "jira" | "confluence"),
+                "instance" => value.starts_with("https://") || value.starts_with("http://"),
+                _ => false,
+            }
+        })
+}
+
+/// Returns the markdown to convert from `input`, for surfaces that take a body
+/// alone: comments, descriptions and format conversion.
+///
+/// A whole JFM document, as `read` produces it, loses its frontmatter. Any other
+/// input is returned as it is, without a byte-order mark. JFM frontmatter that
+/// is unterminated or is not a YAML mapping is an error, so that it is never
+/// sent as text.
+pub(crate) fn markdown_body(input: &str) -> Result<String> {
+    if !declares_jfm_frontmatter(input) {
+        return Ok(strip_bom(input).to_string());
+    }
+    let (yaml, body) = split_frontmatter(input)?;
+    if let Some(yaml) = yaml {
+        serde_norway::from_str::<serde_norway::Mapping>(yaml)
+            .context("Failed to parse JFM frontmatter YAML")?;
+    }
+    Ok(body)
+}
+
 /// Splits a JFM document into its raw frontmatter YAML (if present) and its
 /// markdown body.
 ///
-/// Returns `(None, whole_input)` when `input` has no opening `---` delimiter —
-/// the entire input is the body. Returns `(Some(yaml), body)` when a
-/// frontmatter block is present; a `---` opener with no matching closing
-/// delimiter is an error.
+/// The frontmatter opens with a `---` line, which may follow a byte-order mark
+/// and blank lines, and closes with the next `---` line. Lines may end in LF or
+/// CRLF.
+///
+/// Returns `(None, whole_input)`, less any byte-order mark, when `input` has no
+/// opening delimiter: the entire input is the body. Returns `(Some(yaml), body)`
+/// when a frontmatter block is present; an opening delimiter with no matching
+/// closing one is an error.
 ///
 /// This is the mechanical delimiter split only — it performs no typed
 /// deserialization, so callers choose how strictly to interpret the
 /// frontmatter: the strict round-trip via [`JfmDocument::parse`], or the
 /// lenient flag-fallback on the `jira create` path.
 pub(crate) fn split_frontmatter(input: &str) -> Result<(Option<&str>, String)> {
-    let trimmed = input.trim_start();
+    let Some(rest) = after_opening_delimiter(input) else {
+        return Ok((None, strip_bom(input).to_string()));
+    };
 
-    if !trimmed.starts_with("---") {
-        return Ok((None, input.to_string()));
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            let yaml = &rest[..offset];
+            let yaml = yaml.strip_suffix('\n').unwrap_or(yaml);
+            let yaml = yaml.strip_suffix('\r').unwrap_or(yaml);
+            let body = rest[offset + line.len()..].to_string();
+            return Ok((Some(yaml), body));
+        }
+        offset += line.len();
     }
 
-    // Find the closing '---' delimiter (skip the opening one)
-    let after_opening = &trimmed[3..];
-    let after_opening = after_opening.strip_prefix('\n').unwrap_or(after_opening);
-
-    let closing_pos = after_opening.find("\n---").ok_or_else(|| {
+    Err(
         AtlassianError::InvalidDocument("Missing closing '---' frontmatter delimiter".to_string())
-    })?;
-
-    let frontmatter_yaml = &after_opening[..closing_pos];
-    let after_closing = &after_opening[closing_pos + 4..]; // skip "\n---"
-
-    // Strip the first newline after the closing delimiter
-    let body = after_closing
-        .strip_prefix('\n')
-        .unwrap_or(after_closing)
-        .to_string();
-
-    Ok((Some(frontmatter_yaml), body))
+            .into(),
+    )
 }
 
 impl JfmDocument {
@@ -663,6 +734,89 @@ mod tests {
         let input = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Empty\n---\n";
         let doc = JfmDocument::parse(input).unwrap();
         assert_eq!(doc.body, "");
+    }
+
+    /// The ways an editor or a client can save the same document.
+    fn resaved(document: &str) -> [String; 5] {
+        let crlf = document.replace('\n', "\r\n");
+        [
+            format!("\u{feff}{document}"),
+            format!("\n\n{document}"),
+            format!("\r\n{crlf}"),
+            format!("\u{feff}{crlf}"),
+            crlf,
+        ]
+    }
+
+    const DOCUMENT: &str =
+        "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
+
+    #[test]
+    fn parse_tolerates_bom_crlf_and_leading_blank_lines() {
+        for input in resaved(DOCUMENT) {
+            let doc = JfmDocument::parse(&input).unwrap();
+            assert_eq!(doc.frontmatter.title(), "T", "{input:?}");
+            assert_eq!(doc.body.trim(), "Body", "{input:?}");
+            assert!(opens_frontmatter(&input), "{input:?}");
+            assert_eq!(markdown_body(&input).unwrap().trim(), "Body", "{input:?}");
+        }
+    }
+
+    #[test]
+    fn split_frontmatter_delimiters_are_whole_lines() {
+        for input in ["----\nsummary: T\n---\n", "--- a\nsummary: T\n---\n"] {
+            let (yaml, body) = split_frontmatter(input).unwrap();
+            assert!(yaml.is_none(), "{input:?}");
+            assert_eq!(body, input);
+        }
+        let (yaml, body) = split_frontmatter("---\na: 1\n---x\n----\n--- \nBody\n").unwrap();
+        assert_eq!(yaml, Some("a: 1\n---x\n----"));
+        assert_eq!(body, "Body\n");
+        assert_eq!(split_frontmatter("---\n---\n").unwrap().0, Some(""));
+        assert!(split_frontmatter("---").is_err());
+    }
+
+    #[test]
+    fn split_frontmatter_drops_a_bom_from_bare_markdown() {
+        let (yaml, body) = split_frontmatter("\u{feff}# Title\n").unwrap();
+        assert!(yaml.is_none());
+        assert_eq!(body, "# Title\n");
+    }
+
+    #[test]
+    fn markdown_body_strips_only_jfm_frontmatter() {
+        for frontmatter in [
+            "type: confluence",
+            "type: 'jira' # kept for reference",
+            "instance: https://org.atlassian.net\ntitle: T",
+        ] {
+            let input = format!("---\n{frontmatter}\n---\nBody\n");
+            assert_eq!(markdown_body(&input).unwrap(), "Body\n", "{input:?}");
+        }
+        // A horizontal rule, however much what follows looks like YAML.
+        for input in [
+            "---\n",
+            "---\n\nText\n\n---\n",
+            "---\nNote: read this\n---\n",
+            "---\ntype: bug\n---\n",
+            "---\ninstance: the third one\n---\n",
+            "---\n\n---\ntype: jira\n",
+            "Text\n\n---\ntype: jira\n---\n",
+        ] {
+            assert_eq!(markdown_body(input).unwrap(), input);
+        }
+        assert_eq!(markdown_body("\u{feff}Text").unwrap(), "Text");
+    }
+
+    #[test]
+    fn markdown_body_refuses_broken_frontmatter() {
+        let unterminated = markdown_body("---\ntype: jira\n\nBody\n").unwrap_err();
+        assert!(unterminated.to_string().contains("Missing closing"));
+        // A missing closing line must not swallow the body up to a later rule.
+        for yaml in ["type: jira\n\nBody\n", "type: jira\nsummary: a: b"] {
+            let err = markdown_body(&format!("---\n{yaml}\n---\n")).unwrap_err();
+            assert!(err.to_string().contains("frontmatter YAML"), "{err}");
+        }
     }
 
     #[test]

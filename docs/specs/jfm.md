@@ -245,13 +245,31 @@ Issue keys must match the pattern `^[A-Z][A-Z0-9]+-\d+$`:
 
 ### Parsing Rules
 
-- Frontmatter must begin at the first line with exactly `---`
+- Frontmatter opens with a `---` line. A byte-order mark and blank lines may
+  come before it
 - Frontmatter ends at the next `---` on its own line
+- Lines may end in LF or CRLF
 - The body may safely contain `---` (only the first occurrence after the
   opening delimiter closes the frontmatter)
 - Empty body is valid
 - Trailing newlines are preserved
 - Optional fields omitted from YAML when `None` or empty
+
+### Surfaces That Take a Body Alone
+
+Comments, `description` and `content` parameters, `--comment` on a transition,
+and `convert to-adf` (the `atlassian_convert` tool) take Markdown without
+frontmatter. A whole document, as `read` produces it, can be given to any of
+them: its frontmatter is dropped and only the body is converted.
+
+Frontmatter is recognised by a `type: jira` or `type: confluence` line, or an
+`instance:` URL. Any other input that starts with `---` is Markdown that starts
+with a horizontal rule. Recognised frontmatter with no closing `---`, or that is
+not a YAML mapping, is an error, so that it is never sent as text.
+
+The `jira_write` and `confluence_write` MCP tools are stricter: JFM `content`
+that opens with a `---` line is a whole document and is checked as one (see
+below). To write Markdown that starts with a horizontal rule, use `***`.
 
 ## Atlassian Document Format (ADF)
 

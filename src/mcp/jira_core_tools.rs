@@ -14,13 +14,17 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{
+    body_to_validated_adf, markdown_to_validated_adf, ValidatedAdfDocument,
+};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{create_resolved_jira_issue, prepend_warnings, resolve_jira_create};
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
 };
-use crate::atlassian::document::{issue_to_jfm_document, CustomFieldSection};
+use crate::atlassian::document::{
+    issue_to_jfm_document, opens_frontmatter, strip_bom, CustomFieldSection,
+};
 use crate::atlassian::jira_types::{
     EditMeta, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
@@ -632,7 +636,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
     let issue_type = params.issue_type.as_deref().unwrap_or("Task");
 
     let adf = match description.as_deref() {
-        Some(md) if !md.is_empty() => Some(markdown_to_validated_adf(md)?),
+        Some(md) if !md.is_empty() => Some(body_to_validated_adf(md)?),
         _ => None,
     };
 
@@ -678,7 +682,7 @@ async fn create_one_issue(
 ) -> Result<JiraCreatedIssue> {
     let issue_type = spec.issue_type.as_deref().unwrap_or("Task");
     let adf = match spec.description.as_deref() {
-        Some(md) if !md.is_empty() => Some(markdown_to_validated_adf(md)?),
+        Some(md) if !md.is_empty() => Some(body_to_validated_adf(md)?),
         _ => None,
     };
     client
@@ -964,13 +968,13 @@ async fn run_jira_write(
         Some(c) => {
             let validated: ValidatedAdfDocument = match format {
                 ReadFormat::Jfm => {
-                    if c.starts_with("---\n") || c.starts_with("---\r\n") {
+                    if opens_frontmatter(c) {
                         let doc = JiraDocument::parse(c)?;
                         let adf = markdown_to_validated_adf(&doc.body)?;
                         document = Some(doc);
                         adf
                     } else {
-                        markdown_to_validated_adf(c)?
+                        markdown_to_validated_adf(strip_bom(c))?
                     }
                 }
                 ReadFormat::Adf => ValidatedAdfDocument::try_new(
@@ -1123,7 +1127,7 @@ async fn run_jira_transition(
     // body when the screen accepts a comment, else post it separately after.
     let comment_adf = comment
         .filter(|s| !s.is_empty())
-        .map(markdown_to_validated_adf)
+        .map(body_to_validated_adf)
         .transpose()?;
     let in_body_comment = comment_adf.as_ref().filter(|_| resolved.comment_on_screen);
 
@@ -1220,7 +1224,7 @@ async fn run_jira_comment(
         "add" => {
             let text =
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
-            let adf = markdown_to_validated_adf(text)?;
+            let adf = body_to_validated_adf(text)?;
             client.add_comment(key, &adf).await?;
             Ok(format!("Comment added to {key}.\n"))
         }
@@ -1238,7 +1242,7 @@ async fn run_jira_comment_edit(
     body: &str,
     visibility: Option<&JiraVisibilityParam>,
 ) -> Result<String> {
-    let adf = markdown_to_validated_adf(body)?;
+    let adf = body_to_validated_adf(body)?;
     let visibility = visibility.map(parse_visibility).transpose()?;
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
@@ -1443,9 +1447,9 @@ impl JiraiyaServer {
                        description unchanged. Supply the description as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both; prefer the \
                        path form when the body is already on disk. JFM is GitHub-style markdown — \
-                       see resource `jiraiya://specs/jfm` for syntax. When the JFM content has \
-                       YAML frontmatter (e.g. edited `jira_read` output), the writable fields that \
-                       differ from the issue are applied too: `summary`, `labels`, `priority`, \
+                       see resource `jiraiya://specs/jfm` for syntax. JFM content that opens with \
+                       a `---` line is a document with YAML frontmatter (e.g. edited `jira_read` \
+                       output), and the writable fields that differ from the issue are applied too: `summary`, `labels`, `priority`, \
                        `issue_type`, `assignee` (a display name matching exactly one active user), \
                        `custom_fields` and custom field body sections. The result lists the \
                        `changes`, with `warnings` for requested changes that were not applied \
@@ -2768,6 +2772,85 @@ mod tests {
         assert!(report.contains("changes:"), "{report}");
         assert!(report.contains("warnings:"), "{report}");
         assert!(report.contains("`status` is read-only"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_reads_a_resaved_document_as_a_document() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "summary": "New",
+                    "labels": ["new"],
+                    "customfield_1": 5,
+                    "customfield_2": adf_paragraph("A note"),
+                    "description": adf_paragraph("Body")
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        for content in [
+            format!("\u{feff}{EDITED_DOCUMENT}"),
+            format!("\n{EDITED_DOCUMENT}"),
+            EDITED_DOCUMENT.replace('\n', "\r\n"),
+        ] {
+            write_content(&server, &content, false).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn comment_and_create_bodies_drop_a_documents_frontmatter() {
+        let server = MockServer::start().await;
+        for (verb, route) in [
+            ("POST", "/rest/api/3/issue/PROJ-1/comment"),
+            ("PUT", "/rest/api/3/issue/PROJ-1/comment/1"),
+            ("POST", "/rest/api/3/issue"),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(201).set_body_json(
+                        serde_json::json!({"id": "1", "key": "PROJ-2", "self": "u"}),
+                    ),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let document = "---\ntype: jira\nkey: PROJ-1\n---\n\nBody\n";
+        let client = mock_client(&server.uri());
+        run_jira_comment(&client, "PROJ-1", "add", Some(document), 0)
+            .await
+            .unwrap();
+        run_jira_comment_edit(&client, "PROJ-1", "1", document, None)
+            .await
+            .unwrap();
+        create_one_issue(
+            &client,
+            &BulkIssueSpec {
+                alias: None,
+                project: "PROJ".to_string(),
+                summary: "S".to_string(),
+                issue_type: None,
+                description: Some(document.to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            let sent: serde_json::Value = request.body_json().unwrap();
+            let adf = sent.get("body").unwrap_or(&sent["fields"]["description"]);
+            assert_eq!(*adf, adf_paragraph("Body"), "{sent}");
+        }
     }
 
     #[tokio::test]

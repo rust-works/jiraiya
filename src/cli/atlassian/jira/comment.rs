@@ -4,10 +4,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::document::JfmDocument;
 use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityType};
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -236,16 +235,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
     let input = read_input(file)?;
 
     let validated: ValidatedAdfDocument = match format {
-        ContentFormat::Jfm => {
-            // Try parsing as JFM document (with frontmatter) first,
-            // fall back to raw markdown
-            if input.starts_with("---\n") {
-                let doc = JfmDocument::parse(&input)?;
-                markdown_to_validated_adf(&doc.body)?
-            } else {
-                markdown_to_validated_adf(&input)?
-            }
-        }
+        ContentFormat::Jfm => body_to_validated_adf(&input)?,
         ContentFormat::Adf => {
             let adf: AdfDocument =
                 serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
@@ -512,6 +502,28 @@ mod tests {
         let adf =
             parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
         assert!(!adf.content.is_empty());
+    }
+
+    #[test]
+    fn parse_input_jfm_never_sends_frontmatter() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("comment.md");
+        let parse = |content: &str| {
+            fs::write(&file_path, content).unwrap();
+            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap()
+        };
+        let body = parse("Comment body\n");
+        let document =
+            "---\ntype: jira\ninstance: https://org.atlassian.net\n---\n\nComment body\n";
+        for input in [
+            format!("\u{feff}{document}"),
+            format!("\n{document}"),
+            document.replace('\n', "\r\n"),
+        ] {
+            assert_eq!(parse(&input), body, "{input:?}");
+        }
+        // Markdown that starts with a rule is not a document.
+        assert_eq!(parse("---\n\nComment body\n").content[0].node_type, "rule");
     }
 
     #[test]

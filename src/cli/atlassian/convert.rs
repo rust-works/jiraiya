@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::validate_with_source;
 use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::document::markdown_body;
 
 /// Converts between JFM markdown and ADF JSON.
 #[derive(Parser)]
@@ -60,7 +61,7 @@ pub struct ToAdfCommand {
 impl ToAdfCommand {
     /// Reads markdown input and outputs ADF JSON.
     pub fn execute(self) -> Result<()> {
-        let input = read_input(self.file.as_deref())?;
+        let input = markdown_body(&read_input(self.file.as_deref())?)?;
         let doc = markdown_to_adf(&input)?;
 
         if !self.no_validate {
