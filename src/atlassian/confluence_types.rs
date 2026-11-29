@@ -373,6 +373,68 @@ pub struct PageSummaryPage {
     pub next_cursor: Option<String>,
 }
 
+/// A summary record for a Confluence blog post, from
+/// [`ConfluenceApi::list_blog_posts`](crate::atlassian::confluence_api::ConfluenceApi::list_blog_posts).
+#[derive(Debug, Clone, Serialize)]
+pub struct BlogPostSummary {
+    /// Blog post ID.
+    pub id: String,
+    /// Blog post title.
+    pub title: String,
+    /// Status (`current`, `trashed` or `deleted`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    /// ID of the space the blog post is in, when reported by the API.
+    #[serde(rename = "spaceId", skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    /// Author account ID, when reported by the API.
+    #[serde(rename = "authorId", skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    /// ISO 8601 creation timestamp, when reported by the API.
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// One response of [`BlogPostSummary`] records. Pass `next_cursor` back to
+/// fetch the next one.
+#[derive(Debug, Clone, Serialize)]
+pub struct BlogPostSummaryPage {
+    /// Blog posts on this response.
+    pub results: Vec<BlogPostSummary>,
+    /// Opaque cursor for the next response, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// An entry of a v2 blog post listing.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceBlogPostEntry {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "spaceId", default)]
+    pub(crate) space_id: Option<String>,
+    #[serde(rename = "authorId", default)]
+    pub(crate) author_id: Option<String>,
+    #[serde(rename = "createdAt", default)]
+    pub(crate) created_at: Option<String>,
+}
+
+impl From<ConfluenceBlogPostEntry> for BlogPostSummary {
+    fn from(entry: ConfluenceBlogPostEntry) -> Self {
+        Self {
+            id: entry.id,
+            title: entry.title,
+            status: entry.status.unwrap_or_default(),
+            space_id: entry.space_id,
+            author_id: entry.author_id,
+            created_at: entry.created_at,
+        }
+    }
+}
+
 // ── Children response ──────────────────────────────────────────────
 
 /// One response of a listing that continues through `_links.next`.
@@ -1204,6 +1266,62 @@ pub(crate) struct ConfluenceVersionRestoreParams {
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceVersionRestoreResponse {
     pub(crate) number: u32,
+}
+
+// ── Content type ───────────────────────────────────────────────────
+
+/// The kind of Confluence content that has a body jiraiya reads and writes.
+///
+/// Serialized as the frontmatter `content_type` value, which is the name CQL
+/// gives the type (`type = blogpost`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfluenceContentType {
+    /// A page.
+    #[default]
+    #[serde(rename = "page")]
+    Page,
+    /// A blog post.
+    #[serde(rename = "blogpost")]
+    BlogPost,
+}
+
+impl ConfluenceContentType {
+    /// The v2 collection that serves this type (`pages` or `blogposts`).
+    pub fn collection(self) -> &'static str {
+        match self {
+            Self::Page => "pages",
+            Self::BlogPost => "blogposts",
+        }
+    }
+
+    /// The frontmatter and CQL name of this type.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::BlogPost => "blogpost",
+        }
+    }
+
+    /// The name of this type in messages.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::BlogPost => "blog post",
+        }
+    }
+
+    /// Whether this is a page, the type a document is taken to describe when
+    /// it does not say.
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+    pub fn is_page(&self) -> bool {
+        *self == Self::Page
+    }
+}
+
+impl std::fmt::Display for ConfluenceContentType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.noun())
+    }
 }
 
 // ── Page status ────────────────────────────────────────────────────

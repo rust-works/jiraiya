@@ -813,6 +813,8 @@ mod tests {
                     title: "Test Page".to_string(),
                     body_adf,
                     metadata: ContentMetadata::Confluence {
+                        content_type:
+                            crate::atlassian::confluence_types::ConfluenceContentType::Page,
                         space_key: "ENG".to_string(),
                         status: Some("current".to_string()),
                         version: Some(1),

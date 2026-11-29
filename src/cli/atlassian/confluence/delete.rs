@@ -7,6 +7,7 @@ use clap::Parser;
 
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::{ensure_discardable, ConfluenceApi};
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -40,24 +41,30 @@ pub struct DeleteCommand {
 impl DeleteCommand {
     /// Executes the delete command.
     pub async fn execute(self) -> Result<()> {
+        self.execute_as(ConfluenceContentType::Page).await
+    }
+
+    /// Deletes the page or blog post `self.id`.
+    pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         let mut reader = io::BufReader::new(io::stdin());
         let mut writer = io::stdout();
-        self.execute_with_io(&api, &instance_url, &mut reader, &mut writer)
+        self.execute_with_io(content_type, &api, &instance_url, &mut reader, &mut writer)
             .await
     }
 
     /// Inner form taking explicit API, instance URL, and IO handles, for unit tests.
     async fn execute_with_io(
         self,
+        content_type: ConfluenceContentType,
         api: &ConfluenceApi,
         instance_url: &str,
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         if !self.force || self.dry_run {
-            let item = api.get_content(&self.id).await?;
+            let item = api.content(content_type).get_content(&self.id).await?;
             let status = match &item.metadata {
                 ContentMetadata::Confluence { status, .. } => status.as_deref(),
                 ContentMetadata::Jira { .. } => None,
@@ -65,11 +72,19 @@ impl DeleteCommand {
             if self.draft {
                 ensure_discardable(&self.id, status.unwrap_or("current"))?;
             } else if status == Some("draft") {
-                anyhow::bail!(
-                    "Page {} is a draft that has never been published: discard it with --draft, \
-                     which deletes it permanently",
-                    self.id
-                );
+                match content_type {
+                    ConfluenceContentType::Page => anyhow::bail!(
+                        "Page {} is a draft that has never been published: discard it with \
+                         --draft, which deletes it permanently",
+                        self.id
+                    ),
+                    ConfluenceContentType::BlogPost => anyhow::bail!(
+                        "Blog post {} is a draft that has never been published, so it is not \
+                         deleted: Confluence deletes a draft permanently rather than moving it \
+                         to the trash",
+                        self.id
+                    ),
+                }
             }
             let (prompt, dry_run_message) = if self.draft {
                 (
@@ -86,8 +101,14 @@ impl DeleteCommand {
             } else {
                 let suffix = if self.purge { " (purge)" } else { "" };
                 (
-                    format!("Delete page {} ({}){}? [y/N] ", self.id, item.title, suffix),
-                    format!("Would delete page {} ({}){}.", self.id, item.title, suffix),
+                    format!(
+                        "Delete {content_type} {} ({}){}? [y/N] ",
+                        self.id, item.title, suffix
+                    ),
+                    format!(
+                        "Would delete {content_type} {} ({}){}.",
+                        self.id, item.title, suffix
+                    ),
                 )
             };
 
@@ -112,8 +133,13 @@ impl DeleteCommand {
             api.discard_draft(&self.id).await?;
             writeln!(writer, "Discarded draft {} from {}.", self.id, instance_url)?;
         } else {
-            api.delete_page(&self.id, self.purge).await?;
-            writeln!(writer, "Deleted page {} from {}.", self.id, instance_url)?;
+            api.delete_content(content_type, &self.id, self.purge)
+                .await?;
+            writeln!(
+                writer,
+                "Deleted {content_type} {} from {}.",
+                self.id, instance_url
+            )?;
         }
 
         Ok(())
@@ -227,6 +253,7 @@ mod tests {
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -252,6 +279,7 @@ mod tests {
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -278,6 +306,7 @@ mod tests {
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -309,6 +338,7 @@ mod tests {
         let mut input = Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -335,6 +365,7 @@ mod tests {
         let mut input = Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -376,6 +407,7 @@ mod tests {
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         cmd.execute_with_io(
+            ConfluenceContentType::Page,
             &api,
             "https://example.atlassian.net",
             &mut input,
@@ -405,6 +437,7 @@ mod tests {
         let mut output = Vec::<u8>::new();
         let err = cmd
             .execute_with_io(
+                ConfluenceContentType::Page,
                 &api,
                 "https://example.atlassian.net",
                 &mut input,
@@ -437,6 +470,7 @@ mod tests {
         let mut output = Vec::<u8>::new();
         let err = cmd
             .execute_with_io(
+                ConfluenceContentType::Page,
                 &api,
                 "https://example.atlassian.net",
                 &mut input,
@@ -468,6 +502,7 @@ mod tests {
         let mut writer = FailingWriter;
         let err = cmd
             .execute_with_io(
+                ConfluenceContentType::Page,
                 &api,
                 "https://example.atlassian.net",
                 &mut input,
@@ -494,6 +529,7 @@ mod tests {
         let mut writer = FailingWriter;
         let err = cmd
             .execute_with_io(
+                ConfluenceContentType::Page,
                 &api,
                 "https://example.atlassian.net",
                 &mut input,
@@ -545,6 +581,7 @@ mod tests {
         let mut output = Vec::<u8>::new();
         let result = cmd
             .execute_with_io(
+                ConfluenceContentType::Page,
                 api,
                 "https://example.atlassian.net",
                 &mut reader,
@@ -658,5 +695,65 @@ mod tests {
             draft: false,
         };
         cmd.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_named_and_deleted_from_the_blogposts_collection() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777",
+                "title": "Release notes",
+                "status": "current",
+                "spaceId": "98765",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let cmd = DeleteCommand {
+            id: "777".to_string(),
+            force: false,
+            dry_run: false,
+            purge: false,
+            draft: false,
+        };
+        let mut input = Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(
+            ConfluenceContentType::BlogPost,
+            &api,
+            "https://example.atlassian.net",
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.contains("Delete blog post 777 (Release notes)? [y/N]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Deleted blog post 777 from https://example.atlassian.net."),
+            "{out}"
+        );
     }
 }

@@ -7,7 +7,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::PageStatus;
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
@@ -58,12 +58,17 @@ pub struct WriteCommand {
 impl WriteCommand {
     /// Reads input and pushes to the Confluence page.
     pub async fn execute(self) -> Result<()> {
-        self.dispatch(create_client).await
+        self.execute_as(ConfluenceContentType::Page).await
+    }
+
+    /// Reads input and pushes it to the page or blog post `self.id`.
+    pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
+        self.dispatch(content_type, create_client).await
     }
 
     /// Runs the command, building a client with `make_client` only once the
     /// input has passed every check that needs no request.
-    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    async fn dispatch<F>(self, content_type: ConfluenceContentType, make_client: F) -> Result<()>
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
@@ -82,11 +87,11 @@ impl WriteCommand {
         } else {
             OnStaleVersion::Refuse(Some("pass --ignore-version"))
         };
-        check_target(&content, &self.id, None, on_mismatch)?;
+        check_target(&content, &self.id, content_type, None, on_mismatch)?;
 
         if self.dry_run {
             return self
-                .dry_run(&content, on_mismatch, on_stale, make_client)
+                .dry_run(&content, content_type, on_mismatch, on_stale, make_client)
                 .await;
         }
 
@@ -97,6 +102,7 @@ impl WriteCommand {
         )?;
         let (client, instance_url) = make_client()?;
         let api = ConfluenceApi::new(client);
+        let api = api.content(content_type);
         let current = api.get_content(&self.id).await?;
         let plan = plan_page_write(
             &content,
@@ -114,6 +120,7 @@ impl WriteCommand {
     async fn dry_run<F>(
         &self,
         content: &PageContent,
+        content_type: ConfluenceContentType,
         on_mismatch: OnMismatch,
         on_stale: OnStaleVersion,
         make_client: F,
@@ -123,7 +130,10 @@ impl WriteCommand {
     {
         let (title, status) = match make_client() {
             Ok((client, instance_url)) => {
-                let current = ConfluenceApi::new(client).get_content(&self.id).await?;
+                let current = ConfluenceApi::new(client)
+                    .content(content_type)
+                    .get_content(&self.id)
+                    .await?;
                 let plan = plan_page_write(
                     content,
                     &self.id,
@@ -138,7 +148,9 @@ impl WriteCommand {
             // A dry run stays usable as an offline check of the document; it
             // just cannot say how the page would change.
             Err(err) => {
-                eprintln!("warning: the page was not read ({err:#}); checking the input alone");
+                eprintln!(
+                    "warning: the {content_type} was not read ({err:#}); checking the input alone"
+                );
                 (content.title().unwrap_or_default().to_string(), None)
             }
         };
@@ -251,7 +263,7 @@ mod tests {
         adjust(&mut cmd);
 
         let result = cmd
-            .dispatch(|| {
+            .dispatch(ConfluenceContentType::Page, || {
                 let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
                 Ok((client, server.uri()))
             })
@@ -398,9 +410,11 @@ mod tests {
         fs::write(&file_path, DOCUMENT).unwrap();
         let mut cmd = command(&file_path);
         cmd.dry_run = true;
-        cmd.dispatch(|| anyhow::bail!("no credentials"))
-            .await
-            .unwrap();
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            anyhow::bail!("no credentials")
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -412,9 +426,11 @@ mod tests {
         let mut cmd = command(&file_path);
         cmd.format = ContentFormat::Adf;
         cmd.dry_run = true;
-        cmd.dispatch(|| anyhow::bail!("no credentials"))
-            .await
-            .unwrap();
+        cmd.dispatch(ConfluenceContentType::Page, || {
+            anyhow::bail!("no credentials")
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -429,11 +445,118 @@ mod tests {
         fs::write(&file_path, content).unwrap();
 
         let err = command(&file_path)
-            .dispatch(|| panic!("no client should be built"))
+            .dispatch(ConfluenceContentType::Page, || {
+                panic!("no client should be built")
+            })
             .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid ADF nesting"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
+    }
+
+    /// A blog post `777` titled "Old" at version 2, accepting updates.
+    async fn mock_blog_post() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "777",
+                    "title": "Old",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                }),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Writes `document` to blog post `777`, returning the result and the
+    /// method and path of every write sent.
+    async fn write_blog_post(document: &str) -> (Result<()>, Vec<(String, serde_json::Value)>) {
+        let server = mock_blog_post().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("post.md");
+        fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.id = "777".to_string();
+        let result = cmd
+            .dispatch(ConfluenceContentType::BlogPost, || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            })
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| {
+                (
+                    format!("{} {}", r.method, r.url.path()),
+                    r.body_json().unwrap(),
+                )
+            })
+            .collect();
+        (result, sent)
+    }
+
+    const BLOG_DOCUMENT: &str = "---\ntype: confluence\ncontent_type: blogpost\ninstance: INSTANCE\npage_id: '777'\ntitle: New Title\nspace_key: ENG\nversion: 2\n---\n\nPost body\n";
+
+    #[tokio::test]
+    async fn a_blog_posts_document_is_put_to_the_blog_post() {
+        let (result, sent) = write_blog_post(BLOG_DOCUMENT).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT /wiki/api/v2/blogposts/777");
+        assert_eq!(sent[0].1["title"], "New Title");
+        assert_eq!(sent[0].1["version"]["number"], 3);
+        assert!(sent[0].1["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Post body"));
+    }
+
+    #[tokio::test]
+    async fn a_pages_document_is_not_written_to_a_blog_post() {
+        let document = DOCUMENT.replace("'12345'", "'777'");
+        let (result, sent) = write_blog_post(&document).await;
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("Refusing to write blog post 777"),
+            "{message}"
+        );
+        assert!(message.contains("it is a page's document"), "{message}");
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blog_posts_document_is_not_written_to_a_page() {
+        let document = BLOG_DOCUMENT.replace("'777'", "'12345'");
+        let (result, sent) = write(&document, |_| {}).await;
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("Refusing to write page 12345"),
+            "{message}"
+        );
+        assert!(sent.is_empty());
     }
 }

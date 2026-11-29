@@ -770,6 +770,7 @@ mod tests {
             title: "T".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: None,
                 version: Some(1),
@@ -790,6 +791,7 @@ mod tests {
             title: "T".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
                 space_key: String::new(),
                 status: None,
                 version: None,
@@ -912,6 +914,7 @@ mod tests {
             title: "T".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: None,
                 version: None,
@@ -931,6 +934,7 @@ mod tests {
             // Wrong shape — missing required fields.
             body_adf: Some(json!({"unexpected": "shape"})),
             metadata: ContentMetadata::Confluence {
+                content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: None,
                 version: None,

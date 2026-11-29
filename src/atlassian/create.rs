@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
 };
@@ -626,14 +626,15 @@ pub async fn create_planned_jira_issue(
 
 // ── Confluence ──────────────────────────────────────────────────────────────
 
-/// Resolved inputs for creating a Confluence page, plus shadowed-field records.
+/// Resolved inputs for creating a Confluence page or blog post, plus
+/// shadowed-field records.
 #[derive(Debug)]
 pub struct ResolvedConfluenceCreate {
     /// Target space key.
     pub space_key: String,
     /// Page title.
     pub title: String,
-    /// Optional parent page ID.
+    /// Optional parent page ID. Always `None` for a blog post.
     pub parent_id: Option<String>,
     /// Whether to publish the page or create it as a draft.
     pub status: PageStatus,
@@ -643,13 +644,20 @@ pub struct ResolvedConfluenceCreate {
     pub shadowed: Vec<ShadowedField>,
 }
 
-/// Resolves a JFM `document` plus explicit overrides into Confluence create fields.
+/// Resolves a JFM `document` plus explicit overrides into the fields to create
+/// a page or blog post (`content_type`) with.
 ///
 /// Expects the strict form `confluence_read` emits. Precedence is
 /// override → frontmatter. The frontmatter `status` decides between a
 /// published page (`current`, none, or the `historical` of a document read at
 /// an older version) and a `draft`; any other status is rejected.
+///
+/// As on a write, a blog post's document (`content_type: blogpost`) does not
+/// make a page, nor a page's (one with a `page_id` that does not say
+/// `content_type: blogpost`) a blog post. A blog post has no parent, so a
+/// document with a `parent_id` does not make one either.
 pub fn resolve_confluence_create(
+    content_type: ConfluenceContentType,
     document: &str,
     override_space: Option<&str>,
     override_title: Option<&str>,
@@ -660,17 +668,45 @@ pub fn resolve_confluence_create(
     let fm = match &doc.frontmatter {
         JfmFrontmatter::Confluence(fm) => fm,
         JfmFrontmatter::Jira(_) => {
-            anyhow::bail!("Cannot create a Confluence page from JIRA frontmatter");
+            anyhow::bail!("Cannot create a Confluence {content_type} from JIRA frontmatter");
         }
     };
+    match content_type {
+        ConfluenceContentType::Page if fm.content_type == ConfluenceContentType::BlogPost => {
+            anyhow::bail!(
+                "The document is a blog post's (`content_type: blogpost`): create it with \
+                 `jiraiya confluence blog create` or the `confluence_blog_create` tool, or remove \
+                 the `content_type` line to create a page"
+            );
+        }
+        ConfluenceContentType::BlogPost
+            if fm.content_type == ConfluenceContentType::Page && !fm.page_id.trim().is_empty() =>
+        {
+            anyhow::bail!(
+                "The document is a page's (it has a `page_id` and no `content_type: blogpost`): \
+                 create it with `jiraiya confluence create` or the `confluence_create` tool, or \
+                 remove the `page_id` line to create a blog post"
+            );
+        }
+        ConfluenceContentType::BlogPost
+            if override_parent.is_some()
+                || fm
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            anyhow::bail!("A blog post has no parent page: remove the `parent_id`");
+        }
+        _ => {}
+    }
 
     let status = match fm.status.as_deref().map(str::trim) {
         None | Some("") => PageStatus::Current,
         Some(wanted) if wanted.eq_ignore_ascii_case(HISTORICAL_STATUS) => PageStatus::Current,
         Some(wanted) => PageStatus::parse(wanted).ok_or_else(|| {
             anyhow::anyhow!(
-                "A page cannot be created with `status: {wanted}`: use `current` or `draft`, or \
-                 remove the line"
+                "A {content_type} cannot be created with `status: {wanted}`: use `current` or \
+                 `draft`, or remove the line"
             )
         })?,
     };
@@ -702,6 +738,11 @@ pub fn resolve_confluence_create(
         fm.parent_id.clone(),
         &mut shadowed,
     );
+    // A blank frontmatter `parent_id` was let through above; it means none.
+    let parent_id = match content_type {
+        ConfluenceContentType::Page => parent_id,
+        ConfluenceContentType::BlogPost => None,
+    };
 
     Ok(ResolvedConfluenceCreate {
         space_key,
@@ -791,7 +832,8 @@ mod tests {
 
     #[test]
     fn confluence_resolves_from_frontmatter() {
-        let r = resolve_confluence_create(CONF_DOC, None, None, None).unwrap();
+        let r = resolve_confluence_create(ConfluenceContentType::Page, CONF_DOC, None, None, None)
+            .unwrap();
         assert_eq!(r.space_key, "ENG");
         assert_eq!(r.title, "Page");
         assert!(r.shadowed.is_empty());
@@ -807,7 +849,8 @@ mod tests {
             ("status: historical\n", PageStatus::Current),
         ] {
             let doc = CONF_DOC.replace("space_key: ENG\n", &format!("space_key: ENG\n{line}"));
-            let r = resolve_confluence_create(&doc, None, None, None).unwrap();
+            let r = resolve_confluence_create(ConfluenceContentType::Page, &doc, None, None, None)
+                .unwrap();
             assert_eq!(r.status, expected, "{line:?}");
         }
     }
@@ -819,14 +862,23 @@ mod tests {
                 "space_key: ENG\n",
                 &format!("space_key: ENG\nstatus: {status}\n"),
             );
-            let err = resolve_confluence_create(&doc, None, None, None).unwrap_err();
+            let err =
+                resolve_confluence_create(ConfluenceContentType::Page, &doc, None, None, None)
+                    .unwrap_err();
             assert!(err.to_string().contains(status), "{err}");
         }
     }
 
     #[test]
     fn confluence_override_records_shadowed() {
-        let r = resolve_confluence_create(CONF_DOC, Some("NEW"), None, None).unwrap();
+        let r = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            CONF_DOC,
+            Some("NEW"),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(r.space_key, "NEW");
         assert_eq!(r.shadowed.len(), 1);
         assert_eq!(r.shadowed[0].field, "space_key");
@@ -835,7 +887,8 @@ mod tests {
     #[test]
     fn confluence_rejects_jira_frontmatter() {
         let doc = "---\ntype: jira\nkey: PROJ-1\nsummary: T\ninstance: https://o.net\n---\n\nB\n";
-        let err = resolve_confluence_create(doc, None, None, None).unwrap_err();
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("JIRA"));
     }
 
@@ -844,7 +897,8 @@ mod tests {
         // Empty `space_key:` with no override → space-required error.
         let doc =
             "---\ntype: confluence\ninstance: https://o.net\ntitle: T\nspace_key: ''\n---\n\nB\n";
-        let err = resolve_confluence_create(doc, None, None, None).unwrap_err();
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("Space key is required"));
     }
 
@@ -853,7 +907,8 @@ mod tests {
         // Space present, empty `title:` with no override → title-required error.
         let doc =
             "---\ntype: confluence\ninstance: https://o.net\ntitle: ''\nspace_key: ENG\n---\n\nB\n";
-        let err = resolve_confluence_create(doc, None, None, None).unwrap_err();
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("Title is required"));
     }
 
@@ -1279,5 +1334,90 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         plan_create_fields(&client(&server), &create).await.unwrap();
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    const BLOG_DOC: &str =
+        "---\ntype: confluence\ncontent_type: blogpost\ninstance: https://org.atlassian.net\npage_id: '7'\ntitle: Post\nspace_key: ENG\n---\n\nBody\n";
+
+    #[test]
+    fn a_blog_post_is_created_from_its_document() {
+        let r =
+            resolve_confluence_create(ConfluenceContentType::BlogPost, BLOG_DOC, None, None, None)
+                .unwrap();
+        assert_eq!(r.space_key, "ENG");
+        assert_eq!(r.title, "Post");
+        assert_eq!(r.parent_id, None);
+    }
+
+    #[test]
+    fn a_page_is_not_created_from_a_blog_posts_document() {
+        let err =
+            resolve_confluence_create(ConfluenceContentType::Page, BLOG_DOC, None, None, None)
+                .unwrap_err();
+        assert!(err.to_string().contains("confluence blog create"), "{err}");
+    }
+
+    /// [`CONF_DOC`] without its `page_id`: a document naming no content.
+    fn fresh_doc() -> String {
+        CONF_DOC.replace("page_id: '7'\n", "")
+    }
+
+    #[test]
+    fn a_blog_post_is_not_created_from_a_pages_document() {
+        let err =
+            resolve_confluence_create(ConfluenceContentType::BlogPost, CONF_DOC, None, None, None)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("The document is a page's"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_blog_post_takes_a_document_naming_no_content() {
+        let r = resolve_confluence_create(
+            ConfluenceContentType::BlogPost,
+            &fresh_doc(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.title, "Page");
+        let blank = fresh_doc().replace("space_key: ENG\n", "space_key: ENG\nparent_id: ''\n");
+        assert!(resolve_confluence_create(
+            ConfluenceContentType::BlogPost,
+            &blank,
+            None,
+            None,
+            None
+        )
+        .unwrap()
+        .parent_id
+        .is_none());
+    }
+
+    #[test]
+    fn a_blog_post_has_no_parent() {
+        let with_parent =
+            fresh_doc().replace("space_key: ENG\n", "space_key: ENG\nparent_id: '5'\n");
+        let err = resolve_confluence_create(
+            ConfluenceContentType::BlogPost,
+            &with_parent,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no parent page"), "{err}");
+        let err = resolve_confluence_create(
+            ConfluenceContentType::BlogPost,
+            &fresh_doc(),
+            None,
+            None,
+            Some("5"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no parent page"), "{err}");
     }
 }

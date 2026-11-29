@@ -7,7 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::PageStatus;
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::create::resolve_confluence_create;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -43,9 +43,10 @@ pub struct CreateCommand {
     pub dry_run: bool,
 }
 
-/// Parameters extracted for page creation.
+/// Parameters extracted for page or blog post creation.
 #[derive(Debug)]
 struct CreateParams {
+    content_type: ConfluenceContentType,
     space: String,
     title: String,
     parent_id: Option<String>,
@@ -56,17 +57,32 @@ struct CreateParams {
 impl CreateCommand {
     /// Executes the create command.
     pub async fn execute(self) -> Result<()> {
-        self.dispatch(|| create_client().map(|(client, _)| client))
+        self.execute_as(ConfluenceContentType::Page).await
+    }
+
+    /// Creates a page or a blog post (which takes no `parent`).
+    pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
+        self.dispatch_as(content_type, || create_client().map(|(client, _)| client))
+            .await
+    }
+
+    /// Runs the command for a page; see [`Self::dispatch_as`].
+    #[cfg(test)]
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        self.dispatch_as(ConfluenceContentType::Page, make_client)
             .await
     }
 
     /// Runs the command, building a client with `make_client` only once the
     /// input has passed every check that needs no request.
-    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    async fn dispatch_as<F>(self, content_type: ConfluenceContentType, make_client: F) -> Result<()>
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let params = self.resolve_params()?;
+        let params = self.resolve_params_as(content_type)?;
 
         if self.dry_run {
             return dry_run(&params, make_client).await;
@@ -76,18 +92,28 @@ impl CreateCommand {
         run_create(&api, &params).await
     }
 
-    /// Resolves creation parameters from input file and CLI flags.
+    /// Resolves page creation parameters from input file and CLI flags.
+    #[cfg(test)]
     fn resolve_params(&self) -> Result<CreateParams> {
+        self.resolve_params_as(ConfluenceContentType::Page)
+    }
+
+    /// Resolves creation parameters from input file and CLI flags.
+    fn resolve_params_as(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
+        if content_type == ConfluenceContentType::BlogPost && self.parent.is_some() {
+            anyhow::bail!("A blog post has no parent page");
+        }
         match self.format {
-            ContentFormat::Jfm => self.resolve_from_jfm(),
-            ContentFormat::Adf => self.resolve_from_adf(),
+            ContentFormat::Jfm => self.resolve_from_jfm(content_type),
+            ContentFormat::Adf => self.resolve_from_adf(content_type),
         }
     }
 
     /// Resolves parameters from JFM input, with CLI flags as overrides.
-    fn resolve_from_jfm(&self) -> Result<CreateParams> {
+    fn resolve_from_jfm(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         let input = read_input(self.file.as_deref())?;
         let resolved = resolve_confluence_create(
+            content_type,
             &input,
             self.space.as_deref(),
             self.title.as_deref(),
@@ -98,6 +124,7 @@ impl CreateCommand {
         }
 
         Ok(CreateParams {
+            content_type,
             space: resolved.space_key,
             title: resolved.title,
             parent_id: resolved.parent_id,
@@ -107,7 +134,7 @@ impl CreateCommand {
     }
 
     /// Resolves parameters from ADF input — all metadata must come from CLI flags.
-    fn resolve_from_adf(&self) -> Result<CreateParams> {
+    fn resolve_from_adf(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         let input = read_input(self.file.as_deref())?;
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
@@ -124,6 +151,7 @@ impl CreateCommand {
             .ok_or_else(|| anyhow::anyhow!("--title is required when using ADF format"))?;
 
         Ok(CreateParams {
+            content_type,
             space,
             title,
             parent_id: self.parent.clone(),
@@ -133,10 +161,11 @@ impl CreateCommand {
     }
 }
 
-/// Creates a Confluence page from resolved parameters.
+/// Creates a Confluence page or blog post from resolved parameters.
 async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     let page_id = api
-        .create_page(
+        .create_content(
+            params.content_type,
             &params.space,
             &params.title,
             &params.adf,
@@ -149,8 +178,8 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     Ok(())
 }
 
-/// Shows the page that would be created, after looking up its space as the
-/// create does.
+/// Shows the page or blog post that would be created, after looking up its
+/// space as the create does.
 async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
@@ -170,10 +199,10 @@ where
     print_create_dry_run(params, space_id.as_deref())
 }
 
-/// Prints a dry-run summary for page creation. `space_id` is `None` when the
-/// space was not read.
+/// Prints a dry-run summary for page or blog post creation. `space_id` is
+/// `None` when the space was not read.
 fn print_create_dry_run(params: &CreateParams, space_id: Option<&str>) -> Result<()> {
-    println!("Dry run — would create page:");
+    println!("Dry run — would create {}:", params.content_type);
     match space_id {
         Some(id) => println!("  Space:      {} (ID {id})", params.space),
         None => println!("  Space:      {}", params.space),
@@ -466,6 +495,7 @@ mod tests {
     #[test]
     fn dry_run_with_parent() {
         let params = CreateParams {
+            content_type: ConfluenceContentType::Page,
             space: "ENG".to_string(),
             title: "Child Page".to_string(),
             parent_id: Some("11111".to_string()),
@@ -478,6 +508,7 @@ mod tests {
     #[test]
     fn dry_run_without_parent() {
         let params = CreateParams {
+            content_type: ConfluenceContentType::Page,
             space: "ENG".to_string(),
             title: "Root Page".to_string(),
             parent_id: None,
@@ -508,6 +539,7 @@ mod tests {
 
     fn sample_params() -> CreateParams {
         CreateParams {
+            content_type: ConfluenceContentType::Page,
             space: "ENG".to_string(),
             title: "New Page".to_string(),
             parent_id: None,
@@ -612,5 +644,111 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let err = run_create(&api, &sample_params()).await.unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    /// Creates a blog post through `cmd` against a mock site, returning the
+    /// result and the method, path and body of every write sent.
+    async fn create_blog_post(
+        cmd: CreateCommand,
+    ) -> (Result<()>, Vec<(String, serde_json::Value)>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [{"id": "98765"}] })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "888"})),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        let result = cmd
+            .dispatch_as(ConfluenceContentType::BlogPost, move || Ok(client))
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| {
+                (
+                    format!("{} {}", r.method, r.url.path()),
+                    r.body_json().unwrap(),
+                )
+            })
+            .collect();
+        (result, sent)
+    }
+
+    fn blog_command(document: &str) -> (tempfile::TempDir, CreateCommand) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("post.md");
+        fs::write(&file_path, document).unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            space: None,
+            title: None,
+            parent: None,
+            dry_run: false,
+        };
+        (temp_dir, cmd)
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_posted_to_the_blogposts_collection() {
+        let (_dir, cmd) = blog_command(
+            "---\ntype: confluence\ncontent_type: blogpost\ninstance: https://org.atlassian.net\ntitle: Launch\nspace_key: ENG\nstatus: draft\n---\n\nPost body\n",
+        );
+        let (result, sent) = create_blog_post(cmd).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "POST /wiki/api/v2/blogposts");
+        assert_eq!(sent[0].1["spaceId"], "98765");
+        assert_eq!(sent[0].1["title"], "Launch");
+        assert_eq!(sent[0].1["status"], "draft");
+        assert!(sent[0].1.get("parentId").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_with_a_parent_sends_nothing() {
+        let (_dir, cmd) = blog_command(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: Launch\nspace_key: ENG\nparent_id: '5'\n---\n\nBody\n",
+        );
+        let (result, sent) = create_blog_post(cmd).await;
+        assert!(result.unwrap_err().to_string().contains("no parent page"));
+        assert!(sent.is_empty());
+
+        let (_dir, mut cmd) = blog_command("Body\n");
+        cmd.format = ContentFormat::Adf;
+        cmd.parent = Some("5".to_string());
+        let err = cmd
+            .resolve_params_as(ConfluenceContentType::BlogPost)
+            .unwrap_err();
+        assert!(err.to_string().contains("no parent page"));
+    }
+
+    #[test]
+    fn a_blog_post_dry_run_names_a_blog_post() {
+        let params = CreateParams {
+            content_type: ConfluenceContentType::BlogPost,
+            space: "ENG".to_string(),
+            title: "Launch".to_string(),
+            parent_id: None,
+            status: PageStatus::Current,
+            adf: ValidatedAdfDocument::empty(),
+        };
+        assert!(print_create_dry_run(&params, Some("98765")).is_ok());
     }
 }
