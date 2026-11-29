@@ -23,8 +23,8 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{
-    ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
-    PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
+    ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
+    MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -33,6 +33,7 @@ use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::{content_item_to_document, opens_frontmatter, strip_bom};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
+use crate::cli::atlassian::confluence::comment::limit_comments;
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
 };
@@ -461,6 +462,11 @@ pub struct ConfluenceCommentEditParams {
     /// `content`.
     #[serde(default)]
     pub content_path: Option<String>,
+    /// The `version` of the comment the new body was written from (from
+    /// `confluence_comment_list`). The edit fails if the comment has changed
+    /// since; without it, the current body is replaced.
+    #[serde(default)]
+    pub expected_version: Option<u32>,
 }
 
 /// Parameters for the `confluence_comment_delete` tool.
@@ -1087,7 +1093,7 @@ pub async fn list_comments_yaml(
     kind: CommentKindSelector,
     limit: usize,
 ) -> Result<String> {
-    let mut comments = match kind {
+    let comments = match kind {
         CommentKindSelector::Footer => api.get_page_comments(id).await?,
         CommentKindSelector::Inline => api.get_page_inline_comments(id).await?,
         CommentKindSelector::All => {
@@ -1098,10 +1104,18 @@ pub async fn list_comments_yaml(
             footer
         }
     };
-    if limit > 0 {
-        comments.truncate(limit);
-    }
-    to_yaml(&comments)
+    limited_comments_yaml(comments, limit)
+}
+
+/// Renders at most `limit` comments (0 for all) as YAML, led by a comment line
+/// when some are left out.
+fn limited_comments_yaml(mut comments: Vec<ConfluenceComment>, limit: usize) -> Result<String> {
+    let omitted = limit_comments(&mut comments, limit);
+    let yaml = to_yaml(&comments)?;
+    Ok(match omitted {
+        Some(omitted) => format!("# {omitted}; pass `limit: 0` for all of them.\n{yaml}"),
+        None => yaml,
+    })
 }
 
 /// Builds the YAML output for the `confluence_comment_replies` tool.
@@ -1111,11 +1125,8 @@ pub async fn list_comment_replies_yaml(
     kind: CommentKind,
     limit: usize,
 ) -> Result<String> {
-    let mut replies = api.get_comment_replies(comment_id, kind).await?;
-    if limit > 0 {
-        replies.truncate(limit);
-    }
-    to_yaml(&replies)
+    let replies = api.get_comment_replies(comment_id, kind).await?;
+    limited_comments_yaml(replies, limit)
 }
 
 /// Posts a footer comment to a Confluence page.
@@ -1177,9 +1188,11 @@ pub async fn edit_comment_result(
     comment_id: &str,
     kind: CommentKind,
     content: &str,
+    expected_version: Option<u32>,
 ) -> Result<String> {
     let adf = body_to_validated_adf(content)?;
-    api.update_page_comment(comment_id, kind, &adf).await?;
+    api.update_page_comment(comment_id, kind, &adf, expected_version)
+        .await?;
     let result = MutationResult {
         ok: true,
         message: format!("Comment {comment_id} updated."),
@@ -1972,9 +1985,14 @@ impl JiraiyaServer {
     #[tool(description = "List comments on a Confluence page (auto-paginated). \
                        `kind` selects \"footer\", \"inline\", or \"all\" (default — \
                        both kinds merged and sorted by creation time). `limit` of 0 \
-                       returns every comment. Inline comments include their \
-                       `inline_marker_ref` and durable `inline_original_selection` \
-                       (the reviewer's original highlight); note that inline-comment \
+                       returns every comment; the default is 25, and a leading YAML \
+                       comment says when some are left out. Each comment has its \
+                       original `author` and `created` time, its `version`, \
+                       `updated`/`updated_by` once changed, and Confluence's \
+                       `resolution_status`. Inline comments include their \
+                       `inline_marker_ref` and `inline_original_selection` (the \
+                       highlight as Confluence stores it, which it can rewrite on a \
+                       page edit); note that inline-comment \
                        anchors do NOT follow text edits — use `confluence_comment_audit` \
                        to detect drift and `confluence_comment_reanchor` to fix it. \
                        Comment authors are returned as Atlassian account IDs \
@@ -2064,8 +2082,10 @@ impl JiraiyaServer {
         description = "Edit an existing Confluence comment's body (by `comment_id` from \
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". The \
                        new body replaces the current text; supply it as `content` (inline) OR \
-                       `content_path` (a filesystem path the server reads) — not both. Returns \
-                       YAML. Mirrors `jiraiya confluence comment edit`."
+                       `content_path` (a filesystem path the server reads) — not both. Pass \
+                       the comment's `version` as `expected_version` to fail instead of \
+                       overwriting a change made since you read it. Returns YAML. Mirrors \
+                       `jiraiya confluence comment edit`."
     )]
     pub async fn confluence_comment_edit(
         &self,
@@ -2080,9 +2100,15 @@ impl JiraiyaServer {
         let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = edit_comment_result(&api, &params.comment_id, kind, &content)
-            .await
-            .map_err(tool_error)?;
+        let yaml = edit_comment_result(
+            &api,
+            &params.comment_id,
+            kind,
+            &content,
+            params.expected_version,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(yaml)]))
     }
 
@@ -2108,7 +2134,8 @@ impl JiraiyaServer {
     /// Resolves an inline Confluence comment.
     #[tool(
         description = "Resolve an inline Confluence comment (by `comment_id` from \
-                       `confluence_comment_list`). Inline comments only. Returns YAML. Mirrors \
+                       `confluence_comment_list`). Inline comments only, and only the comment \
+                       that starts a thread, not a reply. Returns YAML. Mirrors \
                        `jiraiya confluence comment resolve`."
     )]
     pub async fn confluence_comment_resolve(
@@ -2126,7 +2153,8 @@ impl JiraiyaServer {
     /// Reopens a resolved inline Confluence comment.
     #[tool(
         description = "Reopen a resolved inline Confluence comment (by `comment_id` from \
-                       `confluence_comment_list`). Inline comments only. Returns YAML. Mirrors \
+                       `confluence_comment_list`). Inline comments only, and only the comment \
+                       that starts a thread, not a reply. Returns YAML. Mirrors \
                        `jiraiya confluence comment reopen`."
     )]
     pub async fn confluence_comment_reopen(
@@ -2170,8 +2198,10 @@ impl JiraiyaServer {
                        is rewritten, Confluence leaves the mark on whatever original characters \
                        survive, so comments end up torn across fragments, slid onto unrelated \
                        text, or dropped. This compares each comment's currently-anchored text \
-                       against the reviewer's durable original highlight and returns YAML with a \
-                       per-comment `status` (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
+                       against the reviewer's original highlight (read from the page version \
+                       the comment was made on) and returns YAML with a per-comment \
+                       `resolution_status` and `status` \
+                       (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
                        current anchored text, and a `suggested_new_anchor` for drifted comments. \
                        Read-only — fix drift with `confluence_comment_reanchor`. Mirrors \
                        `jiraiya confluence comment audit`."
@@ -4217,7 +4247,7 @@ mod tests {
         add_inline_comment_result(&api, "12345", document, "the anchored phrase", None)
             .await
             .unwrap();
-        edit_comment_result(&api, "c9", CommentKind::Footer, document)
+        edit_comment_result(&api, "c9", CommentKind::Footer, document, None)
             .await
             .unwrap();
 
@@ -6108,6 +6138,34 @@ mod tests {
         assert!(yaml.contains("kind: inline"));
     }
 
+    #[test]
+    fn limited_comments_yaml_says_when_comments_are_left_out() {
+        let comment = |id: &str| ConfluenceComment {
+            id: id.to_string(),
+            author: "a".to_string(),
+            kind: CommentKind::Footer,
+            body_adf: None,
+            created: "2026-04-01T10:30:00.000Z".to_string(),
+            version: Some(1),
+            updated: None,
+            updated_by: None,
+            resolution_status: Some("open".to_string()),
+            inline_marker_ref: None,
+            inline_original_selection: None,
+        };
+        let all = limited_comments_yaml(vec![comment("1"), comment("2")], 0).unwrap();
+        assert!(!all.contains('#'), "{all}");
+        assert!(all.contains("resolution_status: open"), "{all}");
+
+        let some = limited_comments_yaml(vec![comment("1"), comment("2")], 1).unwrap();
+        assert!(
+            some.starts_with("# Showing 1 of 2 comments; pass `limit: 0` for all of them.\n"),
+            "{some}"
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&some).unwrap();
+        assert_eq!(parsed.as_sequence().unwrap().len(), 1);
+    }
+
     // ── add_comment_result ─────────────────────────────────────────
 
     #[tokio::test]
@@ -6184,9 +6242,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = edit_comment_result(&phase2d_mock_api(&server), "c9", CommentKind::Footer, "hi")
-            .await
-            .unwrap();
+        let yaml = edit_comment_result(
+            &phase2d_mock_api(&server),
+            "c9",
+            CommentKind::Footer,
+            "hi",
+            None,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("ok: true"));
         assert!(yaml.contains("updated"));
     }
@@ -7268,6 +7332,7 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_comment_edit(Parameters(ConfluenceCommentEditParams {
+                expected_version: None,
                 comment_id: "555".to_string(),
                 kind: "footer".to_string(),
                 content: Some("revised".to_string()),

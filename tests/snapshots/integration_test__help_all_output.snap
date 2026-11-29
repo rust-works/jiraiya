@@ -369,9 +369,10 @@ Arguments:
   [FILE]        Input file (reads from stdin if omitted or "-")
 
 Options:
-      --kind <KIND>      Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
-      --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-  -h, --help             Print help (see more with '--help')
+      --kind <KIND>                 Whether the target is a footer or inline comment (the v2 API uses separate endpoints) [possible values: footer, inline]
+      --format <FORMAT>             Input format [default: jfm] [possible values: jfm, adf]
+      --expected-version <VERSION>  The `version` the new body was written from (from `comment list -o yaml`). The edit fails if the comment has changed since
+  -h, --help                        Print help (see more with '--help')
 
 
 ================================================================================
@@ -387,7 +388,7 @@ Arguments:
 
 Options:
       --kind <KIND>      Which kind of comments to show [default: all] [possible values: footer, inline, all]
-      --limit <LIMIT>    Maximum number of comments to display [default: 25]
+      --limit <LIMIT>    Maximum number of comments to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -440,7 +441,7 @@ Arguments:
 
 Options:
       --kind <KIND>      Whether the parent is a footer or inline comment (the Confluence API requires this to pick the right endpoint) [possible values: footer, inline]
-      --limit <LIMIT>    Maximum number of replies to display [default: 25]
+      --limit <LIMIT>    Maximum number of replies to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
