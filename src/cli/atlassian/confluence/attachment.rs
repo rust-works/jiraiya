@@ -112,6 +112,8 @@ pub struct UploadCommand {
     pub file: PathBuf,
 
     /// Override the filename used in Confluence (defaults to the local basename).
+    /// A name the page already has, in any case, is refused: use `attachment
+    /// update` to add a version.
     #[arg(long)]
     pub filename: Option<String>,
 
@@ -568,6 +570,7 @@ mod tests {
     #[tokio::test]
     async fn run_upload_success() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
@@ -738,6 +741,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/child/attachment",

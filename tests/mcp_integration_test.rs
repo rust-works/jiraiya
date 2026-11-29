@@ -1255,7 +1255,7 @@ fn confluence_tool_text(result: &rmcp::model::CallToolResult) -> String {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
@@ -1380,6 +1380,15 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
                 "version": {"number": 1}
             }]
         })))
+        .mount(&server)
+        .await;
+
+    // The name check before an upload finds no attachment yet.
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/pages/12345/attachments"))
+        .and(query_param("limit", "250"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})))
+        .with_priority(1)
         .mount(&server)
         .await;
 
