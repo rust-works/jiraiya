@@ -9,7 +9,7 @@
 //! A block changes when its text does, and also when only its marks,
 //! attributes or the arrangement of its children do: a link's URL, bold, a
 //! panel's type, a status colour, a task's state or a macro's parameters. The
-//! `localId`s that Confluence assigns are not part of a block's content.
+//! identifiers that Confluence assigns are not part of a block's content.
 //!
 //! Node identity uses a three-tier matcher:
 //!
@@ -455,8 +455,9 @@ const QUOTE_CHARS: usize = 60;
 const MAX_CHANGES: usize = 10;
 
 /// The content of a node in a form that compares equal exactly when two nodes
-/// say the same thing: without `localId`s, with marks and attributes in a fixed
-/// order, and with adjacent text of the same marks joined.
+/// say the same thing: without the identifiers Confluence assigns, with marks
+/// and attributes in a fixed order, and with adjacent text of the same marks
+/// joined.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Shape {
     node_type: String,
@@ -559,7 +560,7 @@ fn flatten_attrs(path: &str, value: &serde_json::Value, out: &mut BTreeMap<Strin
         serde_json::Value::Null => {}
         serde_json::Value::Object(map) => {
             for (key, value) in map {
-                if key == "localId" {
+                if is_assigned_by_confluence(path, key) {
                     continue;
                 }
                 let path = if path.is_empty() {
@@ -574,6 +575,15 @@ fn flatten_attrs(path: &str, value: &serde_json::Value, out: &mut BTreeMap<Strin
             out.insert(path.to_string(), other.to_string());
         }
     }
+}
+
+/// Whether the attribute `key` under `path` is one Confluence fills in, and
+/// rewrites on saves that change nothing: `localId`, and the identifiers of a
+/// macro and of the content holding it.
+fn is_assigned_by_confluence(path: &str, key: &str) -> bool {
+    key == "localId"
+        || (key == "macroId" && path.ends_with("macroMetadata"))
+        || (key == "_parentId" && path.ends_with("macroParams"))
 }
 
 /// Each mark of a node as `type` or `type(key="value", ...)`.
@@ -1975,6 +1985,30 @@ mod tests {
             );
             assert_eq!(diff.sections[0].change, ChangeKind::Unchanged);
         }
+    }
+
+    /// Confluence rewrites these on saves that leave the macro alone.
+    #[test]
+    fn macro_identifiers_assigned_by_confluence_are_not_changes() {
+        let toc = |macro_id: &str, parent: Option<&str>| {
+            let mut value = json!({"type": "extension", "attrs": {
+                "extensionKey": "toc",
+                "parameters": {
+                    "macroMetadata": {"macroId": {"value": macro_id}},
+                    "macroParams": {"maxLevel": {"value": "2"}}
+                }
+            }});
+            if let Some(parent) = parent {
+                value["attrs"]["parameters"]["macroParams"]["_parentId"] = json!({"value": parent});
+            }
+            node(value)
+        };
+        let diff = diff_documents(
+            &doc(vec![toc("one", Some("1"))]),
+            &doc(vec![toc("two", None)]),
+            &DiffOptions::default(),
+        );
+        assert_eq!(diff.sections[0].change, ChangeKind::Unchanged);
     }
 
     #[test]
