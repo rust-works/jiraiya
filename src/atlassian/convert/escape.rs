@@ -437,7 +437,7 @@ pub(super) fn unescape_directive_text(content: &str) -> Cow<'_, str> {
 }
 
 /// Writes the destination of a link or image so that
-/// [`unescape_destination`] gives `url` back.
+/// [`split_destination`] and [`unescape_destination`] give `url` back.
 ///
 /// `wrappers` are those already open around the link, and `in_brackets` says
 /// whether the whole line's content is between brackets: a character that would
@@ -456,6 +456,7 @@ pub(super) fn link_destination(
     let brackets = (in_brackets || inside("[") || inside(":span["))
         && (url.contains('`') || !brackets_balance(url));
     let mut out = String::with_capacity(url.len());
+    let mut after_space = false;
     for ch in url.chars() {
         let escape = match ch {
             '\\' => true,
@@ -464,14 +465,46 @@ pub(super) fn link_destination(
             '_' => underscores,
             '~' => tildes,
             '[' | ']' | '`' => brackets,
+            // A quote after a space would open a title.
+            '"' | '\'' => after_space,
             _ => false,
         };
         if escape {
             out.push('\\');
         }
         out.push(ch);
+        after_space = ch.is_whitespace();
     }
     out
+}
+
+/// Splits what is between the parentheses of a link or image, as written, into
+/// the destination and the title of `url "title"` or `url 'title'`.  Without a
+/// title all of it is the destination.
+pub(super) fn split_destination(written: &str) -> (&str, Option<&str>) {
+    let whole = (written, None);
+    let trimmed = written.trim_end();
+    let Some(quote) = trimmed.chars().last().filter(|&c| matches!(c, '"' | '\'')) else {
+        return whole;
+    };
+    let close = trimmed.len() - 1;
+    if is_escaped(trimmed, close) {
+        return whole;
+    }
+    // A title holds its own quote only escaped, so it opens at the last bare one.
+    let Some(open) = trimmed[..close]
+        .rmatch_indices(quote)
+        .map(|(at, _)| at)
+        .find(|&at| !is_escaped(trimmed, at))
+    else {
+        return whole;
+    };
+    let before = &trimmed[..open];
+    let destination = before.trim();
+    if destination.is_empty() || !before.ends_with(char::is_whitespace) {
+        return whole;
+    }
+    (destination, Some(&trimmed[open + 1..close]))
 }
 
 /// Resolves the backslash escapes of a link destination: as in CommonMark, a
