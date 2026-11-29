@@ -1456,6 +1456,7 @@ mod tests {
     #[test]
     fn metadata_parent_id_confluence_some() {
         let meta = crate::atlassian::api::ContentMetadata::Confluence {
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
             space_key: "ENG".to_string(),
             status: Some("current".to_string()),
             version: Some(1),
@@ -1467,6 +1468,7 @@ mod tests {
     #[test]
     fn metadata_parent_id_confluence_none() {
         let meta = crate::atlassian::api::ContentMetadata::Confluence {
+            content_type: crate::atlassian::confluence_types::ConfluenceContentType::Page,
             space_key: "ENG".to_string(),
             status: None,
             version: None,

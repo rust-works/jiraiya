@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::fence::{classify_lines, FenceLine};
@@ -44,7 +45,7 @@ pub enum JfmFrontmatter {
     #[serde(rename = "jira")]
     Jira(JiraFrontmatter),
 
-    /// Confluence page frontmatter.
+    /// Confluence page or blog post frontmatter.
     #[serde(rename = "confluence")]
     Confluence(ConfluenceFrontmatter),
 }
@@ -150,10 +151,15 @@ pub struct JiraCreateFrontmatter {
 /// Confluence-specific frontmatter fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfluenceFrontmatter {
+    /// Whether the document is a page's or a blog post's. Omitted for a page.
+    #[serde(default, skip_serializing_if = "ConfluenceContentType::is_page")]
+    pub content_type: ConfluenceContentType,
+
     /// Atlassian instance base URL.
     pub instance: String,
 
-    /// Confluence page ID. Empty when creating a new page.
+    /// Confluence page ID, or the blog post ID of a blog post's document.
+    /// Empty when creating new content.
     #[serde(default)]
     pub page_id: String,
 
@@ -575,11 +581,13 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             custom_fields: BTreeMap::new(),
         }),
         ContentMetadata::Confluence {
+            content_type,
             space_key,
             status,
             version,
             parent_id,
         } => JfmFrontmatter::Confluence(ConfluenceFrontmatter {
+            content_type: *content_type,
             instance: instance_url.to_string(),
             page_id: item.id.clone(),
             title: item.title.clone(),
@@ -1175,6 +1183,7 @@ mod tests {
     #[test]
     fn jira_custom_fields_returns_none_for_confluence_frontmatter() {
         let fm = JfmFrontmatter::Confluence(ConfluenceFrontmatter {
+            content_type: ConfluenceContentType::Page,
             instance: "https://org.atlassian.net".to_string(),
             page_id: "1".to_string(),
             title: "t".to_string(),
@@ -1697,6 +1706,7 @@ mod tests {
     fn render_confluence_document() {
         let doc = JfmDocument {
             frontmatter: JfmFrontmatter::Confluence(ConfluenceFrontmatter {
+                content_type: ConfluenceContentType::Page,
                 instance: "https://org.atlassian.net".to_string(),
                 page_id: "12345".to_string(),
                 title: "Architecture Overview".to_string(),
@@ -1720,6 +1730,7 @@ mod tests {
     fn confluence_round_trip() {
         let doc = JfmDocument {
             frontmatter: JfmFrontmatter::Confluence(ConfluenceFrontmatter {
+                content_type: ConfluenceContentType::Page,
                 instance: "https://org.atlassian.net".to_string(),
                 page_id: "99999".to_string(),
                 title: "Round trip".to_string(),
@@ -1784,6 +1795,7 @@ mod tests {
             title: "A Confluence page".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: Some("current".to_string()),
                 version: Some(5),
@@ -1794,5 +1806,66 @@ mod tests {
         assert_eq!(doc.frontmatter.doc_type(), "confluence");
         assert_eq!(doc.frontmatter.id(), "12345");
         assert_eq!(doc.frontmatter.title(), "A Confluence page");
+    }
+
+    fn blog_post_item() -> ContentItem {
+        ContentItem {
+            id: "777".to_string(),
+            title: "Release notes".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::BlogPost,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(2),
+                parent_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_blog_posts_document_says_so_after_its_type() {
+        let rendered = content_item_to_document(&blog_post_item(), "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(
+            rendered.starts_with("---\ntype: confluence\ncontent_type: blogpost\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("parent_id"), "{rendered}");
+
+        let restored = JfmDocument::parse(&rendered).unwrap();
+        let JfmFrontmatter::Confluence(fm) = restored.frontmatter else {
+            panic!("not a Confluence document");
+        };
+        assert_eq!(fm.content_type, ConfluenceContentType::BlogPost);
+        assert_eq!(fm.page_id, "777");
+    }
+
+    #[test]
+    fn a_pages_document_does_not_name_its_content_type() {
+        let mut item = blog_post_item();
+        if let ContentMetadata::Confluence { content_type, .. } = &mut item.metadata {
+            *content_type = ConfluenceContentType::Page;
+        }
+        let rendered = content_item_to_document(&item, "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(!rendered.contains("content_type"), "{rendered}");
+    }
+
+    #[test]
+    fn content_type_must_be_page_or_blogpost() {
+        let page = "---\ntype: confluence\ncontent_type: page\ninstance: https://o.net\ntitle: T\nspace_key: ENG\n---\n";
+        let JfmFrontmatter::Confluence(fm) = JfmDocument::parse(page).unwrap().frontmatter else {
+            panic!("not a Confluence document");
+        };
+        assert_eq!(fm.content_type, ConfluenceContentType::Page);
+        assert!(JfmDocument::parse(
+            &page.replace("content_type: page", "content_type: whiteboard")
+        )
+        .is_err());
     }
 }

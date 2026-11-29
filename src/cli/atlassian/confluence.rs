@@ -1,6 +1,7 @@
 //! Confluence CLI subcommands.
 
 pub(crate) mod attachment;
+pub(crate) mod blog;
 pub(crate) mod children;
 pub(crate) mod comment;
 pub(crate) mod compare;
@@ -95,6 +96,8 @@ pub enum ConfluenceSubcommands {
     Group(group::GroupCommand),
     /// Confluence space operations.
     Space(space::SpaceCommand),
+    /// Lists, reads, writes, creates and deletes Confluence blog posts.
+    Blog(blog::BlogCommand),
     /// Manages watchers on Confluence pages.
     Watcher(watcher::WatcherCommand),
     /// Manages read/update restrictions on Confluence pages.
@@ -128,6 +131,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::User(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Group(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Space(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Blog(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,

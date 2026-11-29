@@ -24,8 +24,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
-    ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
-    CopiedPage, CrossSpaceMove, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
+    ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceContentType,
+    ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition, PageStatus, PageSummaryPage,
+    PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -1028,7 +1029,7 @@ struct CommentReplyResult<'a> {
 // ── Helpers ─────────────────────────────────────────────────────────
 
 /// Parses a `format` param (`"jfm"`/`"adf"`, case-insensitive).
-fn parse_format(raw: Option<&str>) -> Result<ContentFormat> {
+pub(super) fn parse_format(raw: Option<&str>) -> Result<ContentFormat> {
     match raw.map(str::to_ascii_lowercase).as_deref() {
         None | Some("jfm") => Ok(ContentFormat::Jfm),
         Some("adf") => Ok(ContentFormat::Adf),
@@ -3201,11 +3202,30 @@ async fn run_confluence_read(
     output_file: Option<&OutputFile>,
     version: Option<u32>,
 ) -> Result<String> {
+    read_content(
+        ConfluenceContentType::Page,
+        id,
+        format,
+        output_file,
+        version,
+    )
+    .await
+}
+
+/// Reads a page or blog post. `version` is a page's historical version, which
+/// a blog post read does not take.
+pub(super) async fn read_content(
+    content_type: ConfluenceContentType,
+    id: &str,
+    format: ContentFormat,
+    output_file: Option<&OutputFile>,
+    version: Option<u32>,
+) -> Result<String> {
     let (client, instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let item = match version {
         Some(v) => api.get_page_at_version(id, v).await?,
-        None => api.get_content(id).await?,
+        None => api.content(content_type).get_content(id).await?,
     };
     let label = format_label(&format);
     let rendered = render_content_item(&item, format, &instance_url)?;
@@ -3230,13 +3250,21 @@ async fn run_confluence_search(cql: &str, limit: u32) -> Result<String> {
 }
 
 /// Creates a Confluence page and returns the new page ID.
+async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String> {
+    create_content(ConfluenceContentType::Page, params).await
+}
+
+/// Creates a Confluence page or blog post and returns its ID.
 ///
 /// Two modes: from a full JFM `document` (frontmatter resolved like the CLI),
 /// or from explicit `space_key`/`title`/`content` fields. When the document
 /// path shadows a frontmatter value with an explicit parameter, a `warning:`
 /// line is prepended to the returned text (and logged). Validation runs before
 /// any client construction so input errors short-circuit before the wire.
-async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String> {
+pub(super) async fn create_content(
+    content_type: ConfluenceContentType,
+    params: &ConfluenceCreateParams,
+) -> Result<String> {
     // Resolve the inline-or-path pairs before any mode branching so a bad path
     // fails fast and the `document` vs `content` exclusivity check sees the
     // effective values.
@@ -3260,6 +3288,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
         }
 
         let resolved = resolve_confluence_create(
+            content_type,
             document,
             params.space_key.as_deref(),
             params.title.as_deref(),
@@ -3271,6 +3300,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
 
         if params.dry_run {
             let preview = confluence_create_dry_run(
+                content_type,
                 &resolved.space_key,
                 &resolved.title,
                 resolved.parent_id.as_deref(),
@@ -3284,7 +3314,8 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         let id = api
-            .create_page(
+            .create_content(
+                content_type,
                 &resolved.space_key,
                 &resolved.title,
                 &resolved.adf,
@@ -3318,6 +3349,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
 
     if params.dry_run {
         return confluence_create_dry_run(
+            content_type,
             space_key,
             title,
             params.parent_id.as_deref(),
@@ -3330,7 +3362,8 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let id = api
-        .create_page(
+        .create_content(
+            content_type,
             space_key,
             title,
             &adf,
@@ -3345,6 +3378,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
 /// request that would be sent. Without credentials the preview still checks the
 /// input, with a warning.
 async fn confluence_create_dry_run(
+    content_type: ConfluenceContentType,
     space_key: &str,
     title: &str,
     parent_id: Option<&str>,
@@ -3369,14 +3403,16 @@ async fn confluence_create_dry_run(
         Some(id) => ("spaceId", id.as_str()),
         None => ("spaceKey", space_key),
     };
-    let preview = confluence_create_dry_run_preview(space, title, parent_id, status, adf)?;
+    let preview =
+        confluence_create_dry_run_preview(content_type, space, title, parent_id, status, adf)?;
     Ok(warning.unwrap_or_default() + &preview)
 }
 
-/// Builds the would-be `POST /wiki/api/v2/pages` request for a create dry-run.
-/// `space` is the body's space property: the `spaceId` sent on the wire, or the
-/// `spaceKey` when the ID could not be looked up.
+/// Builds the would-be `POST /wiki/api/v2/pages` (or `blogposts`) request for a
+/// create dry-run. `space` is the body's space property: the `spaceId` sent on
+/// the wire, or the `spaceKey` when the ID could not be looked up.
 fn confluence_create_dry_run_preview(
+    content_type: ConfluenceContentType,
     space: (&str, &str),
     title: &str,
     parent_id: Option<&str>,
@@ -3411,7 +3447,7 @@ fn confluence_create_dry_run_preview(
     );
     dry_run_request_yaml(
         "POST",
-        "/wiki/api/v2/pages".to_string(),
+        format!("/wiki/api/v2/{}", content_type.collection()),
         Some(serde_json::Value::Object(body)),
     )
 }
@@ -3424,6 +3460,41 @@ async fn run_confluence_write(
     ignore_version: bool,
     dry_run: bool,
 ) -> Result<String> {
+    write_content(
+        ConfluenceContentType::Page,
+        id,
+        content,
+        format,
+        WriteOptions {
+            allow_mismatch,
+            ignore_version,
+            dry_run,
+        },
+    )
+    .await
+}
+
+/// The switches of a `confluence_write` or `confluence_blog_write` call.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WriteOptions {
+    pub(super) allow_mismatch: bool,
+    pub(super) ignore_version: bool,
+    pub(super) dry_run: bool,
+}
+
+/// Writes `content` to the page or blog post `id`.
+pub(super) async fn write_content(
+    content_type: ConfluenceContentType,
+    id: &str,
+    content: &str,
+    format: ContentFormat,
+    options: WriteOptions,
+) -> Result<String> {
+    let WriteOptions {
+        allow_mismatch,
+        ignore_version,
+        dry_run,
+    } = options;
     let content = parse_page_content(content, format)?;
     let adf =
         ValidatedAdfDocument::try_new_with_source(content.adf.clone(), content.source.as_deref())?;
@@ -3438,7 +3509,7 @@ async fn run_confluence_write(
         OnStaleVersion::Refuse(Some("set `ignore_version: true`"))
     };
     // Refuse what can be refused without a request.
-    check_target(&content, id, None, on_mismatch)?;
+    check_target(&content, id, content_type, None, on_mismatch)?;
 
     let (client, instance_url) = match create_client() {
         Ok(client) => client,
@@ -3446,6 +3517,7 @@ async fn run_confluence_write(
         // cannot say how the page would change.
         Err(err) if dry_run => {
             let preview = confluence_write_dry_run_preview(
+                content_type,
                 id,
                 content.title(),
                 content.status().unwrap_or_default(),
@@ -3453,12 +3525,14 @@ async fn run_confluence_write(
                 &adf,
             )?;
             return Ok(format!(
-                "warning: the page was not read ({err:#}); only the input was checked\n{preview}"
+                "warning: the {content_type} was not read ({err:#}); only the input was \
+                 checked\n{preview}"
             ));
         }
         Err(err) => return Err(err),
     };
     let api = ConfluenceApi::new(client);
+    let api = api.content(content_type);
     let current = api.get_content(id).await?;
     let plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
     let mut report = String::new();
@@ -3470,6 +3544,7 @@ async fn run_confluence_write(
 
     if dry_run {
         report.push_str(&confluence_write_dry_run_preview(
+            content_type,
             id,
             Some(plan.resulting_title()),
             plan.status,
@@ -3488,12 +3563,13 @@ async fn run_confluence_write(
     Ok(report)
 }
 
-/// Builds the would-be `PUT /wiki/api/v2/pages/{id}` request for a write
-/// dry-run, mirroring the `ConfluenceUpdateRequest` wire body. When the page
-/// was not read, the version number is omitted and the title may be unknown.
-/// On the wire the ADF is embedded as a JSON string under `body.value`; it is
-/// shown here as a nested value for readability.
+/// Builds the would-be `PUT /wiki/api/v2/pages/{id}` (or `blogposts/{id}`)
+/// request for a write dry-run, mirroring the `ConfluenceUpdateRequest` wire
+/// body. When the page was not read, the version number is omitted and the
+/// title may be unknown. On the wire the ADF is embedded as a JSON string under
+/// `body.value`; it is shown here as a nested value for readability.
 fn confluence_write_dry_run_preview(
+    content_type: ConfluenceContentType,
     id: &str,
     title: Option<&str>,
     status: PageStatus,
@@ -3512,33 +3588,63 @@ fn confluence_write_dry_run_preview(
     if let Some(version) = version {
         body["version"] = serde_json::json!({ "number": version });
     }
+    let what = match content_type {
+        ConfluenceContentType::Page => "page ID",
+        ConfluenceContentType::BlogPost => "blog post ID",
+    };
     dry_run_request_yaml(
         "PUT",
-        format!("/wiki/api/v2/pages/{}", path_segment("page ID", id)?),
+        format!(
+            "/wiki/api/v2/{}/{}",
+            content_type.collection(),
+            path_segment(what, id)?
+        ),
         Some(body),
     )
 }
 
 async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<String> {
+    let purge = params.purge.unwrap_or(false);
+    if !params.draft.unwrap_or(false) {
+        delete_content(
+            ConfluenceContentType::Page,
+            &params.id,
+            params.confirm,
+            purge,
+        )
+        .await?;
+        return Ok(format!("Deleted page {}", params.id));
+    }
     if !params.confirm {
         anyhow::bail!("confluence_delete deletes a page — pass `confirm: true` to proceed.");
     }
-    let purge = params.purge.unwrap_or(false);
-    let draft = params.draft.unwrap_or(false);
-    if draft && purge {
+    if purge {
         anyhow::bail!(
             "`draft` and `purge` cannot be combined: a discarded draft is deleted permanently"
         );
     }
     let (client, _instance_url) = create_client()?;
-    let api = ConfluenceApi::new(client);
-    if draft {
-        api.discard_draft(&params.id).await?;
-        Ok(format!("Discarded draft {}", params.id))
-    } else {
-        api.delete_page(&params.id, purge).await?;
-        Ok(format!("Deleted page {}", params.id))
+    ConfluenceApi::new(client).discard_draft(&params.id).await?;
+    Ok(format!("Discarded draft {}", params.id))
+}
+
+/// Deletes a page or blog post, once `confirm` is set.
+pub(super) async fn delete_content(
+    content_type: ConfluenceContentType,
+    id: &str,
+    confirm: bool,
+    purge: bool,
+) -> Result<()> {
+    if !confirm {
+        let tool = match content_type {
+            ConfluenceContentType::Page => "confluence_delete",
+            ConfluenceContentType::BlogPost => "confluence_blog_delete",
+        };
+        anyhow::bail!("{tool} deletes a {content_type} — pass `confirm: true` to proceed.");
     }
+    let (client, _instance_url) = create_client()?;
+    let api = ConfluenceApi::new(client);
+    api.delete_content(content_type, id, purge).await
 }
 
 /// `/wiki/api/v2/pages/{id}`, the path a page update is sent to.
@@ -3956,6 +4062,7 @@ mod tests {
                 "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Hi"}]}]
             })),
             metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: Some("current".to_string()),
                 version: Some(1),
@@ -3984,6 +4091,7 @@ mod tests {
             title: "t".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
                 space_key: "S".to_string(),
                 status: None,
                 version: None,
@@ -8419,6 +8527,7 @@ mod tests {
     #[test]
     fn confluence_write_dry_run_preview_without_a_page_marks_the_title_unknown() {
         let yaml = confluence_write_dry_run_preview(
+            ConfluenceContentType::Page,
             "12345",
             None,
             PageStatus::Draft,

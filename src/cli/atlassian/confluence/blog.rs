@@ -1,0 +1,587 @@
+//! CLI commands for Confluence blog posts.
+//!
+//! A blog post is read and written like a page, from the blogposts
+//! collection, so `read`, `write`, `create` and `delete` run the page
+//! commands' code for [`ConfluenceContentType::BlogPost`]. They have their own
+//! argument structs so that their help speaks of blog posts and offers no
+//! page-only flags.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
+use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
+use crate::cli::atlassian::helpers::{create_client, run_read};
+
+use super::create::CreateCommand;
+use super::delete::DeleteCommand;
+use super::write::WriteCommand;
+
+/// Confluence blog post operations.
+#[derive(Parser)]
+pub struct BlogCommand {
+    /// The blog subcommand to execute.
+    #[command(subcommand)]
+    pub command: BlogSubcommands,
+}
+
+/// Blog subcommands.
+#[derive(Subcommand)]
+pub enum BlogSubcommands {
+    /// Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool).
+    List(ListCommand),
+    /// Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool).
+    ///
+    /// The JFM frontmatter says `content_type: blogpost`, so that the document
+    /// cannot be written to a page by mistake. Preserve the `localId`
+    /// attributes when editing: they anchor inline comments.
+    Read(ReadCommand),
+    /// Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool).
+    ///
+    /// This fully replaces the body. Keep the `localId` attributes that `blog
+    /// read` emits, or Confluence drops the inline comments anchored to them.
+    Write(WriteBlogCommand),
+    /// Creates a new blog post (mirrors the `confluence_blog_create` MCP tool).
+    Create(CreateBlogCommand),
+    /// Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool).
+    Delete(DeleteBlogCommand),
+}
+
+impl BlogCommand {
+    /// Executes the blog command.
+    pub async fn execute(self) -> Result<()> {
+        match self.command {
+            BlogSubcommands::List(cmd) => cmd.execute().await,
+            BlogSubcommands::Read(cmd) => cmd.execute().await,
+            BlogSubcommands::Write(cmd) => {
+                WriteCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+            BlogSubcommands::Create(cmd) => {
+                CreateCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+            BlogSubcommands::Delete(cmd) => {
+                DeleteCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+        }
+    }
+}
+
+/// Lists blog posts in a space, or in every space.
+#[derive(Parser)]
+pub struct ListCommand {
+    /// Space key whose blog posts to list (e.g. `ENG`). Lists every space's
+    /// when omitted.
+    #[arg(long)]
+    pub space: Option<String>,
+
+    /// Filter by status: `current`, `trashed` or `deleted`. Confluence cannot
+    /// list drafts.
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
+    /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
+    /// Passed through to the Confluence v2 API verbatim.
+    // `allow_hyphen_values` keeps clap from misreading descending values like
+    // `-created-date` as a short flag.
+    #[arg(long, allow_hyphen_values = true)]
+    pub sort: Option<String>,
+
+    /// Pagination cursor (returned as `next_cursor` from a previous call).
+    #[arg(long)]
+    pub cursor: Option<String>,
+
+    /// Maximum number of blog posts to return per response (1-250), 0 for
+    /// every one.
+    #[arg(long, default_value_t = 25)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ListCommand {
+    /// Executes the list command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_list(&ConfluenceApi::new(client), &self).await
+    }
+}
+
+/// Lists one response of blog posts and displays it.
+async fn run_list(api: &ConfluenceApi, cmd: &ListCommand) -> Result<()> {
+    let space_id = match cmd.space.as_deref() {
+        Some(key) => Some(api.resolve_space_id(key).await?),
+        None => None,
+    };
+    let posts = api
+        .list_blog_posts(
+            space_id.as_deref(),
+            cmd.status.as_deref(),
+            cmd.sort.as_deref(),
+            cmd.cursor.as_deref(),
+            cmd.limit,
+        )
+        .await?;
+    if !output_as(&posts, &cmd.output)? {
+        print_posts(&posts);
+    }
+    Ok(())
+}
+
+/// Prints blog post summaries as a table.
+fn print_posts(posts: &BlogPostSummaryPage) {
+    if posts.results.is_empty() {
+        println!("No blog posts found.");
+        return;
+    }
+
+    let posts_of = || posts.results.iter();
+    let id_width = column_width("ID", posts_of().map(|p| p.id.as_str()));
+    let status_width = column_width("STATUS", posts_of().map(|p| p.status.as_str()));
+    let space_width = column_width(
+        "SPACE",
+        posts_of().map(|p| p.space_id.as_deref().unwrap_or("-")),
+    );
+    let created_width = column_width(
+        "CREATED",
+        posts_of().map(|p| p.created_at.as_deref().unwrap_or("-")),
+    );
+
+    println!(
+        "{:<id_width$}  {:<status_width$}  {:<space_width$}  {:<created_width$}  TITLE",
+        "ID", "STATUS", "SPACE", "CREATED",
+    );
+    println!(
+        "{}  {}  {}  {}  {}",
+        "-".repeat(id_width),
+        "-".repeat(status_width),
+        "-".repeat(space_width),
+        "-".repeat(created_width),
+        "-".repeat(5),
+    );
+    for post in &posts.results {
+        println!(
+            "{:<id_width$}  {:<status_width$}  {:<space_width$}  {:<created_width$}  {}",
+            post.id,
+            post.status,
+            post.space_id.as_deref().unwrap_or("-"),
+            post.created_at.as_deref().unwrap_or("-"),
+            post.title,
+        );
+    }
+
+    if let Some(cursor) = &posts.next_cursor {
+        println!();
+        println!("Next page: --cursor {cursor}");
+    }
+}
+
+/// The width of a table column: its widest value, or its header.
+fn column_width<'a>(header: &str, values: impl Iterator<Item = &'a str>) -> usize {
+    values.map(str::len).max().unwrap_or(0).max(header.len())
+}
+
+/// Fetches a blog post and outputs it as JFM markdown or ADF JSON.
+///
+/// Any author/version metadata is returned as Atlassian account IDs — resolve
+/// them to display names with `jiraiya confluence user get`.
+#[derive(Parser)]
+pub struct ReadCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// Output file (writes to stdout if omitted).
+    #[arg(long = "out-file", value_name = "PATH")]
+    pub out_file: Option<String>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+}
+
+impl ReadCommand {
+    /// Fetches the blog post and outputs it.
+    pub async fn execute(self) -> Result<()> {
+        let (client, instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        run_read(
+            &self.id,
+            self.out_file.as_deref(),
+            &self.format,
+            &api.content(ConfluenceContentType::BlogPost),
+            &instance_url,
+        )
+        .await
+    }
+}
+
+/// Pushes content to a blog post.
+///
+/// With a JFM document, the body and title are written. The document is also
+/// compared with the blog post: one that describes a page, another blog post
+/// or another site is refused, as is a changed `space_key` or `status`, or a
+/// `version` the blog post has moved on from. A draft stays a draft, and a
+/// trashed blog post is not written.
+#[derive(Parser)]
+pub struct WriteBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// Input file (reads from stdin if omitted or "-").
+    pub file: Option<String>,
+
+    /// Input format.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+
+    /// Writes a document that describes a page, another blog post or another
+    /// site, applying only its title and body.
+    #[arg(long)]
+    pub allow_mismatch: bool,
+
+    /// Overwrites the blog post even when it has changed since the version the
+    /// document was read at.
+    #[arg(long)]
+    pub ignore_version: bool,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Shows what would change without writing. Reads the blog post to
+    /// compare it with the document.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl From<WriteBlogCommand> for WriteCommand {
+    fn from(cmd: WriteBlogCommand) -> Self {
+        Self {
+            id: cmd.id,
+            file: cmd.file,
+            format: cmd.format,
+            allow_mismatch: cmd.allow_mismatch,
+            ignore_version: cmd.ignore_version,
+            force: cmd.force,
+            dry_run: cmd.dry_run,
+        }
+    }
+}
+
+/// Creates a new blog post.
+///
+/// The blog post is published, unless the document's frontmatter says
+/// `status: draft`. A page's document (one with a `page_id` and no
+/// `content_type: blogpost`) is refused, and so is one with a `parent_id`, as
+/// a blog post has no parent page.
+#[derive(Parser)]
+pub struct CreateBlogCommand {
+    /// Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-").
+    pub file: Option<String>,
+
+    /// Input format.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+
+    /// Space key (e.g., "ENG"). Overrides frontmatter.
+    #[arg(long)]
+    pub space: Option<String>,
+
+    /// Blog post title. Overrides frontmatter.
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Shows what would be sent without creating. Reads the space to check
+    /// that it exists.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl From<CreateBlogCommand> for CreateCommand {
+    fn from(cmd: CreateBlogCommand) -> Self {
+        Self {
+            file: cmd.file,
+            format: cmd.format,
+            space: cmd.space,
+            title: cmd.title,
+            parent: None,
+            dry_run: cmd.dry_run,
+        }
+    }
+}
+
+/// Deletes a blog post.
+#[derive(Parser)]
+pub struct DeleteBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be deleted without deleting it. Reads the blog post
+    /// to name it.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Permanently purges the blog post instead of moving it to the trash
+    /// (requires space admin).
+    #[arg(long)]
+    pub purge: bool,
+}
+
+impl From<DeleteBlogCommand> for DeleteCommand {
+    fn from(cmd: DeleteBlogCommand) -> Self {
+        Self {
+            id: cmd.id,
+            force: cmd.force,
+            dry_run: cmd.dry_run,
+            purge: cmd.purge,
+            draft: false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_types::BlogPostSummary;
+
+    fn list_command(space: Option<&str>, output: OutputFormat) -> ListCommand {
+        ListCommand {
+            space: space.map(String::from),
+            status: Some("current".to_string()),
+            sort: Some("-created-date".to_string()),
+            cursor: None,
+            limit: 10,
+            output,
+        }
+    }
+
+    /// A site with space `ENG` (ID `98765`) holding one blog post, listed in
+    /// the space and across the site.
+    async fn mock_site() -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        let listing = serde_json::json!({"results": [
+            {"id": "777", "title": "Release notes", "status": "current", "spaceId": "98765",
+             "createdAt": "2026-01-02T03:04:05Z"}
+        ]});
+        for listed in [
+            "/wiki/api/v2/spaces/98765/blogposts",
+            "/wiki/api/v2/blogposts",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(listed))
+                .and(wiremock::matchers::query_param("limit", "10"))
+                .and(wiremock::matchers::query_param("status", "current"))
+                .and(wiremock::matchers::query_param("sort", "-created-date"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&listing))
+                .mount(&server)
+                .await;
+        }
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    async fn listed_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|p| p.ends_with("blogposts"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_reads_a_spaces_blog_posts() {
+        let (server, api) = mock_site().await;
+        run_list(&api, &list_command(Some("ENG"), OutputFormat::Table))
+            .await
+            .unwrap();
+        assert_eq!(
+            listed_paths(&server).await,
+            ["/wiki/api/v2/spaces/98765/blogposts"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_reads_every_spaces_blog_posts() {
+        let (server, api) = mock_site().await;
+        run_list(&api, &list_command(None, OutputFormat::Json))
+            .await
+            .unwrap();
+        assert_eq!(listed_paths(&server).await, ["/wiki/api/v2/blogposts"]);
+    }
+
+    #[test]
+    fn list_takes_a_descending_sort() {
+        let cmd = ListCommand::try_parse_from(["list", "--sort", "-created-date"]).unwrap();
+        assert_eq!(cmd.sort.as_deref(), Some("-created-date"));
+        assert!(cmd.space.is_none());
+        assert_eq!(cmd.limit, 25);
+    }
+
+    #[test]
+    fn print_posts_handles_empty_partial_and_continued_listings() {
+        print_posts(&BlogPostSummaryPage {
+            results: vec![],
+            next_cursor: None,
+        });
+        print_posts(&BlogPostSummaryPage {
+            results: vec![BlogPostSummary {
+                id: "1".to_string(),
+                title: "Bare".to_string(),
+                status: String::new(),
+                space_id: None,
+                author_id: None,
+                created_at: None,
+            }],
+            next_cursor: Some("NEXT".to_string()),
+        });
+        assert_eq!(column_width("CREATED", ["-"].into_iter()), 7);
+        assert_eq!(column_width("ID", ["12345"].into_iter()), 5);
+    }
+
+    #[tokio::test]
+    async fn read_writes_a_blog_posts_document() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}"}}
+                }),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post.md");
+        run_read(
+            "777",
+            out.to_str(),
+            &ContentFormat::Jfm,
+            &api.content(ConfluenceContentType::BlogPost),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            written.starts_with("---\ntype: confluence\ncontent_type: blogpost\n"),
+            "{written}"
+        );
+        assert!(written.contains("page_id: '777'"), "{written}");
+        assert!(written.contains("Hello"), "{written}");
+    }
+
+    #[test]
+    fn blog_commands_become_the_page_commands_without_page_only_flags() {
+        let write = WriteCommand::from(WriteBlogCommand {
+            id: "777".to_string(),
+            file: Some("post.md".to_string()),
+            format: ContentFormat::Adf,
+            allow_mismatch: true,
+            ignore_version: true,
+            force: true,
+            dry_run: true,
+        });
+        assert_eq!(write.id, "777");
+        assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
+
+        let create = CreateCommand::from(CreateBlogCommand {
+            file: None,
+            format: ContentFormat::Jfm,
+            space: Some("ENG".to_string()),
+            title: Some("T".to_string()),
+            dry_run: true,
+        });
+        assert!(create.parent.is_none());
+        assert_eq!(create.space.as_deref(), Some("ENG"));
+
+        let delete = DeleteCommand::from(DeleteBlogCommand {
+            id: "777".to_string(),
+            force: true,
+            dry_run: false,
+            purge: true,
+        });
+        assert!(delete.force && delete.purge && !delete.dry_run);
+    }
+
+    #[tokio::test]
+    async fn every_subcommand_needs_credentials() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("body.json");
+        std::fs::write(&body, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+        let body = Some(body.to_str().unwrap().to_string());
+        let commands = [
+            BlogSubcommands::Write(WriteBlogCommand {
+                id: "777".to_string(),
+                file: body.clone(),
+                format: ContentFormat::Adf,
+                allow_mismatch: false,
+                ignore_version: false,
+                force: true,
+                dry_run: false,
+            }),
+            BlogSubcommands::Create(CreateBlogCommand {
+                file: body,
+                format: ContentFormat::Adf,
+                space: Some("ENG".to_string()),
+                title: Some("T".to_string()),
+                dry_run: false,
+            }),
+            BlogSubcommands::List(list_command(None, OutputFormat::Table)),
+            BlogSubcommands::Read(ReadCommand {
+                id: "777".to_string(),
+                out_file: None,
+                format: ContentFormat::Jfm,
+            }),
+            BlogSubcommands::Delete(DeleteBlogCommand {
+                id: "777".to_string(),
+                force: true,
+                dry_run: false,
+                purge: false,
+            }),
+        ];
+        for command in commands {
+            assert!(BlogCommand { command }.execute().await.is_err());
+        }
+    }
+}

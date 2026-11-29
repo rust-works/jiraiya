@@ -44,6 +44,7 @@ impl JiraiyaServer {
             + Self::jira_core_tool_router()
             + Self::jira_bulk_tool_router()
             + Self::confluence_tool_router()
+            + Self::confluence_blog_tool_router()
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
@@ -385,6 +386,11 @@ mod tests {
             "confluence_restore",
             "confluence_move",
             "confluence_download",
+            "confluence_blog_list",
+            "confluence_blog_read",
+            "confluence_blog_create",
+            "confluence_blog_write",
+            "confluence_blog_delete",
             "atlassian_convert",
         ] {
             assert!(server.tool_router.has_route(name), "missing: {name}");

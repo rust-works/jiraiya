@@ -1,11 +1,12 @@
-//! Plans what writing content to an existing Confluence page does.
+//! Plans what writing content to an existing Confluence page or blog post does.
 //!
-//! `confluence write`, `confluence edit` and the `confluence_write` MCP tool
-//! all go through [`plan_page_write`], so a document means the same thing on
-//! each of them: its body and title are written, and frontmatter that a write
-//! cannot apply is rejected rather than dropped. A document that describes
-//! another page, site or content type is refused unless the caller allows it,
-//! and so is one read at a version the page has since moved on from.
+//! `confluence write`, `confluence blog write`, `confluence edit` and the
+//! `confluence_write` and `confluence_blog_write` MCP tools all go through
+//! [`plan_page_write`], so a document means the same thing on each of them: its
+//! body and title are written, and frontmatter that a write cannot apply is
+//! rejected rather than dropped. A document that describes another page, site
+//! or content type is refused unless the caller allows it, and so is one read
+//! at a version the page has since moved on from.
 //!
 //! Nothing here sends a request. Callers read the page, plan the write against
 //! it and send the result themselves.
@@ -16,15 +17,16 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
 };
 
 /// Frontmatter keys a `type: confluence` document may carry.
-const FRONTMATTER_KEYS: [&str; 8] = [
+const FRONTMATTER_KEYS: [&str; 9] = [
     "type",
+    "content_type",
     "instance",
     "page_id",
     "title",
@@ -197,28 +199,29 @@ impl PageWritePlan {
 }
 
 /// Fails, unless `on_mismatch` allows it, when `content` describes something
-/// other than page `page_id` on the site at `instance_url`. Returns the
-/// differences that were allowed.
+/// other than the page or blog post `page_id` (as `target` says) on the site at
+/// `instance_url`. Returns the differences that were allowed.
 ///
 /// Needs no request, so callers run it before making any. `instance_url` is
 /// `None` while it is not yet known, which leaves the site unchecked.
 pub fn check_target(
     content: &PageContent,
     page_id: &str,
+    target: ConfluenceContentType,
     instance_url: Option<&str>,
     on_mismatch: OnMismatch,
 ) -> Result<Vec<String>> {
     let mismatches = match &content.frontmatter {
-        Some(frontmatter) => target_mismatches(frontmatter, page_id, instance_url),
+        Some(frontmatter) => target_mismatches(frontmatter, page_id, target, instance_url),
         None => Vec::new(),
     };
     match on_mismatch {
         OnMismatch::Refuse(hint) if !mismatches.is_empty() => {
             let hint = hint.map(|hint| {
-                format!(". To write only its title and body to page {page_id} anyway, {hint}")
+                format!(". To write only its title and body to {target} {page_id} anyway, {hint}")
             });
             bail!(
-                "Refusing to write page {page_id}: {}. Write the document where it belongs, \
+                "Refusing to write {target} {page_id}: {}. Write the document where it belongs, \
                  or change or remove the frontmatter lines that differ{}",
                 mismatches.join("; "),
                 hint.unwrap_or_default()
@@ -228,12 +231,13 @@ pub fn check_target(
     }
 }
 
-/// Plans writing `content` to `current`, the page `page_id` as it stands.
+/// Plans writing `content` to `current`, the page or blog post `page_id` as it
+/// stands.
 ///
 /// Fails when the page is neither current nor a draft, or when the document
-/// describes something else (see [`check_target`]), asks for a change to `space_key`, `parent_id` or `status`, none of which a
-/// write can make, or carries a `version` other than the page's (unless
-/// `on_stale` allows it).
+/// describes something else (see [`check_target`]), asks for a change to
+/// `space_key`, `parent_id` or `status`, none of which a write can make, or
+/// carries a `version` other than the page's (unless `on_stale` allows it).
 pub fn plan_page_write(
     content: &PageContent,
     page_id: &str,
@@ -242,14 +246,17 @@ pub fn plan_page_write(
     on_mismatch: OnMismatch,
     on_stale: OnStaleVersion,
 ) -> Result<PageWritePlan> {
-    let mismatches = check_target(content, page_id, Some(instance_url), on_mismatch)?;
-
-    let (base_version, status) = match &current.metadata {
+    let (target, base_version, status) = match &current.metadata {
         ContentMetadata::Confluence {
-            version, status, ..
-        } => (*version, status.as_deref()),
-        ContentMetadata::Jira { .. } => (None, None),
+            content_type,
+            version,
+            status,
+            ..
+        } => (*content_type, *version, status.as_deref()),
+        ContentMetadata::Jira { .. } => (ConfluenceContentType::Page, None, None),
     };
+    let mismatches = check_target(content, page_id, target, Some(instance_url), on_mismatch)?;
+
     let mut plan = PageWritePlan {
         title: None,
         status: PageStatus::of_page(page_id, status)?,
@@ -270,13 +277,14 @@ pub fn plan_page_write(
 
     if !mismatches.is_empty() {
         plan.warnings.push(format!(
-            "writing a document that does not describe page {page_id} ({}); only its title \
+            "writing a document that does not describe {target} {page_id} ({}); only its title \
              and body are applied",
             mismatches.join("; ")
         ));
     } else if let JfmFrontmatter::Confluence(frontmatter) = frontmatter {
         check_metadata(frontmatter, &content.present, page_id, current)?;
-        if let Some(warning) = check_version(frontmatter, page_id, base_version, on_stale)? {
+        if let Some(warning) = check_version(frontmatter, target, page_id, base_version, on_stale)?
+        {
             plan.warnings.push(warning);
         }
         // Without a `page_id` the document is not tied to a page, so another
@@ -320,6 +328,7 @@ fn has_link_title(nodes: &[AdfNode]) -> bool {
 fn target_mismatches(
     frontmatter: &JfmFrontmatter,
     page_id: &str,
+    target: ConfluenceContentType,
     instance_url: Option<&str>,
 ) -> Vec<String> {
     let mut mismatches = Vec::new();
@@ -330,9 +339,22 @@ fn target_mismatches(
         } else {
             format!("it is a `type: jira` document (issue {described}), not `type: confluence`")
         }),
-        JfmFrontmatter::Confluence(_) => {
+        JfmFrontmatter::Confluence(confluence) => {
             if !described.is_empty() && described != page_id {
                 mismatches.push(format!("its `page_id` is {described}, not {page_id}"));
+            }
+            // A document says it is a blog post's; one that does not, but names
+            // content, is a page's. One with neither may be written anywhere.
+            let says_type = !confluence.content_type.is_page() || !described.is_empty();
+            if confluence.content_type != target && says_type {
+                mismatches.push(match confluence.content_type {
+                    ConfluenceContentType::BlogPost => {
+                        format!("it is a blog post's document (`content_type: blogpost`), not a {target}'s")
+                    }
+                    ConfluenceContentType::Page => format!(
+                        "it is a page's document (it has no `content_type: blogpost`), not a {target}'s"
+                    ),
+                });
             }
         }
     }
@@ -357,6 +379,7 @@ fn check_metadata(
     current: &ContentItem,
 ) -> Result<()> {
     let ContentMetadata::Confluence {
+        content_type,
         space_key,
         status,
         parent_id,
@@ -365,13 +388,14 @@ fn check_metadata(
     else {
         bail!("Page {page_id} was not read as a Confluence page");
     };
+    let noun = content_type.noun();
     let mut refused = Vec::new();
 
     let wanted_space = frontmatter.space_key.trim();
     if !wanted_space.is_empty() && !wanted_space.eq_ignore_ascii_case(space_key) {
         refused.push(format!(
-            "`space_key` is {wanted_space} but the page is in space {space_key}; a write cannot \
-             move a page to another space"
+            "`space_key` is {wanted_space} but the {noun} is in space {space_key}; a write cannot \
+             move a {noun} to another space"
         ));
     }
 
@@ -383,7 +407,7 @@ fn check_metadata(
             .filter(|id| !id.is_empty());
         if wanted != parent_id.as_deref() {
             refused.push(format!(
-                "`parent_id` is {} but the page's parent is {}; a write does not move pages (use \
+                "`parent_id` is {} but the {noun}'s parent is {}; a write does not move pages (use \
                  `jiraiya confluence move` or the `confluence_move` tool)",
                 wanted.unwrap_or("empty"),
                 parent_id.as_deref().unwrap_or("empty")
@@ -397,26 +421,27 @@ fn check_metadata(
         let asks_for_status = !wanted.is_empty() && !wanted.eq_ignore_ascii_case(HISTORICAL_STATUS);
         if asks_for_status && !wanted.eq_ignore_ascii_case(status) {
             refused.push(format!(
-                "`status` is {wanted} but the page is {status}; a write does not change a page's \
-                 status"
+                "`status` is {wanted} but the {noun} is {status}; a write does not change a \
+                 {noun}'s status"
             ));
         }
     }
 
     if !refused.is_empty() {
         bail!(
-            "The document asks for changes a write cannot make to page {page_id}: {}. Restore or \
-             remove those lines",
+            "The document asks for changes a write cannot make to {noun} {page_id}: {}. Restore \
+             or remove those lines",
             refused.join("; ")
         );
     }
     Ok(())
 }
 
-/// Compares the version the document was read at with the page's. Returns a
-/// warning when a stale document is to overwrite the page anyway.
+/// Compares the version the document was read at with the page's (or blog
+/// post's). Returns a warning when a stale document is to overwrite it anyway.
 fn check_version(
     frontmatter: &ConfluenceFrontmatter,
+    target: ConfluenceContentType,
     page_id: &str,
     current: Option<u32>,
     on_stale: OnStaleVersion,
@@ -429,16 +454,16 @@ fn check_version(
     }
     match on_stale {
         OnStaleVersion::Overwrite => Ok(Some(format!(
-            "overwriting version {current} of page {page_id} with a document based on version \
-             {read_at}"
+            "overwriting version {current} of {target} {page_id} with a document based on \
+             version {read_at}"
         ))),
         OnStaleVersion::Refuse(hint) => {
             let hint = hint.map(|hint| {
                 format!(". To overwrite version {current} with this document anyway, {hint}")
             });
             bail!(
-                "Version conflict: the document is based on version {read_at}, but page \
-                 {page_id} is at version {current}. Nothing was written: read the page again \
+                "Version conflict: the document is based on version {read_at}, but {target} \
+                 {page_id} is at version {current}. Nothing was written: read the {target} again \
                  and reapply your change{}",
                 hint.unwrap_or_default()
             )
@@ -479,6 +504,7 @@ mod tests {
             title: "Old Title".to_string(),
             body_adf: None,
             metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
                 space_key: "ENG".to_string(),
                 status: Some("current".to_string()),
                 version: Some(3),
@@ -856,6 +882,120 @@ mod tests {
             "instance: https://org.atlassian.net",
             "instance: https://other.atlassian.net",
         );
-        assert!(check_target(&other, "12345", None, OnMismatch::Refuse(None)).is_ok());
+        assert!(check_target(
+            &other,
+            "12345",
+            ConfluenceContentType::Page,
+            None,
+            OnMismatch::Refuse(None)
+        )
+        .is_ok());
+    }
+
+    fn blog_post() -> ContentItem {
+        let mut item = page();
+        item.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::BlogPost,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(3),
+            parent_id: None,
+        };
+        item
+    }
+
+    const BLOG_DOCUMENT: &str = "---\ntype: confluence\ncontent_type: blogpost\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: Old Title\nspace_key: ENG\nstatus: current\nversion: 3\n---\n\nBody\n";
+
+    fn plan_against(
+        document: &str,
+        target: &ContentItem,
+        on_mismatch: OnMismatch,
+    ) -> Result<PageWritePlan> {
+        plan_page_write(
+            &PageContent::from_document(document).unwrap(),
+            "12345",
+            target,
+            SITE,
+            on_mismatch,
+            OnStaleVersion::Refuse(None),
+        )
+    }
+
+    #[test]
+    fn a_blog_posts_document_is_written_to_the_blog_post() {
+        let plan = plan_against(BLOG_DOCUMENT, &blog_post(), OnMismatch::Refuse(None)).unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(plan.base_version, Some(3));
+    }
+
+    #[test]
+    fn a_blog_posts_document_is_refused_by_a_page() {
+        let err = plan_against(BLOG_DOCUMENT, &page(), OnMismatch::Refuse(Some("pass --x")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("Refusing to write page 12345"), "{err}");
+        assert!(
+            err.contains("it is a blog post's document (`content_type: blogpost`), not a page's"),
+            "{err}"
+        );
+        assert!(err.contains("pass --x"), "{err}");
+    }
+
+    #[test]
+    fn a_pages_document_is_refused_by_a_blog_post() {
+        let document = DOCUMENT.replace("parent_id: '100'\n", "");
+        let err = plan_against(&document, &blog_post(), OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Refusing to write blog post 12345"),
+            "{err}"
+        );
+        assert!(err.contains("it is a page's document"), "{err}");
+    }
+
+    #[test]
+    fn an_allowed_mismatch_of_content_type_writes_title_and_body() {
+        let plan = plan_against(BLOG_DOCUMENT, &page(), OnMismatch::Allow).unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("does not describe page 12345"));
+    }
+
+    #[test]
+    fn a_document_naming_no_content_may_be_written_to_a_blog_post() {
+        let document =
+            "---\ntype: confluence\ninstance: ''\ntitle: Fresh\nspace_key: ''\n---\n\nBody\n";
+        let plan = plan_against(document, &blog_post(), OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.title.as_deref(), Some("Fresh"));
+    }
+
+    #[test]
+    fn check_target_compares_content_types_before_any_request() {
+        let blog = PageContent::from_document(BLOG_DOCUMENT).unwrap();
+        assert!(check_target(
+            &blog,
+            "12345",
+            ConfluenceContentType::BlogPost,
+            None,
+            OnMismatch::Refuse(None)
+        )
+        .is_ok());
+        assert!(check_target(
+            &blog,
+            "12345",
+            ConfluenceContentType::Page,
+            None,
+            OnMismatch::Refuse(None)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_stale_blog_post_document_names_the_blog_post() {
+        let document = BLOG_DOCUMENT.replace("version: 3", "version: 2");
+        let err = plan_against(&document, &blog_post(), OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("but blog post 12345 is at version 3"), "{err}");
     }
 }

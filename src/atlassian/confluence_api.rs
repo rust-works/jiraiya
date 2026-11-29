@@ -25,6 +25,8 @@ use crate::atlassian::confluence_task::{
 };
 use crate::atlassian::confluence_types::{
     parse_version_date,
+    BlogPostSummary,
+    BlogPostSummaryPage,
     ChildPage,
     CommentKind,
     CommentReply,
@@ -38,6 +40,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceAttachmentEntry,
     ConfluenceAttachmentPage,
     ConfluenceAttachmentsResponse,
+    ConfluenceBlogPostEntry,
     ConfluenceChildEntry,
     ConfluenceComment,
     ConfluenceCommentDetail,
@@ -45,6 +48,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceCommentVersion,
     ConfluenceContainerEntry,
     ConfluenceContentSpaceResponse,
+    ConfluenceContentType,
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
@@ -295,6 +299,9 @@ pub fn ensure_discardable(id: &str, status: &str) -> Result<()> {
 }
 
 /// Confluence Cloud REST API v2 backend.
+///
+/// Its [`AtlassianApi`] implementation reads and writes pages;
+/// [`ConfluenceApi::content`] gives one for blog posts.
 pub struct ConfluenceApi {
     client: AtlassianClient,
 }
@@ -304,71 +311,37 @@ impl ConfluenceApi {
     pub fn new(client: AtlassianClient) -> Self {
         Self { client }
     }
+
+    /// The pages or the blog posts of the site, as an [`AtlassianApi`] that
+    /// reads and writes their bodies.
+    pub fn content(&self, content_type: ConfluenceContentType) -> ConfluenceContent<'_> {
+        ConfluenceContent {
+            api: self,
+            content_type,
+        }
+    }
 }
 
-impl AtlassianApi for ConfluenceApi {
+/// The pages or the blog posts of a Confluence site, read and written through
+/// [`AtlassianApi`]. Made by [`ConfluenceApi::content`].
+pub struct ConfluenceContent<'a> {
+    api: &'a ConfluenceApi,
+    content_type: ConfluenceContentType,
+}
+
+impl ConfluenceContent<'_> {
+    /// The type of content this reads and writes.
+    pub fn content_type(&self) -> ConfluenceContentType {
+        self.content_type
+    }
+}
+
+impl AtlassianApi for ConfluenceContent<'_> {
     fn get_content<'a>(
         &'a self,
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
-        Box::pin(async move {
-            let url = format!("{}?body-format=atlas_doc_format", self.page_url(id)?);
-
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch Confluence page")?;
-
-            let page: ConfluencePageResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse Confluence page response",
-            )
-            .await?;
-
-            debug!(
-                page_id = page.id,
-                title = page.title,
-                "Fetched Confluence page"
-            );
-
-            // Confluence returns ADF as a JSON string — parse it to a Value.
-            let body_adf = if let Some(body) = &page.body {
-                if let Some(atlas_doc) = &body.atlas_doc_format {
-                    if tracing::enabled!(tracing::Level::TRACE) {
-                        if let Ok(pretty) =
-                            serde_json::from_str::<serde_json::Value>(&atlas_doc.value)
-                                .and_then(|v| serde_json::to_string_pretty(&v))
-                        {
-                            tracing::trace!("Original ADF from Confluence:\n{pretty}");
-                        }
-                    }
-                    Some(
-                        serde_json::from_str(&atlas_doc.value)
-                            .context("Failed to parse ADF from Confluence body")?,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            // Resolve space key from space ID.
-            let space_key = self.resolve_space_key(&page.space_id).await?;
-
-            Ok(ContentItem {
-                id: page.id,
-                title: page.title,
-                body_adf,
-                metadata: ContentMetadata::Confluence {
-                    space_key,
-                    status: Some(page.status),
-                    version: page.version.map(|v| v.number),
-                    parent_id: page.parent_id,
-                },
-            })
-        })
+        Box::pin(self.api.get_content_of(self.content_type, id))
     }
 
     fn update_content<'a>(
@@ -378,84 +351,43 @@ impl AtlassianApi for ConfluenceApi {
         title: Option<&'a str>,
         base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            // Fetch current page to get its status, version number and title.
-            let current = self.get_content(id).await?;
-            let (current_version, current_status) = match &current.metadata {
-                ContentMetadata::Confluence {
-                    version, status, ..
-                } => (version.unwrap_or(1), status.as_deref()),
-                ContentMetadata::Jira { .. } => (1, None),
-            };
-            let status = PageStatus::of_page(id, current_status)?;
-            let current_title = current.title;
+        Box::pin(
+            self.api
+                .update_content_of(self.content_type, id, body_adf, title, base_version),
+        )
+    }
 
-            if let Some(based_on) = base_version.filter(|v| *v != current_version) {
-                return Err(AtlassianError::VersionConflict {
-                    page_id: id.to_string(),
-                    based_on,
-                    current: Some(current_version),
-                }
-                .into());
-            }
+    fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+        self.api.verify_auth()
+    }
 
-            let adf_json =
-                serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
+    fn backend_name(&self) -> &'static str {
+        self.api.backend_name()
+    }
+}
 
-            let version = status.next_version(current_version);
-            debug!(
-                page_id = id,
-                status = status.as_str(),
-                version,
-                adf_bytes = adf_json.len(),
-                "Updating Confluence page"
-            );
-            if tracing::enabled!(tracing::Level::TRACE) {
-                let pretty = serde_json::to_string_pretty(body_adf)
-                    .unwrap_or_else(|e| format!("<serialization error: {e}>"));
-                tracing::trace!("ADF body for update:\n{pretty}");
-            }
+impl AtlassianApi for ConfluenceApi {
+    fn get_content<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
+        Box::pin(self.get_content_of(ConfluenceContentType::Page, id))
+    }
 
-            let update = ConfluenceUpdateRequest {
-                id: id.to_string(),
-                status: status.as_str().to_string(),
-                title: title.unwrap_or(&current_title).to_string(),
-                body: ConfluenceUpdateBody {
-                    representation: "atlas_doc_format".to_string(),
-                    value: adf_json,
-                },
-                version: ConfluenceUpdateVersion {
-                    number: version,
-                    message: None,
-                },
-            };
-
-            let url = self.page_url(id)?;
-
-            let response = self
-                .client
-                .put_json(&url, &update)
-                .await
-                .context("Failed to update Confluence page")?;
-
-            if !response.status().is_success() {
-                let status = response.status().as_u16();
-                let body = response.text().await.unwrap_or_default();
-                debug!(status, body = %body, "Confluence update_content non-success");
-                // The page moved on between the read above and this request.
-                if is_version_conflict(status, &body) {
-                    return Err(AtlassianError::VersionConflict {
-                        page_id: id.to_string(),
-                        based_on: current_version,
-                        current: None,
-                    }
-                    .into());
-                }
-                return Err(confluence_write_error(status, body, body_adf));
-            }
-
-            Ok(())
-        })
+    fn update_content<'a>(
+        &'a self,
+        id: &'a str,
+        body_adf: &'a ValidatedAdfDocument,
+        title: Option<&'a str>,
+        base_version: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.update_content_of(
+            ConfluenceContentType::Page,
+            id,
+            body_adf,
+            title,
+            base_version,
+        ))
     }
 
     fn verify_auth<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
@@ -472,13 +404,186 @@ impl AtlassianApi for ConfluenceApi {
 }
 
 impl ConfluenceApi {
+    /// Fetches a page or blog post with its ADF body.
+    async fn get_content_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<ContentItem> {
+        let url = format!(
+            "{}?body-format=atlas_doc_format",
+            self.content_v2_url(content_type, id)?
+        );
+
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .with_context(|| format!("Failed to fetch Confluence {content_type}"))?;
+
+        let page: ConfluencePageResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            match content_type {
+                ConfluenceContentType::Page => "Failed to parse Confluence page response",
+                ConfluenceContentType::BlogPost => "Failed to parse Confluence blog post response",
+            },
+        )
+        .await?;
+
+        debug!(
+            id = page.id,
+            title = page.title,
+            content_type = content_type.as_str(),
+            "Fetched Confluence content"
+        );
+
+        // Confluence returns ADF as a JSON string — parse it to a Value.
+        let body_adf = if let Some(body) = &page.body {
+            if let Some(atlas_doc) = &body.atlas_doc_format {
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    if let Ok(pretty) = serde_json::from_str::<serde_json::Value>(&atlas_doc.value)
+                        .and_then(|v| serde_json::to_string_pretty(&v))
+                    {
+                        tracing::trace!("Original ADF from Confluence:\n{pretty}");
+                    }
+                }
+                Some(
+                    serde_json::from_str(&atlas_doc.value)
+                        .context("Failed to parse ADF from Confluence body")?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Resolve space key from space ID.
+        let space_key = self.resolve_space_key(&page.space_id).await?;
+
+        Ok(ContentItem {
+            id: page.id,
+            title: page.title,
+            body_adf,
+            metadata: ContentMetadata::Confluence {
+                content_type,
+                space_key,
+                status: Some(page.status),
+                version: page.version.map(|v| v.number),
+                parent_id: page.parent_id,
+            },
+        })
+    }
+
+    /// Replaces the body, and optionally the title, of a page or blog post.
+    /// See [`AtlassianApi::update_content`].
+    async fn update_content_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        body_adf: &ValidatedAdfDocument,
+        title: Option<&str>,
+        base_version: Option<u32>,
+    ) -> Result<()> {
+        // Fetch the current content to get its status, version number and title.
+        let current = self.get_content_of(content_type, id).await?;
+        let (current_version, current_status) = match &current.metadata {
+            ContentMetadata::Confluence {
+                version, status, ..
+            } => (version.unwrap_or(1), status.as_deref()),
+            ContentMetadata::Jira { .. } => (1, None),
+        };
+        let status = PageStatus::of_page(id, current_status)?;
+        let current_title = current.title;
+
+        if let Some(based_on) = base_version.filter(|v| *v != current_version) {
+            return Err(AtlassianError::VersionConflict {
+                page_id: id.to_string(),
+                based_on,
+                current: Some(current_version),
+            }
+            .into());
+        }
+
+        let adf_json =
+            serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
+
+        let version = status.next_version(current_version);
+        debug!(
+            id,
+            content_type = content_type.as_str(),
+            status = status.as_str(),
+            version,
+            adf_bytes = adf_json.len(),
+            "Updating Confluence content"
+        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            let pretty = serde_json::to_string_pretty(body_adf)
+                .unwrap_or_else(|e| format!("<serialization error: {e}>"));
+            tracing::trace!("ADF body for update:\n{pretty}");
+        }
+
+        let update = ConfluenceUpdateRequest {
+            id: id.to_string(),
+            status: status.as_str().to_string(),
+            title: title.unwrap_or(&current_title).to_string(),
+            body: ConfluenceUpdateBody {
+                representation: "atlas_doc_format".to_string(),
+                value: adf_json,
+            },
+            version: ConfluenceUpdateVersion {
+                number: version,
+                message: None,
+            },
+        };
+
+        let url = self.content_v2_url(content_type, id)?;
+
+        let response = self
+            .client
+            .put_json(&url, &update)
+            .await
+            .with_context(|| format!("Failed to update Confluence {content_type}"))?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            debug!(status, body = %body, "Confluence update_content non-success");
+            // The content moved on between the read above and this request.
+            if is_version_conflict(status, &body) {
+                return Err(AtlassianError::VersionConflict {
+                    page_id: id.to_string(),
+                    based_on: current_version,
+                    current: None,
+                }
+                .into());
+            }
+            return Err(confluence_write_error(status, body, body_adf));
+        }
+
+        Ok(())
+    }
+}
+
+impl ConfluenceApi {
     /// `{instance}/wiki/api/v2/pages/{id}`, with the ID encoded as one path
     /// segment.
     fn page_url(&self, page_id: &str) -> Result<String> {
+        self.content_v2_url(ConfluenceContentType::Page, page_id)
+    }
+
+    /// `{instance}/wiki/api/v2/{pages|blogposts}/{id}`, with the ID encoded as
+    /// one path segment.
+    fn content_v2_url(&self, content_type: ConfluenceContentType, id: &str) -> Result<String> {
+        let what = match content_type {
+            ConfluenceContentType::Page => "page ID",
+            ConfluenceContentType::BlogPost => "blog post ID",
+        };
         Ok(format!(
-            "{}/wiki/api/v2/pages/{}",
+            "{}/wiki/api/v2/{}/{}",
             self.client.instance_url(),
-            path_segment("page ID", page_id)?
+            content_type.collection(),
+            path_segment(what, id)?
         ))
     }
 
@@ -682,6 +787,50 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
     ) -> Result<String> {
+        self.create_content(
+            ConfluenceContentType::Page,
+            space_key,
+            title,
+            body_adf,
+            parent_id,
+            status,
+        )
+        .await
+    }
+
+    /// Creates a new Confluence blog post, published or as a draft.
+    pub async fn create_blog_post(
+        &self,
+        space_key: &str,
+        title: &str,
+        body_adf: &ValidatedAdfDocument,
+        status: PageStatus,
+    ) -> Result<String> {
+        self.create_content(
+            ConfluenceContentType::BlogPost,
+            space_key,
+            title,
+            body_adf,
+            None,
+            status,
+        )
+        .await
+    }
+
+    /// Creates a page or blog post and returns its ID. A blog post has no
+    /// parent, so `parent_id` must be `None` for one.
+    pub async fn create_content(
+        &self,
+        content_type: ConfluenceContentType,
+        space_key: &str,
+        title: &str,
+        body_adf: &ValidatedAdfDocument,
+        parent_id: Option<&str>,
+        status: PageStatus,
+    ) -> Result<String> {
+        if content_type == ConfluenceContentType::BlogPost && parent_id.is_some() {
+            anyhow::bail!("A blog post has no parent page: create it without a parent");
+        }
         let space_id = self.resolve_space_id(space_key).await?;
 
         let adf_json =
@@ -698,18 +847,22 @@ impl ConfluenceApi {
             status: status.as_str().to_string(),
         };
 
-        let url = format!("{}/wiki/api/v2/pages", self.client.instance_url());
+        let url = format!(
+            "{}/wiki/api/v2/{}",
+            self.client.instance_url(),
+            content_type.collection()
+        );
 
         let response = self
             .client
             .post_json(&url, &request)
             .await
-            .context("Failed to create Confluence page")?;
+            .with_context(|| format!("Failed to create Confluence {content_type}"))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            debug!(status, body = %body, "Confluence create_page non-success");
+            debug!(status, body = %body, "Confluence create non-success");
             return Err(confluence_write_error(status, body, body_adf));
         }
 
@@ -719,6 +872,100 @@ impl ConfluenceApi {
             .context("Failed to parse Confluence create response")?;
 
         Ok(resp.id)
+    }
+
+    /// Fetches a blog post with its ADF body.
+    pub async fn get_blog_post(&self, id: &str) -> Result<ContentItem> {
+        self.get_content_of(ConfluenceContentType::BlogPost, id)
+            .await
+    }
+
+    /// Lists blog posts, in one space or across the site (one response at a
+    /// time).
+    ///
+    /// `status` (`current`, `trashed` or `deleted`, comma-separated) and `sort`
+    /// (e.g. `id`, `-id`, `title`, `created-date`, `-created-date`,
+    /// `modified-date`) are passed through to the v2 API. The `draft` status is
+    /// refused here, as the API cannot list drafts. Pass
+    /// [`BlogPostSummaryPage::next_cursor`] back as `cursor` to fetch the next
+    /// response. A `limit` of 0 returns every blog post from `cursor` on.
+    pub async fn list_blog_posts(
+        &self,
+        space_id: Option<&str>,
+        status: Option<&str>,
+        sort: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<BlogPostSummaryPage> {
+        if status.is_some_and(|s| {
+            s.split(',')
+                .any(|one| one.trim().eq_ignore_ascii_case("draft"))
+        }) {
+            anyhow::bail!(
+                "Confluence cannot list draft blog posts: the status must be current, trashed or \
+                 deleted"
+            );
+        }
+        let mut url = match space_id {
+            Some(space_id) => format!(
+                "{}/wiki/api/v2/spaces/{}/blogposts?limit={}",
+                self.client.instance_url(),
+                path_segment("space ID", space_id)?,
+                page_limit(limit)
+            ),
+            None => format!(
+                "{}/wiki/api/v2/blogposts?limit={}",
+                self.client.instance_url(),
+                page_limit(limit)
+            ),
+        };
+        if let Some(s) = status {
+            url.push_str("&status=");
+            url.push_str(&query_value(s));
+        }
+        if let Some(s) = sort {
+            url.push_str("&sort=");
+            url.push_str(&query_value(s));
+        }
+        if let Some(c) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&query_value(c));
+        }
+
+        if limit == 0 {
+            let entries: Vec<ConfluenceBlogPostEntry> =
+                self.drain_listing(url, "Confluence blog posts").await?;
+            return Ok(BlogPostSummaryPage {
+                results: entries.into_iter().map(BlogPostSummary::from).collect(),
+                next_cursor: None,
+            });
+        }
+
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to list Confluence blog posts")?;
+
+        let resp: ConfluenceListing<ConfluenceBlogPostEntry> = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence blog posts response",
+        )
+        .await?;
+
+        let next_cursor = resp
+            .links
+            .and_then(|l| l.next)
+            .and_then(|next_path| extract_cursor_from_next(&next_path));
+
+        Ok(BlogPostSummaryPage {
+            results: resp
+                .results
+                .into_iter()
+                .map(BlogPostSummary::from)
+                .collect(),
+            next_cursor,
+        })
     }
 
     /// Moves or reparents a Confluence page, into the target's space.
@@ -1318,43 +1565,88 @@ impl ConfluenceApi {
     /// Confluence would delete it permanently (`draft=true`) rather than move
     /// it to the trash: [`Self::discard_draft`] does that.
     pub async fn delete_page(&self, id: &str, purge: bool) -> Result<()> {
-        let response = self.client.get_json(&self.page_url(id)?).await?;
+        self.delete_content(ConfluenceContentType::Page, id, purge)
+            .await
+    }
+
+    /// Deletes a Confluence blog post, as [`Self::delete_page`] deletes a
+    /// page.
+    pub async fn delete_blog_post(&self, id: &str, purge: bool) -> Result<()> {
+        self.delete_content(ConfluenceContentType::BlogPost, id, purge)
+            .await
+    }
+
+    /// Moves a page or blog post to the trash, or with `purge` deletes it
+    /// permanently.
+    ///
+    /// The v2 API deletes each kind of content its own way, so it is read
+    /// first: a purge applies only to trashed content, so current content is
+    /// trashed first and then purged; content already in the trash can only
+    /// be purged; and a draft that has never been published is refused, since
+    /// Confluence would delete it permanently (`draft=true`) rather than move
+    /// it to the trash.
+    pub async fn delete_content(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        purge: bool,
+    ) -> Result<()> {
+        let what = match content_type {
+            ConfluenceContentType::Page => "Page",
+            ConfluenceContentType::BlogPost => "Blog post",
+        };
+        let response = self
+            .client
+            .get_json(&self.content_v2_url(content_type, id)?)
+            .await?;
         if response.status().as_u16() == 404 {
             anyhow::bail!(
-                "Page {id} not found or insufficient permissions. \
-                 Confluence returns 404 when the API user cannot see the page."
+                "{what} {id} not found or insufficient permissions. \
+                 Confluence returns 404 when the API user cannot see the {content_type}."
             );
         }
         let page: ConfluencePageStatus = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence page response",
+            "Failed to parse Confluence content response",
         )
         .await?;
         let status = page.status.as_deref().unwrap_or("current");
         match (status, purge) {
-            ("draft", _) => anyhow::bail!(
+            ("draft", _) if content_type == ConfluenceContentType::Page => anyhow::bail!(
                 "Page {id} is a draft that has never been published, so it was not deleted: \
                  discard it with `--draft` (`draft: true` over MCP), which deletes it \
                  permanently rather than moving it to the trash"
             ),
+            ("draft", _) => anyhow::bail!(
+                "{what} {id} is a draft that has never been published, so it was not deleted: \
+                 Confluence deletes a draft permanently rather than moving it to the trash"
+            ),
             ("trashed", false) => anyhow::bail!(
-                "Page {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
+                "{what} {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
                  permanently"
             ),
-            ("trashed", true) => self.send_page_delete(id, Some("purge=true")).await,
-            (_, false) => self.send_page_delete(id, None).await,
-            (_, true) => {
-                self.send_page_delete(id, None).await?;
-                self.send_page_delete(id, Some("purge=true"))
+            ("trashed", true) => {
+                self.send_content_delete(content_type, id, Some("purge=true"))
                     .await
-                    .with_context(|| format!("Page {id} was moved to the trash but not purged"))
+            }
+            (_, false) => self.send_content_delete(content_type, id, None).await,
+            (_, true) => {
+                self.send_content_delete(content_type, id, None).await?;
+                self.send_content_delete(content_type, id, Some("purge=true"))
+                    .await
+                    .with_context(|| format!("{what} {id} was moved to the trash but not purged"))
             }
         }
     }
 
-    /// `DELETE /wiki/api/v2/pages/{id}`, with `query` when given.
-    async fn send_page_delete(&self, id: &str, query: Option<&str>) -> Result<()> {
-        let mut url = self.page_url(id)?;
+    /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given.
+    async fn send_content_delete(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        query: Option<&str>,
+    ) -> Result<()> {
+        let mut url = self.content_v2_url(content_type, id)?;
         if let Some(query) = query {
             url.push('?');
             url.push_str(query);
@@ -1366,8 +1658,12 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             if status == 404 {
+                let what = match content_type {
+                    ConfluenceContentType::Page => "Page",
+                    ConfluenceContentType::BlogPost => "Blog post",
+                };
                 anyhow::bail!(
-                    "Page {id} not found or insufficient permissions. \
+                    "{what} {id} not found or insufficient permissions. \
                      Confluence returns 404 when the API user lacks space-level delete permission. \
                      Check Space Settings > Permissions."
                 );
@@ -3083,6 +3379,7 @@ impl ConfluenceApi {
             title: page.title,
             body_adf,
             metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
                 space_key,
                 status: Some(page.status),
                 version: page.version.map(|v| v.number),
@@ -4916,11 +5213,13 @@ mod tests {
         assert!(item.body_adf.is_some());
         match &item.metadata {
             ContentMetadata::Confluence {
+                content_type,
                 space_key,
                 status,
                 version,
                 parent_id,
             } => {
+                assert_eq!(*content_type, ConfluenceContentType::Page);
                 assert_eq!(space_key, "ENG");
                 assert_eq!(status.as_deref(), Some("current"));
                 assert_eq!(*version, Some(3));
@@ -11952,5 +12251,364 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    // ── Blog posts ─────────────────────────────────────────────────
+
+    /// A mock site holding blog post `777` (version 2, in space `98765` =
+    /// `ENG`) and answering every request it receives with `ok` unless mounted
+    /// otherwise.
+    async fn setup_blog_mock() -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 2},
+                    "body": {"atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
+                    }}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    /// The requests `server` received other than `GET`s, as method, path and
+    /// query, and JSON body.
+    async fn sent_writes(
+        server: &wiremock::MockServer,
+    ) -> Vec<(String, Option<serde_json::Value>)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                (
+                    format!("{} {}{query}", r.method, r.url.path()),
+                    r.body_json().ok(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn content_types_name_their_collections() {
+        assert_eq!(ConfluenceContentType::Page.collection(), "pages");
+        assert_eq!(ConfluenceContentType::BlogPost.collection(), "blogposts");
+        assert_eq!(ConfluenceContentType::BlogPost.as_str(), "blogpost");
+        assert_eq!(ConfluenceContentType::BlogPost.to_string(), "blog post");
+        assert!(ConfluenceContentType::default().is_page());
+    }
+
+    #[tokio::test]
+    async fn get_blog_post_reads_the_blogposts_collection() {
+        let (_server, api) = setup_blog_mock().await;
+        let item = api.get_blog_post("777").await.unwrap();
+        assert_eq!(item.id, "777");
+        assert_eq!(item.title, "Release notes");
+        let ContentMetadata::Confluence {
+            content_type,
+            space_key,
+            version,
+            parent_id,
+            ..
+        } = item.metadata
+        else {
+            panic!("not Confluence metadata");
+        };
+        assert_eq!(content_type, ConfluenceContentType::BlogPost);
+        assert_eq!(space_key, "ENG");
+        assert_eq!(version, Some(2));
+        assert_eq!(parent_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_not_read_as_a_page() {
+        let (_server, api) = setup_blog_mock().await;
+        let err = api.get_content("777").await.unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn updating_a_blog_post_puts_to_the_blogposts_collection() {
+        use crate::atlassian::api::AtlassianApi;
+
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let blog = api.content(ConfluenceContentType::BlogPost);
+        assert_eq!(blog.content_type(), ConfluenceContentType::BlogPost);
+        assert_eq!(blog.backend_name(), "confluence");
+        blog.update_content("777", &ValidatedAdfDocument::empty(), Some("New"), Some(2))
+            .await
+            .unwrap();
+
+        let sent = sent_writes(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT /wiki/api/v2/blogposts/777");
+        let body = sent[0].1.as_ref().unwrap();
+        assert_eq!(body["id"], "777");
+        assert_eq!(body["status"], "current");
+        assert_eq!(body["title"], "New");
+        assert_eq!(body["version"]["number"], 3);
+        assert_eq!(body["body"]["representation"], "atlas_doc_format");
+    }
+
+    #[tokio::test]
+    async fn create_blog_post_posts_to_the_blogposts_collection() {
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "888"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let id = api
+            .create_blog_post(
+                "ENG",
+                "Launch",
+                &ValidatedAdfDocument::empty(),
+                PageStatus::Draft,
+            )
+            .await
+            .unwrap();
+        assert_eq!(id, "888");
+
+        let sent = sent_writes(&server).await;
+        assert_eq!(sent[0].0, "POST /wiki/api/v2/blogposts");
+        let body = sent[0].1.as_ref().unwrap();
+        assert_eq!(body["spaceId"], "98765");
+        assert_eq!(body["title"], "Launch");
+        assert_eq!(body["status"], "draft");
+        assert_eq!(body["body"]["representation"], "atlas_doc_format");
+        assert!(body.get("parentId").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_not_created_under_a_parent() {
+        let (server, api) = setup_blog_mock().await;
+        let err = api
+            .create_content(
+                ConfluenceContentType::BlogPost,
+                "ENG",
+                "Launch",
+                &ValidatedAdfDocument::empty(),
+                Some("5"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no parent page"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_blog_post_trashes_or_purges_it() {
+        let (server, api) = setup_blog_mock().await;
+        // The read that precedes a delete, without a body.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "777", "status": "current"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        api.delete_blog_post("777", false).await.unwrap();
+        api.delete_blog_post("777", true).await.unwrap();
+        let sent: Vec<String> = sent_writes(&server)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "DELETE /wiki/api/v2/blogposts/777",
+                // A purge of current content trashes it first.
+                "DELETE /wiki/api/v2/blogposts/777",
+                "DELETE /wiki/api/v2/blogposts/777?purge=true"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_blog_post_refuses_a_draft_and_purges_a_trashed_one() {
+        let server = wiremock::MockServer::start().await;
+        for (id, status) in [("1", "draft"), ("2", "trashed")] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/blogposts/{id}"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": id, "status": status})),
+                )
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let err = api.delete_blog_post("1", true).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Blog post 1 is a draft that has never been published"),
+            "{err}"
+        );
+        let err = api.delete_blog_post("2", false).await.unwrap_err();
+        assert!(err.to_string().contains("already in the trash"), "{err}");
+        api.delete_blog_post("2", true).await.unwrap();
+
+        let sent: Vec<String> = sent_writes(&server)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(sent, ["DELETE /wiki/api/v2/blogposts/2?purge=true"]);
+    }
+
+    #[tokio::test]
+    async fn delete_blog_post_names_a_missing_blog_post() {
+        let (_server, api) = setup_blog_mock().await;
+        let err = api.delete_blog_post("999", false).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with("Blog post 999 not found"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_blog_posts_of_a_space_passes_the_filters() {
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/spaces/98765/blogposts",
+            ))
+            .and(wiremock::matchers::query_param("limit", "5"))
+            .and(wiremock::matchers::query_param("status", "trashed"))
+            .and(wiremock::matchers::query_param("sort", "-created-date"))
+            .and(wiremock::matchers::query_param("cursor", "c1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "777", "title": "Release notes", "status": "trashed",
+                                 "spaceId": "98765", "authorId": "a1",
+                                 "createdAt": "2026-01-02T03:04:05Z"}],
+                    "_links": {"next": "/wiki/api/v2/spaces/98765/blogposts?cursor=c2&limit=5"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let posts = api
+            .list_blog_posts(
+                Some("98765"),
+                Some("trashed"),
+                Some("-created-date"),
+                Some("c1"),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(posts.results.len(), 1);
+        assert_eq!(posts.results[0].id, "777");
+        assert_eq!(posts.results[0].status, "trashed");
+        assert_eq!(posts.results[0].space_id.as_deref(), Some("98765"));
+        assert_eq!(posts.results[0].author_id.as_deref(), Some("a1"));
+        assert_eq!(posts.next_cursor.as_deref(), Some("c2"));
+    }
+
+    #[tokio::test]
+    async fn list_blog_posts_of_every_space_drains_with_limit_zero() {
+        let (server, api) = setup_blog_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .and(wiremock::matchers::query_param("cursor", "c2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "2", "title": "Second"}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .and(wiremock::matchers::query_param("limit", "250"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "title": "First"}],
+                    "_links": {"next": "/wiki/api/v2/blogposts?cursor=c2&limit=250"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let posts = api
+            .list_blog_posts(None, None, None, None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = posts.results.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2"]);
+        assert!(posts.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_blog_posts_refuses_drafts_before_any_request() {
+        let (server, api) = setup_blog_mock().await;
+        let err = api
+            .list_blog_posts(None, Some("current, Draft"), None, None, 25)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot list draft blog posts"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

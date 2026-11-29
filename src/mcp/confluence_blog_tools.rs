@@ -1,0 +1,657 @@
+//! MCP tool handlers for Confluence blog posts.
+//!
+//! Blog posts are read and written like pages, from the blogposts collection,
+//! so these tools call the page tools' helpers with
+//! [`ConfluenceContentType::BlogPost`]. Each mirrors a `jiraiya confluence blog`
+//! command.
+
+use anyhow::Result;
+use rmcp::{
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock as Content},
+    schemars, tool, tool_router, ErrorData as McpError,
+};
+use serde::Deserialize;
+
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::cli::atlassian::helpers::create_client;
+use crate::data::yaml::to_yaml;
+
+use super::confluence_tools::{
+    create_content, delete_content, parse_format, read_content, write_content,
+    ConfluenceCreateParams, WriteOptions,
+};
+use super::content_input::require_content_input;
+use super::error::tool_error;
+use super::output_file::prepare_output_file;
+use super::server::JiraiyaServer;
+
+// ── Parameter structs ───────────────────────────────────────────────
+
+/// Parameters for the `confluence_blog_list` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogListParams {
+    /// Space key whose blog posts to list (e.g. `ENG`). Omit to list the blog
+    /// posts of every space.
+    #[serde(default)]
+    pub space: Option<String>,
+    /// Filter by status: `current`, `trashed` or `deleted` (comma-separated
+    /// for several). Confluence cannot list drafts.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
+    /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
+    /// Passed through to the Confluence v2 API verbatim.
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// Pagination cursor (use `next_cursor` from a previous call).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Maximum number of blog posts per response (1-250), 0 for every one.
+    /// Defaults to 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Parameters for the `confluence_blog_read` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogReadParams {
+    /// Confluence blog post ID (e.g., "12345678").
+    pub id: String,
+    /// Output format: `"jfm"` (default, AI-friendly markdown) or `"adf"`
+    /// (raw ADF JSON).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// When set, writes the rendered content to this path and returns a short
+    /// YAML summary (path/bytes/format) instead of the inline body. A relative
+    /// path resolves against the MCP server's working directory and a leading
+    /// `~` against the home directory. Fails, before fetching, if a file is
+    /// already there, unless `overwrite` is true.
+    #[serde(default)]
+    pub output_file: Option<String>,
+    /// Replaces a file already at `output_file`; ignored without it.
+    /// Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+/// Parameters for the `confluence_blog_create` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogCreateParams {
+    /// Full JFM document (YAML frontmatter + markdown body), e.g. the output
+    /// of `confluence_blog_read` with the frontmatter edited. `space_key` and
+    /// `title` are taken from the frontmatter and the body becomes the blog
+    /// post's body. A page's document (one with a `page_id` and no
+    /// `content_type: blogpost`) is refused, and so is one with a `parent_id`:
+    /// a blog post has no parent page. Passing `content` together with `document` is an error.
+    /// See resource `jiraiya://specs/jfm`.
+    #[serde(default)]
+    pub document: Option<String>,
+    /// Filesystem path the server reads the JFM `document` from, instead of
+    /// `document`. Mutually exclusive with `document`.
+    #[serde(default)]
+    pub document_path: Option<String>,
+    /// Target Confluence space key (e.g., `"ENG"`). Required unless `document`
+    /// carries a `space_key:`. Overrides frontmatter.
+    #[serde(default)]
+    pub space_key: Option<String>,
+    /// Blog post title. Required unless `document` carries one. Overrides
+    /// frontmatter.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Blog post body. Parsed according to `format`. Required unless
+    /// `document` is provided (and rejected when it is).
+    ///
+    /// For `format = "jfm"` (the default), this is GitHub-style markdown,
+    /// NOT Confluence wiki markup. Full reference: MCP resource
+    /// `jiraiya://specs/jfm`.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path the server reads the body from, instead of `content`.
+    /// Mutually exclusive with `content`.
+    #[serde(default)]
+    pub content_path: Option<String>,
+    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    /// Ignored for the `document` path (a document is always JFM).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// When true, validate and return the would-be request (method, path,
+    /// body) without creating the blog post. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_blog_write` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogWriteParams {
+    /// Confluence blog post ID.
+    pub id: String,
+    /// New body, supplied inline. Mutually exclusive with `content_path`;
+    /// exactly one of the two is required.
+    ///
+    /// For `format = "jfm"` (the default), this is GitHub-style markdown,
+    /// NOT Confluence wiki markup. Preserve the `localId` attributes from the
+    /// `confluence_blog_read` output: they anchor inline comments.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path the server reads the body from, instead of `content`.
+    /// Mutually exclusive with `content`.
+    #[serde(default)]
+    pub content_path: Option<String>,
+    /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Writes a document whose frontmatter describes other content (a page,
+    /// another blog post or another site), applying only its title and body.
+    /// Without it such a document is refused. Defaults to `false`.
+    #[serde(default)]
+    pub allow_mismatch: bool,
+    /// Overwrites the blog post even when it has changed since the `version`
+    /// in the document's frontmatter. Defaults to `false`.
+    #[serde(default)]
+    pub ignore_version: bool,
+    /// When true, validate, read the blog post to check the content against
+    /// it, and return the would-be request without updating it. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_blog_delete` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogDeleteParams {
+    /// Confluence blog post ID.
+    pub id: String,
+    /// Must be `true` to confirm this destructive operation.
+    pub confirm: bool,
+    /// Permanently purges the blog post instead of moving it to the trash.
+    /// Requires space admin permission.
+    #[serde(default)]
+    pub purge: Option<bool>,
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────
+
+/// Lists blog posts, in `space` or across the site, as YAML.
+pub async fn list_blog_posts_yaml(
+    api: &ConfluenceApi,
+    space: Option<&str>,
+    status: Option<&str>,
+    sort: Option<&str>,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<String> {
+    let space_id = match space {
+        Some(space) => Some(api.resolve_space_id(space).await?),
+        None => None,
+    };
+    let posts = api
+        .list_blog_posts(space_id.as_deref(), status, sort, cursor, limit)
+        .await?;
+    to_yaml(&posts)
+}
+
+/// The page create parameters that create the blog post `params` describes.
+fn create_params(params: ConfluenceBlogCreateParams) -> ConfluenceCreateParams {
+    ConfluenceCreateParams {
+        document: params.document,
+        document_path: params.document_path,
+        space_key: params.space_key,
+        title: params.title,
+        content: params.content,
+        content_path: params.content_path,
+        parent_id: None,
+        format: params.format,
+        dry_run: params.dry_run,
+    }
+}
+
+// ── Tool handlers ────────────────────────────────────────────────────
+
+#[allow(missing_docs)] // #[tool_router] generates a pub `confluence_blog_tool_router` fn.
+#[tool_router(router = confluence_blog_tool_router, vis = "pub")]
+impl JiraiyaServer {
+    /// Tool: list blog posts.
+    #[tool(
+        description = "List Confluence blog posts, in one space (`space`, e.g. \"ENG\") or across \
+                       every space, one response per call. Returns summary records: `id`, `title`, \
+                       `status`, `spaceId`, `authorId`, `createdAt` — no bodies; read one with \
+                       `confluence_blog_read`. Optional filters: `status` (`current`, `trashed` or \
+                       `deleted`; drafts cannot be listed) and `sort` (e.g. `-created-date`), \
+                       passed through to the Confluence v2 API. Pass the returned `next_cursor` \
+                       back as `cursor` for the next response. `limit` defaults to 25; `0` returns \
+                       every blog post. Mirrors `jiraiya confluence blog list`."
+    )]
+    pub async fn confluence_blog_list(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _url) = create_client().map_err(tool_error)?;
+        let api = ConfluenceApi::new(client);
+        let yaml = list_blog_posts_yaml(
+            &api,
+            params.space.as_deref(),
+            params.status.as_deref(),
+            params.sort.as_deref(),
+            params.cursor.as_deref(),
+            params.limit.unwrap_or(25),
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: fetch a blog post as JFM markdown (default) or ADF JSON.
+    #[tool(
+        description = "Fetch a Confluence blog post by numeric ID. Returns JFM markdown by default \
+                       (the form to edit and feed back to `confluence_blog_write`), whose \
+                       frontmatter says `content_type: blogpost` so that the document cannot be \
+                       written to a page by mistake. Preserve its `localId` attributes when \
+                       editing: they anchor inline comments. Pass format=\"adf\" for the raw ADF \
+                       JSON. When `output_file` is set, the content is written to that path and a \
+                       short YAML summary is returned; an existing file is refused unless \
+                       `overwrite` is true. Use `confluence_read` for a page. Mirrors \
+                       `jiraiya confluence blog read`."
+    )]
+    pub async fn confluence_blog_read(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
+        let output_file = prepare_output_file(params.output_file.as_deref(), params.overwrite)
+            .map_err(tool_error)?;
+        let rendered = read_content(
+            ConfluenceContentType::BlogPost,
+            &params.id,
+            format,
+            output_file.as_ref(),
+            None,
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(rendered)]))
+    }
+
+    /// Tool: create a new blog post.
+    #[tool(
+        description = "Create a NEW Confluence blog post (use `confluence_blog_write` to overwrite \
+                       an existing one). Builds from explicit `space_key`/`title`/`content`, or \
+                       from a full JFM `document` (e.g. the output of `confluence_blog_read`) whose \
+                       frontmatter supplies `space_key` and `title`; explicit values override the \
+                       frontmatter with a warning. A page's document (with a `page_id` and no \
+                       `content_type: blogpost`) is refused, and so is one with a `parent_id`, as \
+                       a blog post has no parent page. The body/document also accept a path form \
+                       (`content_path`/`document_path`). The blog post is published unless the \
+                       document says `status: draft`. Set `dry_run: true` to validate, look up the \
+                       space and return the request that would be sent without creating it. \
+                       Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`."
+    )]
+    pub async fn confluence_blog_create(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = create_content(ConfluenceContentType::BlogPost, &create_params(params))
+            .await
+            .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+
+    /// Tool: update a blog post's body (and optionally title).
+    #[tool(
+        description = "Overwrite an EXISTING Confluence blog post's body (identified by `id`) from \
+                       JFM markdown (default) or raw ADF JSON. This fully replaces the body. \
+                       DATA LOSS: keep the `localId` attributes from `confluence_blog_read`, or \
+                       Confluence drops the inline comments anchored to them. Provide the body as \
+                       `content` OR `content_path`, not both. JFM content that opens with a `---` \
+                       line is a document whose frontmatter is checked against the blog post: a \
+                       page's document (one with a `page_id` and no `content_type: blogpost`), or \
+                       one for another blog post or site, is refused unless `allow_mismatch: true`; \
+                       a changed `space_key` or `status` is an error; and the frontmatter \
+                       `version` is an optimistic lock (`ignore_version: true` overwrites a newer \
+                       version). A draft is updated as a draft. Set `dry_run: true` to validate, \
+                       read the blog post and return the request that would be sent. Mirrors \
+                       `jiraiya confluence blog write --force`."
+    )]
+    pub async fn confluence_blog_write(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogWriteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
+        let content = require_content_input(
+            params.content.as_deref(),
+            params.content_path.as_deref(),
+            "content",
+        )
+        .map_err(tool_error)?;
+        let text = write_content(
+            ConfluenceContentType::BlogPost,
+            &params.id,
+            &content,
+            format,
+            WriteOptions {
+                allow_mismatch: params.allow_mismatch,
+                ignore_version: params.ignore_version,
+                dry_run: params.dry_run,
+            },
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+
+    /// Tool: delete a blog post. Destructive — requires `confirm: true`.
+    #[tool(
+        description = "Delete a Confluence blog post. By default it is moved to the space's trash, \
+                       from which it can be restored; set `purge: true` to delete it permanently \
+                       instead (requires space admin). Requires `confirm: true` to prevent \
+                       accidental deletions. Mirrors `jiraiya confluence blog delete --force`."
+    )]
+    pub async fn confluence_blog_delete(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        delete_content(
+            ConfluenceContentType::BlogPost,
+            &params.id,
+            params.confirm,
+            params.purge.unwrap_or(false),
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "Deleted blog post {}",
+            params.id
+        ))]))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::await_holding_lock)]
+mod tests {
+    use super::*;
+    use crate::atlassian::auth::test_util::EnvGuard;
+
+    const ADF: &str = "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}";
+
+    /// A site with space `ENG` (ID `98765`) and blog post `777` in it, which
+    /// accepts every write. Credentials point at it while the guard lives.
+    async fn mock_site() -> (wiremock::MockServer, EnvGuard, tempfile::TempDir) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": ADF}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/spaces/98765/blogposts",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": "777", "title": "Release notes",
+                                                "status": "current", "spaceId": "98765"}]}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "888"})),
+            )
+            .mount(&server)
+            .await;
+        for method in ["PUT", "DELETE"] {
+            wiremock::Mock::given(wiremock::matchers::method(method))
+                .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+        }
+        let guard = EnvGuard::take();
+        let home = guard.set_credentials(&server.uri());
+        (server, guard, home)
+    }
+
+    /// The requests `server` received, as method and path with query, with
+    /// any JSON body.
+    async fn received(server: &wiremock::MockServer) -> Vec<(String, Option<serde_json::Value>)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                (
+                    format!("{} {}{query}", r.method, r.url.path()),
+                    r.body_json().ok(),
+                )
+            })
+            .collect()
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result.content[0].as_text().unwrap().text.clone()
+    }
+
+    fn create(document: Option<&str>) -> ConfluenceBlogCreateParams {
+        ConfluenceBlogCreateParams {
+            document: document.map(String::from),
+            document_path: None,
+            space_key: document.is_none().then(|| "ENG".to_string()),
+            title: document.is_none().then(|| "Launch".to_string()),
+            content: document.is_none().then(|| "# Hello".to_string()),
+            content_path: None,
+            format: None,
+            dry_run: false,
+        }
+    }
+
+    fn write(content: &str) -> ConfluenceBlogWriteParams {
+        ConfluenceBlogWriteParams {
+            id: "777".to_string(),
+            content: Some(content.to_string()),
+            content_path: None,
+            format: None,
+            allow_mismatch: false,
+            ignore_version: false,
+            dry_run: false,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn list_reads_the_spaces_blog_posts() {
+        let (server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_list(Parameters(ConfluenceBlogListParams {
+                space: Some("ENG".to_string()),
+                status: Some("trashed".to_string()),
+                sort: Some("-created-date".to_string()),
+                cursor: None,
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("Release notes"));
+        let sent = received(&server).await;
+        assert!(
+            sent.iter().any(|(r, _)| r
+                == "GET /wiki/api/v2/spaces/98765/blogposts?limit=25&status=trashed&sort=-created-date"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_returns_a_blog_posts_document() {
+        let (_server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_read(Parameters(ConfluenceBlogReadParams {
+                id: "777".to_string(),
+                format: None,
+                output_file: None,
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        let document = text(&result);
+        assert!(
+            document.starts_with("---\ntype: confluence\ncontent_type: blogpost\n"),
+            "{document}"
+        );
+        assert!(document.contains("Hello"), "{document}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_posts_a_blog_post() {
+        let (server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(create(None)))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "888");
+        let sent = received(&server).await;
+        let (request, body) = sent.iter().find(|(r, _)| r.starts_with("POST")).unwrap();
+        assert_eq!(request, "POST /wiki/api/v2/blogposts");
+        let body = body.as_ref().unwrap();
+        assert_eq!(body["spaceId"], "98765");
+        assert_eq!(body["title"], "Launch");
+        assert_eq!(body["status"], "current");
+        assert!(body.get("parentId").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_refuses_a_document_with_a_parent() {
+        let (server, _guard, _home) = mock_site().await;
+        let document = "---\ntype: confluence\ninstance: https://example.atlassian.net\ntitle: T\nspace_key: ENG\nparent_id: '5'\n---\n\nBody\n";
+        let err = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(create(Some(document))))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("no parent page"), "{err:?}");
+        assert!(received(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_dry_run_previews_the_blogposts_request() {
+        let (server, _guard, _home) = mock_site().await;
+        let mut params = create(None);
+        params.dry_run = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(params))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("path: /wiki/api/v2/blogposts"));
+        assert!(!received(&server)
+            .await
+            .iter()
+            .any(|(r, _)| r.starts_with("POST")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_puts_to_the_blog_post() {
+        let (server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write("New body")))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("Updated 777"));
+        let sent = received(&server).await;
+        let (request, body) = sent.iter().find(|(r, _)| r.starts_with("PUT")).unwrap();
+        assert_eq!(request, "PUT /wiki/api/v2/blogposts/777");
+        let body = body.as_ref().unwrap();
+        assert_eq!(body["version"]["number"], 3);
+        assert_eq!(body["title"], "Release notes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_refuses_a_pages_document_and_previews_a_dry_run() {
+        let (server, _guard, _home) = mock_site().await;
+        let page = "---\ntype: confluence\ninstance: https://example.atlassian.net\npage_id: '777'\ntitle: T\nspace_key: ENG\n---\n\nBody\n";
+        let err = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write(page)))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("it is a page's document"), "{err:?}");
+        assert!(err.message.contains("allow_mismatch"), "{err:?}");
+
+        let mut params = write("New body");
+        params.dry_run = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("path: /wiki/api/v2/blogposts/777"));
+        assert!(!received(&server)
+            .await
+            .iter()
+            .any(|(r, _)| r.starts_with("PUT")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delete_needs_confirm_and_then_deletes_the_blog_post() {
+        let (server, _guard, _home) = mock_site().await;
+        let server_api = JiraiyaServer::new();
+        let err = server_api
+            .confluence_blog_delete(Parameters(ConfluenceBlogDeleteParams {
+                id: "777".to_string(),
+                confirm: false,
+                purge: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("confluence_blog_delete deletes a blog post"),
+            "{err:?}"
+        );
+        assert!(received(&server).await.is_empty());
+
+        let result = server_api
+            .confluence_blog_delete(Parameters(ConfluenceBlogDeleteParams {
+                id: "777".to_string(),
+                confirm: true,
+                purge: Some(true),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "Deleted blog post 777");
+        let sent: Vec<String> = received(&server)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .filter(|s| !s.starts_with("GET "))
+            .collect();
+        // A current blog post is moved to the trash, then purged.
+        assert_eq!(
+            sent,
+            [
+                "DELETE /wiki/api/v2/blogposts/777",
+                "DELETE /wiki/api/v2/blogposts/777?purge=true"
+            ]
+        );
+    }
+}

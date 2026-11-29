@@ -10,11 +10,13 @@ use std::pin::Pin;
 use anyhow::Result;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
+use crate::atlassian::confluence_types::ConfluenceContentType;
 
 /// A content item fetched from an Atlassian Cloud API.
 #[derive(Debug, Clone)]
 pub struct ContentItem {
-    /// Identifier: JIRA issue key (e.g., "PROJ-123") or Confluence page ID.
+    /// Identifier: JIRA issue key (e.g., "PROJ-123") or Confluence page or
+    /// blog post ID.
     pub id: String,
 
     /// Title (JIRA summary or Confluence page title).
@@ -45,15 +47,17 @@ pub enum ContentMetadata {
         /// Key of the parent issue, when it has one.
         parent: Option<String>,
     },
-    /// Confluence page metadata.
+    /// Confluence page or blog post metadata.
     Confluence {
+        /// Whether the content is a page or a blog post.
+        content_type: ConfluenceContentType,
         /// Space key (e.g., "ENG").
         space_key: String,
         /// Page status ("current" or "draft").
         status: Option<String>,
         /// Page version number.
         version: Option<u32>,
-        /// Parent page ID.
+        /// Parent page ID. A blog post has none.
         parent_id: Option<String>,
     },
 }
@@ -125,6 +129,7 @@ mod tests {
     #[test]
     fn content_metadata_confluence_variant() {
         let meta = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
             space_key: "ENG".to_string(),
             status: Some("current".to_string()),
             version: Some(7),
