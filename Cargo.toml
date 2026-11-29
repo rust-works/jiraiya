@@ -12,43 +12,15 @@ readme = "README.md"
 keywords = ["git", "ai", "claude", "mcp", "conventional-commits"]
 categories = ["development-tools", "command-line-utilities"]
 rust-version = "1.92.0"
-# Keep the published crate under crates.io's 10 MiB upload limit by dropping
-# assets that consumers of the library/binary do not need: the promo website,
-# social-preview images, scratch space, the VS Code companion extension
-# (a Node/TypeScript deliverable published separately to the Marketplace), the
-# round-4 route evaluation record with the one example that replays it
-# (~0.7 MiB of archived requests; the 0.45.0 crate was already 9.7 MiB), and the
-# raw default-ladder run for the open-question evaluation (#2053), which took
-# the package over the limit. The library's own tests read only the older,
-# smaller evaluation files, plus
-# `docs/evaluations/jev-route-2053/candidate-v3.json` (one unit test).
-exclude = [
-    "website/",
-    "assets/",
-    "scratch/",
-    "editors/",
-    "changelog.d/",
-    "docs/evaluations/jev-route-1871/round4-*",
-    "docs/evaluations/jev-route-2053/heldout-default-shape/",
-    "examples/jev_route_signal_eval.rs",
-]
-
-# Run this example's unit tests under `cargo test`: they pin the archived
-# evaluation requests to the production question builders, so a wording change
-# that would silently invalidate the recorded evidence fails CI instead.
-[[example]]
-name = "jev_route_signal_eval"
-test = true
+exclude = ["scratch/", "changelog.d/"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "color"] }
 clap_complete = "4.6"
-git2 = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_norway = "0.9"
 yaml-rust2 = "0.13"
 serde_json = "1.0"
-termcolor = "1.1"
 anyhow = "1.0"
 # Date-time arithmetic and RFC 3339 timestamps. `crate::utils::time` owns the
 # formats timestamps are written in (#2257). No time-zone database: nothing reads
@@ -61,41 +33,12 @@ tempfile = "3.27"
 same-file = "1.0"
 reqwest = { version = "0.13", features = ["form", "json", "multipart", "stream"] }
 tokio = { version = "1.52", features = ["full"] }
-axum = "0.8"
-tokio-tungstenite = "0.30"
 rand = "0.10"
 thiserror = "2.0"
-async-trait = "0.1"
 regex = "1.12.3"
-syn = { version = "3", features = ["full", "visit"] }
-quote = "1"
-proc-macro2 = { version = "1", features = ["span-locations"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dirs = "7.0.0"
-globset = "0.4"
-crossterm = { version = "0.29", features = ["event-stream"] }
-ratatui = { version = "0.30", features = ["crossterm"] }
-# Clipboard writes for `omni-dev worktrees ui`'s Copy Directory / Copy Pull
-# Request URL(s) actions (issue #1585 Phase 2), and the daemon tray's own
-# "Copy console snippet" action. Unconditional (macOS + Linux) and non-
-# optional: the worktrees UI needs it in the default build, unlike the
-# `menu-bar` tray feature it used to be gated behind exclusively.
-arboard = "3.6.1"
-# Terminal emulation + PTY spawn/resize for `omni-dev worktrees ui`'s embedded
-# terminal panes (issue #1585 Phase 3): a complete VTE-based core with
-# scrollback, the selection model (simple/block/semantic/line, soft-wrap-aware
-# extraction), and its own cross-platform `tty` layer — so no separate
-# `portable-pty`. Pinned to 0.26 alongside `ratatui` 0.30 (both need rustc
-# 1.88, within the MSRV declared above). Apache-2.0 — the crate's first
-# Apache-2.0 core dependency, noted at review.
-alacritty_terminal = "0.26"
-# Display-width maths for `omni-dev worktrees ui`'s tab strip and tree
-# columns (issue #1585 Phase 4): already in the tree transitively via
-# ratatui, promoted to a direct dependency now that our own code computes
-# cell widths — a tab strip's hit-test spans must agree with the widths
-# ratatui rendered at, so both sides call the same crate.
-unicode-width = "0.2"
 url = "2.5.8"
 base64 = "0.23"
 futures = "0.3"
@@ -109,13 +52,6 @@ mime_guess = "2"
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.11"
-# RSA signing for Snowflake key-pair (RS256) JWT auth. Already in the tree via
-# rustls; a direct dep pins it. Deliberately not the `rsa` crate (RUSTSEC-2023-0071
-# Marvin advisory + edition-2024 MSRV bump — the reasons #1003 dropped
-# snowflake-connector-rs).
-aws-lc-rs = "1.16"
-ureq = "3"
-quick-xml = "0.41"
 # Already in the tree transitively via reqwest; a direct dep lets
 # src/utils/http.rs name `http::Response::builder()` to reconstruct a
 # reqwest::Response from buffered parts (the retry_if 403/429 retry driver).
@@ -128,49 +64,13 @@ shlex = "2.0"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs", "hostname", "resource", "signal", "user"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Menu-bar tray deps (enabled by the `menu-bar` feature). `muda` (the menu
-# library) is used via tray-icon's `tray_icon::menu` re-export, so it is not a
-# direct dependency. `tao` provides the main-thread macOS event loop the tray
-# requires. (`arboard` moved to the main `[dependencies]` table — it's no
-# longer tray-exclusive, see there.)
-#
-# tao 0.38 / tray-icon 0.27 (and muda 0.22) need rustc 1.92, which set the
-# crate's `rust-version` above (#2242). The bump moves their Linux GTK stack
-# to gtk 0.19 / glib 0.22, clearing RUSTSEC-2024-0429 (glib) and
-# RUSTSEC-2024-0370 (proc-macro-error) from the lockfile.
-tao = { version = "0.38.0", optional = true }
-tray-icon = { version = "0.27.0", optional = true }
-# CoreFoundation types for the worktrees service's Accessibility backend
-# (`reposition`, #1407): CFString/CFArray/CFBoolean for AX attribute values,
-# CGPoint/CGSize for geometry, and CFRetained for CFRelease-on-drop ownership of
-# every AX object. Deliberately **not** optional — repositioning must work in the
-# default build, unlike the `menu-bar` tray. Already in the tree transitively via
-# the tray deps; the Accessibility C API itself is declared inline in
-# `src/daemon/services/worktrees/geometry/ax.rs` rather than pulled in as a whole
-# generated framework binding (ADR-0058).
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
-  "std",
-  "CFArray",
-  "CFCGTypes",
-  "CFNumber",
-  "CFString",
-] }
-
 [features]
 mcp = ["dep:rmcp"]
-# macOS menu-bar tray for the daemon. Off by default; the tray deps are
-# macOS-only (see the `[target.'cfg(target_os = "macos")']` table) and the tray
-# code is additionally gated on `cfg(target_os = "macos")`, so enabling this on
-# another platform is a no-op.
-menu-bar = ["dep:tray-icon", "dep:tao"]
 
 [dev-dependencies]
 anyhow = "1.0"
-async-trait = "0.1"
 tempfile = "3.27"
 insta = { version = "1.47", features = ["filters"] }
-proptest = "1"
 wiremock = "0.6"
 rmcp = { version = "3.12", default-features = false, features = ["base64", "client", "macros", "server", "transport-io"] }
 # `test-util` (pause/advance the tokio clock) is not implied by `full` — used
@@ -195,11 +95,6 @@ required-features = ["mcp"]
 [[bin]]
 name = "adf-schema-drift"
 path = "src/bin/adf_schema_drift.rs"
-required-features = []
-
-[[bin]]
-name = "anthropic-api-drift"
-path = "src/bin/anthropic_api_drift.rs"
 required-features = []
 
 [[bin]]

@@ -4,7 +4,7 @@
 //! outbound HTTP request made by one of the integration clients appends one
 //! `kind: "http"` line correlated to it by a shared `invocation_id`. The log
 //! is **local-machine state** written under the platform state/data directory
-//! (`0700` dir / `0600` file, the same posture as [`crate::daemon::paths`]).
+//! (`0700` dir / `0600` file, the same posture as [`crate::utils::fs`]).
 //!
 //! Design invariants:
 //!
@@ -569,8 +569,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// the subsequent read still slips through (an attacker able to time that
 /// swap already needs write access to the log directory, i.e. this same
 /// user's own account). This narrows that window, it does not close it —
-/// the same "narrows, does not close" shape as
-/// [`crate::daemon::paths::try_lock_file_exclusive`]'s own inode re-check.
+/// a check that narrows a race rather than closing it.
 fn resolves_to_audit_file(path: &Path) -> bool {
     audit_file_path().is_some_and(|audit| same_file(path, &audit))
 }
@@ -676,7 +675,7 @@ fn append_record_to(
     // temp dir) is both wrong and may fail; the file itself is always 0600.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            crate::daemon::paths::ensure_dir_0700(parent)?;
+            crate::utils::fs::ensure_dir_0700(parent)?;
         }
     }
     let mut line = serde_json::to_string(entry).context("failed to serialize record")?;
@@ -717,7 +716,7 @@ fn append_line_no_rotation(path: &std::path::Path, line: &str) -> anyhow::Result
         .create(true)
         .mode(0o600)
         .open(path)?;
-    crate::daemon::paths::ensure_handle_0600(&file)?;
+    crate::utils::fs::ensure_handle_0600(&file)?;
 
     if bodies_enabled() {
         match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive) {
@@ -761,78 +760,6 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-/// The directory a log's siblings live in. A bare file name has an empty parent,
-/// which `read_dir` rejects, so it is the current directory.
-fn sibling_dir(path: &Path) -> Option<&Path> {
-    let dir = path.parent()?;
-    Some(if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    })
-}
-
-/// The entry `read_dir` yielded, or `None` for one it could not read, logged at
-/// debug: that entry is skipped, and the rest of the directory is still listed.
-fn readable_entry(
-    entry: std::io::Result<std::fs::DirEntry>,
-    dir: &Path,
-) -> Option<std::fs::DirEntry> {
-    entry
-        .inspect_err(|e| {
-            let shown = dir.display();
-            tracing::debug!("request_log: skipping an unreadable entry of {shown}: {e}");
-        })
-        .ok()
-}
-
-/// The rotated siblings of the log at `path` that exist now: `<path>.<N>` for a
-/// decimal `N` of at least 1, in ascending order of `N` — newest first, since
-/// [`rotate`] shifts every file up and starts the numbering at `.1`.
-///
-/// Lists what is on disk rather than counting up to `OMNI_DEV_LOG_KEEP_FILES`,
-/// because that variable is read per write by whichever process writes, so a
-/// reader cannot know the value the rotating writer used. Only what rotation
-/// itself writes counts: a regular file whose suffix is the canonical decimal
-/// number, so `.lock`, an editor's `.1.bak`, `.0`, `.01` and a directory called
-/// `.3` are not rotated files. A missing directory has none; one that cannot be
-/// listed has none either, logged at debug because the caller then rebuilds
-/// instead of following a rotation.
-pub(crate) fn rotated_files(path: &Path) -> Vec<PathBuf> {
-    let (Some(dir), Some(name)) = (sibling_dir(path), path.file_name()) else {
-        return Vec::new();
-    };
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                let shown = dir.display();
-                tracing::debug!("request_log: cannot list {shown} for rotated files: {e}");
-            }
-            return Vec::new();
-        }
-    };
-    let mut prefix = name.to_owned();
-    prefix.push(".");
-    let prefix = prefix.to_string_lossy();
-    let mut rotated: Vec<(u32, PathBuf)> = entries
-        .filter_map(|entry| readable_entry(entry, dir))
-        .filter_map(|entry| {
-            let file_name = entry.file_name();
-            let suffix = file_name
-                .to_string_lossy()
-                .strip_prefix(&*prefix)?
-                .to_owned();
-            let number: u32 = suffix.parse().ok()?;
-            let canonical = number >= 1 && number.to_string() == suffix;
-            let regular = entry.file_type().is_ok_and(|kind| kind.is_file());
-            (canonical && regular).then(|| (number, entry.path()))
-        })
-        .collect();
-    rotated.sort_by_key(|&(number, _)| number);
-    rotated.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Parses a human byte size: a number (with optional decimal) and an optional
@@ -907,10 +834,7 @@ fn rotation_config() -> Option<RotationConfig> {
 /// dropping any beyond `keep_files` (`keep_files == 0` simply discards the
 /// current file). Rotated files inherit the `0600` mode of their source.
 ///
-/// Only renames: a file keeps its `(device, inode)` as it moves up, which is how
-/// the github counters follow their position across a rotation
-/// ([`rotated_files`]). `pub(crate)` so their tests rotate with this function
-/// instead of a copy of it.
+/// Only renames: a file keeps its `(device, inode)` as it moves up.
 #[cfg(unix)]
 pub(crate) fn rotate(path: &Path, keep_files: u32) -> anyhow::Result<()> {
     if keep_files == 0 {
@@ -958,7 +882,7 @@ fn append_with_rotation(path: &Path, line: &str, cfg: &RotationConfig) -> anyhow
         .truncate(false)
         .mode(0o600)
         .open(&lock_path)?;
-    crate::daemon::paths::ensure_handle_0600(&lock_file)?;
+    crate::utils::fs::ensure_handle_0600(&lock_file)?;
     // Hold the lock for the whole check-rotate-append. If the lock cannot be
     // taken, fall through unlocked rather than dropping the record.
     let _guard = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive).ok();
@@ -975,7 +899,7 @@ fn append_with_rotation(path: &Path, line: &str, cfg: &RotationConfig) -> anyhow
         .create(true)
         .mode(0o600)
         .open(path)?;
-    crate::daemon::paths::ensure_handle_0600(&file)?;
+    crate::utils::fs::ensure_handle_0600(&file)?;
     file.write_all(line.as_bytes())?;
     Ok(())
 }
@@ -1121,7 +1045,7 @@ fn rewrite_atomically(path: &Path, lines: &[&str]) -> anyhow::Result<()> {
         }
         let mut file = options.open(&tmp)?;
         #[cfg(unix)]
-        crate::daemon::paths::ensure_handle_0600(&file)?;
+        crate::utils::fs::ensure_handle_0600(&file)?;
         for line in lines {
             file.write_all(line.as_bytes())?;
             file.write_all(b"\n")?;
@@ -1623,9 +1547,7 @@ fn redact_url(url: &str) -> String {
 
 /// A time-sortable id: 13-digit zero-padded epoch-millis, a dash, then 16 hex.
 ///
-/// Lexical order ≈ chronological order, which is all the reader needs. Mirrors
-/// the uuid-shaped minting in [`crate::snowflake::client`] without adding a
-/// crate.
+/// Lexical order ≈ chronological order, which is all the reader needs.
 pub fn new_id() -> String {
     let millis = jiff::Timestamp::now().as_millisecond().max(0);
     let suffix = rand::random::<u64>();
@@ -2651,140 +2573,6 @@ mod tests {
         // No .1 is retained; only the current (single-line) file survives.
         assert!(!sibling(&path, ".1").exists());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
-    }
-
-    #[test]
-    fn rotated_files_lists_numbered_siblings_in_numeric_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log.jsonl");
-        for name in [
-            "log.jsonl",
-            "log.jsonl.1",
-            "log.jsonl.2",
-            "log.jsonl.10",
-            "log.jsonl.9",
-            // Not rotated files: the writers' lock, a backup of one, a trailing dot,
-            // a non-number, a number too large for a count, another log's rotation.
-            "log.jsonl.lock",
-            "log.jsonl.1.bak",
-            "log.jsonl.",
-            "log.jsonl.x",
-            "log.jsonl.99999999999",
-            // Rotation numbers from 1 and writes no padding or sign.
-            "log.jsonl.0",
-            "log.jsonl.01",
-            "log.jsonl.+2",
-            "other.jsonl.3",
-        ] {
-            std::fs::write(dir.path().join(name), "").unwrap();
-        }
-        // Opening a directory succeeds and reading it does not; it is no log.
-        std::fs::create_dir(dir.path().join("log.jsonl.3")).unwrap();
-
-        let names: Vec<_> = rotated_files(&path)
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        // Numeric, not lexicographic: `.9` comes before `.10`.
-        assert_eq!(
-            names,
-            ["log.jsonl.1", "log.jsonl.2", "log.jsonl.9", "log.jsonl.10"]
-        );
-    }
-
-    #[test]
-    fn a_bare_file_name_is_listed_in_the_current_directory() {
-        // `Path::parent` of a bare name is empty, which `read_dir` rejects.
-        assert_eq!(sibling_dir(Path::new("log.jsonl")), Some(Path::new(".")));
-        assert_eq!(
-            sibling_dir(Path::new("state/log.jsonl")),
-            Some(Path::new("state"))
-        );
-        assert_eq!(sibling_dir(Path::new("/log.jsonl")), Some(Path::new("/")));
-        assert_eq!(sibling_dir(Path::new("/")), None);
-        assert!(std::fs::read_dir(sibling_dir(Path::new("log.jsonl")).unwrap()).is_ok());
-    }
-
-    #[test]
-    fn rotated_files_of_a_missing_directory_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(rotated_files(&dir.path().join("gone").join("log.jsonl")).is_empty());
-        assert!(rotated_files(Path::new("/")).is_empty());
-    }
-
-    #[test]
-    fn a_missing_directory_is_not_worth_a_log_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let logs = crate::test_support::capture_at(tracing::Level::DEBUG, || {
-            assert!(rotated_files(&dir.path().join("gone").join("log.jsonl")).is_empty());
-        });
-        assert_eq!(logs, "");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_that_cannot_be_listed_has_no_rotated_files_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        // A parent that is a file is not a missing directory: it fails with
-        // `ENOTDIR`, which is not `NotFound`.
-        let parent = dir.path().join("not-a-dir");
-        std::fs::write(&parent, "").unwrap();
-
-        let logs = crate::test_support::capture_at(tracing::Level::DEBUG, || {
-            assert!(rotated_files(&parent.join("log.jsonl")).is_empty());
-        });
-        assert!(
-            logs.contains(&format!(
-                "request_log: cannot list {} for rotated files:",
-                parent.display()
-            )),
-            "{logs}"
-        );
-    }
-
-    #[test]
-    fn an_unreadable_entry_is_skipped_and_logged() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("log.jsonl.1"), "").unwrap();
-        let entry = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
-        assert_eq!(
-            readable_entry(entry, dir.path()).unwrap().file_name(),
-            "log.jsonl.1"
-        );
-
-        let logs = crate::test_support::capture_at(tracing::Level::DEBUG, || {
-            let failed = Err(std::io::Error::other("entry vanished"));
-            assert!(readable_entry(failed, Path::new("state")).is_none());
-        });
-        assert!(
-            logs.contains("request_log: skipping an unreadable entry of state: entry vanished"),
-            "{logs}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rotated_files_finds_what_rotation_wrote() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log.jsonl");
-        let cfg = RotationConfig {
-            max_size: 20,
-            keep_files: 3,
-        };
-        let line = "0123456789012345\n"; // 17 bytes: every append rotates
-        for _ in 0..7 {
-            append_with_rotation(&path, line, &cfg).unwrap();
-        }
-        // The lock file is left next to them; it is not one.
-        assert!(sibling(&path, ".lock").exists());
-        assert_eq!(
-            rotated_files(&path),
-            [
-                sibling(&path, ".1"),
-                sibling(&path, ".2"),
-                sibling(&path, ".3")
-            ]
-        );
     }
 
     #[test]

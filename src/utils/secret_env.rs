@@ -62,55 +62,15 @@ pub const COMMAND_SUFFIX: &str = "_COMMAND";
 /// variable is read anywhere else, or if a new one is neither listed here nor
 /// in [`EXEMPT_SECRET_ENV_VARS`].
 pub const SECRET_ENV_VARS: &[&str] = &[
-    // AI backends
-    "ANTHROPIC_API_KEY",
-    "CLAUDE_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENAI_AUTH_TOKEN",
-    // Jev
-    "TYPESAFE_API_KEY",
-    "OMNI_DEV_JEV_API_KEY",
     // Atlassian
     "ATLASSIAN_API_TOKEN",
     "ATLASSIAN_PAT",
-    // Datadog
-    "DATADOG_API_KEY",
-    "DATADOG_APP_KEY",
-    // Snowflake
-    "SNOWFLAKE_TOKEN",
-    "SNOWFLAKE_PRIVATE_KEY",
-    // Browser bridge
-    "OMNI_BRIDGE_TOKEN",
-    // Anthropic gateway (#2226): the upstream key and the inbound token
-    "OMNI_DEV_GATEWAY_API_KEY",
-    "OMNI_DEV_GATEWAY_TOKEN",
 ];
 
 /// Secret-shaped names that are deliberately **not** read through this
 /// resolver, each with the reason. Keep this list short: every entry is an
 /// exception to STYLE-0030.
-pub const EXEMPT_SECRET_ENV_VARS: &[(&str, &str)] = &[
-    (
-        "GH_TOKEN",
-        "GitHub CLI child-environment output, never read by omni-dev; PAT mode \
-         preserves gh's own credential resolution and App mode mints this value",
-    ),
-    (
-        "GITHUB_TOKEN",
-        "GitHub CLI child-environment output, never read by omni-dev; set alongside \
-         GH_TOKEN so inherited credentials cannot override App authentication",
-    ),
-    (
-        "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE",
-        "only read to reject encrypted keys, which are unsupported; include it \
-         once encrypted keys are supported (#2006)",
-    ),
-    (
-        "PROGRAMMATIC_ACCESS_TOKEN",
-        "a Snowflake authenticator wire value, not an environment variable",
-    ),
-];
+pub const EXEMPT_SECRET_ENV_VARS: &[(&str, &str)] = &[];
 
 /// Why a secret could not be resolved. Messages name variables, paths, modes
 /// and uids only — never the secret's bytes.
@@ -590,8 +550,8 @@ mod tests {
     use super::*;
     use crate::test_support::env::MapEnv;
 
-    const NAME: &str = "DATADOG_API_KEY";
-    const FILE_VAR: &str = "DATADOG_API_KEY_FILE";
+    const NAME: &str = "ATLASSIAN_PAT";
+    const FILE_VAR: &str = "ATLASSIAN_PAT_FILE";
     const SECRET_BYTES: &str = "sekret-bytes-never-logged";
 
     /// Writes `contents` to a fresh file with `mode` in its own temp dir.
@@ -863,24 +823,24 @@ mod tests {
     #[test]
     fn aliases_keep_precedence_and_only_conflict_within_a_pair() {
         let (_dir, path) = secret_file(b"from-file", 0o600);
-        let names = ["OPENAI_API_KEY", "OPENAI_AUTH_TOKEN"];
+        let names = ["ATLASSIAN_PAT", "ATLASSIAN_API_TOKEN"];
 
         // A_FILE with B set: A wins, no conflict.
         let env = MapEnv::new()
-            .with("OPENAI_API_KEY_FILE", path.to_str().unwrap())
-            .with("OPENAI_AUTH_TOKEN", "b");
+            .with("ATLASSIAN_PAT_FILE", path.to_str().unwrap())
+            .with("ATLASSIAN_API_TOKEN", "b");
         let got = secret_var_any(&env, &names).unwrap().unwrap();
         assert_eq!(got.expose_secret(), "from-file");
 
         // Only the lower-precedence alias's file is set.
-        let env = MapEnv::new().with("OPENAI_AUTH_TOKEN_FILE", path.to_str().unwrap());
+        let env = MapEnv::new().with("ATLASSIAN_API_TOKEN_FILE", path.to_str().unwrap());
         let got = secret_var_any(&env, &names).unwrap().unwrap();
         assert_eq!(got.expose_secret(), "from-file");
 
         // A conflict within the winning pair is still an error.
         let env = MapEnv::new()
-            .with("OPENAI_API_KEY", "a")
-            .with("OPENAI_API_KEY_FILE", path.to_str().unwrap());
+            .with("ATLASSIAN_PAT", "a")
+            .with("ATLASSIAN_PAT_FILE", path.to_str().unwrap());
         assert!(matches!(
             secret_var_any(&env, &names).unwrap_err(),
             SecretEnvError::Conflict { .. }
@@ -899,7 +859,7 @@ mod tests {
 
     // ── `_COMMAND` (#2011, ADR-0090) ──
 
-    const COMMAND_VAR: &str = "DATADOG_API_KEY_COMMAND";
+    const COMMAND_VAR: &str = "ATLASSIAN_PAT_COMMAND";
 
     /// Zero disables the cache, so a test never sees another's result.
     fn command_env(command: &str) -> MapEnv {
@@ -950,20 +910,20 @@ mod tests {
         let cases: [(MapEnv, &str); 3] = [
             (
                 MapEnv::new().with(NAME, "v").with(COMMAND_VAR, "/bin/true"),
-                "DATADOG_API_KEY and DATADOG_API_KEY_COMMAND are set",
+                "ATLASSIAN_PAT and ATLASSIAN_PAT_COMMAND are set",
             ),
             (
                 MapEnv::new()
                     .with(FILE_VAR, file)
                     .with(COMMAND_VAR, "/bin/true"),
-                "DATADOG_API_KEY_FILE and DATADOG_API_KEY_COMMAND are set",
+                "ATLASSIAN_PAT_FILE and ATLASSIAN_PAT_COMMAND are set",
             ),
             (
                 MapEnv::new()
                     .with(NAME, "v")
                     .with(FILE_VAR, file)
                     .with(COMMAND_VAR, "/bin/true"),
-                "DATADOG_API_KEY, DATADOG_API_KEY_FILE and DATADOG_API_KEY_COMMAND are set",
+                "ATLASSIAN_PAT, ATLASSIAN_PAT_FILE and ATLASSIAN_PAT_COMMAND are set",
             ),
         ];
         for (env, expected) in cases {
@@ -991,10 +951,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn aliases_keep_precedence_across_commands() {
-        let names = ["OPENAI_API_KEY", "OPENAI_AUTH_TOKEN"];
+        let names = ["ATLASSIAN_PAT", "ATLASSIAN_API_TOKEN"];
         let env = MapEnv::new()
-            .with("OPENAI_API_KEY_COMMAND", "/usr/bin/printf %s first")
-            .with("OPENAI_AUTH_TOKEN", "second")
+            .with("ATLASSIAN_PAT_COMMAND", "/usr/bin/printf %s first")
+            .with("ATLASSIAN_API_TOKEN", "second")
             .with(COMMAND_TTL_VAR, "0");
         assert_eq!(
             secret_var_any(&env, &names)
@@ -1006,9 +966,9 @@ mod tests {
         // A conflict within the winning name is still an error; the later
         // alias is never consulted.
         let env = MapEnv::new()
-            .with("OPENAI_API_KEY", "a")
-            .with("OPENAI_API_KEY_COMMAND", "/bin/true")
-            .with("OPENAI_AUTH_TOKEN", "b");
+            .with("ATLASSIAN_PAT", "a")
+            .with("ATLASSIAN_PAT_COMMAND", "/bin/true")
+            .with("ATLASSIAN_API_TOKEN", "b");
         assert!(secret_var_any(&env, &names).is_err());
     }
 
@@ -1464,7 +1424,7 @@ mod tests {
             .iter()
             .flat_map(|s| env_like_literals(&s.code))
             .collect();
-        for name in ["DATADOG_API_KEY", "OMNI_BRIDGE_TOKEN", "CLAUDE_API_KEY"] {
+        for name in ["ATLASSIAN_API_TOKEN", "ATLASSIAN_PAT"] {
             assert!(all.iter().any(|n| n == name), "{name} not found");
         }
     }

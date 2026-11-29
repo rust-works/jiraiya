@@ -14,8 +14,8 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
-use super::git_tools::build_truncated_result;
 use super::server::OmniDevServer;
+use super::truncate::build_truncated_result;
 use crate::cli::log::{Format, SearchRequest};
 
 /// Output rendering for `log_search`.

@@ -495,7 +495,7 @@ fn open_editor(file: &std::path::Path) -> Result<()> {
         return Ok(());
     }
 
-    let (editor_cmd, args) = crate::cli::git::formatting::parse_editor_command(&editor);
+    let (editor_cmd, args) = crate::cli::editor::parse_editor_command(&editor);
 
     let mut command = Command::new(editor_cmd);
     command.args(args);

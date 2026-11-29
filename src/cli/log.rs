@@ -4,7 +4,6 @@
 //! line, applies the filter matrix, and renders each match as `oneline`,
 //! `json` (byte-identical to the on-disk NDJSON), or `full`.
 
-mod count;
 mod format;
 mod prune;
 mod query;
@@ -16,10 +15,6 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::request_log;
 use crate::utils::env::{EnvSource, SystemEnv};
 use query::Filter;
-
-/// Shared `--since`/`--until` parser (relative durations, dates, or RFC3339),
-/// reused by the `count` subcommand so its time bounds match `omni-dev log`.
-pub(crate) use query::parse_time_bound;
 
 /// Output rendering for `omni-dev log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -35,10 +30,8 @@ pub enum Format {
 
 /// Searches and pretty-prints the local invocation + HTTP request log.
 ///
-/// With no subcommand, the flags below search the log; the `count` subcommand
-/// aggregates records by kind and source (`--kind gh` gives the GitHub API-call
-/// breakdown), and the `prune` subcommand trims the log to bound its on-disk
-/// growth.
+/// With no subcommand, the flags below search the log; the `prune` subcommand
+/// trims the log to bound its on-disk growth.
 #[derive(Parser)]
 pub struct LogCommand {
     /// Subcommand; when absent, the flags below search the log.
@@ -105,8 +98,6 @@ pub struct LogCommand {
 /// A `log` subcommand. Absent = search (the flags on [`LogCommand`]).
 #[derive(Subcommand)]
 enum LogAction {
-    /// Count records by kind and source (`--kind gh` for the GitHub breakdown).
-    Count(count::CountCommand),
     /// Prune old records to bound the log's on-disk growth.
     Prune(prune::PruneCommand),
 }
@@ -119,11 +110,9 @@ impl LogCommand {
             // never sees it, so silently proceeding here would make `--audit`
             // placed before the subcommand name a silent no-op instead of the
             // explicit refusal ADR-0080 §11 calls for. `prune` has its own
-            // `--audit` (placed *after* the subcommand) that refuses loudly;
-            // `count` has none yet.
+            // `--audit` (placed *after* the subcommand) that refuses loudly.
             if self.audit {
                 let sub = match &action {
-                    LogAction::Count(_) => "count",
                     LogAction::Prune(_) => "prune",
                 };
                 bail!(
@@ -132,7 +121,6 @@ impl LogCommand {
                 );
             }
             return match action {
-                LogAction::Count(cmd) => cmd.execute(),
                 LogAction::Prune(cmd) => cmd.execute(),
             };
         }
@@ -308,12 +296,6 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{err}").contains("omni-dev log prune --audit"),
-            "{err}"
-        );
-
-        let err = parse(&["--audit", "count"]).execute().unwrap_err();
-        assert!(
-            format!("{err}").contains("omni-dev log count --audit"),
             "{err}"
         );
     }

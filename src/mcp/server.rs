@@ -40,23 +40,12 @@ impl Default for OmniDevServer {
 impl OmniDevServer {
     /// Constructs a new server with all tool routers combined.
     pub fn new() -> Self {
-        let tool_router = Self::git_tool_router()
-            + Self::jira_tool_router()
+        let tool_router = Self::jira_tool_router()
             + Self::jira_core_tool_router()
             + Self::confluence_tool_router()
             + Self::atlassian_tool_router()
-            + Self::ai_tool_router()
-            + Self::jev_tool_router()
             + Self::config_tool_router()
-            + Self::datadog_tool_router()
-            + Self::log_tool_router()
-            + Self::transcript_tool_router()
-            + Self::browser_tool_router();
-
-        // Snowflake tools reach the daemon over its Unix control socket, so they
-        // are compiled and registered only on Unix (matching `cli::snowflake`).
-        #[cfg(unix)]
-        let tool_router = tool_router + Self::snowflake_tool_router();
+            + Self::log_tool_router();
 
         Self {
             tool_router,
@@ -174,27 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_router_registers_git_view_commits() {
-        let server = OmniDevServer::new();
-        assert!(server.tool_router.has_route("git_view_commits"));
-    }
-
-    #[test]
-    fn tool_router_registers_all_phase1_git_tools() {
-        let server = OmniDevServer::new();
-        for name in [
-            "git_view_commits",
-            "git_branch_info",
-            "git_check_commits",
-            "git_lint_commits",
-            "git_twiddle_commits",
-            "git_create_pr",
-        ] {
-            assert!(server.tool_router.has_route(name), "missing route: {name}");
-        }
-    }
-
-    #[test]
     fn tool_router_registers_confluence_tools() {
         let server = OmniDevServer::new();
         for name in [
@@ -239,19 +207,11 @@ mod tests {
         let tools = server.tool_router.list_all();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
-            "git_view_commits",
-            "git_branch_info",
-            "git_check_commits",
-            "git_lint_commits",
-            "git_twiddle_commits",
-            "git_create_pr",
+            "jira_read",
             "confluence_children",
-            "ai_chat",
-            "claude_skills_sync",
-            "claude_skills_clean",
-            "claude_skills_status",
-            "config_models_show",
+            "atlassian_convert",
             "atlassian_auth_status",
+            "log_search",
         ] {
             assert!(
                 names.contains(&expected),
@@ -332,19 +292,28 @@ mod tests {
     }
 
     #[test]
-    fn tool_router_registers_ai_and_config_tools() {
+    fn tool_router_registers_config_and_log_tools() {
         let server = OmniDevServer::new();
-        for name in [
-            "ai_chat",
-            "claude_skills_sync",
-            "claude_skills_clean",
-            "claude_skills_status",
-            "config_models_show",
-            "atlassian_auth_status",
-        ] {
+        for name in ["atlassian_auth_status", "log_search"] {
             assert!(
                 server.tool_router.has_route(name),
                 "router missing route {name}"
+            );
+        }
+    }
+
+    /// The tools of the omni-dev subsystems that stayed behind when the
+    /// Atlassian code was extracted must not reappear here.
+    #[test]
+    fn tool_router_registers_no_omni_dev_only_tools() {
+        let server = OmniDevServer::new();
+        for tool in server.tool_router.list_all() {
+            let name = tool.name.as_ref();
+            assert!(
+                ["jira_", "confluence_", "atlassian_", "log_"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)),
+                "unexpected route: {name}"
             );
         }
     }
@@ -357,95 +326,8 @@ mod tests {
             from_default.tool_router.list_all().len(),
             from_new.tool_router.list_all().len(),
         );
-        assert!(from_default.tool_router.has_route("git_view_commits"));
+        assert!(from_default.tool_router.has_route("jira_read"));
         assert!(from_default.tool_router.has_route("confluence_children"));
-    }
-
-    #[test]
-    fn tool_router_registers_all_datadog_tools() {
-        let server = OmniDevServer::new();
-        for name in [
-            "datadog_auth_status",
-            "datadog_metrics_query",
-            "datadog_monitor_list",
-            "datadog_monitor_get",
-            "datadog_monitor_search",
-            "datadog_dashboard_list",
-            "datadog_dashboard_get",
-            "datadog_logs_search",
-        ] {
-            assert!(server.tool_router.has_route(name), "missing route: {name}");
-        }
-    }
-
-    /// The 23 Gmail and Drive tools moved to `gwi-mcp` (#2203, ADR-0095). A
-    /// route that reappears here would be a second, divergent copy.
-    #[test]
-    fn tool_router_no_longer_registers_gmail_or_drive_tools() {
-        let server = OmniDevServer::new();
-        for name in [
-            "gmail_auth_status",
-            "gmail_search",
-            "gmail_message_read",
-            "gmail_thread_read",
-            "gmail_label_list",
-            "gmail_account_list",
-            "gmail_draft_list",
-            "gmail_draft_show",
-            "drive_auth_status",
-            "drive_search",
-            "drive_file_read",
-            "drive_account_list",
-            "drive_dedupe",
-            "drive_sheets_info",
-            "drive_sheets_read",
-            "drive_docs_info",
-            "drive_docs_read",
-            "drive_docs_replace",
-            "drive_docs_append",
-            "drive_sheets_write",
-            "drive_sheets_append",
-            "drive_sheets_clear",
-            "drive_lease_acquire",
-        ] {
-            assert!(
-                !server.tool_router.has_route(name),
-                "unexpected route: {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_router_registers_all_newer_subsystem_tools() {
-        let server = OmniDevServer::new();
-        for name in [
-            // request log
-            "log_search",
-            // transcript
-            "transcript_youtube_fetch",
-            "transcript_youtube_info",
-            "transcript_youtube_list_langs",
-            // git amend
-            "git_amend_commits",
-            // browser bridge
-            "browser_bridge_request",
-        ] {
-            assert!(server.tool_router.has_route(name), "missing route: {name}");
-        }
-    }
-
-    // Snowflake tools are Unix-only (they talk to the Unix-socket daemon).
-    #[cfg(unix)]
-    #[test]
-    fn tool_router_registers_snowflake_tools_on_unix() {
-        let server = OmniDevServer::new();
-        for name in [
-            "snowflake_query",
-            "snowflake_sessions",
-            "snowflake_disconnect",
-        ] {
-            assert!(server.tool_router.has_route(name), "missing route: {name}");
-        }
     }
 
     #[test]

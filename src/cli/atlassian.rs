@@ -14,7 +14,7 @@ use clap::{Args, Parser, Subcommand};
 ///
 /// Scoped to the commands that read Atlassian credentials — subtree-global on
 /// `jira` and `confluence`, and a plain flag on `auth status` — per the
-/// placement rule in [`crate::cli::ai_backend_args`]. `convert`, `auth login`,
+/// placement rule (attach a flag to the narrowest node whose subtree reads it). `convert`, `auth login`,
 /// and `auth logout` never load credentials, so they reject it (#1778).
 #[derive(Args, Debug, Clone, Default)]
 pub struct InstanceArg {
@@ -84,7 +84,9 @@ mod tests {
 
     const INSTANCE_VAR: &str = "OMNI_DEV_ATLASSIAN_INSTANCE";
 
-    /// Serialises on the shared env lock and restores `OMNI_DEV_ATLASSIAN_INSTANCE`.
+    /// Serialises on the shared Atlassian env lock, which the credential-loading
+    /// tests that read this variable also hold, and restores
+    /// `OMNI_DEV_ATLASSIAN_INSTANCE`.
     struct InstanceEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         saved: Option<String>,
@@ -92,7 +94,7 @@ mod tests {
 
     impl InstanceEnvGuard {
         fn new() -> Self {
-            let lock = crate::claude::ai::claude_cli::CLI_ENV_LOCK
+            let lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let saved = std::env::var(INSTANCE_VAR).ok();

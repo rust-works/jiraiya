@@ -450,7 +450,7 @@ mod tests {
     use super::*;
     use crate::test_support::env::MapEnv;
 
-    const VAR: &str = "DATADOG_API_KEY_COMMAND";
+    const VAR: &str = "ATLASSIAN_PAT_COMMAND";
 
     /// A `/bin/sh -c <script>` command line, with `script` quoted.
     fn sh(script: &str) -> String {

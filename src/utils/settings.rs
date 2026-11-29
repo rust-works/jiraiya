@@ -785,14 +785,14 @@ fn read_or_default_settings(path: &Path) -> Result<serde_json::Value> {
 fn write_settings(path: &Path, value: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            crate::daemon::paths::ensure_dir_0700(parent)?;
+            crate::utils::fs::ensure_dir_0700(parent)?;
         }
     }
     let formatted =
         serde_json::to_string_pretty(value).context("Failed to serialize settings JSON")?;
     write_file_0600(path, &formatted)
         .with_context(|| format!("Failed to write {}", path.display()))?;
-    crate::daemon::paths::set_file_0600(path)?;
+    crate::utils::fs::set_file_0600(path)?;
     Ok(())
 }
 
@@ -811,7 +811,7 @@ fn write_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
     file.write_all(contents.as_bytes())
 }
 
-/// Non-Unix fallback: a plain write ([`set_file_0600`](crate::daemon::paths::set_file_0600)
+/// Non-Unix fallback: a plain write ([`set_file_0600`](crate::utils::fs::set_file_0600)
 /// is a no-op there too).
 #[cfg(not(unix))]
 fn write_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
@@ -1221,49 +1221,47 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            r#"{"env": {"DATADOG_API_KEY_FILE": "/run/k", "OTHER_FILE": "/keep"},
-                "profiles": {"work": {"env": {"DATADOG_API_KEY_FILE": "/w"}}}}"#,
+            r#"{"env": {"ATLASSIAN_PAT_FILE": "/run/k", "OTHER_FILE": "/keep"},
+                "profiles": {"work": {"env": {"ATLASSIAN_PAT_FILE": "/w"}}}}"#,
         )
         .unwrap();
 
-        Settings::upsert_env_vars_in(&path, None, &[("DATADOG_API_KEY", "v")]).unwrap();
+        Settings::upsert_env_vars_in(&path, None, &[("ATLASSIAN_PAT", "v")]).unwrap();
 
         let val = read_json(&path);
-        assert_eq!(val["env"]["DATADOG_API_KEY"], "v");
-        assert!(val["env"].get("DATADOG_API_KEY_FILE").is_none());
+        assert_eq!(val["env"]["ATLASSIAN_PAT"], "v");
+        assert!(val["env"].get("ATLASSIAN_PAT_FILE").is_none());
         // Non-secret keys and other maps are untouched.
         assert_eq!(val["env"]["OTHER_FILE"], "/keep");
-        assert_eq!(val["profiles"]["work"]["env"]["DATADOG_API_KEY_FILE"], "/w");
+        assert_eq!(val["profiles"]["work"]["env"]["ATLASSIAN_PAT_FILE"], "/w");
     }
 
     #[test]
     fn remove_of_a_secret_also_removes_its_file_companion() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"env": {"DATADOG_API_KEY_FILE": "/run/k"}}"#).unwrap();
+        fs::write(&path, r#"{"env": {"ATLASSIAN_PAT_FILE": "/run/k"}}"#).unwrap();
 
-        assert!(Settings::remove_env_vars_in(&path, None, &["DATADOG_API_KEY"]).unwrap());
-        assert!(read_json(&path)["env"]
-            .get("DATADOG_API_KEY_FILE")
-            .is_none());
+        assert!(Settings::remove_env_vars_in(&path, None, &["ATLASSIAN_PAT"]).unwrap());
+        assert!(read_json(&path)["env"].get("ATLASSIAN_PAT_FILE").is_none());
     }
 
     #[test]
     fn upsert_of_a_secret_refuses_when_its_command_is_set_in_the_same_map() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let before = r#"{"env": {"DATADOG_API_KEY_COMMAND": "op read op://v/dd"},
-                "profiles": {"work": {"env": {"DATADOG_API_KEY_COMMAND": "/w"}}}}"#;
+        let before = r#"{"env": {"ATLASSIAN_PAT_COMMAND": "op read op://v/dd"},
+                "profiles": {"work": {"env": {"ATLASSIAN_PAT_COMMAND": "/w"}}}}"#;
         fs::write(&path, before).unwrap();
 
         let err = Settings::upsert_env_vars_in(
             &path,
             None,
-            &[("DATADOG_SITE", "eu"), ("DATADOG_API_KEY", "s3cr3t-value")],
+            &[("DATADOG_SITE", "eu"), ("ATLASSIAN_PAT", "s3cr3t-value")],
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("DATADOG_API_KEY_COMMAND"), "{err}");
+        assert!(err.contains("ATLASSIAN_PAT_COMMAND"), "{err}");
         assert!(err.contains("nothing was saved"), "{err}");
         assert!(!err.contains("s3cr3t-value"), "the value leaked: {err}");
         assert!(!err.contains("op read"), "the command leaked: {err}");
@@ -1271,7 +1269,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
         // The profile's map is judged on its own.
-        let err = Settings::upsert_env_vars_in(&path, Some("work"), &[("DATADOG_API_KEY", "v")])
+        let err = Settings::upsert_env_vars_in(&path, Some("work"), &[("ATLASSIAN_PAT", "v")])
             .unwrap_err()
             .to_string();
         assert!(err.contains("profiles.work.env"), "{err}");
@@ -1283,14 +1281,14 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            r#"{"env": {"DATADOG_API_KEY_COMMAND": ""},
-                "profiles": {"work": {"env": {"DATADOG_APP_KEY_COMMAND": "/w"}}}}"#,
+            r#"{"env": {"ATLASSIAN_PAT_COMMAND": ""},
+                "profiles": {"work": {"env": {"ATLASSIAN_API_TOKEN_COMMAND": "/w"}}}}"#,
         )
         .unwrap();
-        Settings::upsert_env_vars_in(&path, None, &[("DATADOG_API_KEY", "v")]).unwrap();
-        assert_eq!(read_json(&path)["env"]["DATADOG_API_KEY"], "v");
+        Settings::upsert_env_vars_in(&path, None, &[("ATLASSIAN_PAT", "v")]).unwrap();
+        assert_eq!(read_json(&path)["env"]["ATLASSIAN_PAT"], "v");
         // A command in another map, or for a non-secret key, never blocks.
-        Settings::upsert_env_vars_in(&path, None, &[("DATADOG_APP_KEY", "v")]).unwrap();
+        Settings::upsert_env_vars_in(&path, None, &[("ATLASSIAN_API_TOKEN", "v")]).unwrap();
         Settings::upsert_env_vars_in(&path, None, &[("DATADOG_SITE", "eu")]).unwrap();
     }
 
@@ -1299,28 +1297,27 @@ mod tests {
         let (_tmp, path) = temp_settings_path();
         let none = MapEnv::new();
         // A missing file passes.
-        Settings::ensure_secrets_replaceable(&path, None, &["DATADOG_API_KEY"], &none).unwrap();
+        Settings::ensure_secrets_replaceable(&path, None, &["ATLASSIAN_PAT"], &none).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"env": {"DATADOG_API_KEY_COMMAND": "/c"}}"#).unwrap();
+        fs::write(&path, r#"{"env": {"ATLASSIAN_PAT_COMMAND": "/c"}}"#).unwrap();
         assert!(
-            Settings::ensure_secrets_replaceable(&path, None, &["DATADOG_API_KEY"], &none).is_err()
+            Settings::ensure_secrets_replaceable(&path, None, &["ATLASSIAN_PAT"], &none).is_err()
         );
         // Another key, another map, or an absent map passes.
-        Settings::ensure_secrets_replaceable(&path, None, &["DATADOG_APP_KEY"], &none).unwrap();
-        Settings::ensure_secrets_replaceable(&path, Some("work"), &["DATADOG_API_KEY"], &none)
+        Settings::ensure_secrets_replaceable(&path, None, &["ATLASSIAN_API_TOKEN"], &none).unwrap();
+        Settings::ensure_secrets_replaceable(&path, Some("work"), &["ATLASSIAN_PAT"], &none)
             .unwrap();
 
         // A command exported in the process environment shadows whatever a
         // login would write, so it is refused even when settings.json is clean.
         let (_tmp2, clean) = temp_settings_path();
-        let exported = MapEnv::new().with("DATADOG_API_KEY_COMMAND", "op read op://v/dd");
-        let err =
-            Settings::ensure_secrets_replaceable(&clean, None, &["DATADOG_API_KEY"], &exported)
-                .unwrap_err()
-                .to_string();
+        let exported = MapEnv::new().with("ATLASSIAN_PAT_COMMAND", "op read op://v/dd");
+        let err = Settings::ensure_secrets_replaceable(&clean, None, &["ATLASSIAN_PAT"], &exported)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("set in the environment"), "{err}");
         assert!(!err.contains("op read"), "{err}");
-        Settings::ensure_secrets_replaceable(&clean, None, &["DATADOG_APP_KEY"], &exported)
+        Settings::ensure_secrets_replaceable(&clean, None, &["ATLASSIAN_API_TOKEN"], &exported)
             .unwrap();
     }
 
@@ -1330,13 +1327,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            r#"{"env": {"DATADOG_API_KEY_COMMAND": "/c", "OTHER_COMMAND": "/keep"}}"#,
+            r#"{"env": {"ATLASSIAN_PAT_COMMAND": "/c", "OTHER_COMMAND": "/keep"}}"#,
         )
         .unwrap();
 
-        assert!(Settings::remove_env_vars_in(&path, None, &["DATADOG_API_KEY"]).unwrap());
+        assert!(Settings::remove_env_vars_in(&path, None, &["ATLASSIAN_PAT"]).unwrap());
         let val = read_json(&path);
-        assert!(val["env"].get("DATADOG_API_KEY_COMMAND").is_none());
+        assert!(val["env"].get("ATLASSIAN_PAT_COMMAND").is_none());
         assert_eq!(val["env"]["OTHER_COMMAND"], "/keep");
     }
 
@@ -1438,30 +1435,28 @@ mod tests {
         }
 
         // Env file overrides a settings value.
-        let settings = settings_with_env(&[("DATADOG_API_KEY", "from-settings")], &[]);
-        let env = Layered(&settings, MapEnv::new().with("DATADOG_API_KEY_FILE", path));
-        let got = secret_var(&env, "DATADOG_API_KEY").unwrap().unwrap();
+        let settings = settings_with_env(&[("ATLASSIAN_PAT", "from-settings")], &[]);
+        let env = Layered(&settings, MapEnv::new().with("ATLASSIAN_PAT_FILE", path));
+        let got = secret_var(&env, "ATLASSIAN_PAT").unwrap().unwrap();
         assert_eq!(got.expose_secret(), "from-file");
 
         // A settings `_FILE` works on its own.
-        let settings = settings_with_env(&[("DATADOG_API_KEY_FILE", path)], &[]);
+        let settings = settings_with_env(&[("ATLASSIAN_PAT_FILE", path)], &[]);
         let env = Layered(&settings, MapEnv::new());
-        let got = secret_var(&env, "DATADOG_API_KEY").unwrap().unwrap();
+        let got = secret_var(&env, "ATLASSIAN_PAT").unwrap().unwrap();
         assert_eq!(got.expose_secret(), "from-file");
 
         // Both in settings is a conflict.
-        let settings = settings_with_env(
-            &[("DATADOG_API_KEY", "v"), ("DATADOG_API_KEY_FILE", path)],
-            &[],
-        );
+        let settings =
+            settings_with_env(&[("ATLASSIAN_PAT", "v"), ("ATLASSIAN_PAT_FILE", path)], &[]);
         let env = Layered(&settings, MapEnv::new());
         assert!(matches!(
-            secret_var(&env, "DATADOG_API_KEY").unwrap_err(),
+            secret_var(&env, "ATLASSIAN_PAT").unwrap_err(),
             SecretEnvError::Conflict { .. }
         ));
         // secret_var only ever reads var_triple; var itself must still resolve
         // through the same settings/profile chain for other EnvSource callers.
-        assert_eq!(env.var("DATADOG_API_KEY"), Some("v".to_string()));
+        assert_eq!(env.var("ATLASSIAN_PAT"), Some("v".to_string()));
     }
 
     #[test]

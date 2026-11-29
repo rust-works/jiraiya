@@ -140,10 +140,9 @@ mod tests {
     fn generate_all_help_contains_all_top_level_commands() {
         let gen = HelpGenerator::new();
         let output = gen.generate_all_help().unwrap();
-        assert!(output.contains("omni-dev ai"));
-        assert!(output.contains("omni-dev git"));
-        assert!(output.contains("omni-dev commands"));
-        assert!(output.contains("omni-dev config"));
+        assert!(output.contains("omni-dev atlassian"));
+        assert!(output.contains("omni-dev log"));
+        assert!(output.contains("omni-dev resources"));
         assert!(output.contains("omni-dev help-all"));
     }
 
@@ -152,12 +151,11 @@ mod tests {
         let gen = HelpGenerator::new();
         let output = gen.generate_all_help().unwrap();
         // Deeply nested commands should be present
-        assert!(output.contains("omni-dev git commit message view"));
-        assert!(output.contains("omni-dev git commit message amend"));
-        assert!(output.contains("omni-dev git commit message twiddle"));
-        assert!(output.contains("omni-dev git commit message check"));
-        assert!(output.contains("omni-dev git branch info"));
-        assert!(output.contains("omni-dev git branch create pr"));
+        assert!(output.contains("omni-dev atlassian jira read"));
+        assert!(output.contains("omni-dev atlassian jira comment add"));
+        assert!(output.contains("omni-dev atlassian confluence read"));
+        assert!(output.contains("omni-dev atlassian convert to-adf"));
+        assert!(output.contains("omni-dev log prune"));
     }
 
     #[test]

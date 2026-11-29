@@ -3,41 +3,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-pub mod ai;
-pub mod ai_backend_args;
 pub mod atlassian;
-pub mod browser;
-pub mod commands;
 pub mod completions;
-pub mod config;
 pub(crate) mod confirm;
-// The daemon and the Snowflake client (which talks to the daemon over its
-// Unix-domain control socket) are Unix-only; on Windows they run only under WSL2,
-// and a native (non-WSL) Windows port is future work (#1363).
-#[cfg(unix)]
-pub mod claude_wrap;
-#[cfg(unix)]
-pub mod codex_wrap;
-#[cfg(unix)]
-pub mod daemon;
-pub mod datadog;
+pub(crate) mod editor;
 pub mod format;
-pub mod git;
 pub mod help;
 pub mod log;
-pub mod repo_arg;
 pub mod resources;
-#[cfg(unix)]
-pub mod sessions;
-#[cfg(unix)]
-pub mod snowflake;
-pub mod transcript;
-#[cfg(unix)]
-pub mod worktrees;
-
-// The `--ai-backend` value enum lives with the shared backend/model resolver;
-// re-exported here so `crate::cli::AiBackend` keeps working.
-pub use crate::claude::backend::AiBackend;
 
 /// Top-level clap-derived CLI struct; the library entry point for embedding
 /// omni-dev programmatically.
@@ -45,7 +18,7 @@ pub use crate::claude::backend::AiBackend;
 /// The only global flag is `--profile`, the one flag every credentialed
 /// command reads; it is propagated to `OMNI_DEV_PROFILE` before dispatching to
 /// a [`Commands`] variant. Every other flag is declared only on the commands
-/// that read it — see the placement rule in [`ai_backend_args`] (#1778).
+/// that read it (#1778).
 #[derive(Parser)]
 #[command(name = "omni-dev")]
 #[command(
@@ -74,47 +47,12 @@ pub struct Cli {
 /// Top-level subcommand dispatch enum.
 ///
 /// Each variant wraps the subcommand-specific argument struct (e.g.
-/// [`ai::AiCommand`], [`git::GitCommand`], [`atlassian::AtlassianCommand`]);
+/// [`atlassian::AtlassianCommand`], [`log::LogCommand`]);
 /// follow the variant's payload type for the per-command argument surface.
 #[derive(Subcommand)]
 pub enum Commands {
-    /// AI operations.
-    Ai(ai::AiCommand),
-    /// Git-related operations.
-    Git(git::GitCommand),
-    /// Command template management.
-    Commands(commands::CommandsCommand),
-    /// Configuration and model information.
-    Config(config::ConfigCommand),
     /// Atlassian: JIRA and Confluence operations.
     Atlassian(atlassian::AtlassianCommand),
-    /// Browser bridge: drive authenticated requests through a browser tab.
-    Browser(browser::BrowserCommand),
-    /// Daemon: host long-lived services (e.g. the browser bridge).
-    #[cfg(unix)]
-    Daemon(daemon::DaemonCommand),
-    /// Datadog: read-only API operations.
-    Datadog(datadog::DatadogCommand),
-    /// Snowflake: run arbitrary SQL through the daemon's multiplexed sessions.
-    #[cfg(unix)]
-    Snowflake(snowflake::SnowflakeCommand),
-    /// Worktrees: list the repos/worktrees open across all VS Code windows.
-    #[cfg(unix)]
-    Worktrees(worktrees::WorktreesCommand),
-    /// Sessions: track Claude Code sessions running across all terminals and windows.
-    #[cfg(unix)]
-    Sessions(sessions::SessionsCommand),
-    /// Wrap the Claude process, reporting its exact session state to the daemon.
-    #[cfg(unix)]
-    #[command(name = "claude-wrap")]
-    ClaudeWrap(claude_wrap::ClaudeWrapCommand),
-    /// Run the Codex TUI against a private app-server, reporting its exact
-    /// session state to the daemon.
-    #[cfg(unix)]
-    #[command(name = "codex-wrap")]
-    CodexWrap(codex_wrap::CodexWrapCommand),
-    /// Transcript and caption fetching from media platforms.
-    Transcript(transcript::TranscriptCommand),
     /// Search the local invocation + HTTP request log.
     Log(log::LogCommand),
     /// Embedded reference resources (specs, etc.).
@@ -189,46 +127,11 @@ impl Commands {
     /// be tested without the process-global profile check in front of it.
     async fn dispatch(self) -> Result<()> {
         match self {
-            Self::Ai(ai_cmd) => ai_cmd.execute().await,
-            Self::Git(git_cmd) => git_cmd.execute().await,
-            Self::Commands(commands_cmd) => commands_cmd.execute(),
             Self::Atlassian(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Browser(cmd) => cmd.execute().await,
-            #[cfg(unix)]
-            Self::Daemon(cmd) => cmd.execute().await,
-            Self::Datadog(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            #[cfg(unix)]
-            Self::Snowflake(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            #[cfg(unix)]
-            Self::Worktrees(cmd) => cmd.execute().await,
-            #[cfg(unix)]
-            Self::Sessions(cmd) => cmd.execute().await,
-            #[cfg(unix)]
-            Self::ClaudeWrap(cmd) => cmd.execute().await,
-            #[cfg(unix)]
-            Self::CodexWrap(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
-            Self::Transcript(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Log(log_cmd) => log_cmd.execute(),
-            Self::Config(config_cmd) => config_cmd.execute(),
             Self::Resources(resources_cmd) => resources_cmd.execute(),
             Self::Completions(completions_cmd) => completions_cmd.execute(),
             Self::HelpAll(help_cmd) => help_cmd.execute(),
-        }
-    }
-}
-
-#[cfg(all(target_os = "macos", feature = "menu-bar"))]
-impl Cli {
-    /// If this invocation is `daemon run` without `--no-menu`, resolves the
-    /// daemon configuration so `main` can host it with a macOS menu-bar tray on
-    /// the main thread. Returns `None` for every other invocation (which runs
-    /// normally on the async runtime).
-    pub fn menu_bar_run_config(&self) -> Option<Result<crate::daemon::DaemonRunConfig>> {
-        match &self.command {
-            Commands::Daemon(daemon::DaemonCommand {
-                command: daemon::DaemonSubcommands::Run(run),
-            }) if !run.no_menu => Some(run.clone().into_run_config()),
-            _ => None,
         }
     }
 }
@@ -238,59 +141,7 @@ impl Cli {
 mod tests {
     use super::*;
 
-    /// `gmail` and `drive` moved to gwi (#2203) and their one-release hidden
-    /// stubs were deleted (#2224), so both are plain unknown subcommands.
-    #[test]
-    fn gmail_and_drive_are_unrecognised_subcommands() {
-        for command in ["gmail", "drive"] {
-            let Err(err) = Cli::try_parse_from(["omni-dev", command, "auth", "status"]) else {
-                panic!("`{command}` must not parse");
-            };
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::InvalidSubcommand,
-                "{err}"
-            );
-        }
-    }
-
     // ── global arg-id collision tests (#1420) ──
-
-    /// A `global = true` arg is propagated by clap **arg id**, and the derive's
-    /// id defaults to the field name — so a subcommand-local field named `repo`
-    /// displaced the then-root-global `-C/--repo` under `worktrees register`
-    /// and panicked (#1420); the local field became `repo_name`
-    /// (`--repo-name`). Since #1778 `-C/--repo` is scoped to the commands that
-    /// read it, which `worktrees register` is not, so it now rejects `-C`
-    /// outright while `--repo-name` keeps parsing.
-    #[cfg(unix)]
-    #[test]
-    fn worktrees_register_takes_repo_name_but_not_repo() {
-        let register = [
-            "worktrees",
-            "register",
-            "--key",
-            "k1",
-            "--repo-name",
-            "myrepo",
-            "--folder",
-            "/tmp",
-        ];
-        let cli = Cli::try_parse_from(std::iter::once("omni-dev").chain(register)).unwrap();
-        let Commands::Worktrees(worktrees::WorktreesCommand {
-            command: worktrees::WorktreesSubcommands::Register(register_cmd),
-        }) = cli.command
-        else {
-            panic!("expected a `worktrees register` invocation");
-        };
-        assert_eq!(register_cmd.key, "k1");
-        assert_eq!(register_cmd.repo_name.as_deref(), Some("myrepo"));
-
-        let with_repo = std::iter::once("omni-dev")
-            .chain(register)
-            .chain(["-C", "/tmp/somerepo"]);
-        assert!(Cli::try_parse_from(with_repo).is_err());
-    }
 
     /// Pins which leaf commands accept each scoped flag (#1778). Every flag
     /// except `--profile` is declared only on the commands that read it, so a
@@ -330,39 +181,14 @@ mod tests {
                 path == o || path.starts_with(&format!("{o} "))
             })
         };
-        const AI: &[&str] = &[
-            "git commit message twiddle",
-            "git commit message check",
-            "git commit message staged",
-            "git branch create pr",
-            "ai chat",
-            "ai jev verify-decision",
-        ];
-        let expected: [(&str, Vec<&str>); 4] = [
-            ("ai-backend", AI.to_vec()),
-            ("models-yaml", [AI, &["config models show"]].concat()),
-            (
-                "repo",
-                vec![
-                    "git",
-                    "config scopes",
-                    "worktrees rebase",
-                    "worktrees push",
-                    "ai claude skills",
-                    "ai jev route",
-                    "ai jev exists",
-                    "ai jev verify-decision",
-                ],
-            ),
-            (
-                "instance",
-                vec![
-                    "atlassian jira",
-                    "atlassian confluence",
-                    "atlassian auth status",
-                ],
-            ),
-        ];
+        let expected: [(&str, Vec<&str>); 1] = [(
+            "instance",
+            vec![
+                "atlassian jira",
+                "atlassian confluence",
+                "atlassian auth status",
+            ],
+        )];
 
         for (flag, owners) in &expected {
             let mut matched = 0;
@@ -408,15 +234,8 @@ mod tests {
         }
         let mut declared = BTreeSet::new();
         declared_globals(&Cli::command(), "omni-dev", &mut declared);
-        let mut expected_globals: BTreeSet<String> = [
+        let expected_globals: BTreeSet<String> = [
             "omni-dev --profile",
-            "omni-dev git --repo",
-            "omni-dev config scopes --repo",
-            "omni-dev ai claude skills --repo",
-            // `RepoArg` is `global = true` even on this leaf (a no-op there).
-            "omni-dev ai jev route --repo",
-            "omni-dev ai jev exists --repo",
-            "omni-dev ai jev verify-decision --repo",
             "omni-dev atlassian jira --instance",
             "omni-dev atlassian confluence --instance",
             "omni-dev atlassian auth status --instance",
@@ -424,11 +243,6 @@ mod tests {
         .into_iter()
         .map(str::to_string)
         .collect();
-        if cfg!(unix) {
-            // `RepoArg` is `global = true` even on these leaves (a no-op there).
-            expected_globals.insert("omni-dev worktrees rebase --repo".to_string());
-            expected_globals.insert("omni-dev worktrees push --repo".to_string());
-        }
         assert_eq!(
             declared, expected_globals,
             "the set of `global = true` flags changed — apply the placement rule \
