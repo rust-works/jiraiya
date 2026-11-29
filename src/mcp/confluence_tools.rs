@@ -551,7 +551,8 @@ pub struct ConfluenceAttachmentUploadParams {
     /// (never fully buffered in memory).
     pub file_path: String,
     /// Override the filename used in Confluence (defaults to the local
-    /// basename).
+    /// basename). A name the page already has, in any case, is refused: use
+    /// `confluence_attachment_update` to add a version.
     #[serde(default)]
     pub filename: Option<String>,
     /// Optional version comment recorded with the upload.
@@ -2354,6 +2355,8 @@ impl JiraiyaServer {
                        streamed from disk, never fully buffered). Optional `filename` \
                        overrides the stored name; `comment` is recorded as a version note; \
                        `minor_edit` (default false) marks the upload as minor. \
+                       Fails without uploading if the page already has an attachment with \
+                       that name in any case: `confluence_attachment_update` adds a version. \
                        Returns YAML describing the new attachment. Mirrors \
                        `jiraiya confluence attachment upload`."
     )]

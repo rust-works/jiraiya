@@ -687,7 +687,7 @@ mod builder_tests {
         sends!(
             s,
             api.upload_attachment(RAW, file.path(), None, None, false),
-            format!("POST {content}/child/attachment")
+            format!("GET /wiki/api/v2/pages/{ENC}/attachments?limit=250")
         );
         sends!(
             s,

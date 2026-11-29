@@ -236,7 +236,7 @@ Arguments:
   <FILE>     Path to the local file to upload
 
 Options:
-      --filename <FILENAME>  Override the filename used in Confluence (defaults to the local basename)
+      --filename <FILENAME>  Override the filename used in Confluence (defaults to the local basename). A name the page already has, in any case, is refused: use `attachment update` to add a version
       --comment <COMMENT>    Optional version comment recorded with the upload
       --minor-edit           Marks the upload as a minor edit
   -h, --help                 Print help

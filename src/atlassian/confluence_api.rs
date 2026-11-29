@@ -131,6 +131,10 @@ const TREE_COLLECTIONS: [(&str, &str); 6] = [
     ("slide", "slides"),
 ];
 
+/// The v2 collections of the content that can hold attachments, the usual one
+/// first.
+const ATTACHMENT_COLLECTIONS: [&str; 3] = ["pages", "blogposts", "custom-content"];
+
 /// Whether an API error says the resource does not exist.
 fn is_not_found(error: &anyhow::Error) -> bool {
     matches!(
@@ -1652,6 +1656,12 @@ impl ConfluenceApi {
     /// fails if the name cannot be stored as given, or if Confluence reports a
     /// different one.
     ///
+    /// An upload only creates an attachment. Confluence matches names without
+    /// regard to case, and answers an upload whose name differs only in case
+    /// from an existing one by adding a new version to that attachment. So
+    /// nothing is uploaded if the page already has the name in any case: a new
+    /// version is [`Self::update_attachment`]'s to write.
+    ///
     /// Streams the file body — the file is never fully buffered in memory.
     /// Sends `X-Atlassian-Token: no-check` (Atlassian convention for
     /// state-changing multipart endpoints).
@@ -1675,7 +1685,10 @@ impl ConfluenceApi {
             None => local_file_name(file_path)?,
         };
         let name = storable_attachment_name(&requested)?;
+        // Built before the check, so an unreadable file is reported without a
+        // request.
         let form = attachment_form(file_path, &name, comment, minor_edit).await?;
+        self.ensure_attachment_name_unused(page_id, &name).await?;
 
         let response = self
             .client
@@ -1776,6 +1789,60 @@ impl ConfluenceApi {
         Ok(attachment)
     }
 
+    /// Every current attachment of the content, listed through the v2
+    /// `collection` that serves its type.
+    async fn content_attachments(
+        &self,
+        collection: &str,
+        content_id: &str,
+    ) -> Result<Vec<ConfluenceAttachmentEntry>> {
+        let url = format!(
+            "{}/wiki/api/v2/{collection}/{}/attachments?limit=250",
+            self.client.instance_url(),
+            path_segment("page ID", content_id)?
+        );
+        self.drain_listing(url, "page attachments").await
+    }
+
+    /// [`Self::content_attachments`] for an ID that does not say what kind of
+    /// content it is. Each collection answers 404 for an ID of another kind;
+    /// when all of them do, the first answer is the error.
+    async fn attachments_of_any_content(
+        &self,
+        content_id: &str,
+    ) -> Result<Vec<ConfluenceAttachmentEntry>> {
+        let [usual, others @ ..] = ATTACHMENT_COLLECTIONS;
+        let not_found = match self.content_attachments(usual, content_id).await {
+            Err(error) if is_not_found(&error) => error,
+            listed => return listed,
+        };
+        for collection in others {
+            match self.content_attachments(collection, content_id).await {
+                Err(error) if is_not_found(&error) => {}
+                listed => return listed,
+            }
+        }
+        Err(not_found)
+    }
+
+    /// Fails if an attachment on the content is already called `name`, in any
+    /// case, or if that cannot be established.
+    async fn ensure_attachment_name_unused(&self, content_id: &str, name: &str) -> Result<()> {
+        let wanted = name.to_lowercase();
+        let existing = self.attachments_of_any_content(content_id).await?;
+        if let Some(other) = existing.iter().find(|a| a.title.to_lowercase() == wanted) {
+            anyhow::bail!(
+                "Attachment {} on page {content_id} is already named {:?}. Confluence matches \
+                 names without regard to case and does not keep both: update attachment {} to \
+                 give it a new version, or choose another filename. Nothing was uploaded.",
+                other.id,
+                other.title,
+                other.id
+            );
+        }
+        Ok(())
+    }
+
     /// Fails if an attachment other than `attachment_id` on the same content is
     /// called `current_name` or `new_name`. Confluence matches names without
     /// regard to case.
@@ -1789,59 +1856,30 @@ impl ConfluenceApi {
     ) -> Result<()> {
         let current = current_name.to_lowercase();
         let wanted = new_name.to_lowercase();
-        let base = format!(
-            "{}/wiki/api/v2/{collection}/{}/attachments?limit=250",
-            self.client.instance_url(),
-            path_segment("page ID", content_id)?
-        );
-        let mut cursor: Option<String> = None;
-        loop {
-            let url = match &cursor {
-                Some(c) => format!("{base}&cursor={}", query_value(c)),
-                None => base.clone(),
-            };
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch page attachments")?;
-            let resp: ConfluenceAttachmentsResponse = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse attachments response",
-            )
-            .await?;
-
-            for other in resp.results.iter().filter(|a| a.id != attachment_id) {
-                let title = other.title.to_lowercase();
-                if title == current {
-                    anyhow::bail!(
-                        "Cannot update attachment {attachment_id}: attachment {} on page \
-                         {content_id} has the same name, {:?}, and Confluence could write onto \
-                         it instead, even when renaming. Delete or rename one of the two in \
-                         Confluence first. Nothing was uploaded.",
-                        other.id,
-                        other.title
-                    );
-                }
-                if title == wanted {
-                    anyhow::bail!(
-                        "Cannot update attachment {attachment_id}: attachment {} on page \
-                         {content_id} is already named {:?}, and Confluence could write onto it \
-                         instead. Choose another filename. Nothing was uploaded.",
-                        other.id,
-                        other.title
-                    );
-                }
+        let existing = self.content_attachments(collection, content_id).await?;
+        for other in existing.iter().filter(|a| a.id != attachment_id) {
+            let title = other.title.to_lowercase();
+            if title == current {
+                anyhow::bail!(
+                    "Cannot update attachment {attachment_id}: attachment {} on page \
+                     {content_id} has the same name, {:?}, and Confluence could write onto \
+                     it instead, even when renaming. Delete or rename one of the two in \
+                     Confluence first. Nothing was uploaded.",
+                    other.id,
+                    other.title
+                );
             }
-
-            cursor = resp
-                .links
-                .and_then(|l| l.next)
-                .and_then(|next| extract_cursor_from_next(&next));
-            if cursor.is_none() {
-                return Ok(());
+            if title == wanted {
+                anyhow::bail!(
+                    "Cannot update attachment {attachment_id}: attachment {} on page \
+                     {content_id} is already named {:?}, and Confluence could write onto it \
+                     instead. Choose another filename. Nothing was uploaded.",
+                    other.id,
+                    other.title
+                );
             }
         }
+        Ok(())
     }
 
     /// Lists attachments on a Confluence page (one page at a time).
@@ -6527,6 +6565,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
@@ -6970,6 +7009,7 @@ mod tests {
     #[tokio::test]
     async fn attachment_names_with_quotes_are_sent_as_filename_star() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -7029,6 +7069,7 @@ mod tests {
     #[tokio::test]
     async fn upload_attachment_reports_a_different_stored_name() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -7049,33 +7090,191 @@ mod tests {
 
     #[tokio::test]
     async fn upload_attachment_page_not_found() {
+        // Every listing answers 404, as for an ID Confluence does not know.
         let server = wiremock::MockServer::start().await;
+        let (_dir, path) = local_file("x.bin");
 
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/99999/child/attachment",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.bin");
-        tokio::fs::write(&path, b"x").await.unwrap();
-
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        let err = api
+        let err = api_for(&server)
             .upload_attachment("99999", &path, None, None, false)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("404"));
+
+        assert!(err.to_string().contains("404"), "{err}");
+        assert_eq!(
+            requests(&server).await,
+            [
+                "GET /wiki/api/v2/pages/99999/attachments?limit=250",
+                "GET /wiki/api/v2/blogposts/99999/attachments?limit=250",
+                "GET /wiki/api/v2/custom-content/99999/attachments?limit=250",
+            ]
+        );
+    }
+
+    /// The method, path and query of each request the server received.
+    async fn requests(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_refuses_a_name_the_page_already_has() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(
+            &server,
+            "12345",
+            serde_json::json!([a_txt(), {"id": "att-3", "title": "\u{e9}-\u{fc}.txt"}]),
+        )
+        .await;
+        let (_dir, path) = local_file("local.txt");
+
+        // The same name, and names that differ from it only in case.
+        for (name, existing) in [
+            ("a.txt", "att-1"),
+            ("A.TXT", "att-1"),
+            (" a.TXT ", "att-1"),
+            ("\u{c9}-\u{dc}.TXT", "att-3"),
+        ] {
+            let err = api_for(&server)
+                .upload_attachment("12345", &path, Some(name), None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains(&format!("Attachment {existing} ")), "{err}");
+            assert!(
+                err.contains(&format!("update attachment {existing}")),
+                "{err}"
+            );
+            assert!(err.ends_with("Nothing was uploaded."), "{err}");
+        }
+        assert!(uploads(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_checks_the_local_files_own_name() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([a_txt()]))
+            .await;
+        let (_dir, path) = local_file("A.txt");
+
+        let err = api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("att-1"), "{err}");
+        assert!(uploads(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_checks_every_page_of_names() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param("cursor", "two"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [b_txt()]})),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [a_txt()],
+                    "_links": {
+                        "next": "/wiki/api/v2/pages/12345/attachments?limit=250&cursor=two"
+                    }
+                })),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("B.txt");
+
+        let err = api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("att-2"), "{err}");
+        assert!(uploads(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_checks_the_names_on_a_blog_post() {
+        // The pages listing answers 404 for a blog post's ID.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [a_txt()]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/777/child/attachment",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "att-5", "title": "c.txt"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("c.txt");
+        let api = api_for(&server);
+
+        let err = api
+            .upload_attachment("777", &path, Some("A.txt"), None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("att-1"), "{err}");
+        assert!(uploads(&server).await.is_empty());
+
+        let uploaded = api
+            .upload_attachment("777", &path, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(uploaded.id, "att-5");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_sends_nothing_when_the_names_cannot_be_listed() {
+        for status in [403, 500] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let (_dir, path) = local_file("c.txt");
+
+            let err = api_for(&server)
+                .upload_attachment("12345", &path, None, None, false)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
+            assert!(uploads(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]
     async fn upload_attachment_too_large() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
@@ -7106,6 +7305,7 @@ mod tests {
     #[tokio::test]
     async fn upload_attachment_overrides_filename() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
@@ -7139,6 +7339,7 @@ mod tests {
     #[tokio::test]
     async fn upload_attachment_uses_v1_endpoint_not_v2() {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&server, "12345", serde_json::json!([])).await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(

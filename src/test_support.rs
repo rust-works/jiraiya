@@ -17,6 +17,25 @@ pub(crate) async fn mount_no_root_containers(server: &wiremock::MockServer) {
         .await;
 }
 
+/// Mocks the listing of page `page_id`'s attachments, which precedes every
+/// upload, to answer with `results`.
+pub(crate) async fn mount_page_attachments(
+    server: &wiremock::MockServer,
+    page_id: &str,
+    results: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/pages/{page_id}/attachments"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": results})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Mocks the two reads that precede an attachment update: attachment `id`
 /// belongs to page `page_id`, is called `title`, and is the only one there.
 pub(crate) async fn mount_attachment_on_page(
@@ -33,16 +52,7 @@ pub(crate) async fn mount_attachment_on_page(
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&attachment))
         .mount(server)
         .await;
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path(format!(
-            "/wiki/api/v2/pages/{page_id}/attachments"
-        )))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({"results": [attachment]})),
-        )
-        .mount(server)
-        .await;
+    mount_page_attachments(server, page_id, serde_json::json!([attachment])).await;
 }
 
 /// Process-wide mutex serialising every test in the crate that mutates the

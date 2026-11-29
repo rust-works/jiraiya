@@ -229,6 +229,11 @@ body is required exactly one must be given.
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk.
 
+`confluence_attachment_upload` only creates attachments. Confluence matches
+names without regard to case, so a name the page already has, in any case, is
+refused before anything is sent: `confluence_attachment_update` adds a version.
+The CLI's `confluence attachment upload` and `update` behave the same way.
+
 ### `dry_run: true`
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
