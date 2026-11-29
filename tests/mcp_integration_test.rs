@@ -271,6 +271,10 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
         ("jira_project_list", serde_json::json!({})),
         ("jira_project_read", serde_json::json!({"project": "PROJ"})),
         (
+            "jira_project_issue_types",
+            serde_json::json!({"project": "PROJ"}),
+        ),
+        (
             "jira_project_statuses",
             serde_json::json!({"project": "PROJ"}),
         ),

@@ -177,7 +177,9 @@ async fn run_read_project(
 fn format_project(project: &JiraProjectDetails) -> String {
     let mut text = String::new();
     let mut field = |label: &str, value: Option<&str>| {
-        text.push_str(&format!("{label:<13}{}\n", value.unwrap_or("-")));
+        // Continuation lines of a multi-line value stay under the value column.
+        let value = value.unwrap_or("-").replace('\n', &format!("\n{:13}", ""));
+        text.push_str(&format!("{label:<13}{value}\n"));
     };
     field("Key:", Some(&project.key));
     field("Name:", Some(&project.name));
@@ -763,7 +765,7 @@ mod tests {
             id: "10002".to_string(),
             key: "PROJ".to_string(),
             name: "Project".to_string(),
-            description: Some("What we build.".to_string()),
+            description: Some("What we build.\nAnd why.".to_string()),
             project_type: Some("software".to_string()),
             style: None,
             lead: Some("Alice".to_string()),
@@ -778,6 +780,7 @@ mod tests {
              Style:       -\n\
              Lead:        Alice\n\
              Description: What we build.\n\
+             \x20            And why.\n\
              \n\
              Issue types:\n\
              ID     LEVEL  SUBTASK  NAME\n\
