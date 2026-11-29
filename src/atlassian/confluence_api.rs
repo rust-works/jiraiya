@@ -1405,6 +1405,10 @@ impl ConfluenceApi {
 
     /// Uploads an attachment to a Confluence page from a local file path.
     ///
+    /// The attachment is named `filename`, or after the local file. The call
+    /// fails if the name cannot be stored as given, or if Confluence reports a
+    /// different one.
+    ///
     /// Streams the file body — the file is never fully buffered in memory.
     /// Sends `X-Atlassian-Token: no-check` (Atlassian convention for
     /// state-changing multipart endpoints).
@@ -1418,43 +1422,17 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
-        let metadata = tokio::fs::metadata(file_path)
-            .await
-            .with_context(|| format!("Failed to read file metadata for {}", file_path.display()))?;
-        let size = metadata.len();
-        let file = tokio::fs::File::open(file_path)
-            .await
-            .with_context(|| format!("Failed to open {}", file_path.display()))?;
-
-        let resolved_name = filename
-            .map(str::to_string)
-            .or_else(|| {
-                file_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-            })
-            .ok_or_else(|| anyhow::anyhow!("File path has no filename component"))?;
-
-        let mime = mime_guess::from_path(file_path).first_or_octet_stream();
-
-        let stream = ReaderStream::new(file);
-        let body = reqwest::Body::wrap_stream(stream);
-
-        let part = reqwest::multipart::Part::stream_with_length(body, size)
-            .file_name(resolved_name.clone())
-            .mime_str(mime.essence_str())
-            .with_context(|| format!("Invalid MIME type for {}", file_path.display()))?;
-
-        let mut form = reqwest::multipart::Form::new().part("file", part);
-        if let Some(c) = comment {
-            form = form.text("comment", c.to_string());
-        }
-        form = form.text("minorEdit", if minor_edit { "true" } else { "false" });
-
         // Attachment creation is v1-only: the v2 API has no
         // attachment-creation endpoint, and POSTing to
         // `/wiki/api/v2/pages/{id}/attachments` returns HTTP 405.
         let url = format!("{}/child/attachment", self.content_url(page_id)?);
+
+        let requested = match filename {
+            Some(name) => name.to_string(),
+            None => local_file_name(file_path)?,
+        };
+        let name = storable_attachment_name(&requested)?;
+        let form = attachment_form(file_path, &name, comment, minor_edit).await?;
 
         let response = self
             .client
@@ -1472,16 +1450,25 @@ impl ConfluenceApi {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("Upload response contained no attachment"))?;
-        Ok(entry.into())
+        let attachment = ConfluenceAttachment::from(entry);
+        check_stored_name(&attachment, &name)?;
+        Ok(attachment)
     }
 
     /// Uploads a **new binary version** of an existing attachment, bumping its
     /// version rather than creating a second attachment.
     ///
-    /// Mirrors [`Self::upload_attachment`]'s multipart machinery but targets the
-    /// per-attachment `.../child/attachment/{attachmentId}/data` endpoint (v1
-    /// only, like attachment creation — the v2 API has no attachment-mutation
-    /// endpoint). Returns the updated attachment metadata.
+    /// The attachment keeps its name unless `filename` renames it.
+    ///
+    /// Targets the per-attachment `.../child/attachment/{attachmentId}/data`
+    /// endpoint (v1 only, like attachment creation — the v2 API has no
+    /// attachment-mutation endpoint). That endpoint accepts any page ID, and
+    /// picks the attachment to write to partly by file name: if another one on
+    /// the page has the new name, or the current one, the content can land on it
+    /// while the response still describes `attachment_id`. So nothing is
+    /// uploaded unless the attachment belongs to `page_id` and shares neither
+    /// name. Returns the updated attachment metadata, after checking that it
+    /// describes `attachment_id`.
     pub async fn update_attachment(
         &self,
         page_id: &str,
@@ -1491,45 +1478,36 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
-        let metadata = tokio::fs::metadata(file_path)
-            .await
-            .with_context(|| format!("Failed to read file metadata for {}", file_path.display()))?;
-        let size = metadata.len();
-        let file = tokio::fs::File::open(file_path)
-            .await
-            .with_context(|| format!("Failed to open {}", file_path.display()))?;
-
-        let resolved_name = filename
-            .map(str::to_string)
-            .or_else(|| {
-                file_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-            })
-            .ok_or_else(|| anyhow::anyhow!("File path has no filename component"))?;
-
-        let mime = mime_guess::from_path(file_path).first_or_octet_stream();
-
-        let stream = ReaderStream::new(file);
-        let body = reqwest::Body::wrap_stream(stream);
-
-        let part = reqwest::multipart::Part::stream_with_length(body, size)
-            .file_name(resolved_name)
-            .mime_str(mime.essence_str())
-            .with_context(|| format!("Invalid MIME type for {}", file_path.display()))?;
-
-        let mut form = reqwest::multipart::Form::new().part("file", part);
-        if let Some(c) = comment {
-            form = form.text("comment", c.to_string());
-        }
-        form = form.text("minorEdit", if minor_edit { "true" } else { "false" });
-
         let url = format!(
             "{}/child/attachment/{}/data",
             self.content_url(page_id)?,
             path_segment("attachment ID", attachment_id)?
         );
+        let new_name = filename.map(storable_attachment_name).transpose()?;
 
+        let current = self.get_attachment_entry(attachment_id).await?;
+        let collection = match current.owner() {
+            Some((collection, owner)) if owner == page_id => collection,
+            Some((_, owner)) => anyhow::bail!(
+                "Attachment {attachment_id} is not on page {page_id}: it belongs to {owner}. \
+                 Nothing was uploaded."
+            ),
+            None => anyhow::bail!(
+                "Cannot confirm that attachment {attachment_id} is on page {page_id}: \
+                 Confluence did not say what it belongs to. Nothing was uploaded."
+            ),
+        };
+        let name = new_name.unwrap_or_else(|| current.title.clone());
+        self.ensure_attachment_names_free(
+            collection,
+            page_id,
+            attachment_id,
+            &current.title,
+            &name,
+        )
+        .await?;
+
+        let form = attachment_form(file_path, &name, comment, minor_edit).await?;
         let response = self
             .client
             .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])
@@ -1543,7 +1521,84 @@ impl ConfluenceApi {
             "Failed to parse update attachment response",
         )
         .await?;
-        Ok(entry.into())
+        let attachment = ConfluenceAttachment::from(entry);
+        if attachment.id != attachment_id {
+            anyhow::bail!(
+                "Confluence wrote the new version to attachment {} instead of {attachment_id}. \
+                 Check both on page {page_id}.",
+                attachment.id
+            );
+        }
+        check_stored_name(&attachment, &name)?;
+        Ok(attachment)
+    }
+
+    /// Fails if an attachment other than `attachment_id` on the same content is
+    /// called `current_name` or `new_name`. Confluence matches names without
+    /// regard to case.
+    async fn ensure_attachment_names_free(
+        &self,
+        collection: &str,
+        content_id: &str,
+        attachment_id: &str,
+        current_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let current = current_name.to_lowercase();
+        let wanted = new_name.to_lowercase();
+        let base = format!(
+            "{}/wiki/api/v2/{collection}/{}/attachments?limit=250",
+            self.client.instance_url(),
+            path_segment("page ID", content_id)?
+        );
+        let mut cursor: Option<String> = None;
+        loop {
+            let url = match &cursor {
+                Some(c) => format!("{base}&cursor={}", query_value(c)),
+                None => base.clone(),
+            };
+            let response = self
+                .client
+                .get_json(&url)
+                .await
+                .context("Failed to fetch page attachments")?;
+            let resp: ConfluenceAttachmentsResponse = AtlassianClient::parse_json(
+                AtlassianClient::ensure_success(response).await?,
+                "Failed to parse attachments response",
+            )
+            .await?;
+
+            for other in resp.results.iter().filter(|a| a.id != attachment_id) {
+                let title = other.title.to_lowercase();
+                if title == current {
+                    anyhow::bail!(
+                        "Cannot update attachment {attachment_id}: attachment {} on page \
+                         {content_id} has the same name, {:?}, and Confluence could write onto \
+                         it instead, even when renaming. Delete or rename one of the two in \
+                         Confluence first. Nothing was uploaded.",
+                        other.id,
+                        other.title
+                    );
+                }
+                if title == wanted {
+                    anyhow::bail!(
+                        "Cannot update attachment {attachment_id}: attachment {} on page \
+                         {content_id} is already named {:?}, and Confluence could write onto it \
+                         instead. Choose another filename. Nothing was uploaded.",
+                        other.id,
+                        other.title
+                    );
+                }
+            }
+
+            cursor = resp
+                .links
+                .and_then(|l| l.next)
+                .and_then(|next| extract_cursor_from_next(&next));
+            if cursor.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     /// Lists attachments on a Confluence page (one page at a time).
@@ -1611,6 +1666,11 @@ impl ConfluenceApi {
     /// [`ConfluenceApi::list_attachments`], including the `download_url`
     /// needed by [`ConfluenceApi::download_attachment_bytes`].
     pub async fn get_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
+        Ok(self.get_attachment_entry(attachment_id).await?.into())
+    }
+
+    /// The v2 attachment record behind [`Self::get_attachment`].
+    async fn get_attachment_entry(&self, attachment_id: &str) -> Result<ConfluenceAttachmentEntry> {
         let url = self.attachment_url(attachment_id)?;
 
         let response = self
@@ -1619,12 +1679,11 @@ impl ConfluenceApi {
             .await
             .context("Failed to fetch attachment metadata")?;
 
-        let entry: ConfluenceAttachmentEntry = AtlassianClient::parse_json(
+        AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse attachment response",
         )
-        .await?;
-        Ok(entry.into())
+        .await
     }
 
     /// Downloads the binary content of an attachment whose metadata is
@@ -1731,6 +1790,87 @@ impl ConfluenceApi {
 pub(crate) fn check_label_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("Invalid label name: it must not be empty");
+    }
+    Ok(())
+}
+
+/// The name of a local file, as the default name of its attachment.
+fn local_file_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow::anyhow!("File path has no filename component"))
+}
+
+/// Returns the name Confluence will store for a requested attachment name,
+/// rejecting one it would store as something else.
+///
+/// Confluence trims surrounding spaces, treats `/` and `\` as path separators
+/// and keeps only what follows the last one, and fails on control characters.
+fn storable_attachment_name(requested: &str) -> Result<String> {
+    let name = requested.trim_matches(|c: char| c <= ' ');
+    if name.is_empty() {
+        anyhow::bail!("Invalid attachment filename {requested:?}: it must not be empty");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '/' | '\\') || c.is_control())
+    {
+        anyhow::bail!(
+            "Invalid attachment filename {requested:?}: it must not contain \"/\", \"\\\" or \
+             control characters. Choose another filename."
+        );
+    }
+    Ok(name.to_string())
+}
+
+/// Builds the multipart form that uploads `file_path` as an attachment called
+/// `name`, streaming the file.
+async fn attachment_form(
+    file_path: &Path,
+    name: &str,
+    comment: Option<&str>,
+    minor_edit: bool,
+) -> Result<reqwest::multipart::Form> {
+    let metadata = tokio::fs::metadata(file_path)
+        .await
+        .with_context(|| format!("Failed to read file metadata for {}", file_path.display()))?;
+    let file = tokio::fs::File::open(file_path)
+        .await
+        .with_context(|| format!("Failed to open {}", file_path.display()))?;
+    let mime = mime_guess::from_path(file_path).first_or_octet_stream();
+    let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+    let part = reqwest::multipart::Part::stream_with_length(body, metadata.len())
+        .mime_str(mime.essence_str())
+        .with_context(|| format!("Invalid MIME type for {}", file_path.display()))?;
+
+    // Confluence reads `filename="…"` literally, so the backslash that escapes
+    // a quote there is taken as a path separator and cuts the name short. A
+    // name with a quote is sent percent-encoded in a `filename*` parameter
+    // instead. reqwest cannot express that parameter, so it travels behind the
+    // field name, which `percent_encode_noop` writes out verbatim between the
+    // quotes of `name="…"`.
+    let mut form = if name.contains('"') {
+        let field = format!("file\"; filename*=utf-8''{}; x=\"", query_value(name));
+        reqwest::multipart::Form::new()
+            .percent_encode_noop()
+            .part(field, part)
+    } else {
+        reqwest::multipart::Form::new().part("file", part.file_name(name.to_string()))
+    };
+    if let Some(c) = comment {
+        form = form.text("comment", c.to_string());
+    }
+    Ok(form.text("minorEdit", if minor_edit { "true" } else { "false" }))
+}
+
+/// Fails if Confluence stored an upload under a name other than the one sent.
+fn check_stored_name(attachment: &ConfluenceAttachment, sent: &str) -> Result<()> {
+    if attachment.title != sent {
+        anyhow::bail!(
+            "The file was uploaded, but Confluence stored attachment {} as {:?}, not {sent:?}",
+            attachment.id,
+            attachment.title
+        );
     }
     Ok(())
 }
@@ -5363,6 +5503,8 @@ mod tests {
             .await
             .unwrap();
 
+        crate::test_support::mount_attachment_on_page(&server, "att-1", "12345", "hello.txt").await;
+
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let attachment = api
@@ -5388,6 +5530,8 @@ mod tests {
         let path = dir.path().join("hello.txt");
         tokio::fs::write(&path, b"data").await.unwrap();
 
+        crate::test_support::mount_attachment_on_page(&server, "att-1", "12345", "hello.txt").await;
+
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let err = api
@@ -5395,6 +5539,405 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    // ── attachment names and update targets ───────────────────────
+
+    /// Mounts attachment `att-1` as `attachment` and page 12345's attachment
+    /// list as `results`, then the upload endpoints answering `stored`.
+    async fn mount_update(
+        server: &wiremock::MockServer,
+        attachment: serde_json::Value,
+        results: serde_json::Value,
+        stored: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(attachment))
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": results})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(stored))
+            .mount(server)
+            .await;
+    }
+
+    fn a_txt() -> serde_json::Value {
+        serde_json::json!({"id": "att-1", "title": "a.txt", "pageId": "12345"})
+    }
+
+    fn b_txt() -> serde_json::Value {
+        serde_json::json!({"id": "att-2", "title": "b.txt", "pageId": "12345"})
+    }
+
+    /// A local file called `name`, kept alive by the returned directory.
+    fn local_file(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"new bytes").unwrap();
+        (dir, path)
+    }
+
+    fn api_for(server: &wiremock::MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap())
+    }
+
+    /// The bodies of the uploads the server received.
+    async fn uploads(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn update_attachment_keeps_the_existing_name() {
+        let server = wiremock::MockServer::start().await;
+        mount_update(
+            &server,
+            a_txt(),
+            serde_json::json!([a_txt(), b_txt()]),
+            serde_json::json!({"id": "att-1", "title": "a.txt"}),
+        )
+        .await;
+        // The local file has the other attachment's name.
+        let (_dir, path) = local_file("b.txt");
+
+        api_for(&server)
+            .update_attachment("12345", "att-1", &path, None, None, false)
+            .await
+            .unwrap();
+
+        let uploads = uploads(&server).await;
+        assert_eq!(uploads.len(), 1);
+        assert!(
+            uploads[0].contains("name=\"file\"; filename=\"a.txt\""),
+            "{}",
+            uploads[0]
+        );
+        assert!(!uploads[0].contains("b.txt"));
+    }
+
+    #[tokio::test]
+    async fn update_attachment_renames_only_when_asked() {
+        let server = wiremock::MockServer::start().await;
+        mount_update(
+            &server,
+            a_txt(),
+            serde_json::json!([a_txt(), b_txt()]),
+            serde_json::json!({"id": "att-1", "title": "c.txt"}),
+        )
+        .await;
+        let (_dir, path) = local_file("local.txt");
+
+        api_for(&server)
+            .update_attachment("12345", "att-1", &path, Some(" c.txt "), None, false)
+            .await
+            .unwrap();
+
+        assert!(uploads(&server).await[0].contains("filename=\"c.txt\""));
+    }
+
+    #[tokio::test]
+    async fn update_attachment_may_change_the_case_of_its_own_name() {
+        let server = wiremock::MockServer::start().await;
+        mount_update(
+            &server,
+            a_txt(),
+            serde_json::json!([a_txt(), b_txt()]),
+            serde_json::json!({"id": "att-1", "title": "A.txt"}),
+        )
+        .await;
+        let (_dir, path) = local_file("local.txt");
+
+        api_for(&server)
+            .update_attachment("12345", "att-1", &path, Some("A.txt"), None, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_attachment_refuses_a_name_used_by_another() {
+        for name in ["b.txt", "B.TXT", " b.txt"] {
+            let server = wiremock::MockServer::start().await;
+            mount_update(
+                &server,
+                a_txt(),
+                serde_json::json!([a_txt(), b_txt()]),
+                serde_json::json!({}),
+            )
+            .await;
+            let (_dir, path) = local_file("local.txt");
+
+            let err = api_for(&server)
+                .update_attachment("12345", "att-1", &path, Some(name), None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("att-2"), "{err}");
+            assert!(err.contains("Nothing was uploaded"), "{err}");
+            assert!(uploads(&server).await.is_empty());
+        }
+    }
+
+    /// When two attachments already share a name, Confluence can write onto the
+    /// other one whether the name is kept or changed.
+    #[tokio::test]
+    async fn update_attachment_refuses_while_its_name_is_shared() {
+        for filename in [None, Some("unique.txt")] {
+            let server = wiremock::MockServer::start().await;
+            let twin = serde_json::json!({"id": "att-2", "title": "A.TXT", "pageId": "12345"});
+            mount_update(
+                &server,
+                a_txt(),
+                serde_json::json!([a_txt(), twin]),
+                serde_json::json!({}),
+            )
+            .await;
+            let (_dir, path) = local_file("local.txt");
+
+            let err = api_for(&server)
+                .update_attachment("12345", "att-1", &path, filename, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("att-2"), "{err}");
+            assert!(err.contains("Delete or rename"), "{err}");
+            assert!(uploads(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn update_attachment_checks_every_page_of_names() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param("cursor", "next+page"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [b_txt()]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/attachments",
+            ))
+            .and(wiremock::matchers::query_param("limit", "250"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [a_txt()],
+                    "_links": {
+                        "next": "/wiki/api/v2/pages/12345/attachments?cursor=next%2Bpage"
+                    }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(a_txt()))
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("local.txt");
+
+        let err = api_for(&server)
+            .update_attachment("12345", "att-1", &path, Some("b.txt"), None, false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("att-2"), "{err}");
+        assert!(uploads(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_attachment_refuses_the_wrong_page() {
+        for (attachment, expected) in [
+            (a_txt(), "belongs to 12345"),
+            (
+                serde_json::json!({"id": "att-1", "title": "a.txt"}),
+                "Cannot confirm",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_update(
+                &server,
+                attachment,
+                serde_json::json!([]),
+                serde_json::json!({}),
+            )
+            .await;
+            let (_dir, path) = local_file("local.txt");
+
+            let err = api_for(&server)
+                .update_attachment("999", "att-1", &path, None, None, false)
+                .await
+                .unwrap_err();
+
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(uploads(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn update_attachment_looks_up_names_on_a_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        let on_blog = serde_json::json!({"id": "att-1", "title": "a.txt", "blogPostId": "777"});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&on_blog))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [on_blog]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/777/child/attachment/att-1/data",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "att-1", "title": "a.txt"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("local.txt");
+
+        api_for(&server)
+            .update_attachment("777", "att-1", &path, None, None, false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_attachment_rejects_a_response_for_something_else() {
+        for (stored, expected) in [
+            (
+                serde_json::json!({"id": "att-2", "title": "a.txt"}),
+                "to attachment att-2 instead of att-1",
+            ),
+            (
+                serde_json::json!({"id": "att-1", "title": "a"}),
+                "stored attachment att-1 as \"a\", not \"a.txt\"",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_update(&server, a_txt(), serde_json::json!([a_txt()]), stored).await;
+            let (_dir, path) = local_file("local.txt");
+
+            let err = api_for(&server)
+                .update_attachment("12345", "att-1", &path, None, None, false)
+                .await
+                .unwrap_err();
+
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attachment_names_with_quotes_are_sent_as_filename_star() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "att-1", "title": "say \"hi\"; é.txt"}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("local.txt");
+
+        api_for(&server)
+            .upload_attachment("12345", &path, Some("say \"hi\"; é.txt"), Some("c"), true)
+            .await
+            .unwrap();
+
+        let body = &uploads(&server).await[0];
+        assert!(
+            body.contains(
+                "Content-Disposition: form-data; name=\"file\"; \
+                 filename*=utf-8''say%20%22hi%22%3B%20%C3%A9.txt; x=\"\"\r\n\
+                 Content-Type: text/plain\r\n\r\nnew bytes\r\n"
+            ),
+            "{body}"
+        );
+        // The other fields are unaffected.
+        assert!(body.contains("name=\"comment\"\r\n\r\nc\r\n"), "{body}");
+        assert!(
+            body.contains("name=\"minorEdit\"\r\n\r\ntrue\r\n"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_names_confluence_would_change_are_rejected() {
+        let server = wiremock::MockServer::start().await;
+        let (_dir, path) = local_file("local.txt");
+        let api = api_for(&server);
+
+        for name in ["", "  ", "a/b.txt", "a\\b.txt", "a\nb.txt", "a\u{7f}b"] {
+            for err in [
+                api.upload_attachment("12345", &path, Some(name), None, false)
+                    .await
+                    .unwrap_err(),
+                api.update_attachment("12345", "att-1", &path, Some(name), None, false)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    err.to_string().starts_with("Invalid attachment filename"),
+                    "{name:?}: {err}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_reports_a_different_stored_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "att-9", "title": "Report.txt"}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, path) = local_file("report.txt");
+
+        let err = api_for(&server)
+            .upload_attachment("12345", &path, None, None, false)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("att-9"), "{err}");
     }
 
     #[tokio::test]
