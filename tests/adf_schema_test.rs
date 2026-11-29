@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::needless_collect)]
 
 use jiraiya::atlassian::adf::AdfDocument;
+use jiraiya::atlassian::adf_hints::hint_for;
 use jiraiya::atlassian::adf_schema::{
     permits_child, validate_document, AdfSchemaViolation, Quantifier, SCHEMA_VERSION,
 };
@@ -319,4 +320,81 @@ fn status_hex_color_survives_jfm_round_trip() {
     let rendered = adf_to_markdown(&doc).unwrap();
     assert_eq!(rendered, input);
     assert_eq!(markdown_to_adf(&rendered).unwrap(), doc);
+}
+
+/// Every panel type the pinned upstream schema lists can be written
+/// (issue #74).
+#[test]
+fn every_upstream_panel_type_validates() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/adf-schema/full.json")).unwrap();
+    let types = schema
+        .pointer("/definitions/panel_node/properties/attrs/properties/panelType/enum")
+        .and_then(serde_json::Value::as_array)
+        .unwrap();
+    assert!(types.iter().any(|t| t == "tip"), "{types:?}");
+    for panel_type in types {
+        let doc: AdfDocument = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "panel", "attrs": {"panelType": panel_type},
+                "content": [{"type": "paragraph"}]}]
+        }))
+        .unwrap();
+        assert_eq!(validate_document(&doc), vec![], "{panel_type}");
+    }
+}
+
+/// Confluence and JIRA refuse a document with `parameters` beside an expand's
+/// attributes, so it is refused here (issue #74).
+#[test]
+fn expand_parameters_are_flagged_via_public_api() {
+    let expand = |node_type: &str, extra: serde_json::Value| {
+        let mut node = serde_json::json!({"type": node_type, "attrs": {"title": "t"},
+            "content": [{"type": "paragraph"}]});
+        node.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        node
+    };
+    for (node_type, content) in [
+        (
+            "expand",
+            serde_json::json!([expand(
+                "expand",
+                serde_json::json!({"parameters": {"macroMetadata": {}}})
+            )]),
+        ),
+        (
+            "nestedExpand",
+            serde_json::json!([{"type": "table", "content": [{"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [
+                    expand("nestedExpand", serde_json::json!({"parameters": {}}))
+                ]}
+            ]}]}]),
+        ),
+    ] {
+        let doc: AdfDocument = serde_json::from_value(
+            serde_json::json!({"version": 1, "type": "doc", "content": content}),
+        )
+        .unwrap();
+        let violations = validate_document(&doc);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        match &violations[0] {
+            AdfSchemaViolation::InvalidAttr {
+                node_type: flagged,
+                attr_name,
+                ..
+            } => {
+                assert_eq!(flagged, node_type);
+                assert_eq!(attr_name, "parameters");
+            }
+            other => panic!("expected InvalidAttr, got {other:?}"),
+        }
+        assert!(hint_for(&violations[0]).unwrap().contains("params"));
+    }
+    let doc: AdfDocument = serde_json::from_value(serde_json::json!({"version": 1, "type": "doc",
+        "content": [expand("expand", serde_json::json!({}))]}))
+    .unwrap();
+    assert_eq!(validate_document(&doc), vec![]);
 }

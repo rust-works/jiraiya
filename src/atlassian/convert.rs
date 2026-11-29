@@ -4,7 +4,7 @@
 //! marks (bold, italic, code, strikethrough, links), images, lists, code
 //! blocks, blockquotes, horizontal rules, and tables.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tracing::{debug, warn};
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
@@ -216,6 +216,21 @@ fn find_container_end(lines: &[&str], start: usize, colon_count: usize) -> Optio
         i += 1;
     }
     None
+}
+
+/// Whether a line between the children of a layout, table or row holds nothing
+/// to lose: it is blank, or a closing fence with nothing to close.
+fn is_ignorable_in_container(line: &str) -> bool {
+    line.trim().is_empty() || is_container_close(line, 3)
+}
+
+/// The error for a line of `:::{container}` that belongs to none of its
+/// children, which would otherwise be dropped.
+fn stray_line(container: &str, holds: &str, line: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "`:::{container}` holds only {holds}, but has the line `{line}`; move it inside one, or \
+         out of the `:::{container}`"
+    )
 }
 
 /// Line-oriented state machine for parsing markdown into ADF block nodes.
@@ -1043,7 +1058,7 @@ impl<'a> MarkdownParser<'a> {
                 let inner_blocks =
                     MarkdownParser::with_depth(&inner_text, self.depth + 1).parse_blocks()?;
                 let mut node = AdfNode::expand(title, inner_blocks);
-                pass_through_expand_params(&d.attrs, &mut node);
+                pass_through_expand_params(&d.attrs, ":::expand", &mut node)?;
                 node
             }
             "nested-expand" => {
@@ -1051,7 +1066,7 @@ impl<'a> MarkdownParser<'a> {
                 let inner_blocks =
                     MarkdownParser::with_depth(&inner_text, self.depth + 1).parse_blocks()?;
                 let mut node = AdfNode::nested_expand(title, inner_blocks);
-                pass_through_expand_params(&d.attrs, &mut node);
+                pass_through_expand_params(&d.attrs, ":::nested-expand", &mut node)?;
                 node
             }
             "layout" => {
@@ -1090,12 +1105,8 @@ impl<'a> MarkdownParser<'a> {
                             node_attrs[key] = serde_json::Value::String(value.to_string());
                         }
                     }
-                    if let Some(params_str) = dir_attrs.get("params") {
-                        if let Ok(params_val) =
-                            serde_json::from_str::<serde_json::Value>(params_str)
-                        {
-                            node_attrs["parameters"] = params_val;
-                        }
+                    if let Some(params) = block_params(&d.attrs, ":::extension")? {
+                        node_attrs["parameters"] = params;
                     }
                 }
                 node
@@ -1134,13 +1145,14 @@ impl<'a> MarkdownParser<'a> {
         let lines: Vec<&str> = inner_text.lines().collect();
         let mut fences = FenceScanner::default();
         let mut i = 0;
+        let stray = |line: &str| stray_line("layout", "`:::column` containers", line);
 
         while i < lines.len() {
             if let Some(block) = fences.skip_block(&lines, i) {
-                if in_column {
-                    current_column_lines
-                        .extend(lines[i..block.end].iter().map(|l| (*l).to_string()));
+                if !in_column {
+                    return Err(stray(lines[i]));
                 }
+                current_column_lines.extend(lines[i..block.end].iter().map(|l| (*l).to_string()));
                 i = block.end;
                 continue;
             }
@@ -1148,7 +1160,7 @@ impl<'a> MarkdownParser<'a> {
             if let Some((col_d, _)) = try_parse_container_open(line) {
                 if col_d.name == "column" && depth == 0 {
                     // Flush previous column
-                    if in_column && !current_column_lines.is_empty() {
+                    if in_column {
                         let col_text = current_column_lines.join("\n");
                         let blocks =
                             MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
@@ -1194,12 +1206,14 @@ impl<'a> MarkdownParser<'a> {
             }
             if in_column {
                 current_column_lines.push(line.to_string());
+            } else if !is_ignorable_in_container(line) {
+                return Err(stray(line));
             }
             i += 1;
         }
 
         // Flush last column if no closing fence
-        if in_column && !current_column_lines.is_empty() {
+        if in_column {
             let col_text = current_column_lines.join("\n");
             let blocks = MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
             let mut col = AdfNode::layout_column(current_width, blocks);
@@ -1218,14 +1232,9 @@ impl<'a> MarkdownParser<'a> {
         );
         let mut rows = Vec::new();
         let lines: Vec<&str> = inner_text.lines().collect();
-        let mut fences = FenceScanner::default();
         let mut i = 0;
 
         while i < lines.len() {
-            if let Some(block) = fences.skip_block(&lines, i) {
-                i = block.end;
-                continue;
-            }
             let line = lines[i];
             if let Some((d, _)) = try_parse_container_open(line) {
                 if d.name == "tr" {
@@ -1259,6 +1268,10 @@ impl<'a> MarkdownParser<'a> {
                     continue;
                 }
             }
+            if !is_ignorable_in_container(line) {
+                let holds = "`:::tr` rows and a `:::caption`";
+                return Err(stray_line("table", holds, line));
+            }
             i += 1;
         }
 
@@ -1268,28 +1281,17 @@ impl<'a> MarkdownParser<'a> {
     /// Parses cells within a `:::tr` container until its closing fence.
     fn parse_directive_table_row(&self, lines: &[&str], start: usize) -> Result<(AdfNode, usize)> {
         let mut cells = Vec::new();
-        let mut fences = FenceScanner::default();
         let mut i = start;
-        let mut depth: usize = 0;
 
         while i < lines.len() {
-            if let Some(block) = fences.skip_block(lines, i) {
-                i = block.end;
-                continue;
-            }
             let line = lines[i];
             if is_container_close(line, 3) {
-                if depth == 0 {
-                    // End of :::tr
-                    i += 1;
-                    break;
-                }
-                depth -= 1;
+                // End of :::tr
                 i += 1;
-                continue;
+                break;
             }
             if let Some((d, _)) = try_parse_container_open(line) {
-                if depth == 0 && (d.name == "th" || d.name == "td") {
+                if d.name == "th" || d.name == "td" {
                     let is_header = d.name == "th";
                     let cell_attrs = d.attrs;
                     i += 1;
@@ -1299,7 +1301,9 @@ impl<'a> MarkdownParser<'a> {
                     i = next_i;
                     continue;
                 }
-                depth += 1;
+            }
+            if !is_ignorable_in_container(line) {
+                return Err(stray_line("tr", "`:::th` and `:::td` cells", line));
             }
             i += 1;
         }
@@ -1370,11 +1374,7 @@ impl<'a> MarkdownParser<'a> {
             "extension" => {
                 let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
                 let ext_key = d.attrs.as_ref().and_then(|a| a.get("key")).unwrap_or("");
-                let params = d
-                    .attrs
-                    .as_ref()
-                    .and_then(|a| a.get("params"))
-                    .and_then(|p| serde_json::from_str(p).ok());
+                let params = block_params(&d.attrs, "::extension")?;
                 let mut node = AdfNode::extension(ext_type, ext_key, params);
                 if let (Some(ref dir_attrs), Some(ref mut node_attrs)) = (&d.attrs, &mut node.attrs)
                 {
@@ -1435,23 +1435,31 @@ impl<'a> MarkdownParser<'a> {
         Some(node)
     }
 
-    fn try_table(&mut self) -> Result<Option<AdfNode>> {
-        let line = self.current_line();
-        if !line.contains('|') || !line.trim_start().starts_with('|') {
-            return Ok(None);
-        }
+    /// Returns `true` when the cursor is at the header row of a pipe table: a
+    /// line starting with `|` that has a separator row under it.
+    fn at_pipe_table(&self) -> bool {
+        !self.at_end()
+            && self.current_line().trim_start().starts_with('|')
+            && self
+                .lines
+                .get(self.pos + 1)
+                .is_some_and(|next| is_table_separator(next))
+    }
 
-        // Peek ahead to check for a separator row (indicates a table)
-        if self.pos + 1 >= self.lines.len() {
-            return Ok(None);
-        }
-        let next_line = self.lines[self.pos + 1];
-        if !is_table_separator(next_line) {
+    /// [`Self::at_pipe_table`] for a table under a line of a paragraph.  Its
+    /// separator row needs a dash, so that rows of blank cells stay the text
+    /// they are.
+    fn pipe_table_interrupts(&self) -> bool {
+        self.at_pipe_table() && self.lines[self.pos + 1].contains('-')
+    }
+
+    fn try_table(&mut self) -> Result<Option<AdfNode>> {
+        if !self.at_pipe_table() {
             return Ok(None);
         }
 
         // Parse header row
-        let header_cells = parse_table_row(line);
+        let header_cells = parse_table_row(self.current_line());
         self.advance(); // skip header
 
         // Parse separator row for column alignment
@@ -1563,11 +1571,13 @@ impl<'a> MarkdownParser<'a> {
             {
                 break;
             }
-            // An image or a block directive on a line of its own is not text of
-            // the paragraph before it.
+            // An image, a block directive or a table is not text of the
+            // paragraph before it.
             if !lines.is_empty()
                 && !is_hardbreak_cont
-                && (media::parse_media_single_from_line(line).is_some() || is_directive_block(line))
+                && (media::parse_media_single_from_line(line).is_some()
+                    || is_directive_block(line)
+                    || self.pipe_table_interrupts())
             {
                 break;
             }
@@ -2534,11 +2544,21 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                 }
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
             }
-            '!' if text[i..].starts_with("![") => {
-                // Inline image — skip the ! and let [ handle it next iteration
-                // (Images at block level are handled by try_image; inline images
-                // degrade to link text in ADF since inline media is complex)
-                chars.next();
+            '!' if try_parse_inline_image(text, i).is_some() => {
+                // Images at block level are handled by try_image.  An inline
+                // one degrades to a link, since inline media is complex: the
+                // `!` is dropped, and with no alt text the URL is the text.
+                flush_plain(text, plain_start, i, &mut nodes);
+                chars.next(); // consume the '!'
+                plain_start = i + 1;
+                if let Some((end, "", destination)) = try_parse_inline_image(text, i) {
+                    let href = &*unescape_destination(destination);
+                    nodes.push(AdfNode::text_with_marks(href, vec![AdfMark::link(href)]));
+                    while chars.peek().is_some_and(|&(idx, _)| idx < end) {
+                        chars.next();
+                    }
+                    plain_start = end;
+                }
             }
             'h' if auto_inline_card
                 && (text[i..].starts_with("http://") || text[i..].starts_with("https://")) =>
@@ -3027,6 +3047,16 @@ fn try_dispatch_inline_directive(
         "mention" => {
             let id = d.attrs.as_ref().and_then(|a| a.get("id")).unwrap_or("");
             let mut node = AdfNode::mention(id, &plain());
+            // A `text` attribute stands in for empty content, and a mention
+            // with neither has no `text`.
+            if content.is_empty() {
+                if let Some(node_attrs) = node.attrs.as_mut().and_then(|a| a.as_object_mut()) {
+                    match d.attrs.as_ref().and_then(|a| a.get("text")) {
+                        Some(text) => node_attrs.insert("text".to_string(), text.into()),
+                        None => node_attrs.remove("text"),
+                    };
+                }
+            }
             // Pass through optional userType and accessLevel
             if let Some(ref attrs) = d.attrs {
                 if let (Some(ref mut node_attrs), true) = (
@@ -3225,6 +3255,16 @@ fn find_closing_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Tries to parse the `![alt](url)` of an image among other text, starting at
+/// position `i`, returning what [`try_parse_link`] does.  One without a URL,
+/// such as a file attachment's `![](){…}`, is no link.
+fn try_parse_inline_image(text: &str, i: usize) -> Option<(usize, &str, &str)> {
+    if !text[i..].starts_with("![") {
+        return None;
+    }
+    try_parse_link(text, i + 1).filter(|(_, _, destination)| !destination.is_empty())
+}
+
 /// Tries to parse [text](url) starting at position `i`.  The destination is
 /// returned as written; see [`unescape_destination`].
 ///
@@ -3269,7 +3309,18 @@ pub fn adf_to_markdown(doc: &AdfDocument) -> Result<String> {
 pub fn adf_to_markdown_with_options(doc: &AdfDocument, opts: &RenderOptions) -> Result<String> {
     let mut output = String::new();
     render_block_children(&doc.content, &mut output, opts);
+    disarm_leading_rule(&mut output);
     Ok(output)
+}
+
+/// Writes a rule that starts the document as `***`.  A `---` line there opens
+/// frontmatter, so the blocks down to the next rule could be read as that and
+/// lost.  Nothing but a rule is written as such a line.
+fn disarm_leading_rule(markdown: &mut String) {
+    let start = markdown.len() - markdown.trim_start().len();
+    if markdown[start..].starts_with("---\n") {
+        markdown.replace_range(start..start + 3, "***");
+    }
 }
 
 /// Flattens an ADF document to plain text by concatenating all `text` nodes.
@@ -3314,23 +3365,32 @@ fn pass_through_local_id(dir_attrs: &Option<crate::atlassian::attrs::Attrs>, nod
     }
 }
 
+/// The JSON of a block directive's `params` attribute, or `None` when it names
+/// none.  Text that is not JSON is an error, so that it is never dropped.
+fn block_params(dir_attrs: &Option<Attrs>, directive: &str) -> Result<Option<serde_json::Value>> {
+    let params = dir_attrs.as_ref().and_then(|a| a.get("params"));
+    let Some(params) = params.filter(|params| !params.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_str(params).map(Some).with_context(|| {
+        format!("the `params` attribute of `{directive}` is not valid JSON: {params}")
+    })
+}
+
 /// Copies `localId` from directive attrs to an expand's attrs, and parses
 /// `params` JSON from directive attrs into the node's top-level `parameters`.
 ///
 /// The ADF schema has the `localId` among the attributes, and Confluence and
-/// JIRA refuse one beside them.
+/// JIRA refuse one beside them.  They refuse `parameters` too, which validation
+/// reports.
 fn pass_through_expand_params(
-    dir_attrs: &Option<crate::atlassian::attrs::Attrs>,
+    dir_attrs: &Option<Attrs>,
+    directive: &str,
     node: &mut AdfNode,
-) {
-    if let Some(ref attrs) = dir_attrs {
-        pass_through_local_id(dir_attrs, node);
-        if let Some(params_str) = attrs.get("params") {
-            if let Ok(params) = serde_json::from_str(params_str) {
-                node.parameters = Some(params);
-            }
-        }
-    }
+) -> Result<()> {
+    pass_through_local_id(dir_attrs, node);
+    node.parameters = block_params(dir_attrs, directive)?;
+    Ok(())
 }
 
 // listItem localId is emitted as trailing inline attrs on the item line
@@ -3454,6 +3514,15 @@ fn maybe_push_local_id(attrs: &serde_json::Value, parts: &mut Vec<String>, opts:
     }
 }
 
+/// What comes between two sibling blocks as they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// A blank line.
+    BlankLine,
+    /// Nothing: the second starts on the line after the first.
+    Adjacent,
+}
+
 /// Returns `true` when `node` must be rendered with a trailing
 /// `{list=separate}` marker because the very next sibling is a list the
 /// parser's list loop would otherwise swallow as more items of `node`
@@ -3468,14 +3537,16 @@ fn maybe_push_local_id(attrs: &serde_json::Value, parts: &mut Vec<String>, opts:
 /// * a bullet or task list followed by a bullet or task list — one
 ///   `parse_bullet_list` call runs them together (and would flip a
 ///   `bulletList` to a `taskList`, producing invalid ADF);
-/// * an ordered list followed by an ordered list whose start continues the
-///   numbering or restarts at `1.`  A restart at any other number is already
-///   read as a second list, so it needs no marker.
+/// * an ordered list followed by an ordered list.  With no blank line between
+///   them, as inside a blockquote or a list item, any two run together.  Across
+///   a blank line, only one whose start continues the numbering or restarts at
+///   `1.` does: a restart at any other number is already read as a second list,
+///   so it needs no marker.
 ///
 /// A list that renders no items at all needs no marker either — there is
 /// nothing to fuse, and the bare attrs line would only be re-read as a
 /// paragraph.
-fn needs_list_separator(node: &AdfNode, next: Option<&AdfNode>) -> bool {
+fn needs_list_separator(node: &AdfNode, next: Option<&AdfNode>, gap: Gap) -> bool {
     if !is_list_node_type(&node.node_type) || list_item_count(node) == 0 {
         return false;
     }
@@ -3488,6 +3559,9 @@ fn needs_list_separator(node: &AdfNode, next: Option<&AdfNode>) -> bool {
     match (node.node_type.as_str(), next.node_type.as_str()) {
         ("bulletList" | "taskList", "bulletList" | "taskList") => true,
         ("orderedList", "orderedList") => {
+            if gap == Gap::Adjacent {
+                return true;
+            }
             let start = ordered_list_start(node);
             let len = u32::try_from(list_item_count(node)).unwrap_or(u32::MAX);
             let next_start = ordered_list_start(next);
@@ -3503,7 +3577,7 @@ fn render_block_children(children: &[AdfNode], output: &mut String, opts: &Rende
         if i > 0 {
             output.push('\n');
         }
-        let separate = needs_list_separator(child, children.get(i + 1));
+        let separate = needs_list_separator(child, children.get(i + 1), Gap::BlankLine);
         render_block_node_separated(child, output, opts, separate);
     }
 }
@@ -3564,11 +3638,6 @@ fn paragraph_needs_directive_form(buf: &str) -> bool {
         return !buf.is_empty();
     }
     buf.starts_with([' ', '\t']) && !buf.contains('\n')
-}
-
-/// Renders a block-level ADF node to markdown.
-fn render_block_node(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
-    render_block_node_separated(node, output, opts, false);
 }
 
 /// Renders a block-level ADF node to markdown, optionally tagging it with the
@@ -3665,7 +3734,7 @@ fn render_block_node_separated(
                         output.push_str(">\n");
                     }
                     let mut inner = String::new();
-                    let separate = needs_list_separator(child, content.get(i + 1));
+                    let separate = needs_list_separator(child, content.get(i + 1), Gap::Adjacent);
                     render_block_node_separated(child, &mut inner, opts, separate);
                     for line in inner.lines() {
                         output.push_str("> ");
@@ -3715,13 +3784,14 @@ fn render_block_node_separated(
         }
         "taskList" => {
             if let Some(ref items) = node.content {
-                for item in items {
+                for (i, item) in items.iter().enumerate() {
                     if item.node_type == "taskList" {
                         // A nested taskList is a sibling child of the outer
                         // taskList — render it indented so it round-trips back
                         // as a taskList, not a taskItem (issue #506).
                         let mut nested = String::new();
-                        render_block_node(item, &mut nested, opts);
+                        let separate = needs_list_separator(item, items.get(i + 1), Gap::Adjacent);
+                        render_block_node_separated(item, &mut nested, opts, separate);
                         for line in nested.lines() {
                             output.push_str("  ");
                             output.push_str(line);
@@ -4243,7 +4313,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
                 render_list_item_content(child, output, opts);
             } else {
                 let mut nested = String::new();
-                let separate = needs_list_separator(child, content.get(i + 1));
+                let separate = needs_list_separator(child, content.get(i + 1), Gap::Adjacent);
                 render_block_node_separated(child, &mut nested, opts, separate);
                 for line in nested.lines() {
                     output.push_str("  ");
@@ -4262,7 +4332,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let mut buf = String::new();
         // A block-level first child can itself be a list that the next
         // sibling would fuse with (issue #1729).
-        let separate = needs_list_separator(first, content.get(1));
+        let separate = needs_list_separator(first, content.get(1), Gap::Adjacent);
         render_block_node_separated(first, &mut buf, opts, separate);
         let bare = AdfNode::text("");
         let ids = list_item_local_ids(item, &bare, opts);
@@ -4301,7 +4371,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         if child.node_type == "paragraph" && prev.node_type == "paragraph" {
             output.push_str("  \n");
         }
-        let separate = needs_list_separator(child, rest.get(i + 1));
+        let separate = needs_list_separator(child, rest.get(i + 1), Gap::Adjacent);
         let mut nested = String::new();
         render_block_node_separated(child, &mut nested, opts, separate);
         for line in nested.lines() {
@@ -4951,9 +5021,20 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             let multiline_link = marks
                 .iter()
                 .any(|m| m.mark_type == "link" && link_href(m).contains(['\n', '\r']));
-            if text.ends_with('\r') || (has_code && text.contains('\n')) || multiline_link {
+            // So is one with a mark, or part of a mark, that there is no syntax
+            // for.
+            let unwritable_mark = !marks.iter().all(is_writable_text_mark);
+            if text.ends_with('\r')
+                || (has_code && text.contains('\n'))
+                || multiline_link
+                || unwritable_mark
+            {
                 let mut unsupported = String::new();
                 render_unsupported_inline(node, &mut unsupported);
+                // Inside brackets, an attribute value's own must not be counted.
+                if output.is_bracketed() {
+                    unsupported = shield_quoted_values(&unsupported, BRACKET_CHARS).into_owned();
+                }
                 output.syntax(&unsupported);
                 return;
             }
@@ -4996,9 +5077,12 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             };
             render_marked_text(text, marks, output);
         }
-        // A line break has no syntax for a comment on it.  Formatting on one
-        // shows nothing, and is not written.
-        "hardBreak" if !node.marks.iter().flatten().any(holds_information) => {
+        // A line break has no syntax for a comment on it, nor for an id.
+        // Formatting on one shows nothing, and is not written.
+        "hardBreak"
+            if !node.marks.iter().flatten().any(holds_information)
+                && is_writable_hard_break(node, opts) =>
+        {
             output.syntax("\\\n");
         }
         other => {
@@ -5059,6 +5143,44 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             }
         }
     }
+}
+
+/// Whether JFM has syntax for all of a mark on text.  A link has only its
+/// destination: Jira keeps a `title`, `id`, `collection` and `occurrenceKey`
+/// besides, which there is nowhere to write.
+fn is_writable_text_mark(mark: &AdfMark) -> bool {
+    match mark.mark_type.as_str() {
+        "strong" | "em" | "code" | "strike" | "underline" | "subsup" | "textColor"
+        | "backgroundColor" | "annotation" => true,
+        "link" => mark
+            .attrs
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_none_or(|attrs| {
+                attrs
+                    .iter()
+                    .all(|(key, value)| key == "href" || key.starts_with("__") || value.is_null())
+            }),
+        _ => false,
+    }
+}
+
+/// Whether a `\` at the end of a line says all there is to say of a
+/// `hardBreak`.  Its `text` attribute can only be the line break itself.
+fn is_writable_hard_break(node: &AdfNode, opts: &RenderOptions) -> bool {
+    let Some(attrs) = node.attrs.as_ref() else {
+        return true;
+    };
+    let mut id = Vec::new();
+    maybe_push_local_id(attrs, &mut id, opts);
+    id.is_empty()
+        && attrs.as_object().is_some_and(|attrs| {
+            attrs.iter().all(|(key, value)| match key.as_str() {
+                "localId" => value.is_string() || value.is_null(),
+                "text" => value.as_str() == Some("\n"),
+                key => key.starts_with("__"),
+            })
+        })
 }
 
 /// Whether a mark on a node that is not text says something about the document,
@@ -5164,11 +5286,12 @@ fn render_non_text_inline_body(
                     .get("id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let text = attrs
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                let text = attrs.get("text").and_then(serde_json::Value::as_str);
                 let mut attr_parts = vec![format_kv("id", id)];
+                // Empty brackets stand for a mention that has no `text`.
+                if text == Some("") {
+                    attr_parts.push(format_quoted("text", ""));
+                }
                 if let Some(ut) = attrs.get("userType").and_then(serde_json::Value::as_str) {
                     attr_parts.push(format_kv("userType", ut));
                 }
@@ -5176,7 +5299,7 @@ fn render_non_text_inline_body(
                     attr_parts.push(format_kv("accessLevel", al));
                 }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
-                let text = escape_directive_text(text);
+                let text = escape_directive_text(text.unwrap_or(""));
                 output.push_str(&format!(":mention[{text}]{{{}}}", attr_parts.join(" ")));
             }
         }
@@ -9358,7 +9481,9 @@ mod tests {
             content: vec![AdfNode::rule()],
         };
         let md = adf_to_markdown(&doc).unwrap();
-        assert!(md.contains("---"));
+        // `---` at the start of a document would open frontmatter.
+        assert_eq!(md, "***\n");
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
     }
 
     #[test]
@@ -14527,10 +14652,9 @@ mod tests {
     }
 
     #[test]
-    fn render_marked_text_ignores_unknown_mark_types() {
-        // Unknown mark types fall through `render_marked_text`'s `_ =>`
-        // arm and are dropped; the rendered JFM must still produce the
-        // underlying text (and round-trip back to an unmarked text node).
+    fn text_with_an_unknown_mark_is_preserved_whole() {
+        // There is no syntax for a mark JFM does not know, so the node is
+        // kept as JSON rather than losing it.
         let doc = AdfDocument {
             version: 1,
             doc_type: "doc".to_string(),
@@ -14540,18 +14664,8 @@ mod tests {
             )])],
         };
         let md = adf_to_markdown(&doc).unwrap();
-        assert_eq!(md.trim(), "**hello**");
-        let rt = markdown_to_adf(&md).unwrap();
-        let node = &rt.content[0].content.as_ref().unwrap()[0];
-        assert_eq!(node.text.as_deref(), Some("hello"));
-        let mark_types: Vec<&str> = node
-            .marks
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|m| m.mark_type.as_str())
-            .collect();
-        assert_eq!(mark_types, vec!["strong"]);
+        assert!(md.starts_with(":adf-unsupported[]{json="), "{md}");
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
     }
 
     #[test]
@@ -17448,14 +17562,54 @@ mod tests {
     }
 
     #[test]
-    fn bodied_extension_malformed_params_ignored() {
-        // Malformed params JSON should be silently ignored, not crash
-        let md = ":::extension{type=com.atlassian.macro key=details params='not-valid-json'}\nContent\n:::\n";
-        let doc = markdown_to_adf(md).unwrap();
-        let attrs = doc.content[0].attrs.as_ref().unwrap();
-        assert_eq!(attrs["extensionKey"], "details");
-        // parameters should be absent since the JSON was invalid
-        assert!(attrs.get("parameters").is_none());
+    fn malformed_block_params_are_an_error() {
+        for (md, directive) in [
+            (
+                "::extension{type=t key=k params='{bad'}\n",
+                "::extension",
+            ),
+            (
+                ":::extension{type=t key=k params='not-valid-json'}\nContent\n:::\n",
+                ":::extension",
+            ),
+            (":::expand{params='{bad'}\nContent\n:::\n", ":::expand"),
+            (
+                "::::table\n:::tr\n:::td\n:::nested-expand{params='nope'}\nx\n:::\n:::\n:::\n::::\n",
+                ":::nested-expand",
+            ),
+            (
+                "- ::extension{type=t key=k params='{bad'}\n",
+                "::extension",
+            ),
+        ] {
+            let err = markdown_to_adf(md).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "the `params` attribute of `{directive}` is not valid JSON"
+                )),
+                "{md:?}: {err}"
+            );
+        }
+        // An empty value names no parameters, and loses nothing.
+        for md in [
+            "::extension{type=t key=k params=''}\n",
+            ":::extension{type=t key=k params=''}\nx\n:::\n",
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            assert!(doc.content[0]
+                .attrs
+                .as_ref()
+                .unwrap()
+                .get("parameters")
+                .is_none());
+        }
+        // JSON that is not an object is kept for validation to report.
+        let doc = markdown_to_adf("::extension{type=t key=k params='[1]'}\n").unwrap();
+        assert_eq!(
+            doc.content[0].attrs.as_ref().unwrap()["parameters"],
+            serde_json::json!([1])
+        );
+        assert!(!crate::atlassian::adf_schema::validate_document(&doc).is_empty());
     }
 
     #[test]

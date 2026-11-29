@@ -47,6 +47,7 @@ use std::sync::LazyLock;
 
 use serde_json::Value;
 
+use crate::atlassian::adf::AdfNode;
 use crate::atlassian::adf_schema::AdfSchemaViolation;
 
 // -----------------------------------------------------------------------------
@@ -193,7 +194,9 @@ pub struct AttrSchema {
 // Per-node attribute schemas
 // -----------------------------------------------------------------------------
 
-const ENUM_PANEL_TYPE: &[&str] = &["info", "note", "warning", "success", "error", "custom"];
+const ENUM_PANEL_TYPE: &[&str] = &[
+    "info", "note", "tip", "warning", "success", "error", "custom",
+];
 
 const ENUM_TASK_STATE: &[&str] = &["TODO", "DONE"];
 
@@ -573,6 +576,24 @@ pub fn attr_schema(node_type: &str) -> Option<&'static AttrSchema> {
 // -----------------------------------------------------------------------------
 // Attribute validation
 // -----------------------------------------------------------------------------
+
+/// Validates what a node has beside its `attrs`.
+///
+/// An expand takes no top-level `parameters`: the pinned schema allows no such
+/// field, and Confluence and JIRA refuse the whole document.
+pub fn validate_node_fields(node: &AdfNode, path: &[usize], out: &mut Vec<AdfSchemaViolation>) {
+    let expand = matches!(node.node_type.as_str(), "expand" | "nestedExpand");
+    if expand && node.parameters.is_some() {
+        out.push(AdfSchemaViolation::InvalidAttr {
+            node_type: node.node_type.clone(),
+            attr_name: "parameters".to_string(),
+            problem: AttrProblem::BadFormat {
+                reason: "Confluence and JIRA refuse `parameters` on an expand",
+            },
+            path: path.to_vec(),
+        });
+    }
+}
 
 /// Validates `attrs` against the schema for `node_type`, appending any
 /// violations to `out`.

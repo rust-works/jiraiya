@@ -349,7 +349,7 @@ ADF v1.
 | `em`              | `*italic*`                                              |
 | `code`            | `` `code` ``                                            |
 | `strike`          | `~~strikethrough~~`                                     |
-| `link`            | `[text](url)`                                           |
+| `link`            | `[text](url)` (a link with only an `href`)              |
 | `underline`       | `[text]{underline}`                                     |
 | `textColor`       | `:span[text]{color=#rrggbb}`                            |
 | `backgroundColor` | `:span[text]{bg=#rrggbb}`                               |
@@ -403,12 +403,17 @@ ADF v1.
 
 A node with an attribute or mark that its JFM syntax cannot express is written
 as JSON in an `adf-unsupported` block, or `:adf-unsupported[]{json="..."}`
-inline, so that nothing of it is lost. This covers blocks and images with other
-marks (such as `dataConsumer`), tables, panels, code blocks and layouts with
-attributes JFM does not know, media of type `link`, a link mark with more than
-an `href` on an image, an inline node that is not text with a link, border or
-data mark, and a line break with a comment on it. Attributes whose names start
-`__`, which Atlassian's editors add for their own use, are not carried.
+inline, so that nothing of it is lost. This covers blocks, images and text with
+other marks (such as `dataConsumer` and `fragment`), tables, panels, code blocks
+and layouts with attributes JFM does not know, media of type `link`, a link mark
+with more than an `href` on text or an image, an inline node that is not text
+with a link, border or data mark, and a line break with a comment on it or a
+`localId`. Attributes whose names start `__`, which Atlassian's editors add for
+their own use, are not carried.
+
+Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
+text with one of these is written as JSON. `[text](url "title")` is not a way to
+give one: the whole of what is between the parentheses is the destination.
 
 ### Unsupported Node Handling
 
@@ -636,6 +641,9 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
 - Name must be alphabetic characters and hyphens
 - Brackets in the content are counted; one that is escaped, or inside a code
   span, is text
+- A mention with no `text` is written `:mention[]{id=...}`, and one whose `text`
+  is empty `:mention[]{id=... text=""}`. Confluence and JIRA fill in the name of
+  either
 - The content of `:status`, `:mention`, `:placeholder`, `:date` and
   `:extension` is text, not markdown. In it a backslash before `\`, `[`, `]` or
   a backtick stands for that character, `\n` for a line break, and any other
@@ -663,6 +671,13 @@ See :extension[]{type=com.atlassian.confluence.macro.core key=anchor params='{"m
 - `localId` is optional
 - It can be written anywhere inline content can, including a table cell, a task
   item and a decision item
+
+### Block Macros
+
+`::extension{type=... key=...}` is an `extension`, and `:::extension{...}` a
+`bodiedExtension`. `params` holds their `parameters` as JSON. Text that is not
+JSON is an error, and a value that is not a JSON object is rejected when the
+document is validated.
 
 ### Link Destinations
 
@@ -711,6 +726,9 @@ This is an informational panel with **rich** content.
   only inside `:::layout`, and `:::caption` only directly after an image or
   inside `:::table`. One of these anywhere else, or a name JFM does not have, is
   an error: write `\:::name` to keep such a line as text
+- `:::layout` holds only `:::column`s, `:::table` only `:::tr` rows and a
+  `:::caption`, and `:::tr` only `:::th` and `:::td` cells. Any other line there,
+  besides a blank line or a closing fence, is an error
 
 ### Attribute Syntax
 
@@ -753,14 +771,18 @@ The converter uses a line-oriented parser that processes blocks in order:
 10. Paragraphs (default fallback)
 
 A paragraph ends at a line that is a block of its own, with or without a blank
-line before it: among others an image, a leaf directive, or the opening line of
-`:::panel`, `:::expand`, `:::nested-expand`, `:::layout`, `:::decisions`,
-`:::table` or `:::extension`. A line indented two spaces after a hard break is
-still the paragraph's text.
+line before it: among others an image, a leaf directive, the header row of a pipe
+table (a line starting `|` with a separator row such as `|---|` under it), or the
+opening line of `:::panel`, `:::expand`, `:::nested-expand`, `:::layout`,
+`:::decisions`, `:::table` or `:::extension`. A line indented two spaces after a
+hard break is still the paragraph's text.
 
 An image is a block when its line holds nothing but the image and its
 `{attrs}`. A line with other text beside the image is a paragraph, in which the
-image is read as a link.
+image is read as a link: `see ![logo](https://example.com/a.png)` is the text
+`see ` and a link `logo`, and an image with no alt text is a link whose text is
+its URL. An image with no URL, such as a file attachment, cannot be a link and
+stays as written. Write `\![` for a `!` before a link.
 
 ### Blocks in List Items
 
@@ -858,11 +880,14 @@ and for a nested list it is indented with the list it belongs to.
 It is emitted only where the parser would in fact have fused the two: a
 bullet or task list followed by a bullet or task list (one list loop parses
 both, and a checkbox marker would flip a `bulletList` into a `taskList`), or
-an ordered list followed by one whose start continues its numbering or
-restarts at `1.`. A list that renders no items never gets a marker.
+an ordered list followed by an ordered list. A list that renders no items never
+gets a marker.
 
-Two adjacent ordered lists fuse when the second continues the first's
-numbering **or** restarts at `1.` — CommonMark treats `1.` as a "don't-care"
+Where no blank line comes between two lists, as inside a blockquote or a list
+item, any two ordered lists fuse.
+
+Across a blank line, two ordered lists fuse when the second continues the
+first's numbering **or** restarts at `1.` — CommonMark treats `1.` as a "don't-care"
 number, and `1. 1. 1.` is the idiomatic way to write a list numbered by
 position. A restart at any other number — `1. a`, `2. b`, blank, `5. c` — is
 read as authored and stays two lists so the `5` survives. That is a
@@ -902,6 +927,8 @@ comment system. JFM preserves these marks for round-trip fidelity:
 - `:::panel` takes `type`, `icon`, `iconId`, `iconText` and `color` (the
   `panelType`, `panelIcon`, `panelIconId`, `panelIconText` and `panelColor`
   attributes).
+- `type` is `info`, `note`, `tip`, `warning`, `success`, `error` or `custom`.
+  JIRA keeps a `tip` panel as it is; Confluence stores it as `info`.
 - `:::column` takes `width`, `valign` (`top`, `middle` or `bottom`) and
   `localId`.
 
@@ -1139,9 +1166,14 @@ direct inline content.
 ### Special Cases
 
 - The `localId` of `expand` and `nestedExpand` is an attribute, written in the
-  directive alongside `title` and `params`. One found beside the attributes,
-  where Confluence and JIRA refuse it, is written the same way and read back
-  among them.
+  directive alongside `title`. One found beside the attributes, where Confluence
+  and JIRA refuse it, is written the same way and read back among them.
+- An expand takes no parameters: Confluence and JIRA refuse a document with
+  `parameters` beside an expand's attributes. Such a node is written with
+  `params`, so that it is not lost, and is rejected when the document is
+  validated.
+- A `hardBreak` with a `localId` is written as `adf-unsupported` JSON.
+  Confluence and JIRA discard that id.
 - `listItem` nodes with a `mediaSingle` first child preserve their `localId`
   in the trailing inline attributes.
 
@@ -1161,6 +1193,7 @@ Most are added only where the text would otherwise be read as markup:
 | `~~` or `~~~`, `~` in struck text| `\~\~`                   | Strikethrough and code fences     |
 | `[` that would open a link/span  | `see \[docs](below)`     | Spurious links and spans          |
 | `[` `]` in link text             | `\[` `\]`                 | Link syntax ambiguity             |
+| `!` before a link                | `\![docs](url)`          | The `!` read as an image's        |
 | Unpaired `[` `]` in a span       | `1\] item`               | Span or comment ending early      |
 | `{` right after a directive      | `\{`                     | Taken for the directive's attrs   |
 | `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
@@ -1197,6 +1230,9 @@ A paragraph of one line that starts with a space is written
 
 A text node that ends in a carriage return, or inline code that holds a line
 break, has no text form and is preserved as `:adf-unsupported[]{json="…"}`.
+
+A rule that starts a document is written `***`, because a `---` line there opens
+frontmatter.
 
 Escaping is applied only outside code spans and fenced code blocks, where the
 markdown parser would otherwise reinterpret the content.

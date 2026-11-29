@@ -14,7 +14,7 @@ use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
     is_table_separator, split_leading_item_ids, starts_nested_list, trailing_attrs,
     try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji_shortcode,
-    try_parse_link, MAX_NESTING_DEPTH,
+    try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::directive::{
@@ -109,6 +109,8 @@ impl InlineBuf {
                     // Read as the attributes of the syntax that ends just
                     // before: if they do not parse, neither does it.
                     b'{' => i > 0 && text.as_bytes()[i - 1] == b']' && !literal[i - 1],
+                    // Would make an image of the link after it, and be lost.
+                    b'!' => try_parse_inline_image(&text, i).is_some(),
                     // Two tildes start or end a strikethrough or a fence.
                     b'~' => {
                         let after = &text[i + 1..];
