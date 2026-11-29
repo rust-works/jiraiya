@@ -89,6 +89,40 @@ Page body content here.
 > frontmatter field — `instance` included — as optional, filling any gaps from
 > CLI flags, and even accepts a body with no frontmatter block at all.
 
+### Writing a Confluence Document Back
+
+`confluence write`, `confluence edit` and the `confluence_write` MCP tool write
+a document's body and title to the page they target. The page is read first, and
+the rest of the frontmatter is checked against it, so that nothing is dropped
+silently.
+
+| Frontmatter | On write                                                                          |
+|-------------|-----------------------------------------------------------------------------------|
+| body        | Replaces the page body                                                            |
+| `title`     | Applied. An empty title is reported and the current one kept                      |
+| `page_id`   | Must name the target page, or be removed                                          |
+| `instance`  | Must name the target site when the document has a `page_id`; otherwise a warning |
+| `type`      | Must be `confluence`                                                              |
+| `space_key` | Must be the page's space: a write cannot move a page to another space             |
+| `parent_id` | Must be the page's parent. Move a page with `confluence move`                     |
+| `status`    | Must be the page's status                                                         |
+| any other   | Rejected                                                                          |
+
+A key that is **omitted** is not checked. `instance` is compared by host and
+path, so a different scheme, letter case in the host, a trailing slash or a
+trailing `/wiki` does not matter.
+
+A document that describes another page, site or content type (`page_id`,
+`instance` or `type` differs) is refused. To copy its title and body onto the
+target anyway, pass `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
+the title and body are then applied, with a warning; `confluence edit` has no
+such override. Confluence requires titles to be unique within a space, so change
+the `title` when copying a page within one.
+
+Markdown without frontmatter (MCP only) and ADF input carry no metadata: only
+the body is written. A dry run reads the page and reports the same errors as the
+write; without credentials it only checks the input.
+
 ### Reading Custom Fields
 
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the

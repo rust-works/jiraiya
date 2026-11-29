@@ -16,6 +16,7 @@ pub mod auth;
 pub mod client;
 pub mod confluence_api;
 pub mod confluence_types;
+pub mod confluence_write;
 pub mod convert;
 pub mod create;
 pub mod custom_fields;

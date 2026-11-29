@@ -171,7 +171,7 @@ jiraiya confluence read 12345678 --version 3
 # Search, create, update
 jiraiya confluence search --space ENG --title auth
 jiraiya confluence create page.md --space ENG --title "New Page"
-jiraiya confluence write 12345678 page.md
+jiraiya confluence write 12345678 page.md   # refuses another page's document
 
 # Download a page tree, or a whole space, as JFM files. Pages inside folders
 # are included, and the command fails if anything could not be fetched
