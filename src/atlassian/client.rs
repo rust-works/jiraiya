@@ -3484,8 +3484,11 @@ mod tests {
     async fn update_sprint_success() {
         let server = wiremock::MockServer::start().await;
 
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "name": "Sprint 5 Updated", "state": "active"
+            })))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"id": 42, "name": "Sprint 5 Updated", "state": "active"}),
             ))
@@ -3511,8 +3514,15 @@ mod tests {
     async fn update_sprint_all_fields() {
         let server = wiremock::MockServer::start().await;
 
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "name": "Sprint 5",
+                "state": "active",
+                "startDate": "2026-05-01",
+                "endDate": "2026-05-14",
+                "goal": "Ship v2"
+            })))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"id": 42, "name": "Sprint 5", "state": "active"}),
             ))
@@ -3538,7 +3548,7 @@ mod tests {
     async fn update_sprint_api_error() {
         let server = wiremock::MockServer::start().await;
 
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/999"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .expect(1)
@@ -3551,6 +3561,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    /// A `PUT` would null every field left out of the body, so a one-field
+    /// update must be a `POST` carrying that field alone.
+    #[tokio::test]
+    async fn update_sprint_is_partial() {
+        for (name, state, goal, expected) in [
+            (
+                Some("Renamed"),
+                None,
+                None,
+                serde_json::json!({"name": "Renamed"}),
+            ),
+            (
+                None,
+                Some("closed"),
+                None,
+                serde_json::json!({"state": "closed"}),
+            ),
+            (None, None, Some(""), serde_json::json!({"goal": ""})),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+                .and(wiremock::matchers::body_json(expected))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            client
+                .update_sprint(42, name, state, None, None, goal)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -8253,7 +8299,11 @@ impl AtlassianClient {
         })
     }
 
-    /// Updates an existing sprint.
+    /// Updates an existing sprint, changing only the supplied fields.
+    ///
+    /// Jira's `PUT /rest/agile/1.0/sprint/{id}` replaces the whole sprint and
+    /// nulls every field absent from the body; the `POST` form is the partial
+    /// update.
     pub async fn update_sprint(
         &self,
         sprint_id: u64,
@@ -8292,7 +8342,7 @@ impl AtlassianClient {
         }
 
         let response = self
-            .put_json(&url, &serde_json::Value::Object(body))
+            .post_json(&url, &serde_json::Value::Object(body))
             .await?;
 
         Self::ensure_success(response).await?;

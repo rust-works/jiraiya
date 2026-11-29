@@ -356,6 +356,15 @@ async fn run_update_sprint(
     end_date: Option<&str>,
     goal: Option<&str>,
 ) -> Result<()> {
+    if [name, state, start_date, end_date, goal]
+        .iter()
+        .all(Option::is_none)
+    {
+        anyhow::bail!(
+            "Nothing to update: pass at least one of --name, --state, --start-date, \
+             --end-date, or --goal."
+        );
+    }
     client
         .update_sprint(sprint_id, name, state, start_date, end_date, goal)
         .await?;
@@ -955,7 +964,7 @@ mod tests {
     #[tokio::test]
     async fn run_update_sprint_success() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -976,7 +985,7 @@ mod tests {
     #[tokio::test]
     async fn run_update_sprint_api_error() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/999"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
@@ -987,6 +996,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn run_update_sprint_without_fields_makes_no_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_update_sprint(&client, 42, None, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing to update"));
     }
 
     /// Answering "y" takes the `GuardOutcome::Proceed` arm.

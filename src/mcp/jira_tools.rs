@@ -447,6 +447,15 @@ pub(crate) async fn sprint_update_yaml(
     end_date: Option<&str>,
     goal: Option<&str>,
 ) -> Result<String> {
+    if [name, state, start_date, end_date, goal]
+        .iter()
+        .all(Option::is_none)
+    {
+        return Err(anyhow!(
+            "Nothing to update: supply at least one of `name`, `state`, `start_date`, \
+             `end_date`, or `goal`."
+        ));
+    }
     client
         .update_sprint(sprint_id, name, state, start_date, end_date, goal)
         .await?;
@@ -1645,8 +1654,8 @@ impl JiraiyaServer {
     /// Tool: update sprint metadata or state.
     #[tool(
         description = "Update sprint name, state (`future`/`active`/`closed`), dates, or goal. \
-                       Returns YAML `{status: ok}`. Mirrors `jiraiya jira sprint \
-                       update`."
+                       Only the supplied fields change; at least one is required. Returns YAML \
+                       `{status: ok}`. Mirrors `jiraiya jira sprint update`."
     )]
     pub async fn jira_sprint_update(
         &self,
@@ -3071,7 +3080,7 @@ mod tests {
     #[tokio::test]
     async fn sprint_update_yaml_returns_status_ok() {
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
+        Mock::given(method("POST"))
             .and(path("/rest/agile/1.0/sprint/99"))
             .and(body_json(serde_json::json!({"state": "closed"})))
             .respond_with(ResponseTemplate::new(204))
@@ -3087,7 +3096,7 @@ mod tests {
     #[tokio::test]
     async fn sprint_update_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
-        Mock::given(method("PUT"))
+        Mock::given(method("POST"))
             .and(path("/rest/agile/1.0/sprint/99"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
             .mount(&server)
@@ -3097,6 +3106,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn sprint_update_yaml_without_fields_makes_no_request() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = sprint_update_yaml(&client, 99, None, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing to update"));
     }
 
     #[tokio::test]
