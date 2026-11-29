@@ -1,3 +1,6 @@
+use std::any::Any;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::process;
 use std::time::Instant;
 
@@ -12,6 +15,7 @@ fn main() {
     let command = resolve_command_path(&argv);
 
     init_tracing();
+    quiet_closed_output_panics();
 
     let cli = Cli::parse();
 
@@ -35,11 +39,13 @@ fn main() {
     // Time the whole command and append one invocation record after it returns.
     // Logging is best-effort and never affects the exit code.
     let start = Instant::now();
-    let result = runtime.block_on(cli.execute());
+    // `None` when the command was cut short by its output being closed.
+    let result = until_output_closes(|| runtime.block_on(cli.execute()));
 
     let (exit_code, error) = match &result {
-        Ok(()) => (0, None),
-        Err(e) => (1, Some(format!("{e:#}"))),
+        Some(Ok(())) => (0, None),
+        Some(Err(e)) => (1, Some(format!("{e:#}"))),
+        None => (CLOSED_OUTPUT_EXIT_CODE, None),
     };
     request_log::record_invocation(InvocationOutcome {
         command,
@@ -49,9 +55,62 @@ fn main() {
         duration: start.elapsed(),
     });
 
-    if let Err(e) = result {
-        die(&e);
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(e)) => die(&e),
+        None => process::exit(CLOSED_OUTPUT_EXIT_CODE),
     }
+}
+
+/// Exit status of a command cut short because the reader of its output went
+/// away, as in `jiraiya ... | head -1`: what a shell reports for a process
+/// ended by `SIGPIPE`.
+const CLOSED_OUTPUT_EXIT_CODE: i32 = 141;
+
+/// The operating system's codes for writing to a pipe nothing reads.
+const CLOSED_PIPE_OS_ERRORS: &[i32] = if cfg!(windows) { &[109, 232] } else { &[32] };
+
+/// Runs `command`, returning `None` if it stopped because its output was
+/// closed: a failed `print!`, which panics, or a write error saying so. Any
+/// other panic carries on.
+fn until_output_closes<F>(command: F) -> Option<anyhow::Result<()>>
+where
+    F: FnOnce() -> anyhow::Result<()>,
+{
+    match panic::catch_unwind(AssertUnwindSafe(command)) {
+        Ok(Err(e)) if is_closed_output_error(&e) => None,
+        Ok(result) => Some(result),
+        Err(payload) if is_closed_output_panic(payload.as_ref()) => None,
+        Err(payload) => panic::resume_unwind(payload),
+    }
+}
+
+/// Whether an error is a write to a closed pipe. Request failures are not
+/// [`io::Error`]s, so they are not mistaken for one.
+fn is_closed_output_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
+/// Whether a panic is `print!` or `eprint!` finding its pipe closed.
+fn is_closed_output_panic(payload: &(dyn Any + Send)) -> bool {
+    payload.downcast_ref::<String>().is_some_and(|message| {
+        message.starts_with("failed printing to ")
+            && CLOSED_PIPE_OS_ERRORS
+                .iter()
+                .any(|code| message.ends_with(&io::Error::from_raw_os_error(*code).to_string()))
+    })
+}
+
+/// Keeps the panic of a closed pipe off stderr; other panics report as usual.
+fn quiet_closed_output_panics() {
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        if !is_closed_output_panic(info.payload()) {
+            report(info);
+        }
+    }));
 }
 
 /// Resolves the clap subcommand path (e.g. `["jira","read"]`) by re-deriving
@@ -130,6 +189,43 @@ mod tests {
             let (filter, was_rejected) = resolve_filter(env);
             assert_eq!(filter.to_string(), expected);
             assert_eq!(was_rejected, rejected);
+        }
+    }
+
+    /// The message `println!` panics with when writing fails with `code`.
+    fn print_failure(code: i32) -> String {
+        format!(
+            "failed printing to stdout: {}",
+            io::Error::from_raw_os_error(code)
+        )
+    }
+
+    #[test]
+    fn a_command_stops_quietly_when_its_output_closes() {
+        for code in CLOSED_PIPE_OS_ERRORS {
+            let message = print_failure(*code);
+            assert!(until_output_closes(|| panic::panic_any(message)).is_none());
+        }
+        let error = || Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        assert!(until_output_closes(error).is_none());
+    }
+
+    #[test]
+    fn other_outcomes_are_unchanged() {
+        assert!(until_output_closes(|| Ok(())).unwrap().is_ok());
+        let failure = until_output_closes(|| Err(io::Error::other("disk full").into()));
+        assert_eq!(failure.unwrap().unwrap_err().to_string(), "disk full");
+    }
+
+    #[test]
+    fn other_panics_carry_on() {
+        // A print that failed for another reason, and an unrelated panic.
+        for message in [print_failure(28), "broken invariant".to_string()] {
+            let payload = panic::catch_unwind(|| {
+                let _ = until_output_closes(|| panic::panic_any(message.clone()));
+            })
+            .unwrap_err();
+            assert_eq!(payload.downcast_ref::<String>(), Some(&message));
         }
     }
 

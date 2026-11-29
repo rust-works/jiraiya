@@ -58,7 +58,7 @@ pub struct ListCommand {
     #[arg(long)]
     pub cursor: Option<String>,
 
-    /// Maximum number of spaces to return per page.
+    /// Maximum number of spaces to return per page (1-250), 0 for every space.
     #[arg(long, default_value_t = 25)]
     pub limit: u32,
 
@@ -186,8 +186,8 @@ pub struct PagesCommand {
     /// Space key whose pages to enumerate (e.g. `ENG`).
     pub key: String,
 
-    /// Filter by page status. Common values: `current`, `archived`, `draft`,
-    /// `trashed`. Passed through to the Confluence v2 API verbatim.
+    /// Filter by page status: `current`, `archived`, `trashed` or `deleted`.
+    /// Passed through to the Confluence v2 API, which cannot list drafts.
     #[arg(long)]
     pub status: Option<String>,
 
@@ -203,7 +203,8 @@ pub struct PagesCommand {
     #[arg(long)]
     pub cursor: Option<String>,
 
-    /// Maximum number of pages to return per response.
+    /// Maximum number of pages to return per response (1-250), 0 for every
+    /// page.
     #[arg(long, default_value_t = 25)]
     pub limit: u32,
 

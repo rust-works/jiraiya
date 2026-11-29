@@ -1,6 +1,8 @@
 //! `jiraiya completions <shell>` — emit a shell completion script generated
 //! from the live clap command tree.
 
+use std::io::Write as _;
+
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use clap_complete::{generate, Shell};
@@ -19,7 +21,10 @@ impl CompletionsCommand {
     /// Writes the completion script for `self.shell` to stdout.
     pub fn execute(self) -> Result<()> {
         let mut cmd = Cli::command();
-        generate(self.shell, &mut cmd, "jiraiya", &mut std::io::stdout());
+        // Generated in memory first: `generate` panics on a failed write.
+        let mut script = Vec::new();
+        generate(self.shell, &mut cmd, "jiraiya", &mut script);
+        std::io::stdout().write_all(&script)?;
         Ok(())
     }
 }

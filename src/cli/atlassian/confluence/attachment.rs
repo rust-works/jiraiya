@@ -175,7 +175,8 @@ pub struct ListCommand {
     #[arg(long)]
     pub cursor: Option<String>,
 
-    /// Maximum number of attachments to return per page.
+    /// Maximum number of attachments to return per page (1-250), 0 for every
+    /// attachment.
     #[arg(long, default_value_t = 25)]
     pub limit: u32,
 

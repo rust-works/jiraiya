@@ -50,14 +50,17 @@ pub struct WriteCommand {
     pub no_content: bool,
 
     /// Sets the assignee `accountId`. The empty string `""` clears the
-    /// assignee; `"-1"` triggers JIRA automatic assignment. Use
+    /// assignee; `-1` triggers JIRA automatic assignment. Use
     /// `jiraiya jira user search` to resolve a name or email
     /// to an `accountId`.
-    #[arg(long, value_name = "ACCOUNT_ID")]
+    // `allow_negative_numbers` keeps clap from reading `-1` as a flag.
+    #[arg(long, value_name = "ACCOUNT_ID", allow_negative_numbers = true)]
     pub assignee: Option<String>,
 
-    /// Sets the reporter `accountId`. Same conventions as `--assignee`.
-    #[arg(long, value_name = "ACCOUNT_ID")]
+    /// Sets the reporter `accountId`. The empty string `""` clears it where the
+    /// project allows an issue without one; there is no automatic reporter.
+    // Negative numbers reach JIRA, which says why it refuses them.
+    #[arg(long, value_name = "ACCOUNT_ID", allow_negative_numbers = true)]
     pub reporter: Option<String>,
 
     /// Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used
@@ -390,6 +393,25 @@ mod tests {
         assert!(err
             .to_string()
             .contains("--set-field is only supported with --format jfm"));
+    }
+
+    #[test]
+    fn user_flags_accept_the_automatic_assignee() {
+        for args in [
+            ["--assignee", "-1", "--reporter", "-1"].as_slice(),
+            &["--assignee=-1", "--reporter=-1"],
+        ] {
+            let parsed = WriteCommand::try_parse_from(
+                ["write", "PROJ-1"].into_iter().chain(args.iter().copied()),
+            )
+            .unwrap();
+            assert_eq!(parsed.assignee.as_deref(), Some("-1"));
+            assert_eq!(parsed.reporter.as_deref(), Some("-1"));
+        }
+        // Another flag is still not taken for a value.
+        for flag in ["--assignee", "--reporter"] {
+            assert!(WriteCommand::try_parse_from(["write", "PROJ-1", flag, "--force"]).is_err());
+        }
     }
 
     #[test]

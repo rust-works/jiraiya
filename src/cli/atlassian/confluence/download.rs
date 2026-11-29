@@ -63,7 +63,7 @@ pub struct DownloadCommand {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// Maximum concurrent downloads.
+    /// Maximum concurrent downloads, at least 1.
     #[arg(long, default_value_t = 8)]
     pub concurrency: usize,
 
@@ -218,6 +218,10 @@ impl DownloadCommand {
 
 /// Recursively downloads a Confluence page tree.
 pub async fn run_download(api: &Arc<ConfluenceApi>, params: &DownloadParams) -> Result<()> {
+    // With no permits, no page would ever be fetched.
+    if params.concurrency == 0 {
+        anyhow::bail!("Invalid concurrency 0: it must be at least 1");
+    }
     let semaphore = Arc::new(Semaphore::new(params.concurrency));
     let stats = Arc::new(DownloadStats::new());
     let log_entries: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1649,6 +1653,24 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         Arc::new(ConfluenceApi::new(client))
+    }
+
+    #[tokio::test]
+    async fn run_download_rejects_zero_concurrency_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            concurrency: 0,
+            ..base_params(dir.path(), server.uri())
+        };
+        let api = build_arc_api(&server);
+        let download = run_download(&api, &params);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), download)
+            .await
+            .expect("a download with no permits must not hang")
+            .unwrap_err();
+        assert!(err.to_string().contains("at least 1"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

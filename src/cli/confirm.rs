@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, Write};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 /// Outcome of a destructive-action guard.
 #[derive(Debug, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub enum GuardOutcome {
     Proceed,
     /// User declined the prompt; the guard already printed a cancellation
     /// notice. Caller should return `Ok(())` without performing the action.
+    /// Input that ends without an answer is an error instead.
     Cancelled,
     /// `--dry-run` was set; the guard already printed the preview. Caller
     /// should return `Ok(())` without invoking any API.
@@ -56,16 +57,39 @@ pub fn guard_destructive_with_io(
         return Ok(GuardOutcome::Proceed);
     }
 
-    write!(writer, "{}", opts.prompt)?;
+    if ask(opts.prompt, reader, writer)? {
+        Ok(GuardOutcome::Proceed)
+    } else {
+        Ok(GuardOutcome::Cancelled)
+    }
+}
+
+/// Asks a yes/no question. Only `y` agrees; any other answer declines, and
+/// prints `Cancelled.`.
+///
+/// # Errors
+///
+/// Fails when the input ends before an answer, as it does in a script, or when
+/// the command read its document from standard input: nobody declined, so the
+/// command must not report success.
+pub fn ask(prompt: &str, reader: &mut dyn BufRead, writer: &mut dyn Write) -> Result<bool> {
+    write!(writer, "{prompt}")?;
     writer.flush()?;
 
     let mut answer = String::new();
-    reader.read_line(&mut answer)?;
+    if reader.read_line(&mut answer)? == 0 {
+        // End the prompt's line, so the error starts on its own.
+        writeln!(writer)?;
+        bail!(
+            "Not confirmed: standard input ended before an answer (it is closed, or it supplied \
+             the document), so nothing was changed. Pass --force to proceed without asking"
+        );
+    }
     if answer.trim().eq_ignore_ascii_case("y") {
-        Ok(GuardOutcome::Proceed)
+        Ok(true)
     } else {
         writeln!(writer, "Cancelled.")?;
-        Ok(GuardOutcome::Cancelled)
+        Ok(false)
     }
 }
 
@@ -189,6 +213,27 @@ mod tests {
             guard_destructive_with_io(&opts("Delete? ", "Would delete."), &mut input, &mut output)
                 .unwrap();
         assert_eq!(outcome, GuardOutcome::Cancelled);
+    }
+
+    #[test]
+    fn input_that_ends_without_an_answer_is_an_error() {
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err =
+            guard_destructive_with_io(&opts("Delete? ", "Would delete."), &mut input, &mut output)
+                .unwrap_err();
+        assert!(err.to_string().contains("Pass --force"), "{err}");
+        // Nobody declined, so nothing says "Cancelled.".
+        assert_eq!(String::from_utf8(output).unwrap(), "Delete? \n");
+    }
+
+    #[test]
+    fn an_answer_without_a_newline_counts() {
+        for (answer, agreed) in [("y", true), ("n", false)] {
+            let mut input = Cursor::new(answer.as_bytes().to_vec());
+            let mut output = Vec::<u8>::new();
+            assert_eq!(ask("Delete? ", &mut input, &mut output).unwrap(), agreed);
+        }
     }
 
     // ── error propagation paths ────────────────────────────────────
