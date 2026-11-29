@@ -665,6 +665,122 @@ pub struct AgileSprintList {
     pub total: u32,
 }
 
+/// A board's configuration, from
+/// `GET /rest/agile/1.0/board/{boardId}/configuration`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileBoardConfig {
+    /// Board ID.
+    pub id: u64,
+    /// Board name.
+    pub name: String,
+    /// Board type (e.g., "scrum", "kanban", "simple"), when Jira reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_type: Option<String>,
+    /// The project or user the board belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<AgileBoardConfigLocation>,
+    /// ID of the saved filter that selects the board's issues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_id: Option<String>,
+    /// The kanban board's JQL sub-query, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_query: Option<String>,
+    /// Columns, in board order.
+    pub columns: Vec<AgileBoardColumn>,
+    /// What the column minimum and maximum count (`none`, `issueCount`,
+    /// `issueCountExclSubs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint_type: Option<String>,
+    /// How issues are estimated (scrum boards).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimation: Option<AgileBoardEstimation>,
+    /// ID of the custom field that holds the rank.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_field_id: Option<u64>,
+}
+
+/// The container a board belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgileBoardConfigLocation {
+    /// `project` or `user`.
+    #[serde(
+        rename(deserialize = "type"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub location_type: Option<String>,
+    /// Project key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Project or user ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Project or user name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// One column of a board.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileBoardColumn {
+    /// Column name.
+    pub name: String,
+    /// IDs of the statuses mapped to the column.
+    pub status_ids: Vec<String>,
+    /// Minimum issue count, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    /// Maximum issue count, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+}
+
+/// How a board estimates issues.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileBoardEstimation {
+    /// `none`, `issueCount` or `field`.
+    pub estimation_type: String,
+    /// The estimation field's ID, when the type is `field`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<String>,
+    /// The estimation field's display name, when the type is `field`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_name: Option<String>,
+}
+
+/// Where ranked issues go relative to another issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RankPosition {
+    /// Immediately before this issue (key or ID).
+    Before(String),
+    /// Immediately after this issue (key or ID).
+    After(String),
+}
+
+/// The outcome for one issue of a move or rank request.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileIssueResult {
+    /// The issue key, or the key or ID as given when Jira reported none.
+    pub issue: String,
+    /// Whether the issue was moved or ranked.
+    pub ok: bool,
+    /// Why it was not, as Jira reported it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Per-issue outcomes of a move or rank request, which Jira can apply to some
+/// issues and not others (HTTP 207).
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileIssueResults {
+    /// Number of issues moved or ranked.
+    pub succeeded: u32,
+    /// Number of issues that were not.
+    pub failed: u32,
+    /// One entry per issue, in request order.
+    pub issues: Vec<AgileIssueResult>,
+}
+
 /// A JIRA project version (release version), returned by
 /// `GET /rest/api/3/project/{projectIdOrKey}/version` and created via
 /// `POST /rest/api/3/version`.
@@ -1490,6 +1606,113 @@ pub(crate) struct AgileSprintEntry {
     #[serde(rename = "endDate")]
     pub(crate) end_date: Option<String>,
     pub(crate) goal: Option<String>,
+}
+
+/// One page of `GET /rest/software/1.0/board/{boardId}/backlog`, which pages
+/// by token rather than by offset.
+#[derive(Deserialize)]
+pub(crate) struct SoftwareBacklogPage {
+    #[serde(default)]
+    pub(crate) issues: Vec<JiraIssueEnvelope>,
+    #[serde(default)]
+    pub(crate) names: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "nextPageToken", default)]
+    pub(crate) next_page_token: Option<String>,
+    #[serde(rename = "isLast", default)]
+    pub(crate) is_last: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileBoardConfigResponse {
+    pub(crate) id: u64,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(rename = "type", default)]
+    pub(crate) board_type: Option<String>,
+    #[serde(default)]
+    pub(crate) location: Option<AgileBoardConfigLocation>,
+    #[serde(default)]
+    pub(crate) filter: Option<AgileIdRef>,
+    #[serde(rename = "subQuery", default)]
+    pub(crate) sub_query: Option<AgileSubQuery>,
+    #[serde(rename = "columnConfig", default)]
+    pub(crate) column_config: Option<AgileColumnConfig>,
+    #[serde(default)]
+    pub(crate) estimation: Option<AgileEstimationResponse>,
+    #[serde(default)]
+    pub(crate) ranking: Option<AgileRanking>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileIdRef {
+    pub(crate) id: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileSubQuery {
+    #[serde(default)]
+    pub(crate) query: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileColumnConfig {
+    #[serde(default)]
+    pub(crate) columns: Vec<AgileColumnResponse>,
+    #[serde(rename = "constraintType", default)]
+    pub(crate) constraint_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileColumnResponse {
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) statuses: Vec<AgileIdRef>,
+    #[serde(default)]
+    pub(crate) min: Option<u64>,
+    #[serde(default)]
+    pub(crate) max: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileEstimationResponse {
+    #[serde(rename = "type", default)]
+    pub(crate) estimation_type: String,
+    #[serde(default)]
+    pub(crate) field: Option<AgileEstimationField>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileEstimationField {
+    #[serde(rename = "fieldId", default)]
+    pub(crate) field_id: Option<String>,
+    #[serde(rename = "displayName", default)]
+    pub(crate) display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileRanking {
+    #[serde(rename = "rankCustomFieldId", default)]
+    pub(crate) rank_custom_field_id: Option<u64>,
+}
+
+/// The body of a 207 answer to a move or rank request.
+#[derive(Deserialize)]
+pub(crate) struct AgileIssueStatusResponse {
+    #[serde(default)]
+    pub(crate) entries: Vec<AgileIssueStatusEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileIssueStatusEntry {
+    #[serde(rename = "issueKey", default)]
+    pub(crate) issue_key: Option<String>,
+    #[serde(rename = "issueId", default)]
+    pub(crate) issue_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) status: u16,
+    #[serde(default)]
+    pub(crate) errors: Vec<String>,
 }
 
 #[derive(Deserialize)]
