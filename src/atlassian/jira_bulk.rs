@@ -1,0 +1,1860 @@
+//! Jira bulk operations: moving issues, bulk transitions and edits, the
+//! asynchronous task they return, and the sequential bulk create.
+//!
+//! The move, transition and edit endpoints under `/rest/api/3/bulk/issues/`
+//! each take up to [`MAX_BULK_ISSUES`] issues and answer `201 {"taskId": …}`;
+//! the work then runs in the background and `GET /rest/api/3/bulk/queue/{id}`
+//! reports its progress ([`BulkTaskProgress`]).
+//!
+//! The request bodies are built by pure functions ([`move_request_body`],
+//! [`transition_request_body`], [`edit_request_body`]) so that a dry run can
+//! show exactly what would be sent, and tests can assert it.
+//!
+//! Observed on a Cloud site, where it differs from the published schema:
+//!
+//! - The move mapping property is `targetToSourcesMapping`; the schema's
+//!   `required` list names `targetToMultipleSourceMapping`, which the API
+//!   rejects. Each mapping's issue list is `issueIdsOrKeys`, not the
+//!   `issueIdOrKeys` its `required` list names.
+//! - The task's `created`, `started` and `updated` are epoch milliseconds, not
+//!   the declared `date-time` strings.
+//!
+//! [`run_bulk_create`] is not one of these endpoints: it creates issues and
+//! links one request at a time. It lives here so the `jiraiya jira bulk create`
+//! command and the `jira_bulk_create` MCP tool share it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::atlassian::adf_validated::body_to_validated_adf;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_types::JiraCreatedIssue;
+use crate::atlassian::request_url::{path_segment, query_list, query_value};
+
+/// The most issues one bulk operation takes.
+pub const MAX_BULK_ISSUES: usize = 1000;
+
+/// How often [`wait_for_bulk_task`] polls by default.
+pub const WAIT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long [`wait_for_bulk_task`] waits by default before giving up.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The most result pages a cursor-paged discovery request follows, a guard
+/// against a cursor that never ends.
+const MAX_PAGES: usize = 100;
+
+// ── selecting issues ───────────────────────────────────────────────────────
+
+/// Resolves the issues a bulk operation acts on: the `keys` given, or the
+/// issues `jql` matches (exactly one of the two).
+///
+/// Keys are trimmed, blanks dropped and duplicates removed, keeping the first
+/// occurrence's position.
+///
+/// # Errors
+///
+/// When both or neither are given, when the query matches nothing, or when the
+/// selection exceeds [`MAX_BULK_ISSUES`].
+pub async fn resolve_issue_selection(
+    client: &AtlassianClient,
+    keys: &[String],
+    jql: Option<&str>,
+) -> Result<Vec<String>> {
+    let keys = dedup_keys(keys);
+    let jql = jql.map(str::trim).filter(|q| !q.is_empty());
+    let selected = match (keys.is_empty(), jql) {
+        (false, Some(_)) => bail!("Pass issue keys or a JQL query, not both"),
+        (true, None) => bail!("Name the issues: pass one or more issue keys, or a JQL query"),
+        (false, None) => keys,
+        (true, Some(query)) => {
+            // One more than the limit, to tell "exactly 1,000" from "too many".
+            let limit = u32::try_from(MAX_BULK_ISSUES + 1).unwrap_or(u32::MAX);
+            let found = client.search_issues(query, limit, &[]).await?;
+            if found.issues.is_empty() {
+                bail!("The JQL query matched no issues: {query}");
+            }
+            if found.issues.len() > MAX_BULK_ISSUES {
+                bail!(
+                    "The JQL query matched more than {MAX_BULK_ISSUES} issues, the most one bulk \
+                     operation takes; narrow the query"
+                );
+            }
+            found.issues.into_iter().map(|issue| issue.key).collect()
+        }
+    };
+    if selected.len() > MAX_BULK_ISSUES {
+        bail!(
+            "{} issues were named; one bulk operation takes at most {MAX_BULK_ISSUES}",
+            selected.len()
+        );
+    }
+    Ok(selected)
+}
+
+/// Trims `keys`, drops blanks and removes duplicates, keeping order.
+fn dedup_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    keys.iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty() && seen.insert(k.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Names up to ten of `keys` for a prompt or summary, with a count of the rest:
+/// `PROJ-1, PROJ-2 and 3 more`.
+#[must_use]
+pub fn describe_keys(keys: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let shown = keys
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if keys.len() > SHOWN {
+        format!("{shown} and {} more", keys.len() - SHOWN)
+    } else {
+        shown
+    }
+}
+
+/// `1 issue` or `N issues`.
+#[must_use]
+pub fn issue_count(n: usize) -> String {
+    if n == 1 {
+        "1 issue".to_string()
+    } else {
+        format!("{n} issues")
+    }
+}
+
+// ── the asynchronous operations ────────────────────────────────────────────
+
+/// One of the bulk operations that run as a background task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkOperation {
+    /// `POST /rest/api/3/bulk/issues/move`.
+    Move,
+    /// `POST /rest/api/3/bulk/issues/transition`.
+    Transition,
+    /// `POST /rest/api/3/bulk/issues/fields`.
+    Edit,
+}
+
+impl BulkOperation {
+    /// The API path the operation is submitted to, relative to the instance.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Move => "/rest/api/3/bulk/issues/move",
+            Self::Transition => "/rest/api/3/bulk/issues/transition",
+            Self::Edit => "/rest/api/3/bulk/issues/fields",
+        }
+    }
+
+    /// The operation's name in messages (`move`, `transition`, `edit`).
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Transition => "transition",
+            Self::Edit => "edit",
+        }
+    }
+}
+
+/// The task a submitted bulk operation runs as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkTaskSubmitted {
+    /// The task ID, for [`AtlassianClient::bulk_task_progress`].
+    #[serde(rename(deserialize = "taskId"))]
+    pub task_id: String,
+}
+
+/// The progress, or the result, of a bulk task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BulkTaskProgress {
+    /// The task ID.
+    pub task_id: String,
+    /// `ENQUEUED`, `RUNNING`, `COMPLETE`, `FAILED`, `CANCEL_REQUESTED`,
+    /// `CANCELLED` or `DEAD`.
+    pub status: String,
+    /// Progress as a percentage.
+    pub progress_percent: u64,
+    /// How many issues the operation was attempted on.
+    pub total_issue_count: u64,
+    /// IDs of the issues the operation succeeded on (that the user can view).
+    pub processed_issue_ids: Vec<u64>,
+    /// Issue ID to the reasons the operation failed on it (for issues the
+    /// user can view).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_issues: BTreeMap<String, Vec<String>>,
+    /// Issues that were invalid or that the user cannot view.
+    pub invalid_or_inaccessible_issue_count: u64,
+    /// When the task was submitted, RFC 3339.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    /// When the task started, RFC 3339.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    /// When the progress was last updated, RFC 3339.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+}
+
+impl BulkTaskProgress {
+    /// Whether the task has stopped running, successfully or not.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "COMPLETE" | "FAILED" | "CANCELLED" | "DEAD"
+        )
+    }
+
+    /// Why a finished task did not fully succeed, or `None` when it completed
+    /// on every issue.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        if self.status != "COMPLETE" {
+            return Some(format!(
+                "Bulk task {} ended with status {}",
+                self.task_id, self.status
+            ));
+        }
+        let failed = self.failed_issues.len();
+        let invalid = self.invalid_or_inaccessible_issue_count;
+        if failed == 0 && invalid == 0 {
+            return None;
+        }
+        Some(format!(
+            "Bulk task {} completed, but failed on {} and skipped {} that {} invalid or \
+             inaccessible",
+            self.task_id,
+            issue_count(failed),
+            issue_count(usize::try_from(invalid).unwrap_or(usize::MAX)),
+            if invalid == 1 { "was" } else { "were" },
+        ))
+    }
+}
+
+/// `GET /rest/api/3/bulk/queue/{taskId}` as sent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTaskProgressRaw {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    progress_percent: Option<u64>,
+    #[serde(default)]
+    total_issue_count: Option<u64>,
+    #[serde(default)]
+    processed_accessible_issues: Vec<u64>,
+    #[serde(default)]
+    failed_accessible_issues: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    invalid_or_inaccessible_issue_count: Option<u64>,
+    #[serde(default)]
+    created: Option<serde_json::Value>,
+    #[serde(default)]
+    started: Option<serde_json::Value>,
+    #[serde(default)]
+    updated: Option<serde_json::Value>,
+}
+
+/// Renders a task timestamp: epoch milliseconds (what the API sends) become
+/// RFC 3339; a string (what the schema declares) is kept as it is.
+fn task_timestamp(value: Option<serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::Number(n) => {
+            let millis = n.as_i64()?;
+            jiff::Timestamp::from_millisecond(millis)
+                .ok()
+                .map(crate::utils::time::rfc3339)
+        }
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Polls `task_id` every `interval` until it finishes, or fails once `timeout`
+/// has passed.
+///
+/// # Errors
+///
+/// When a request fails, or the task is still running after `timeout`.
+pub async fn wait_for_bulk_task(
+    client: &AtlassianClient,
+    task_id: &str,
+    interval: Duration,
+    timeout: Duration,
+) -> Result<BulkTaskProgress> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let progress = client.bulk_task_progress(task_id).await?;
+        if progress.is_finished() {
+            return Ok(progress);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "Bulk task {task_id} has not finished after {} s (status {}, {}%); check it later \
+                 with `jiraiya jira bulk status {task_id}`",
+                timeout.as_secs(),
+                progress.status,
+                progress.progress_percent
+            );
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+// ── move ───────────────────────────────────────────────────────────────────
+
+/// An issue type a project offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIssueType {
+    /// Issue type ID.
+    pub id: String,
+    /// Issue type name.
+    pub name: String,
+    /// Whether it is a subtask type.
+    #[serde(default)]
+    pub subtask: bool,
+}
+
+/// `GET /rest/api/3/project/{key}`, the part that lists issue types.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectIssueTypesRaw {
+    #[serde(default)]
+    issue_types: Vec<ProjectIssueType>,
+}
+
+/// Picks the issue type `target` names, by exact ID or case-insensitive name.
+///
+/// # Errors
+///
+/// When nothing matches, or a name matches more than one type; the message
+/// lists the project's issue types.
+pub fn resolve_issue_type<'a>(
+    project: &str,
+    target: &str,
+    types: &'a [ProjectIssueType],
+) -> Result<&'a ProjectIssueType> {
+    if let Some(t) = types.iter().find(|t| t.id == target) {
+        return Ok(t);
+    }
+    let matches: Vec<_> = types
+        .iter()
+        .filter(|t| t.name.eq_ignore_ascii_case(target))
+        .collect();
+    let available = || {
+        types
+            .iter()
+            .map(|t| format!("\"{}\" (id: {})", t.name, t.id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => bail!(
+            "Project {project} has no issue type \"{target}\". Its issue types: {}",
+            if types.is_empty() {
+                "none".to_string()
+            } else {
+                available()
+            }
+        ),
+        _ => bail!(
+            "More than one issue type in project {project} is called \"{target}\"; pass its ID. \
+             Its issue types: {}",
+            available()
+        ),
+    }
+}
+
+/// The body of `POST /rest/api/3/bulk/issues/move`: every issue in `keys` to
+/// `project` and `issue_type_id`, under `parent` when given.
+///
+/// The `infer*Defaults` flags are all `true`: field values are kept, statuses
+/// the target workflow lacks go to its initial status, and subtasks follow
+/// their parent with the target's default subtask type.
+///
+/// # Errors
+///
+/// When the project, type or parent contains a comma, which would corrupt the
+/// `<project>,<issueTypeId>[,<parent>]` mapping key.
+pub fn move_request_body(
+    keys: &[String],
+    project: &str,
+    issue_type_id: &str,
+    parent: Option<&str>,
+    notify: bool,
+) -> Result<serde_json::Value> {
+    for (what, value) in [
+        ("project", Some(project)),
+        ("issue type ID", Some(issue_type_id)),
+        ("parent", parent),
+    ] {
+        if value.is_some_and(|v| v.contains(',')) {
+            bail!("Invalid {what} {value:?}: it must not contain a comma");
+        }
+    }
+    let mut target = format!("{project},{issue_type_id}");
+    if let Some(parent) = parent {
+        target.push(',');
+        target.push_str(parent);
+    }
+    let mut mapping = serde_json::Map::new();
+    mapping.insert(
+        target,
+        serde_json::json!({
+            "inferClassificationDefaults": true,
+            "inferFieldDefaults": true,
+            "inferStatusDefaults": true,
+            "inferSubtaskTypeDefault": true,
+            "issueIdsOrKeys": keys,
+        }),
+    );
+    Ok(serde_json::json!({
+        "sendBulkNotification": notify,
+        "targetToSourcesMapping": mapping,
+    }))
+}
+
+// ── transition ─────────────────────────────────────────────────────────────
+
+/// Issues that share a workflow, and the transitions they can all take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BulkTransitionGroup {
+    /// The issue keys in this workflow.
+    pub issues: Vec<String>,
+    /// Transitions common to these issues that need no field input.
+    pub transitions: Vec<BulkTransitionOption>,
+    /// Whether the workflow has transitions left out of `transitions`
+    /// (because they need field input or not every issue can take them).
+    pub filtered: bool,
+}
+
+/// A transition available to a [`BulkTransitionGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BulkTransitionOption {
+    /// Transition ID.
+    pub id: String,
+    /// Transition name.
+    pub name: String,
+    /// The status it leads to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_status: Option<String>,
+}
+
+/// `GET /rest/api/3/bulk/issues/transition` as sent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTransitionsRaw {
+    #[serde(default)]
+    available_transitions: Vec<BulkTransitionGroupRaw>,
+    #[serde(default)]
+    starting_after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTransitionGroupRaw {
+    #[serde(default)]
+    issues: Vec<String>,
+    #[serde(default)]
+    transitions: Vec<BulkTransitionRaw>,
+    #[serde(default)]
+    is_transitions_filtered: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTransitionRaw {
+    transition_id: serde_json::Value,
+    #[serde(default)]
+    transition_name: String,
+    #[serde(default)]
+    to: Option<BulkTransitionToRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkTransitionToRaw {
+    #[serde(default)]
+    status_name: Option<String>,
+}
+
+/// An ID the API sends as a number or a string, as a string.
+fn id_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// One `bulkTransitionInputs` entry: the issues of one workflow and the
+/// transition they take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedTransition {
+    /// Transition ID.
+    pub transition_id: String,
+    /// Transition name.
+    pub transition_name: String,
+    /// The issues that take it.
+    pub issues: Vec<String>,
+}
+
+/// Resolves `target` (a transition name, any case, or ID) in each workflow
+/// group, so one request can transition issues in different workflows.
+///
+/// # Errors
+///
+/// When a group has no matching transition, or a name matches more than one
+/// of a group's transitions; the message lists what each such group offers.
+pub fn plan_bulk_transition(
+    target: &str,
+    groups: &[BulkTransitionGroup],
+) -> Result<Vec<PlannedTransition>> {
+    let mut planned = Vec::new();
+    let mut problems = Vec::new();
+    for group in groups.iter().filter(|g| !g.issues.is_empty()) {
+        let by_id = group.transitions.iter().find(|t| t.id == target);
+        let by_name: Vec<_> = group
+            .transitions
+            .iter()
+            .filter(|t| t.name.eq_ignore_ascii_case(target))
+            .collect();
+        let chosen = match (by_id, by_name.as_slice()) {
+            (Some(t), _) => Some(t),
+            (None, [t]) => Some(*t),
+            _ => None,
+        };
+        if let Some(t) = chosen {
+            planned.push(PlannedTransition {
+                transition_id: t.id.clone(),
+                transition_name: t.name.clone(),
+                issues: group.issues.clone(),
+            });
+        } else {
+            let available = group
+                .transitions
+                .iter()
+                .map(|t| format!("\"{}\" (id: {})", t.name, t.id))
+                .collect::<Vec<_>>();
+            let reason = if by_name.len() > 1 {
+                "more than one transition has that name; pass its ID"
+            } else {
+                "no transition matches"
+            };
+            problems.push(format!(
+                "{}: {reason}. Available: {}",
+                describe_keys(&group.issues),
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        bail!(
+            "Cannot transition every issue with \"{target}\" (bulk transitions offer only those \
+             that need no field input):\n  {}",
+            problems.join("\n  ")
+        );
+    }
+    if planned.is_empty() {
+        bail!("No transitions are available for the selected issues");
+    }
+    Ok(planned)
+}
+
+/// The body of `POST /rest/api/3/bulk/issues/transition`.
+#[must_use]
+pub fn transition_request_body(plan: &[PlannedTransition], notify: bool) -> serde_json::Value {
+    let inputs: Vec<_> = plan
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "selectedIssueIdsOrKeys": p.issues,
+                "transitionId": p.transition_id,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "sendBulkNotification": notify,
+        "bulkTransitionInputs": inputs,
+    })
+}
+
+// ── edit ───────────────────────────────────────────────────────────────────
+
+/// A field that can be bulk edited for a set of issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BulkEditableField {
+    /// Field ID, as `selectedActions` and `fieldId` take it.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// The field's type.
+    #[serde(rename = "type")]
+    pub field_type: String,
+    /// Whether the field is required.
+    pub required: bool,
+    /// For a multi-value field, the edits it takes (`ADD`, `REMOVE`,
+    /// `REPLACE`, `REMOVE_ALL`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub multi_select_options: Vec<String>,
+    /// Why the field cannot be edited for these issues, when it cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+/// `GET /rest/api/3/bulk/issues/fields` as sent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkEditFieldsRaw {
+    #[serde(default)]
+    fields: Vec<BulkEditFieldRaw>,
+    #[serde(default)]
+    starting_after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkEditFieldRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "type")]
+    field_type: String,
+    #[serde(default)]
+    is_required: bool,
+    #[serde(default)]
+    multi_select_field_options: Option<Vec<String>>,
+    #[serde(default)]
+    unavailable_message: Option<String>,
+}
+
+impl From<BulkEditFieldRaw> for BulkEditableField {
+    fn from(raw: BulkEditFieldRaw) -> Self {
+        Self {
+            id: raw.id,
+            name: raw.name,
+            field_type: raw.field_type,
+            required: raw.is_required,
+            multi_select_options: raw.multi_select_field_options.unwrap_or_default(),
+            // The message carries `{0}…{1}` placeholders for markup.
+            unavailable: raw
+                .unavailable_message
+                .map(|m| m.replace("{0}", "").replace("{1}", ""))
+                .filter(|m| !m.is_empty()),
+        }
+    }
+}
+
+/// The `selectedActions` that `edits` (an `editedFieldsInput` object) needs:
+/// every `fieldId` in it, plus the field IDs of the entries that carry none.
+///
+/// # Errors
+///
+/// When `edits` is not a non-empty object, or an entry names no field.
+pub fn derive_edit_actions(edits: &serde_json::Value) -> Result<Vec<String>> {
+    let Some(entries) = edits.as_object() else {
+        bail!("The edits must be a JSON object (the API's `editedFieldsInput`)");
+    };
+    if entries.is_empty() {
+        bail!("The edits are empty: name at least one field to change");
+    }
+    let mut actions: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        if !actions.iter().any(|a| a == id) {
+            actions.push(id.to_string());
+        }
+    };
+    for (key, value) in entries {
+        let fixed = match key.as_str() {
+            "priority" => Some("priority"),
+            "issueType" => Some("issuetype"),
+            "status" => Some("status"),
+            "originalEstimateField" => Some("timeoriginalestimate"),
+            "timeTrackingField" => Some("timetracking"),
+            _ => None,
+        };
+        if let Some(id) = fixed {
+            push(id);
+            continue;
+        }
+        let items: Vec<&serde_json::Value> = match value {
+            serde_json::Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("fieldId").and_then(serde_json::Value::as_str))
+            .collect();
+        if ids.is_empty() {
+            bail!(
+                "Cannot tell which field `{key}` edits: it has no `fieldId`. Add one, or name the \
+                 fields to edit (`--action` on the command line, `actions` in the MCP tool)"
+            );
+        }
+        for id in ids {
+            push(id);
+        }
+    }
+    Ok(actions)
+}
+
+/// The body of `POST /rest/api/3/bulk/issues/fields`.
+#[must_use]
+pub fn edit_request_body(
+    keys: &[String],
+    edits: &serde_json::Value,
+    actions: &[String],
+    notify: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "editedFieldsInput": edits,
+        "selectedActions": actions,
+        "selectedIssueIdsOrKeys": keys,
+        "sendBulkNotification": notify,
+    })
+}
+
+// ── client methods ─────────────────────────────────────────────────────────
+
+impl AtlassianClient {
+    /// Lists every issue type of a project, from `GET /rest/api/3/project/{key}`.
+    ///
+    /// Unlike [`Self::get_project_issue_types`], which lists only the types
+    /// the caller may create, this is the project's whole issue type scheme.
+    pub async fn get_project_all_issue_types(
+        &self,
+        project: &str,
+    ) -> Result<Vec<ProjectIssueType>> {
+        let url = format!(
+            "{}/rest/api/3/project/{}",
+            self.instance_url(),
+            path_segment("project key", project)?
+        );
+        let response = self.get_json(&url).await?;
+        let raw: ProjectIssueTypesRaw = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA project response",
+        )
+        .await?;
+        Ok(raw.issue_types)
+    }
+
+    /// Submits a bulk operation, returning its task ID.
+    pub async fn submit_bulk_operation(
+        &self,
+        operation: BulkOperation,
+        body: &serde_json::Value,
+    ) -> Result<BulkTaskSubmitted> {
+        let url = format!("{}{}", self.instance_url(), operation.path());
+        let response = self
+            .post_json(&url, body)
+            .await
+            .with_context(|| format!("Failed to send bulk {} request", operation.noun()))?;
+        Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA bulk operation response",
+        )
+        .await
+    }
+
+    /// Fetches a bulk task's progress, `GET /rest/api/3/bulk/queue/{taskId}`.
+    pub async fn bulk_task_progress(&self, task_id: &str) -> Result<BulkTaskProgress> {
+        let url = format!(
+            "{}/rest/api/3/bulk/queue/{}",
+            self.instance_url(),
+            path_segment("task ID", task_id)?
+        );
+        let response = self.get_json(&url).await?;
+        let raw: BulkTaskProgressRaw = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA bulk task response",
+        )
+        .await?;
+        Ok(BulkTaskProgress {
+            task_id: raw.task_id.unwrap_or_else(|| task_id.to_string()),
+            status: raw.status.unwrap_or_default(),
+            progress_percent: raw.progress_percent.unwrap_or_default(),
+            total_issue_count: raw.total_issue_count.unwrap_or_default(),
+            processed_issue_ids: raw.processed_accessible_issues,
+            failed_issues: raw.failed_accessible_issues,
+            invalid_or_inaccessible_issue_count: raw
+                .invalid_or_inaccessible_issue_count
+                .unwrap_or_default(),
+            created: task_timestamp(raw.created),
+            started: task_timestamp(raw.started),
+            updated: task_timestamp(raw.updated),
+        })
+    }
+
+    /// Lists the transitions `keys` can take in bulk, grouped by workflow,
+    /// following the result's cursor.
+    pub async fn bulk_transitions(&self, keys: &[String]) -> Result<Vec<BulkTransitionGroup>> {
+        let base = format!(
+            "{}{}?issueIdsOrKeys={}",
+            self.instance_url(),
+            BulkOperation::Transition.path(),
+            query_list(keys.iter().map(String::as_str))
+        );
+        let mut groups = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let url = match &cursor {
+                Some(c) => format!("{base}&startingAfter={}", query_value(c)),
+                None => base.clone(),
+            };
+            let response = self.get_json(&url).await?;
+            let page: BulkTransitionsRaw = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA bulk transitions response",
+            )
+            .await?;
+            let count = page.available_transitions.len();
+            groups.extend(page.available_transitions.into_iter().map(|g| {
+                BulkTransitionGroup {
+                    issues: g.issues,
+                    transitions: g
+                        .transitions
+                        .into_iter()
+                        .map(|t| BulkTransitionOption {
+                            id: id_string(&t.transition_id),
+                            name: t.transition_name,
+                            to_status: t.to.and_then(|to| to.status_name),
+                        })
+                        .collect(),
+                    filtered: g.is_transitions_filtered,
+                }
+            }));
+            match page.starting_after {
+                Some(next) if count > 0 && cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Lists the fields `keys` can be bulk edited in, optionally only those
+    /// matching `search`, following the result's cursor.
+    pub async fn bulk_editable_fields(
+        &self,
+        keys: &[String],
+        search: Option<&str>,
+    ) -> Result<Vec<BulkEditableField>> {
+        let mut base = format!(
+            "{}{}?issueIdsOrKeys={}",
+            self.instance_url(),
+            BulkOperation::Edit.path(),
+            query_list(keys.iter().map(String::as_str))
+        );
+        if let Some(search) = search.filter(|s| !s.is_empty()) {
+            base.push_str("&searchText=");
+            base.push_str(&query_value(search));
+        }
+        let mut fields = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let url = match &cursor {
+                Some(c) => format!("{base}&startingAfter={}", query_value(c)),
+                None => base.clone(),
+            };
+            let response = self.get_json(&url).await?;
+            let page: BulkEditFieldsRaw = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA bulk editable fields response",
+            )
+            .await?;
+            let count = page.fields.len();
+            fields.extend(page.fields.into_iter().map(BulkEditableField::from));
+            match page.starting_after {
+                Some(next) if count > 0 && cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(fields)
+    }
+}
+
+// ── bulk create (sequential) ───────────────────────────────────────────────
+
+/// One issue to create in a bulk create.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct BulkIssueSpec {
+    /// Optional local alias used to reference this issue from `links` before
+    /// its real key exists (e.g. `story-a`). Resolved alias-first, then as a
+    /// literal key — so don't reuse a real issue key as an alias.
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// Project key (e.g., `PROJ`).
+    pub project: String,
+    /// Issue summary / title.
+    pub summary: String,
+    /// Optional description in JFM markdown — see resource
+    /// `jiraiya://specs/jfm` for syntax. JFM is GitHub-style markdown, NOT
+    /// JIRA wiki markup (use `##` not `h2.`, triple-backtick fences not
+    /// `{code}`, backtick inline code not `{{...}}`).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Issue type (defaults to `Task`).
+    #[serde(default)]
+    pub issue_type: Option<String>,
+}
+
+/// One dependency link in a bulk create. `inward` and `outward` may each be a
+/// local alias minted earlier in the batch or an existing JIRA key.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct BulkLinkSpec {
+    /// Link type name (e.g., `Blocks`; list options with `jira_link_types`).
+    pub link_type: String,
+    /// Source (inward) issue — e.g. for `Blocks`, the issue doing the blocking.
+    /// May be a batch alias minted earlier in this call or an existing key.
+    pub inward: String,
+    /// Target (outward) issue — e.g. for `Blocks`, the issue being blocked.
+    /// May be a batch alias minted earlier in this call or an existing key.
+    pub outward: String,
+}
+
+/// The input of `jiraiya jira bulk create`: the same `issues`, `links` and
+/// `fail_fast` as the `jira_bulk_create` tool's parameters.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkCreateInput {
+    /// Issues to create, in order.
+    #[serde(default)]
+    pub issues: Vec<BulkIssueSpec>,
+    /// Links to create after the issues.
+    #[serde(default)]
+    pub links: Vec<BulkLinkSpec>,
+    /// Stop at the first failure.
+    #[serde(default)]
+    pub fail_fast: bool,
+}
+
+/// Per-issue outcome in a [`BulkCreateReport`].
+#[derive(Debug, Serialize)]
+pub struct BulkIssueResult {
+    /// The spec's alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Whether the issue was created.
+    pub ok: bool,
+    /// The new key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The new issue's API URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_url: Option<String>,
+    /// Why the create failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Per-link outcome in a [`BulkCreateReport`]. `inward`/`outward` echo the
+/// request (alias or key), not the resolved key.
+#[derive(Debug, Serialize)]
+pub struct BulkLinkResult {
+    /// Link type name.
+    pub link_type: String,
+    /// Inward endpoint as given.
+    pub inward: String,
+    /// Outward endpoint as given.
+    pub outward: String,
+    /// Whether the link was created.
+    pub ok: bool,
+    /// Why it was not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Tallies for a [`BulkCreateReport`].
+#[derive(Debug, Serialize)]
+pub struct BulkSummary {
+    /// Issues created.
+    pub issues_created: usize,
+    /// Issues that failed.
+    pub issues_failed: usize,
+    /// Links created.
+    pub links_created: usize,
+    /// Links that failed or were skipped.
+    pub links_failed: usize,
+    /// Whether `fail_fast` stopped the batch.
+    pub stopped_early: bool,
+}
+
+/// Structured result of a [`run_bulk_create`] batch.
+#[derive(Debug, Serialize)]
+pub struct BulkCreateReport {
+    /// Per-issue outcomes.
+    pub issues: Vec<BulkIssueResult>,
+    /// Per-link outcomes.
+    pub links: Vec<BulkLinkResult>,
+    /// Tallies.
+    pub summary: BulkSummary,
+}
+
+impl BulkCreateReport {
+    /// Whether anything failed.
+    #[must_use]
+    pub fn has_failures(&self) -> bool {
+        self.summary.issues_failed > 0 || self.summary.links_failed > 0
+    }
+}
+
+async fn create_one_issue(
+    client: &AtlassianClient,
+    spec: &BulkIssueSpec,
+) -> Result<JiraCreatedIssue> {
+    let issue_type = spec.issue_type.as_deref().unwrap_or("Task");
+    let adf = match spec.description.as_deref() {
+        Some(md) if !md.is_empty() => Some(body_to_validated_adf(md)?),
+        _ => None,
+    };
+    client
+        .create_issue(&spec.project, issue_type, &spec.summary, adf.as_ref(), &[])
+        .await
+}
+
+/// Creates a batch of JIRA issues and (optionally) dependency links between
+/// them, returning a structured report.
+///
+/// Sequential and continue-on-error by default: each issue then each link is
+/// attempted in turn and its outcome recorded. An individual failure never
+/// aborts the batch, so already-minted keys are never lost. When `fail_fast`
+/// is set, the first failed create or link stops all further calls and the
+/// partial report has `stopped_early: true`.
+///
+/// Link endpoints (`inward`/`outward`) are resolved alias-first, then as a
+/// literal key: a string matching an `alias` minted in this batch uses that
+/// issue's new key; otherwise it is sent unchanged (an existing key). An
+/// endpoint that names an alias whose create failed records the link as a
+/// skipped error without an HTTP call.
+pub async fn run_bulk_create(
+    client: &AtlassianClient,
+    issues: &[BulkIssueSpec],
+    links: &[BulkLinkSpec],
+    fail_fast: bool,
+) -> BulkCreateReport {
+    let mut issue_results: Vec<BulkIssueResult> = Vec::with_capacity(issues.len());
+    let mut link_results: Vec<BulkLinkResult> = Vec::with_capacity(links.len());
+    let mut alias_to_key: HashMap<&str, String> = HashMap::new();
+    let mut failed_aliases: HashSet<&str> = HashSet::new();
+    let mut summary = BulkSummary {
+        issues_created: 0,
+        issues_failed: 0,
+        links_created: 0,
+        links_failed: 0,
+        stopped_early: false,
+    };
+
+    for spec in issues {
+        match create_one_issue(client, spec).await {
+            Ok(created) => {
+                summary.issues_created += 1;
+                if let Some(alias) = spec.alias.as_deref() {
+                    alias_to_key.insert(alias, created.key.clone());
+                }
+                issue_results.push(BulkIssueResult {
+                    alias: spec.alias.clone(),
+                    ok: true,
+                    key: Some(created.key),
+                    self_url: Some(created.self_url),
+                    error: None,
+                });
+            }
+            Err(e) => {
+                summary.issues_failed += 1;
+                if let Some(alias) = spec.alias.as_deref() {
+                    failed_aliases.insert(alias);
+                }
+                issue_results.push(BulkIssueResult {
+                    alias: spec.alias.clone(),
+                    ok: false,
+                    key: None,
+                    self_url: None,
+                    error: Some(format!("{e:#}")),
+                });
+                if fail_fast {
+                    summary.stopped_early = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !summary.stopped_early {
+        // Resolve an endpoint alias-first, then as a literal key. `Err` means
+        // the endpoint named an alias whose create failed (or never ran).
+        let resolve = |endpoint: &str| -> std::result::Result<String, String> {
+            if let Some(key) = alias_to_key.get(endpoint) {
+                Ok(key.clone())
+            } else if failed_aliases.contains(endpoint) {
+                Err(format!("skipped: alias {endpoint:?} was not created"))
+            } else {
+                Ok(endpoint.to_string())
+            }
+        };
+
+        for link in links {
+            let resolved = resolve(&link.inward)
+                .and_then(|inward| resolve(&link.outward).map(|outward| (inward, outward)));
+            let outcome = match resolved {
+                Ok((inward, outward)) => client
+                    .create_issue_link(&link.link_type, &inward, &outward)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+                Err(reason) => Err(reason),
+            };
+            let ok = outcome.is_ok();
+            if ok {
+                summary.links_created += 1;
+            } else {
+                summary.links_failed += 1;
+            }
+            link_results.push(BulkLinkResult {
+                link_type: link.link_type.clone(),
+                inward: link.inward.clone(),
+                outward: link.outward.clone(),
+                ok,
+                error: outcome.err(),
+            });
+            if !ok && fail_fast {
+                summary.stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    BulkCreateReport {
+        issues: issue_results,
+        links: link_results,
+        summary,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| (*k).to_string()).collect()
+    }
+
+    fn progress_body(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "taskId": "45752",
+            "status": status,
+            "progressPercent": if status == "COMPLETE" { 100 } else { 40 },
+            "totalIssueCount": 2,
+            "processedAccessibleIssues": [10047, 10048],
+            "invalidOrInaccessibleIssueCount": 0,
+            "failedAccessibleIssues": {},
+            "created": 1_795_993_223_295_i64,
+            "started": 1_795_993_226_906_i64,
+            "updated": 1_795_993_227_740_i64,
+            "submittedBy": {"accountId": "abc"},
+        })
+    }
+
+    // ── selection ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn selection_keeps_keys_in_order_without_duplicates_or_blanks() {
+        let client = mock_client("http://127.0.0.1:1");
+        let got =
+            resolve_issue_selection(&client, &keys(&["PROJ-2", " PROJ-1 ", "", "PROJ-2"]), None)
+                .await
+                .unwrap();
+        assert_eq!(got, keys(&["PROJ-2", "PROJ-1"]));
+    }
+
+    #[tokio::test]
+    async fn selection_rejects_both_and_neither() {
+        let client = mock_client("http://127.0.0.1:1");
+        let both = resolve_issue_selection(&client, &keys(&["PROJ-1"]), Some("project = PROJ"))
+            .await
+            .unwrap_err();
+        assert!(both.to_string().contains("not both"), "{both}");
+        let neither = resolve_issue_selection(&client, &[], Some("  "))
+            .await
+            .unwrap_err();
+        assert!(neither.to_string().contains("Name the issues"), "{neither}");
+    }
+
+    #[tokio::test]
+    async fn selection_rejects_more_than_the_limit() {
+        let client = mock_client("http://127.0.0.1:1");
+        let many: Vec<String> = (0..=MAX_BULK_ISSUES).map(|n| format!("P-{n}")).collect();
+        let err = resolve_issue_selection(&client, &many, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("at most 1000"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn selection_runs_the_jql_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"key": "PROJ-1", "fields": {"summary": "a"}},
+                    {"key": "PROJ-2", "fields": {"summary": "b"}},
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let got = resolve_issue_selection(&client, &[], Some("project = PROJ"))
+            .await
+            .unwrap();
+        assert_eq!(got, keys(&["PROJ-1", "PROJ-2"]));
+    }
+
+    #[tokio::test]
+    async fn selection_rejects_an_empty_jql_result() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": []})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = resolve_issue_selection(&client, &[], Some("project = NONE"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("matched no issues"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn selection_rejects_a_jql_result_over_the_limit() {
+        let server = MockServer::start().await;
+        let issues: Vec<_> = (0..=MAX_BULK_ISSUES)
+            .map(|n| serde_json::json!({"key": format!("P-{n}"), "fields": {"summary": "s"}}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = resolve_issue_selection(&client, &[], Some("project = P"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("more than 1000"), "{err}");
+    }
+
+    #[test]
+    fn describe_keys_names_ten_and_counts_the_rest() {
+        let few = keys(&["A-1", "A-2"]);
+        assert_eq!(describe_keys(&few), "A-1, A-2");
+        let many: Vec<String> = (1..=12).map(|n| format!("A-{n}")).collect();
+        assert_eq!(
+            describe_keys(&many),
+            "A-1, A-2, A-3, A-4, A-5, A-6, A-7, A-8, A-9, A-10 and 2 more"
+        );
+        assert_eq!(issue_count(1), "1 issue");
+        assert_eq!(issue_count(3), "3 issues");
+    }
+
+    // ── tasks ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn operation_paths_and_nouns() {
+        assert_eq!(BulkOperation::Move.path(), "/rest/api/3/bulk/issues/move");
+        assert_eq!(
+            BulkOperation::Transition.path(),
+            "/rest/api/3/bulk/issues/transition"
+        );
+        assert_eq!(BulkOperation::Edit.path(), "/rest/api/3/bulk/issues/fields");
+        assert_eq!(BulkOperation::Move.noun(), "move");
+        assert_eq!(BulkOperation::Transition.noun(), "transition");
+        assert_eq!(BulkOperation::Edit.noun(), "edit");
+    }
+
+    #[tokio::test]
+    async fn submit_posts_the_body_and_returns_the_task() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({"sendBulkNotification": false});
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .and(body_json(&body))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "45752"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let task = client
+            .submit_bulk_operation(BulkOperation::Move, &body)
+            .await
+            .unwrap();
+        assert_eq!(task.task_id, "45752");
+    }
+
+    #[tokio::test]
+    async fn submit_surfaces_the_api_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errors": [{"message": "Some of the target issuetypes are not valid."}]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = client
+            .submit_bulk_operation(BulkOperation::Move, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("target issuetypes are not valid"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_converts_millisecond_timestamps() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/45752"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(progress_body("COMPLETE")))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let p = client.bulk_task_progress("45752").await.unwrap();
+        assert_eq!(p.task_id, "45752");
+        assert_eq!(p.status, "COMPLETE");
+        assert_eq!(p.progress_percent, 100);
+        assert_eq!(p.total_issue_count, 2);
+        assert_eq!(p.processed_issue_ids, vec![10047, 10048]);
+        assert_eq!(p.created.as_deref(), Some("2026-11-29T23:00:23.295Z"));
+        assert!(p.is_finished());
+        assert_eq!(p.failure(), None);
+    }
+
+    #[test]
+    fn task_timestamp_keeps_strings_and_drops_other_values() {
+        assert_eq!(
+            task_timestamp(Some(serde_json::json!("2026-01-01T00:00:00Z"))).as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(task_timestamp(Some(serde_json::json!(true))), None);
+        assert_eq!(task_timestamp(None), None);
+    }
+
+    #[tokio::test]
+    async fn progress_tolerates_a_sparse_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/7"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "RUNNING"})),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let p = client.bulk_task_progress("7").await.unwrap();
+        assert_eq!(p.task_id, "7");
+        assert!(!p.is_finished());
+        assert_eq!(p.created, None);
+    }
+
+    #[tokio::test]
+    async fn progress_rejects_an_unsafe_task_id() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = client.bulk_task_progress("../x").await.unwrap_err();
+        assert!(err.to_string().contains("task ID"), "{err}");
+    }
+
+    #[test]
+    fn failure_describes_failed_and_invalid_issues() {
+        let mut p = BulkTaskProgress {
+            task_id: "1".to_string(),
+            status: "COMPLETE".to_string(),
+            progress_percent: 100,
+            total_issue_count: 3,
+            processed_issue_ids: vec![1],
+            failed_issues: BTreeMap::from([("2".to_string(), vec!["nope".to_string()])]),
+            invalid_or_inaccessible_issue_count: 1,
+            created: None,
+            started: None,
+            updated: None,
+        };
+        let msg = p.failure().unwrap();
+        assert!(msg.contains("failed on 1 issue"), "{msg}");
+        assert!(msg.contains("skipped 1 issue that was invalid"), "{msg}");
+        p.status = "FAILED".to_string();
+        assert_eq!(p.failure().unwrap(), "Bulk task 1 ended with status FAILED");
+        p.invalid_or_inaccessible_issue_count = 2;
+        p.status = "COMPLETE".to_string();
+        assert!(p.failure().unwrap().contains("2 issues that were"));
+    }
+
+    #[tokio::test]
+    async fn wait_polls_until_the_task_finishes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/45752"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(progress_body("RUNNING")))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/45752"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(progress_body("COMPLETE")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let p = wait_for_bulk_task(&client, "45752", Duration::from_millis(5), WAIT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(p.status, "COMPLETE");
+    }
+
+    #[tokio::test]
+    async fn wait_gives_up_after_the_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/45752"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(progress_body("RUNNING")))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = wait_for_bulk_task(
+            &client,
+            "45752",
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("has not finished after 0 s"), "{msg}");
+        assert!(msg.contains("jiraiya jira bulk status 45752"), "{msg}");
+    }
+
+    // ── move ───────────────────────────────────────────────────────────────
+
+    fn types() -> Vec<ProjectIssueType> {
+        vec![
+            ProjectIssueType {
+                id: "10114".to_string(),
+                name: "Task".to_string(),
+                subtask: false,
+            },
+            ProjectIssueType {
+                id: "10115".to_string(),
+                name: "Story".to_string(),
+                subtask: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn issue_type_resolves_by_id_or_name() {
+        let t = types();
+        assert_eq!(resolve_issue_type("P", "10115", &t).unwrap().name, "Story");
+        assert_eq!(resolve_issue_type("P", "story", &t).unwrap().id, "10115");
+    }
+
+    #[test]
+    fn issue_type_errors_list_the_choices() {
+        let t = types();
+        let err = resolve_issue_type("P", "Bug", &t).unwrap_err().to_string();
+        assert!(err.contains("has no issue type \"Bug\""), "{err}");
+        assert!(err.contains("\"Story\" (id: 10115)"), "{err}");
+        let none = resolve_issue_type("P", "Bug", &[]).unwrap_err().to_string();
+        assert!(none.ends_with("none"), "{none}");
+        let mut dup = types();
+        dup.push(ProjectIssueType {
+            id: "1".to_string(),
+            name: "STORY".to_string(),
+            subtask: false,
+        });
+        let err = resolve_issue_type("P", "Story", &dup)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("More than one"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn project_issue_types_reads_the_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10002",
+                "key": "PROJ",
+                "issueTypes": [
+                    {"id": "10113", "name": "Subtask", "subtask": true},
+                    {"id": "10114", "name": "Task", "subtask": false},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let got = client.get_project_all_issue_types("PROJ").await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].subtask);
+        assert_eq!(got[1].id, "10114");
+    }
+
+    #[test]
+    fn move_body_uses_targettosourcesmapping() {
+        let body = move_request_body(&keys(&["P-1", "P-2"]), "DEST", "10115", None, true).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "sendBulkNotification": true,
+                "targetToSourcesMapping": {
+                    "DEST,10115": {
+                        "inferClassificationDefaults": true,
+                        "inferFieldDefaults": true,
+                        "inferStatusDefaults": true,
+                        "inferSubtaskTypeDefault": true,
+                        "issueIdsOrKeys": ["P-1", "P-2"],
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn move_body_appends_the_parent_and_rejects_commas() {
+        let body =
+            move_request_body(&keys(&["P-1"]), "DEST", "10113", Some("DEST-9"), false).unwrap();
+        assert!(body["targetToSourcesMapping"]["DEST,10113,DEST-9"].is_object());
+        assert_eq!(body["sendBulkNotification"], false);
+        let err = move_request_body(&keys(&["P-1"]), "A,B", "1", None, true).unwrap_err();
+        assert!(err.to_string().contains("comma"), "{err}");
+    }
+
+    // ── transition ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn bulk_transitions_groups_by_workflow_and_follows_the_cursor() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .and(query_param("issueIdsOrKeys", "P-1,P-2"))
+            .and(query_param("startingAfter", "c1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "availableTransitions": [{
+                    "issues": ["P-2"],
+                    "transitions": [{"transitionId": "5", "transitionName": "Close"}],
+                    "isTransitionsFiltered": true,
+                }],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .and(query_param("issueIdsOrKeys", "P-1,P-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "availableTransitions": [{
+                    "issues": ["P-1"],
+                    "transitions": [{
+                        "transitionId": 21,
+                        "transitionName": "In Progress",
+                        "to": {"statusId": 10011, "statusName": "In Progress"},
+                    }],
+                    "isTransitionsFiltered": false,
+                }],
+                "startingAfter": "c1",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let groups = client
+            .bulk_transitions(&keys(&["P-1", "P-2"]))
+            .await
+            .unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].transitions[0].id, "21");
+        assert_eq!(
+            groups[0].transitions[0].to_status.as_deref(),
+            Some("In Progress")
+        );
+        assert_eq!(groups[1].issues, keys(&["P-2"]));
+        assert!(groups[1].filtered);
+        assert_eq!(groups[1].transitions[0].id, "5");
+    }
+
+    fn group(issues: &[&str], transitions: &[(&str, &str)]) -> BulkTransitionGroup {
+        BulkTransitionGroup {
+            issues: keys(issues),
+            transitions: transitions
+                .iter()
+                .map(|(id, name)| BulkTransitionOption {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    to_status: None,
+                })
+                .collect(),
+            filtered: false,
+        }
+    }
+
+    #[test]
+    fn plan_resolves_the_name_in_each_workflow() {
+        let groups = vec![
+            group(&["P-1"], &[("21", "In Progress"), ("41", "Done")]),
+            group(&["Q-1", "Q-2"], &[("7", "done")]),
+            group(&[], &[]),
+        ];
+        let plan = plan_bulk_transition("Done", &groups).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].transition_id, "41");
+        assert_eq!(plan[1].transition_id, "7");
+        assert_eq!(plan[1].issues, keys(&["Q-1", "Q-2"]));
+        let by_id = plan_bulk_transition("21", &groups[..1]).unwrap();
+        assert_eq!(by_id[0].transition_name, "In Progress");
+    }
+
+    #[test]
+    fn plan_reports_every_workflow_without_a_match() {
+        let groups = vec![
+            group(&["P-1"], &[("41", "Done")]),
+            group(&["Q-1"], &[("7", "Close")]),
+            group(&["R-1"], &[]),
+        ];
+        let err = plan_bulk_transition("Done", &groups)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Q-1: no transition matches"), "{err}");
+        assert!(err.contains("\"Close\" (id: 7)"), "{err}");
+        assert!(
+            err.contains("R-1: no transition matches. Available: none"),
+            "{err}"
+        );
+        assert!(!err.contains("P-1"), "{err}");
+    }
+
+    #[test]
+    fn plan_rejects_an_ambiguous_name_and_an_empty_result() {
+        let groups = vec![group(&["P-1"], &[("1", "Done"), ("2", "DONE")])];
+        let err = plan_bulk_transition("done", &groups)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than one transition"), "{err}");
+        let err = plan_bulk_transition("Done", &[]).unwrap_err().to_string();
+        assert!(err.contains("No transitions are available"), "{err}");
+    }
+
+    #[test]
+    fn transition_body_has_one_input_per_workflow() {
+        let plan = vec![
+            PlannedTransition {
+                transition_id: "41".to_string(),
+                transition_name: "Done".to_string(),
+                issues: keys(&["P-1"]),
+            },
+            PlannedTransition {
+                transition_id: "7".to_string(),
+                transition_name: "Done".to_string(),
+                issues: keys(&["Q-1"]),
+            },
+        ];
+        assert_eq!(
+            transition_request_body(&plan, false),
+            serde_json::json!({
+                "sendBulkNotification": false,
+                "bulkTransitionInputs": [
+                    {"selectedIssueIdsOrKeys": ["P-1"], "transitionId": "41"},
+                    {"selectedIssueIdsOrKeys": ["Q-1"], "transitionId": "7"},
+                ],
+            })
+        );
+    }
+
+    // ── edit ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn actions_come_from_field_ids_and_fixed_entries() {
+        let edits = serde_json::json!({
+            "labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD",
+                              "labels": [{"name": "x"}]}],
+            "multiselectComponents": {"fieldId": "components",
+                                      "bulkEditMultiSelectFieldOption": "ADD", "components": []},
+            "priority": {"priorityId": "2"},
+            "issueType": {"issueTypeId": "1"},
+            "status": {"statusId": "3"},
+            "originalEstimateField": {"originalEstimateField": "1h"},
+            "timeTrackingField": {"timeRemaining": "1h"},
+            "singleLineTextFields": [{"fieldId": "customfield_1", "text": "a"},
+                                     {"fieldId": "labels", "text": "dup"}],
+        });
+        let mut sorted = derive_edit_actions(&edits).unwrap();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "components",
+                "customfield_1",
+                "issuetype",
+                "labels",
+                "priority",
+                "status",
+                "timeoriginalestimate",
+                "timetracking",
+            ]
+        );
+    }
+
+    #[test]
+    fn actions_reject_bad_edits() {
+        let err = derive_edit_actions(&serde_json::json!([1]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("JSON object"), "{err}");
+        let err = derive_edit_actions(&serde_json::json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty"), "{err}");
+        let err = derive_edit_actions(&serde_json::json!({"urlFields": [{"url": "x"}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`urlFields`"), "{err}");
+    }
+
+    #[test]
+    fn edit_body_carries_the_edits_actions_and_keys() {
+        let edits = serde_json::json!({"priority": {"priorityId": "2"}});
+        assert_eq!(
+            edit_request_body(&keys(&["P-1"]), &edits, &keys(&["priority"]), true),
+            serde_json::json!({
+                "editedFieldsInput": {"priority": {"priorityId": "2"}},
+                "selectedActions": ["priority"],
+                "selectedIssueIdsOrKeys": ["P-1"],
+                "sendBulkNotification": true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn editable_fields_pass_the_search_and_clean_the_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(query_param("issueIdsOrKeys", "P-1"))
+            .and(query_param("searchText", "fix ver"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "fixVersions", "name": "Fix versions", "type": "fixVersions",
+                     "isRequired": false,
+                     "multiSelectFieldOptions": ["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"],
+                     "unavailableMessage": "{0}NOTE{1}: The project has no versions."},
+                    {"id": "priority", "name": "Priority", "type": "priority",
+                     "isRequired": true, "multiSelectFieldOptions": null,
+                     "unavailableMessage": null},
+                ],
+                "startingAfter": null,
+                "endingBefore": null,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let fields = client
+            .bulk_editable_fields(&keys(&["P-1"]), Some("fix ver"))
+            .await
+            .unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].multi_select_options.len(), 4);
+        assert_eq!(
+            fields[0].unavailable.as_deref(),
+            Some("NOTE: The project has no versions.")
+        );
+        assert!(fields[1].required);
+        assert_eq!(fields[1].unavailable, None);
+    }
+
+    #[tokio::test]
+    async fn editable_fields_follow_the_cursor_and_stop_on_a_repeat() {
+        let server = MockServer::start().await;
+        // Every page names the same cursor: the loop follows it once, then
+        // stops instead of spinning.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [{"id": "labels", "name": "Labels", "type": "labels"}],
+                "startingAfter": "same",
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let fields = client
+            .bulk_editable_fields(&keys(&["P-1"]), None)
+            .await
+            .unwrap();
+        assert_eq!(fields.len(), 2);
+    }
+
+    // ── bulk create input ──────────────────────────────────────────────────
+
+    #[test]
+    fn bulk_create_input_rejects_unknown_keys() {
+        let ok: BulkCreateInput =
+            serde_norway::from_str("issues:\n  - project: P\n    summary: S\n").unwrap();
+        assert_eq!(ok.issues.len(), 1);
+        assert!(!ok.fail_fast);
+        let err = serde_norway::from_str::<BulkCreateInput>("issue: []\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn report_has_failures() {
+        let mut report = BulkCreateReport {
+            issues: vec![],
+            links: vec![],
+            summary: BulkSummary {
+                issues_created: 1,
+                issues_failed: 0,
+                links_created: 0,
+                links_failed: 0,
+                stopped_early: false,
+            },
+        };
+        assert!(!report.has_failures());
+        report.summary.links_failed = 1;
+        assert!(report.has_failures());
+    }
+}
