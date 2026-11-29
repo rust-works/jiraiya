@@ -770,6 +770,35 @@ A restriction names an operation, `read` or `update`, and either a user
 (`--account-id`) or a group (`--group`). There is no command that lists all of a
 page's watchers; `watcher status` answers for one user.
 
+### Tasks
+
+Tasks are the action items (`- [ ]` in JFM) on pages and blog posts.
+
+```bash
+jiraiya confluence task list --assignee me --status incomplete
+jiraiya confluence task list --space ENG --due-to 2026-12-31
+jiraiya confluence task list --page 12345678 -o json
+jiraiya confluence task get 301
+jiraiya confluence task complete 301
+jiraiya confluence task reopen 301
+```
+
+`task list` shows each task's ID, status, due date, assignee, the page or blog
+post holding it, and its text on one line. It filters by `--status`
+(`incomplete` or `complete`), by `--assignee`, `--created-by` and
+`--completed-by` (an account ID, or `me`), by `--space` (a key), `--page` and
+`--blog-post`, and by inclusive date ranges: `--due-from`/`--due-to`,
+`--created-from`/`--created-to` and `--completed-from`/`--completed-to`. A date
+alone is a whole UTC day; a due date is midnight in the assigner's time zone, so
+give a timestamp with an offset (`2026-12-31T00:00:00+11:00`) for an exact
+boundary. Only tasks you can view are listed.
+
+`task complete` and `task reopen` change only the status, and need permission to
+edit the page. Each change adds a version to the page, so a document read before
+it is out of date: read the page again before writing it, since a write of the
+older document is refused (and with `--ignore-version` would put the old task
+state back). Nothing is sent when the task already has the status.
+
 ### Users
 
 ```bash
