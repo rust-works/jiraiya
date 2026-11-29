@@ -12,8 +12,10 @@ pub(crate) mod edit;
 pub(crate) mod field;
 pub(crate) mod label;
 pub(crate) mod link;
+pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod read;
+pub(crate) mod resolution;
 pub(crate) mod search;
 pub(crate) mod sprint;
 pub(crate) mod transition;
@@ -59,8 +61,12 @@ pub enum JiraSubcommands {
     Delete(delete::DeleteCommand),
     /// Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool).
     Dev(dev::DevCommand),
-    /// Lists JIRA projects.
+    /// Lists JIRA projects and shows one project's details, issue types, statuses and create screen.
     Project(project::ProjectCommand),
+    /// Lists JIRA issue priorities.
+    Priority(priority::PriorityCommand),
+    /// Lists JIRA issue resolutions.
+    Resolution(resolution::ResolutionCommand),
     /// Manages JIRA field definitions and options.
     Field(field::FieldCommand),
     /// Manages JIRA agile boards.
@@ -102,6 +108,8 @@ impl JiraCommand {
             JiraSubcommands::Delete(cmd) => cmd.execute().await,
             JiraSubcommands::Dev(cmd) => cmd.execute().await,
             JiraSubcommands::Project(cmd) => cmd.execute().await,
+            JiraSubcommands::Priority(cmd) => cmd.execute().await,
+            JiraSubcommands::Resolution(cmd) => cmd.execute().await,
             JiraSubcommands::Field(cmd) => cmd.execute().await,
             JiraSubcommands::Board(cmd) => cmd.execute().await,
             JiraSubcommands::Sprint(cmd) => cmd.execute().await,

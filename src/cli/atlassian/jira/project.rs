@@ -1,11 +1,14 @@
-//! CLI commands for listing JIRA projects.
+//! CLI commands for JIRA projects: listing them, and reading one project's
+//! details, issue types, statuses and create screen.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{CreateMeta, JiraProjectList};
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::atlassian::jira_types::{
+    CreateMeta, JiraIssueType, JiraIssueTypeStatuses, JiraProjectDetails, JiraProjectList,
+};
+use crate::cli::atlassian::format::{format_columns, output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Manages JIRA projects.
@@ -21,6 +24,12 @@ pub struct ProjectCommand {
 pub enum ProjectSubcommands {
     /// Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool).
     List(ListCommand),
+    /// Shows a project's details: description, type, lead and issue types (mirrors the `jira_project_read` MCP tool).
+    Read(ReadCommand),
+    /// Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool).
+    IssueTypes(IssueTypesCommand),
+    /// Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool).
+    Statuses(StatusesCommand),
     /// Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool).
     CreateMeta(CreateMetaCommand),
 }
@@ -30,6 +39,9 @@ impl ProjectCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             ProjectSubcommands::List(cmd) => cmd.execute().await,
+            ProjectSubcommands::Read(cmd) => cmd.execute().await,
+            ProjectSubcommands::IssueTypes(cmd) => cmd.execute().await,
+            ProjectSubcommands::Statuses(cmd) => cmd.execute().await,
             ProjectSubcommands::CreateMeta(cmd) => cmd.execute().await,
         }
     }
@@ -126,6 +138,164 @@ fn print_projects(result: &JiraProjectList) {
             result.total
         );
     }
+}
+
+/// Shows one project's details.
+#[derive(Parser)]
+pub struct ReadCommand {
+    /// Project key (e.g., "PROJ").
+    pub project: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ReadCommand {
+    /// Fetches and displays the project.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_read_project(&client, &self.project, &self.output).await
+    }
+}
+
+/// Fetches and displays one project's details.
+async fn run_read_project(
+    client: &AtlassianClient,
+    project: &str,
+    output: &OutputFormat,
+) -> Result<()> {
+    let details = client.get_project(project).await?;
+    if output_as(&details, output)? {
+        return Ok(());
+    }
+    print!("{}", format_project(&details));
+    Ok(())
+}
+
+/// Formats a project's details, then its issue types as a table.
+fn format_project(project: &JiraProjectDetails) -> String {
+    let mut text = String::new();
+    let mut field = |label: &str, value: Option<&str>| {
+        text.push_str(&format!("{label:<13}{}\n", value.unwrap_or("-")));
+    };
+    field("Key:", Some(&project.key));
+    field("Name:", Some(&project.name));
+    field("ID:", Some(&project.id));
+    field("Type:", project.project_type.as_deref());
+    field("Style:", project.style.as_deref());
+    field("Lead:", project.lead.as_deref());
+    field("Description:", project.description.as_deref());
+    text.push_str("\nIssue types:\n");
+    text.push_str(&format_issue_types(&project.issue_types));
+    text
+}
+
+/// Lists the issue types you may create in a project.
+#[derive(Parser)]
+pub struct IssueTypesCommand {
+    /// Project key (e.g., "PROJ").
+    pub project: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl IssueTypesCommand {
+    /// Fetches and displays the issue types.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_issue_types(&client, &self.project, &self.output).await
+    }
+}
+
+/// Fetches and displays the issue types you may create in a project.
+async fn run_issue_types(
+    client: &AtlassianClient,
+    project: &str,
+    output: &OutputFormat,
+) -> Result<()> {
+    let types = client.get_project_issue_types(project).await?;
+    if output_as(&types, output)? {
+        return Ok(());
+    }
+    print!("{}", format_issue_types(&types));
+    Ok(())
+}
+
+/// Formats issue types as a table.
+fn format_issue_types(types: &[JiraIssueType]) -> String {
+    if types.is_empty() {
+        return "No issue types found.\n".to_string();
+    }
+    let rows: Vec<Vec<String>> = types
+        .iter()
+        .map(|t| {
+            vec![
+                t.id.clone(),
+                t.hierarchy_level
+                    .map_or_else(|| "-".to_string(), |l| l.to_string()),
+                if t.subtask { "yes" } else { "-" }.to_string(),
+                t.name.clone(),
+            ]
+        })
+        .collect();
+    format_columns(&["ID", "LEVEL", "SUBTASK", "NAME"], &rows)
+}
+
+/// Lists a project's statuses by issue type.
+#[derive(Parser)]
+pub struct StatusesCommand {
+    /// Project key (e.g., "PROJ").
+    pub project: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl StatusesCommand {
+    /// Fetches and displays the statuses.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_statuses(&client, &self.project, &self.output).await
+    }
+}
+
+/// Fetches and displays a project's statuses by issue type.
+async fn run_statuses(
+    client: &AtlassianClient,
+    project: &str,
+    output: &OutputFormat,
+) -> Result<()> {
+    let by_type = client.get_project_statuses(project).await?;
+    if output_as(&by_type, output)? {
+        return Ok(());
+    }
+    print!("{}", format_statuses(&by_type));
+    Ok(())
+}
+
+/// Formats statuses as a table, one row per issue type and status.
+fn format_statuses(by_type: &[JiraIssueTypeStatuses]) -> String {
+    let rows: Vec<Vec<String>> = by_type
+        .iter()
+        .flat_map(|t| {
+            t.statuses.iter().map(|s| {
+                vec![
+                    t.issue_type.clone(),
+                    s.id.clone(),
+                    s.category.clone().unwrap_or_else(|| "-".to_string()),
+                    s.name.clone(),
+                ]
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No statuses found.\n".to_string();
+    }
+    format_columns(&["ISSUE TYPE", "ID", "CATEGORY", "STATUS"], &rows)
 }
 
 /// Shows the create-screen fields for a project + issue type.
@@ -571,6 +741,224 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── read / issue-types / statuses ──────────────────────────────
+
+    use crate::atlassian::jira_types::JiraStatus;
+
+    fn issue_type(id: &str, name: &str, subtask: bool, level: Option<i32>) -> JiraIssueType {
+        JiraIssueType {
+            id: id.to_string(),
+            name: name.to_string(),
+            subtask,
+            hierarchy_level: level,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn format_project_lists_details_then_issue_types() {
+        let project = JiraProjectDetails {
+            id: "10002".to_string(),
+            key: "PROJ".to_string(),
+            name: "Project".to_string(),
+            description: Some("What we build.".to_string()),
+            project_type: Some("software".to_string()),
+            style: None,
+            lead: Some("Alice".to_string()),
+            issue_types: vec![issue_type("10112", "Epic", false, Some(1))],
+        };
+        assert_eq!(
+            format_project(&project),
+            "Key:         PROJ\n\
+             Name:        Project\n\
+             ID:          10002\n\
+             Type:        software\n\
+             Style:       -\n\
+             Lead:        Alice\n\
+             Description: What we build.\n\
+             \n\
+             Issue types:\n\
+             ID     LEVEL  SUBTASK  NAME\n\
+             -----  -----  -------  ----\n\
+             10112  1      -        Epic\n"
+        );
+    }
+
+    #[test]
+    fn format_issue_types_table_and_empty() {
+        assert_eq!(
+            format_issue_types(&[
+                issue_type("1", "Task", false, Some(0)),
+                issue_type("2", "Subtask", true, None),
+            ]),
+            "ID  LEVEL  SUBTASK  NAME\n\
+             --  -----  -------  -------\n\
+             1   0      -        Task\n\
+             2   -      yes      Subtask\n"
+        );
+        assert_eq!(format_issue_types(&[]), "No issue types found.\n");
+    }
+
+    #[test]
+    fn format_statuses_one_row_per_type_and_status() {
+        let status = |id: &str, name: &str, category: Option<&str>| JiraStatus {
+            id: id.to_string(),
+            name: name.to_string(),
+            category: category.map(String::from),
+        };
+        let by_type = vec![
+            JiraIssueTypeStatuses {
+                issue_type_id: "1".to_string(),
+                issue_type: "Task".to_string(),
+                subtask: false,
+                statuses: vec![
+                    status("10", "To Do", Some("new")),
+                    status("11", "Done", Some("done")),
+                ],
+            },
+            JiraIssueTypeStatuses {
+                issue_type_id: "2".to_string(),
+                issue_type: "Bug".to_string(),
+                subtask: false,
+                statuses: vec![status("12", "Triage", None)],
+            },
+        ];
+        assert_eq!(
+            format_statuses(&by_type),
+            "ISSUE TYPE  ID  CATEGORY  STATUS\n\
+             ----------  --  --------  ------\n\
+             Task        10  new       To Do\n\
+             Task        11  done      Done\n\
+             Bug         12  -         Triage\n"
+        );
+        assert_eq!(format_statuses(&[]), "No statuses found.\n");
+    }
+
+    #[tokio::test]
+    async fn run_read_project_table_and_json() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "1", "key": "PROJ", "name": "P",
+                    "issueTypes": [{"id": "2", "name": "Task"}]
+                })),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for output in [OutputFormat::Table, OutputFormat::Json, OutputFormat::Jsonl] {
+            run_read_project(&client, "PROJ", &output).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_read_project_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/NOPE"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No project"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = run_read_project(&client, "NOPE", &OutputFormat::Table)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn run_issue_types_table_and_yaml() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 1, "issueTypes": [{"id": "2", "name": "Task"}]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        run_issue_types(&client, "PROJ", &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_issue_types(&client, "PROJ", &OutputFormat::Yaml)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_statuses_table_and_json() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/statuses",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": "2", "name": "Task",
+                    "statuses": [{"id": "1", "name": "To Do", "statusCategory": {"key": "new"}}]
+                }])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        run_statuses(&client, "PROJ", &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_statuses(&client, "PROJ", &OutputFormat::Json)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_statuses_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/statuses",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = run_statuses(&client, "PROJ", &OutputFormat::Table)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn project_command_execute_new_leaves_propagate_create_client_error() {
+        let guard = EnvGuard::take();
+        let _home = guard.clear_credentials();
+
+        for command in [
+            ProjectSubcommands::Read(ReadCommand {
+                project: "PROJ".to_string(),
+                output: OutputFormat::Table,
+            }),
+            ProjectSubcommands::IssueTypes(IssueTypesCommand {
+                project: "PROJ".to_string(),
+                output: OutputFormat::Table,
+            }),
+            ProjectSubcommands::Statuses(StatusesCommand {
+                project: "PROJ".to_string(),
+                output: OutputFormat::Table,
+            }),
+        ] {
+            assert!(ProjectCommand { command }.execute().await.is_err());
+        }
     }
 
     // ── execute() / execute_with() DI seam (issue #950) ────────────

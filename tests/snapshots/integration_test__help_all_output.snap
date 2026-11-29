@@ -1100,7 +1100,9 @@ Commands:
   comment     Manages comments on a JIRA issue
   delete      Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
   dev         Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
-  project     Lists JIRA projects
+  project     Lists JIRA projects and shows one project's details, issue types, statuses and create screen
+  priority    Lists JIRA issue priorities
+  resolution  Lists JIRA issue resolutions
   field       Manages JIRA field definitions and options
   board       Manages JIRA agile boards
   sprint      Manages JIRA agile sprints
@@ -1814,14 +1816,47 @@ Options:
 
 ================================================================================
 
-jiraiya jira project - Lists JIRA projects
+jiraiya jira priority - Lists JIRA issue priorities
 
-Lists JIRA projects
+Lists JIRA issue priorities
+
+Usage: priority <COMMAND>
+
+Commands:
+  list  Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP tool)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira priority list - Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP tool)
+
+Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ")
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project - Lists JIRA projects and shows one project's details, issue types, statuses and create screen
+
+Lists JIRA projects and shows one project's details, issue types, statuses and create screen
 
 Usage: project <COMMAND>
 
 Commands:
   list         Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
+  read         Shows a project's details: description, type, lead and issue types (mirrors the `jira_project_read` MCP tool)
+  issue-types  Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool)
+  statuses     Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool)
   create-meta  Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
   help         Print this message or the help of the given subcommand(s)
 
@@ -1846,6 +1881,22 @@ Options:
 
 ================================================================================
 
+jiraiya jira project issue-types - Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool)
+
+Lists the issue types you may create in a project (mirrors the `jira_project_issue_types` MCP tool)
+
+Usage: issue-types [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ")
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya jira project list - Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
 
 Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
@@ -1854,6 +1905,38 @@ Usage: list [OPTIONS]
 
 Options:
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 50) [default: 50]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project read - Shows a project's details: description, type, lead and issue types (mirrors the `jira_project_read` MCP tool)
+
+Shows a project's details: description, type, lead and issue types (mirrors the `jira_project_read` MCP tool)
+
+Usage: read [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ")
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira project statuses - Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool)
+
+Lists a project's statuses by issue type (mirrors the `jira_project_statuses` MCP tool)
+
+Usage: statuses [OPTIONS] <PROJECT>
+
+Arguments:
+  <PROJECT>  Project key (e.g., "PROJ")
+
+Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
@@ -1874,6 +1957,35 @@ Options:
       --format <FORMAT>  Output format [default: jfm] [possible values: jfm, adf]
       --fields <FIELDS>  Custom fields to include (comma-separated). Each entry may be a field ID (e.g. `customfield_10088`) or a human name (e.g. `"Acceptance Criteria"`)
       --all-fields       Include every custom field populated on the issue
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira resolution - Lists JIRA issue resolutions
+
+Lists JIRA issue resolutions
+
+Usage: resolution <COMMAND>
+
+Commands:
+  list  Lists resolutions, the names `transition execute --resolution` takes (mirrors the `jira_resolution_list` MCP tool)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira resolution list - Lists resolutions, the names `transition execute --resolution` takes (mirrors the `jira_resolution_list` MCP tool)
+
+Lists resolutions, the names `transition execute --resolution` takes (mirrors the `jira_resolution_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
 
