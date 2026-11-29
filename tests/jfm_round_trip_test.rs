@@ -1212,11 +1212,6 @@ fn awkward_urls_survive() {
             AdfNode::media_single(url, None),
         ] {
             for (name, place) in block_contexts() {
-                // An image on the line after a list item's paragraph is read
-                // into the paragraph, whatever its address.
-                if node.node_type == "mediaSingle" && name == "list item, first, then more" {
-                    continue;
-                }
                 let doc = document(place(node.clone()));
                 // Cards are not allowed everywhere, in list items for one.
                 if validate_document(&doc).is_empty() {
@@ -1225,6 +1220,124 @@ fn awkward_urls_survive() {
             }
         }
         check_inline(&mut report, &[AdfNode::inline_card(url)]);
+    }
+    report.assert_clean();
+}
+
+// ── Blocks beside other blocks ──────────────────────────────────────
+
+/// Blocks that can be a list item's, with what belongs to each (issue #62).
+fn neighbouring_blocks() -> Vec<AdfNode> {
+    let item = |text: &str| AdfNode::list_item(vec![text_paragraph(text)]);
+    let mut identified = AdfNode::list_item(vec![text_paragraph("y")]);
+    identified.attrs = Some(json!({"localId": "inner"}));
+    let mut outer = AdfNode::list_item(vec![
+        AdfNode::bullet_list(vec![identified.clone(), item("z")]),
+        text_paragraph("then"),
+    ]);
+    outer.attrs = Some(json!({"localId": "outer"}));
+    let mut unidentified_inner = AdfNode::list_item(vec![AdfNode::bullet_list(vec![item("y")])]);
+    unidentified_inner.attrs = Some(json!({"localId": "outer"}));
+    vec![
+        captioned_image(vec![AdfNode::text("c")]),
+        captioned_image(vec![
+            AdfNode::text("- c"),
+            AdfNode::hard_break(),
+            AdfNode::text(":::"),
+        ]),
+        AdfNode::media_single("https://example.com/a.png", Some("alt")),
+        AdfNode::extension("com.example", "macro", Some(json!({"a": "b {c}"}))),
+        AdfNode::code_block(Some("text"), "- x\n:::"),
+        AdfNode::bullet_list(vec![item("x"), item("- y")]),
+        AdfNode::bullet_list(vec![identified.clone()]),
+        AdfNode::bullet_list(vec![outer]),
+        AdfNode::bullet_list(vec![unidentified_inner]),
+        AdfNode::ordered_list(vec![item("x"), item("y")], Some(5)),
+        AdfNode::ordered_list(vec![identified], Some(1)),
+        AdfNode::task_list(vec![AdfNode::task_item("TODO", vec![AdfNode::text("t")])]),
+    ]
+}
+
+#[test]
+fn blocks_beside_other_blocks_survive_everywhere() {
+    let mut report = Report::default();
+    for block in neighbouring_blocks() {
+        // Directly after a paragraph that ends in a hardBreak.
+        let broken = AdfNode::paragraph(vec![AdfNode::text("broken"), AdfNode::hard_break()]);
+        for content in [
+            vec![block.clone()],
+            vec![broken, block.clone()],
+            vec![text_paragraph("p"), block, text_paragraph("q")],
+        ] {
+            for node in &content {
+                for (name, place) in block_contexts() {
+                    let doc = document(place(node.clone()));
+                    if validate_nesting(&doc) {
+                        report.check(name, &doc);
+                    }
+                }
+            }
+            for doc in [
+                document(content.clone()),
+                document(vec![AdfNode::blockquote(content.clone())]),
+                document(vec![AdfNode::bullet_list(vec![AdfNode::list_item(
+                    content,
+                )])]),
+            ] {
+                if validate_nesting(&doc) {
+                    report.check("together", &doc);
+                }
+            }
+        }
+    }
+    report.assert_clean();
+}
+
+/// Text that would start a block on a list item's marker line stays text.
+#[test]
+fn block_shaped_text_on_a_marker_line_stays_text() {
+    let texts = [
+        "- x",
+        "* x",
+        "+ x",
+        "1. x",
+        " - x",
+        "- - x",
+        "- ",
+        "-",
+        "- -",
+        "{localId=a} - x",
+        "{paraLocalId=a} 1. x",
+        "{localId=a}",
+        "::extension{type=a key=b}",
+        "::paragraph",
+        "::paragraph[x]",
+        "::embed[u]",
+        "::card[https://example.com]",
+        ":::panel{type=info}",
+        ":::decisions",
+        ":::",
+        ":::caption",
+        "![a](b)",
+    ];
+    let mut report = Report::default();
+    for text in texts {
+        for local_id in [None, Some("l-1")] {
+            let mut item = AdfNode::list_item(vec![text_paragraph(text)]);
+            item.attrs = local_id.map(|id| json!({"localId": id}));
+            let broken = AdfNode::list_item(vec![AdfNode::paragraph(vec![
+                AdfNode::text("a"),
+                AdfNode::hard_break(),
+                AdfNode::text(text),
+            ])]);
+            report.check(
+                text,
+                &document(vec![
+                    AdfNode::bullet_list(vec![item.clone(), broken.clone()]),
+                    AdfNode::ordered_list(vec![item, broken], None),
+                ]),
+            );
+        }
     }
     report.assert_clean();
 }
@@ -1464,17 +1577,12 @@ fn block_attribute_values_survive() {
     for v in VALUES {
         for block in blocks_with(v) {
             for (name, place) in block_contexts() {
-                // In a list item the parser reads only code, and paragraphs
-                // without ids or marks of their own: a leaf directive is taken
-                // for text there, and attributes for the list's.  A pipe table
-                // cell holds only the alignments its separator row can say.
-                let plain = block.attrs.is_none() && block.marks.is_none();
-                let readable_in_list = match block.node_type.as_str() {
-                    "codeBlock" => true,
-                    "paragraph" => plain,
-                    _ => false,
-                };
-                if name.contains("list item") && !readable_in_list
+                // Attributes on the line below a list item's first paragraph
+                // are read as the list's.  A pipe table cell holds only the
+                // alignments its separator row can say.
+                let attributed_paragraph = block.node_type == "paragraph"
+                    && (block.attrs.is_some() || block.marks.is_some());
+                if name.contains("list item") && attributed_paragraph
                     || name == "table cell" && block.marks.is_some()
                 {
                     continue;

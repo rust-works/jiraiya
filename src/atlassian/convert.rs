@@ -46,6 +46,82 @@ const MAX_NESTING_DEPTH: usize = 64;
 /// trailing attrs line ends the list loop.
 const LIST_SEPARATE_ATTR: &str = "list";
 
+/// The leaf directives (`::name`) that are read as blocks.
+const LEAF_BLOCKS: [&str; 4] = ["card", "embed", "extension", "paragraph"];
+
+/// The container directives (`:::name`) that are read as blocks wherever a
+/// block can be written.  `tr`, `th`, `td`, `column` and `caption` are read
+/// only inside the block they are part of.
+const CONTAINER_BLOCKS: [&str; 7] = [
+    "panel",
+    "expand",
+    "nested-expand",
+    "layout",
+    "decisions",
+    "table",
+    "extension",
+];
+
+/// Whether `line` is a leaf directive that is read as a block.
+fn is_leaf_block(line: &str) -> bool {
+    try_parse_leaf_directive(line).is_some_and(|d| LEAF_BLOCKS.contains(&d.name.as_str()))
+}
+
+/// Whether `line` is a leaf directive, or opens a container, that is a block of
+/// its own: it ends a paragraph, and is read as that block when it is the text
+/// of a list item's marker line.
+fn is_directive_block(line: &str) -> bool {
+    is_leaf_block(line)
+        || try_parse_container_open(line)
+            .is_some_and(|(d, _)| CONTAINER_BLOCKS.contains(&d.name.as_str()))
+}
+
+/// Whether the text on a list item's marker line starts a block, rather than
+/// being the item's first paragraph.
+fn starts_item_block(text: &str) -> bool {
+    CodeFence::open(text).is_some()
+        || try_parse_media_single_from_line(text).is_some()
+        || is_directive_block(text)
+        || starts_nested_list(text)
+        || split_leading_item_ids(text).is_some()
+}
+
+/// Whether the text on a list item's marker line is the first item of a list
+/// inside it, as in `- - x`.  A line of nothing but dashes or asterisks, such
+/// as `- - -`, is left as it is.
+fn starts_nested_list(text: &str) -> bool {
+    let only_rule = ['-', '*'].iter().any(|&mark| {
+        text.matches(mark).count() > 1 && text.chars().all(|c| c == mark || c.is_whitespace())
+    });
+    is_list_start(text) && !only_rule
+}
+
+/// Splits the `{localId=…}` that comes ahead of a list inside a list item from
+/// the list's first line.  Those of an item that starts with a list are written
+/// there, because ids at the end of the line are the inner item's.
+fn split_leading_item_ids(text: &str) -> Option<(Attrs, &str)> {
+    if !text.starts_with('{') {
+        return None;
+    }
+    let (end, attrs) = parse_attrs(text, 0)?;
+    let rest = text[end..].strip_prefix(' ')?;
+    let has_id = attrs.get("localId").is_some() || attrs.get("paraLocalId").is_some();
+    (has_id && starts_nested_list(rest)).then_some((attrs, rest))
+}
+
+/// Splits the text of a bullet or ordered item's marker line from the item's
+/// own `localId` and `paraLocalId`.
+fn split_item_ids(text: &str) -> (&str, Option<String>, Option<String>) {
+    if let Some((attrs, rest)) = split_leading_item_ids(text) {
+        let get = |key| attrs.get(key).map(str::to_string);
+        (rest, get("localId"), get("paraLocalId"))
+    } else if starts_nested_list(text) {
+        (text, None, None)
+    } else {
+        extract_trailing_local_id(text)
+    }
+}
+
 /// Converts a markdown string to an ADF document.
 pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
     debug!(
@@ -196,6 +272,16 @@ impl<'a> MarkdownParser<'a> {
         self.collect_hardbreak_continuations_with_content_indent(full_text, marker_indent + 2);
     }
 
+    /// [`Self::collect_item_hardbreak_continuations`] for a bullet or ordered
+    /// item, whose marker line may hold the start of a block.  That line ends
+    /// in no hardBreak, whatever it ends in: what follows it is the block's
+    /// own, or further blocks.  (A task item holds only text.)
+    fn collect_block_item_continuations(&mut self, full_text: &mut String, marker_indent: usize) {
+        if !starts_item_block(full_text) {
+            self.collect_item_hardbreak_continuations(full_text, marker_indent);
+        }
+    }
+
     fn collect_hardbreak_continuations_with_content_indent(
         &mut self,
         full_text: &mut String,
@@ -221,7 +307,7 @@ impl<'a> MarkdownParser<'a> {
     ) -> bool {
         // Skip indented block-level siblings — mediaSingle (`![` — issue
         // #490), fenced code blocks (```` ``` ```` — issue #552), and
-        // container directives (`:::`).  They must stay available for their
+        // container and leaf directives.  They must stay available for their
         // dedicated block handlers instead of being merged into paragraph
         // text.  A list marker indented below the item's content column is
         // a sibling item (issue #1727).
@@ -333,11 +419,17 @@ impl<'a> MarkdownParser<'a> {
             .chain(sub_lines.iter().map(String::as_str))
             .collect();
         let kinds = classify_lines(&item_lines).split_off(1);
-        let boundary = sub_lines
-            .iter()
-            .zip(&kinds)
-            .position(|(l, kind)| *kind == FenceLine::Text && is_list_start(l))
-            .unwrap_or(sub_lines.len());
+        // The lines under a list that starts on the marker line are its
+        // items', indentation and all.
+        let boundary = if starts_nested_list(first_line) {
+            0
+        } else {
+            sub_lines
+                .iter()
+                .zip(&kinds)
+                .position(|(l, kind)| *kind == FenceLine::Text && is_list_start(l))
+                .unwrap_or(sub_lines.len())
+        };
         let extra = sub_lines[..boundary]
             .iter()
             .zip(&kinds)
@@ -738,8 +830,8 @@ impl<'a> MarkdownParser<'a> {
                 let first_line = &trimmed[2..];
                 self.advance();
                 let mut full_text = first_line.to_string();
-                self.collect_item_hardbreak_continuations(&mut full_text, leading_spaces(line));
-                let (item_text, local_id, para_local_id) = extract_trailing_local_id(&full_text);
+                self.collect_block_item_continuations(&mut full_text, leading_spaces(line));
+                let (item_text, local_id, para_local_id) = split_item_ids(&full_text);
                 // Collect indented sub-content lines (2-space prefix).
                 // This captures both nested lists and continuation
                 // paragraphs that belong to the same list item.
@@ -796,8 +888,8 @@ impl<'a> MarkdownParser<'a> {
                 let first_line = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
                 self.advance();
                 let mut full_text = first_line.to_string();
-                self.collect_item_hardbreak_continuations(&mut full_text, leading_spaces(line));
-                let (item_text, local_id, para_local_id) = extract_trailing_local_id(&full_text);
+                self.collect_block_item_continuations(&mut full_text, leading_spaces(line));
+                let (item_text, local_id, para_local_id) = split_item_ids(&full_text);
                 // Collect indented sub-content lines (2-space prefix).
                 let sub_lines = self.collect_item_sub_lines(leading_spaces(line), item_text);
                 let item_content = parse_list_item_first_line(
@@ -999,23 +1091,23 @@ impl<'a> MarkdownParser<'a> {
                 }
                 node
             }
-            _ => {
+            // `tr`/`th`/`td` (read only inside `:::table`), `column` (only
+            // inside `:::layout`), `caption` (only after an image or inside
+            // `:::table`), or a name JFM does not have.  The lines have been
+            // consumed, so there is no returning `Ok(None)`: that would lose
+            // them (issue #1734).
+            name => {
                 if !closed {
-                    // `td`/`tr`/`th` (valid only inside `:::table`) and `column`
-                    // (valid only inside `:::layout`), or any other name this
-                    // parser doesn't otherwise handle, reaching end-of-input
-                    // without a close fence. Recognized names above always
-                    // return `Some`, so this is the only path that can hit
-                    // `Ok(None)` after the scan has already consumed input —
-                    // erroring here (rather than silently returning `None`)
-                    // keeps that contract intact for `parse_blocks`'s callers
-                    // (issue #1734).
                     bail!(
-                        "Unclosed `:::{}` directive at line {start_line} — add a matching `:::` close fence",
-                        d.name
+                        "Unclosed `:::{name}` directive at line {start_line} — add a matching `:::` close fence"
                     );
                 }
-                return Ok(None);
+                bail!(
+                    "`:::{name}` directive at line {start_line} cannot be read here — \
+                     `:::tr`, `:::th` and `:::td` belong inside `:::table`, `:::column` inside \
+                     `:::layout`, and `:::caption` directly after an image or inside `:::table`; \
+                     to keep the line as text, write `\\:::{name}`"
+                );
             }
         };
 
@@ -1525,6 +1617,14 @@ impl<'a> MarkdownParser<'a> {
             {
                 break;
             }
+            // An image or a block directive on a line of its own is not text of
+            // the paragraph before it.
+            if !lines.is_empty()
+                && !is_hardbreak_cont
+                && (try_parse_media_single_from_line(line).is_some() || is_directive_block(line))
+            {
+                break;
+            }
             // Strip 2-space indent from hardBreak continuation lines so
             // the content round-trips correctly (issue #455).
             if is_hardbreak_cont {
@@ -1742,10 +1842,13 @@ fn has_trailing_hard_break(line: &str) -> bool {
 /// in `collect_hardbreak_continuations`.
 ///
 /// Covers mediaSingle (`![` — issue #490), fenced code blocks (```` ``` ````
-/// or `~~~` — issue #552), and container directives (`:::`).  The caller is expected
-/// to have already stripped leading whitespace.
+/// or `~~~` — issue #552), container directives (`:::`) and leaf directives.
+/// The caller is expected to have already stripped leading whitespace.
 fn is_block_level_continuation_marker(trimmed: &str) -> bool {
-    trimmed.starts_with("![") || CodeFence::open(trimmed).is_some() || trimmed.starts_with(":::")
+    trimmed.starts_with("![")
+        || CodeFence::open(trimmed).is_some()
+        || trimmed.starts_with(":::")
+        || is_leaf_block(trimmed)
 }
 
 /// Checks if a line starts a list item.
@@ -2128,6 +2231,10 @@ fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
 
 /// Tries to parse a line as a block-level image and return a mediaSingle ADF node.
 /// Used by both `try_image` (top-level blocks) and list item parsing.
+///
+/// The line has to hold nothing but the image and its attributes (and perhaps a
+/// hardBreak, which has nothing to break after a block): text beside them would
+/// be lost, so such a line is a paragraph's.
 fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     let line = line.trim();
     if !line.starts_with("![") {
@@ -2142,115 +2249,118 @@ fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     let paren_open = image_alt_end(line)? + 1; // index of '('
     let img_end = find_closing_paren(line, paren_open)? + 1;
     let after_img = line[img_end..].trim_start();
-
-    if after_img.starts_with('{') {
-        if let Some((_, attrs)) = parse_attrs(after_img, 0) {
-            // Confluence file attachment — reconstruct type:file media node
-            if attrs.get("type") == Some("file") || attrs.get("id").is_some() {
-                let mut media_attrs = serde_json::json!({"type": "file"});
-                if let Some(id) = attrs.get("id") {
-                    media_attrs["id"] = serde_json::Value::String(id.to_string());
-                }
-                if let Some(collection) = attrs.get("collection") {
-                    media_attrs["collection"] = serde_json::Value::String(collection.to_string());
-                }
-                if let Some(occurrence_key) = attrs.get("occurrenceKey") {
-                    media_attrs["occurrenceKey"] =
-                        serde_json::Value::String(occurrence_key.to_string());
-                }
-                if let Some(height) = attrs.get("height") {
-                    if let Some(h) = parse_numeric_attr(height) {
-                        media_attrs["height"] = h;
-                    }
-                }
-                if let Some(width) = attrs.get("width") {
-                    if let Some(w) = parse_numeric_attr(width) {
-                        media_attrs["width"] = w;
-                    }
-                }
-                if let Some(alt_text) = alt_opt {
-                    media_attrs["alt"] = serde_json::Value::String(alt_text.to_string());
-                }
-                if let Some(local_id) = attrs.get("localId") {
-                    media_attrs["localId"] = serde_json::Value::String(local_id.to_string());
-                }
-                let mut ms_attrs = serde_json::json!({"layout": "center"});
-                if let Some(layout) = attrs.get("layout") {
-                    ms_attrs["layout"] = serde_json::Value::String(layout.to_string());
-                }
-                if let Some(ms_width) = attrs.get("mediaWidth") {
-                    if let Some(w) = parse_numeric_attr(ms_width) {
-                        ms_attrs["width"] = w;
-                    }
-                }
-                if let Some(wt) = attrs.get("widthType") {
-                    ms_attrs["widthType"] = serde_json::Value::String(wt.to_string());
-                }
-                if let Some(mode) = attrs.get("mode") {
-                    ms_attrs["mode"] = serde_json::Value::String(mode.to_string());
-                }
-                let border_marks = build_border_marks(&attrs);
-                let media_marks = if border_marks.is_empty() {
-                    None
-                } else {
-                    Some(border_marks)
-                };
-                return Some(AdfNode {
-                    node_type: "mediaSingle".to_string(),
-                    attrs: Some(ms_attrs),
-                    content: Some(vec![AdfNode {
-                        node_type: "media".to_string(),
-                        attrs: Some(media_attrs),
-                        content: None,
-                        text: None,
-                        marks: media_marks,
-                        local_id: None,
-                        parameters: None,
-                    }]),
-                    text: None,
-                    marks: None,
-                    local_id: None,
-                    parameters: None,
-                });
-            }
-
-            // External image — apply layout/width/widthType to mediaSingle attrs
-            let mut node = AdfNode::media_single(url, alt_opt);
-            if let Some(ref mut node_attrs) = node.attrs {
-                if let Some(layout) = attrs.get("layout") {
-                    node_attrs["layout"] = serde_json::Value::String(layout.to_string());
-                }
-                if let Some(width) = attrs.get("width") {
-                    if let Some(w) = parse_numeric_attr(width) {
-                        node_attrs["width"] = w;
-                    }
-                }
-                if let Some(wt) = attrs.get("widthType") {
-                    node_attrs["widthType"] = serde_json::Value::String(wt.to_string());
-                }
-                if let Some(mode) = attrs.get("mode") {
-                    node_attrs["mode"] = serde_json::Value::String(mode.to_string());
-                }
-            }
-            if let Some(ref mut content) = node.content {
-                if let Some(media) = content.first_mut() {
-                    if let Some(local_id) = attrs.get("localId") {
-                        if let Some(ref mut media_attrs) = media.attrs {
-                            media_attrs["localId"] =
-                                serde_json::Value::String(local_id.to_string());
-                        }
-                    }
-                    let border_marks = build_border_marks(&attrs);
-                    if !border_marks.is_empty() {
-                        media.marks = Some(border_marks);
-                    }
-                }
-            }
-            return Some(node);
-        }
+    let (attrs_end, attrs) = match parse_attrs(after_img, 0) {
+        Some((end, attrs)) => (end, Some(attrs)),
+        None => (0, None),
+    };
+    if !matches!(after_img[attrs_end..].trim(), "" | "\\") {
+        return None;
     }
 
-    Some(AdfNode::media_single(url, alt_opt))
+    let Some(attrs) = attrs else {
+        return Some(AdfNode::media_single(url, alt_opt));
+    };
+
+    // Confluence file attachment — reconstruct type:file media node
+    if attrs.get("type") == Some("file") || attrs.get("id").is_some() {
+        let mut media_attrs = serde_json::json!({"type": "file"});
+        if let Some(id) = attrs.get("id") {
+            media_attrs["id"] = serde_json::Value::String(id.to_string());
+        }
+        if let Some(collection) = attrs.get("collection") {
+            media_attrs["collection"] = serde_json::Value::String(collection.to_string());
+        }
+        if let Some(occurrence_key) = attrs.get("occurrenceKey") {
+            media_attrs["occurrenceKey"] = serde_json::Value::String(occurrence_key.to_string());
+        }
+        if let Some(height) = attrs.get("height") {
+            if let Some(h) = parse_numeric_attr(height) {
+                media_attrs["height"] = h;
+            }
+        }
+        if let Some(width) = attrs.get("width") {
+            if let Some(w) = parse_numeric_attr(width) {
+                media_attrs["width"] = w;
+            }
+        }
+        if let Some(alt_text) = alt_opt {
+            media_attrs["alt"] = serde_json::Value::String(alt_text.to_string());
+        }
+        if let Some(local_id) = attrs.get("localId") {
+            media_attrs["localId"] = serde_json::Value::String(local_id.to_string());
+        }
+        let mut ms_attrs = serde_json::json!({"layout": "center"});
+        if let Some(layout) = attrs.get("layout") {
+            ms_attrs["layout"] = serde_json::Value::String(layout.to_string());
+        }
+        if let Some(ms_width) = attrs.get("mediaWidth") {
+            if let Some(w) = parse_numeric_attr(ms_width) {
+                ms_attrs["width"] = w;
+            }
+        }
+        if let Some(wt) = attrs.get("widthType") {
+            ms_attrs["widthType"] = serde_json::Value::String(wt.to_string());
+        }
+        if let Some(mode) = attrs.get("mode") {
+            ms_attrs["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        let border_marks = build_border_marks(&attrs);
+        let media_marks = if border_marks.is_empty() {
+            None
+        } else {
+            Some(border_marks)
+        };
+        return Some(AdfNode {
+            node_type: "mediaSingle".to_string(),
+            attrs: Some(ms_attrs),
+            content: Some(vec![AdfNode {
+                node_type: "media".to_string(),
+                attrs: Some(media_attrs),
+                content: None,
+                text: None,
+                marks: media_marks,
+                local_id: None,
+                parameters: None,
+            }]),
+            text: None,
+            marks: None,
+            local_id: None,
+            parameters: None,
+        });
+    }
+
+    // External image — apply layout/width/widthType to mediaSingle attrs
+    let mut node = AdfNode::media_single(url, alt_opt);
+    if let Some(ref mut node_attrs) = node.attrs {
+        if let Some(layout) = attrs.get("layout") {
+            node_attrs["layout"] = serde_json::Value::String(layout.to_string());
+        }
+        if let Some(width) = attrs.get("width") {
+            if let Some(w) = parse_numeric_attr(width) {
+                node_attrs["width"] = w;
+            }
+        }
+        if let Some(wt) = attrs.get("widthType") {
+            node_attrs["widthType"] = serde_json::Value::String(wt.to_string());
+        }
+        if let Some(mode) = attrs.get("mode") {
+            node_attrs["mode"] = serde_json::Value::String(mode.to_string());
+        }
+    }
+    if let Some(ref mut content) = node.content {
+        if let Some(media) = content.first_mut() {
+            if let Some(local_id) = attrs.get("localId") {
+                if let Some(ref mut media_attrs) = media.attrs {
+                    media_attrs["localId"] = serde_json::Value::String(local_id.to_string());
+                }
+            }
+            let border_marks = build_border_marks(&attrs);
+            if !border_marks.is_empty() {
+                media.marks = Some(border_marks);
+            }
+        }
+    }
+    Some(node)
 }
 
 /// Returns the index of the `]` between the alt text and the destination of an
@@ -3351,12 +3461,11 @@ fn trailing_local_id_attrs(text: &str) -> Option<(usize, Attrs)> {
         })
 }
 
-/// Creates a `listItem` node, optionally with a `localId` attribute
-/// and a `paraLocalId` on its first paragraph child.
 /// Parses the first line of a list item and any indented sub-content into
-/// an `AdfNode::list_item`.  When the first line is a code fence opener
-/// (`` ``` `` or `~~~`), the line is folded into the sub-content so the
-/// block-level code fence parser handles it correctly (issue #511).
+/// an `AdfNode::list_item`, optionally with a `localId` attribute and a
+/// `paraLocalId` on its first paragraph child.  When the first line starts a
+/// block (see [`starts_item_block`]), the line is folded into the sub-content
+/// so that the block parser reads it.
 ///
 /// `depth` is the nesting depth for parsers spawned on the sub-content —
 /// callers pass their own depth plus one.
@@ -3367,28 +3476,16 @@ fn parse_list_item_first_line(
     para_local_id: Option<String>,
     depth: usize,
 ) -> Result<AdfNode> {
-    if CodeFence::open(item_text).is_some() {
-        // Treat the code fence opener + indented body as block content.
+    if starts_item_block(item_text) {
+        // A code block (issue #511), image (issue #430) or directive: the
+        // marker line and the indented lines under it are the item's blocks,
+        // and what belongs to the first, such as an image's caption, may be on
+        // those lines.
         let mut all_lines = vec![item_text.to_string()];
         all_lines.extend(sub_lines);
         let combined = all_lines.join("\n");
         let nested = MarkdownParser::with_depth(&combined, depth).parse_blocks()?;
         Ok(list_item_with_local_id(nested, local_id, para_local_id))
-    } else if let Some(media) = try_parse_media_single_from_line(item_text) {
-        // Block-level image (issue #430).
-        if sub_lines.is_empty() {
-            Ok(list_item_with_local_id(
-                vec![media],
-                local_id,
-                para_local_id,
-            ))
-        } else {
-            let sub_text = sub_lines.join("\n");
-            let mut nested = MarkdownParser::with_depth(&sub_text, depth).parse_blocks()?;
-            let mut content = vec![media];
-            content.append(&mut nested);
-            Ok(list_item_with_local_id(content, local_id, para_local_id))
-        }
     } else {
         let first_node = AdfNode::paragraph(parse_inline(item_text));
         if sub_lines.is_empty() {
@@ -4145,6 +4242,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
     if first.node_type == "paragraph" {
         let mut buf = String::new();
         render_inline_content(first, &mut buf, opts);
+        let ends_in_break = buf.ends_with('\n');
         // A trailing hardBreak produces a trailing `\\\n` in the buffer.
         // Strip the final newline so it doesn't create a blank line after
         // the list item marker, which would split the list on re-parse
@@ -4158,6 +4256,14 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let line = append_list_item_ids(guard_lines(buf, Place::ListItem), &ids);
         push_with_continuations(&line, output);
         output.push('\n');
+        // A list marker under a line that ends in a hardBreak is more of that
+        // line's text, so an empty line comes between them.
+        let list_follows = content
+            .get(1)
+            .is_some_and(|next| is_list_node_type(&next.node_type));
+        if ends_in_break && list_follows && ids.is_empty() {
+            output.push_str("  \n");
+        }
         rest_start = 1;
     } else if is_inline_node_type(&first.node_type) {
         // Inline nodes without a paragraph wrapper — render them directly.
@@ -4221,11 +4327,22 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let separate = needs_list_separator(first, content.get(1));
         render_block_node_separated(first, &mut buf, opts, separate);
         let bare = AdfNode::text("");
+        let ids = list_item_local_ids(item, &bare, opts);
+        // Ids at the end of a list's first line are its first item's, so those
+        // of the item around it go ahead of the line.  (A task item holds no
+        // list in valid ADF, and its ids are only read from the end.)
+        let leading = item.node_type == "listItem" && is_list_node_type(&first.node_type);
         let mut is_first = true;
         for line in buf.lines() {
             if is_first {
+                if leading && !ids.is_empty() {
+                    output.push_str(ids.trim_start());
+                    output.push(' ');
+                }
                 output.push_str(line);
-                output.push_str(&list_item_local_ids(item, &bare, opts));
+                if !leading {
+                    output.push_str(&ids);
+                }
                 output.push('\n');
                 is_first = false;
             } else {
@@ -6323,6 +6440,169 @@ mod tests {
             ":::panel{type=custom icon=\":smile:\" color=\"#FEDEC8\"}\nx\n:::\n\n\
              :status[On]{color=green} :span[y]{color=#ff0000}\n"
         );
+    }
+
+    fn node_types(nodes: &[AdfNode]) -> Vec<&str> {
+        nodes.iter().map(|n| n.node_type.as_str()).collect()
+    }
+
+    fn children(node: &AdfNode) -> &[AdfNode] {
+        node.content.as_deref().unwrap_or_default()
+    }
+
+    #[test]
+    fn containers_that_cannot_be_read_are_errors() {
+        for name in ["caption", "column", "tr", "th", "td", "note"] {
+            for jfm in [
+                format!(":::{name}\nx\n:::\n"),
+                format!(":::{name}\nx\n:::\n\nafter\n"),
+                format!("- item\n  :::{name}\n  x\n  :::\n"),
+            ] {
+                let error = markdown_to_adf(&jfm).unwrap_err().to_string();
+                assert!(error.contains(&format!("`:::{name}`")), "{jfm}: {error}");
+                assert!(error.contains("cannot be read here"), "{jfm}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn captioned_image_in_a_list_item_keeps_its_caption() {
+        let doc = markdown_to_adf(
+            "- ![](https://example.com/a.png) {localId=i}\n  :::caption\n  cap\n  :::\n",
+        )
+        .unwrap();
+        let item = &children(&doc.content[0])[0];
+        assert_eq!(node_types(children(item)), ["mediaSingle"]);
+        assert_eq!(
+            node_types(children(&children(item)[0])),
+            ["media", "caption"]
+        );
+        assert_eq!(item.attrs.as_ref().unwrap()["localId"], "i");
+    }
+
+    #[test]
+    fn images_and_directives_end_a_paragraph() {
+        for (block, node_type) in [
+            ("![](https://example.com/a.png)", "mediaSingle"),
+            ("![a](https://example.com/a.png){width=10}", "mediaSingle"),
+            ("::card[https://example.com]", "blockCard"),
+            ("::embed[https://example.com]", "embedCard"),
+            ("::extension{type=a key=b}", "extension"),
+            (":::panel{type=info}\nx\n:::", "panel"),
+        ] {
+            let doc = markdown_to_adf(&format!("text\n{block}\n")).unwrap();
+            assert_eq!(
+                node_types(&doc.content),
+                ["paragraph", node_type],
+                "{block}"
+            );
+            let quoted = block.replace('\n', "\n> ");
+            let doc = markdown_to_adf(&format!("> text\n> {quoted}\n")).unwrap();
+            assert_eq!(
+                node_types(children(&doc.content[0])),
+                ["paragraph", node_type],
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_paragraph_of_a_list_item_does_not_absorb_a_directive() {
+        let doc = markdown_to_adf("- one\n  \n  two\n  ::extension{type=a key=b}\n").unwrap();
+        let item = &children(&doc.content[0])[0];
+        assert_eq!(
+            node_types(children(item)),
+            ["paragraph", "paragraph", "extension"]
+        );
+    }
+
+    #[test]
+    fn lines_that_are_not_blocks_stay_in_a_paragraph() {
+        for line in [
+            "![a](https://example.com/a.png) and more",
+            "::unknown{type=a}",
+            "::card[https://example.com] and more",
+            ":::note",
+        ] {
+            let doc = markdown_to_adf(&format!("text\n{line}\n")).unwrap();
+            assert_eq!(node_types(&doc.content), ["paragraph"], "{line}");
+        }
+    }
+
+    #[test]
+    fn text_beside_an_image_is_kept() {
+        for jfm in [
+            "![a](https://example.com/a.png) trailing\n",
+            "![a](https://example.com/a.png){width=10} trailing\n",
+            "- ![a](https://example.com/a.png) trailing\n",
+        ] {
+            let doc = markdown_to_adf(jfm).unwrap();
+            assert!(adf_to_plain_text(&doc).contains("trailing"), "{jfm}");
+        }
+        let doc = markdown_to_adf("- ![a](https://example.com/a.png)\\\n  more\n").unwrap();
+        let item = &children(&doc.content[0])[0];
+        assert_eq!(node_types(children(item)), ["mediaSingle", "paragraph"]);
+    }
+
+    #[test]
+    fn blocks_on_a_marker_line_are_blocks() {
+        for (block, node_type) in [
+            ("::card[https://example.com]", "blockCard"),
+            ("::embed[https://example.com]", "embedCard"),
+            ("::extension{type=\"com.example\" key=\"k\"}", "extension"),
+            ("::paragraph[ x]", "paragraph"),
+            (":::panel{type=info}\n  x\n  :::", "panel"),
+            ("- x", "bulletList"),
+            ("1. x", "orderedList"),
+            ("- [ ] x", "taskList"),
+        ] {
+            for marker in ["- ", "1. "] {
+                let doc = markdown_to_adf(&format!("{marker}{block}\n")).unwrap();
+                let item = &children(&doc.content[0])[0];
+                assert_eq!(node_types(children(item)), [node_type], "{marker}{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn ids_of_an_item_that_starts_with_a_list_go_ahead_of_it() {
+        let doc = markdown_to_adf("- {localId=outer} - x {localId=inner}\n  - y\n").unwrap();
+        let outer = &children(&doc.content[0])[0];
+        assert_eq!(outer.attrs.as_ref().unwrap()["localId"], "outer");
+        let inner = children(&children(outer)[0]);
+        assert_eq!(inner.len(), 2);
+        assert_eq!(inner[0].attrs.as_ref().unwrap()["localId"], "inner");
+        assert_eq!(
+            adf_to_markdown(&doc).unwrap(),
+            "- {localId=outer} - x {localId=inner}\n  - y\n"
+        );
+    }
+
+    #[test]
+    fn a_rule_shaped_list_line_is_text() {
+        for jfm in ["- - -\n", "* * *\n"] {
+            let doc = markdown_to_adf(jfm).unwrap();
+            let item = &children(&doc.content[0])[0];
+            assert_eq!(node_types(children(item)), ["paragraph"], "{jfm}");
+        }
+        assert_eq!(
+            adf_to_plain_text(&markdown_to_adf("- - -\n").unwrap()),
+            "- -"
+        );
+    }
+
+    #[test]
+    fn a_task_item_holds_text_whatever_its_line_starts_with() {
+        for text in ["- x", "![a](b)\\\n  more", "::card[https://example.com]"] {
+            let doc = markdown_to_adf(&format!("- [ ] {text}\n")).unwrap();
+            let item = &children(&doc.content[0])[0];
+            assert!(
+                children(item)
+                    .iter()
+                    .all(|n| is_inline_node_type(&n.node_type)),
+                "{text}: {item:?}"
+            );
+        }
     }
 
     #[test]
