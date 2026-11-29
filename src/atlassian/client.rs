@@ -92,6 +92,36 @@ struct JiraErrorEnvelope {
     errors: std::collections::BTreeMap<String, String>,
 }
 
+/// Finds the one field `entry` names: an exact ID, else a display name,
+/// matched exactly before ignoring case.
+fn match_field_id(fields: &[JiraField], entry: &str) -> Result<String> {
+    if let Some(field) = fields.iter().find(|f| f.id == entry) {
+        return Ok(field.id.clone());
+    }
+    let lowercase = entry.to_lowercase();
+    let mut matches: Vec<&JiraField> = fields.iter().filter(|f| f.name == entry).collect();
+    if matches.is_empty() {
+        matches = fields
+            .iter()
+            .filter(|f| f.name.to_lowercase() == lowercase)
+            .collect();
+    }
+    match matches.as_slice() {
+        [field] => Ok(field.id.clone()),
+        [] => Err(anyhow::anyhow!(
+            "Unknown field `{entry}`: it is neither a field ID nor a field name on this site \
+             (see `jiraiya jira field list`)"
+        )),
+        several => {
+            let ids: Vec<_> = several.iter().map(|f| f.id.as_str()).collect();
+            Err(anyhow::anyhow!(
+                "Ambiguous field name `{entry}` matches {}; pass the field ID instead",
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 /// Builds an `anyhow::Error` for a non-success JIRA write response.
 ///
 /// On HTTP 400, parses `body` as JIRA's standard
@@ -940,6 +970,100 @@ mod tests {
         assert_eq!(cf.id, "customfield_10088");
         assert_eq!(cf.name, "Acceptance Criteria");
         assert_eq!(cf.value["type"], "doc");
+    }
+
+    /// Mounts a field list holding two fields that share a name.
+    async fn mount_field_list(server: &wiremock::MockServer, times: u64) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "duedate", "name": "Due date", "custom": false},
+                    {"id": "customfield_1", "name": "Points", "custom": true},
+                    {"id": "customfield_2", "name": "Team", "custom": true},
+                    {"id": "customfield_3", "name": "Team", "custom": true}
+                ])),
+            )
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    async fn read_named(server: &wiremock::MockServer, names: &[&str]) -> Result<JiraIssue> {
+        let names = names.iter().map(ToString::to_string).collect();
+        AtlassianClient::new(&server.uri(), "user@test.com", "token")
+            .unwrap()
+            .get_issue_with_fields("ACME-1", FieldSelection::Named(names))
+            .await
+    }
+
+    #[tokio::test]
+    async fn named_field_selection_requests_field_ids() {
+        let server = wiremock::MockServer::start().await;
+        mount_field_list(&server, 1).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
+            .and(wiremock::matchers::query_param(
+                "fields",
+                "summary,description,status,issuetype,assignee,priority,labels,\
+                 duedate,customfield_1,duedate,customfield_3,*navigable,-comment",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "ACME-1",
+                    "fields": {"summary": "S", "duedate": "2026-01-01"},
+                    "names": {"duedate": "Due date"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let issue = read_named(
+            &server,
+            &[
+                "Due date",
+                " points ",
+                "duedate",
+                "customfield_3",
+                "*navigable",
+                "-comment",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(issue.custom_fields[0].name, "Due date");
+    }
+
+    #[tokio::test]
+    async fn named_field_selection_reports_ambiguous_and_unknown_names() {
+        for (name, expected) in [
+            ("Team", "matches customfield_2, customfield_3"),
+            ("Nonsense", "Unknown field `Nonsense`"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_field_list(&server, 1).await;
+            // No issue mock: the selection fails before the issue is read.
+            let err = read_named(&server, &[name]).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_field_ids_need_no_field_list() {
+        let server = wiremock::MockServer::start().await;
+        mount_field_list(&server, 0).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"key": "ACME-1", "fields": {"summary": "S"}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        read_named(&server, &["customfield_10088"]).await.unwrap();
     }
 
     #[tokio::test]
@@ -6844,8 +6968,9 @@ impl AtlassianClient {
         let fields_param = match &selection {
             FieldSelection::Standard => STANDARD_FIELDS.to_string(),
             FieldSelection::Named(names) => {
+                let ids = self.resolve_field_selection(names).await?;
                 let mut parts: Vec<&str> = STANDARD_FIELDS.split(',').collect();
-                parts.extend(names.iter().map(String::as_str));
+                parts.extend(ids.iter().map(String::as_str));
                 parts.join(",")
             }
             FieldSelection::All => "*all".to_string(),
@@ -6877,6 +7002,45 @@ impl AtlassianClient {
         .await?;
 
         Ok(envelope.into_issue(&selection))
+    }
+
+    /// Translates the entries of a field selection to field IDs.
+    ///
+    /// The issue endpoint takes IDs only and answers an unknown entry with no
+    /// field at all, so display names are looked up in the field list and
+    /// anything that matches neither is an error. `*all`-style wildcards and
+    /// `-field` exclusions pass through. The list is not fetched when every
+    /// entry is already a `customfield_<digits>` ID.
+    async fn resolve_field_selection(&self, entries: &[String]) -> Result<Vec<String>> {
+        let entries: Vec<&str> = entries
+            .iter()
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let is_literal = |entry: &str| {
+            entry.starts_with(['*', '-'])
+                || entry.strip_prefix("customfield_").is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+        };
+        if entries.iter().all(|e| is_literal(e)) {
+            return Ok(entries.into_iter().map(str::to_string).collect());
+        }
+
+        let fields = self
+            .get_fields()
+            .await
+            .context("Failed to look up field names")?;
+        entries
+            .into_iter()
+            .map(|entry| {
+                if is_literal(entry) {
+                    Ok(entry.to_string())
+                } else {
+                    match_field_id(&fields, entry)
+                }
+            })
+            .collect()
     }
 
     /// Updates a JIRA issue's description and optionally its summary.

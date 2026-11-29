@@ -239,6 +239,25 @@ pub fn convert_textarea_string_values(
     Ok(())
 }
 
+/// Whether a value for `field` can be expressed in a JFM document, that is,
+/// whether [`resolve_custom_fields`] can build its API value.
+///
+/// Comments, worklogs, attachments, issue links, users and other structured
+/// fields have their own commands and cannot.
+pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
+    if field.is_adf_rich_text() {
+        return true;
+    }
+    match field.schema.kind.as_str() {
+        "option" | "issuelink" | "string" | "number" | "date" | "datetime" => true,
+        "array" => matches!(
+            field.schema.items.as_deref(),
+            None | Some("string" | "option" | "component" | "version")
+        ),
+        _ => false,
+    }
+}
+
 /// Dispatches a scalar YAML value to the API shape expected for a given
 /// field schema.
 fn scalar_to_api_value(
@@ -493,6 +512,46 @@ mod tests {
             },
         );
         EditMeta { fields }
+    }
+
+    // ── accepts_document_value ────────────────────────────────
+
+    /// Every type the check accepts must be one the resolver can build.
+    #[test]
+    fn accepts_document_value_matches_the_resolver() {
+        for (kind, items, accepted) in [
+            ("option", None, true),
+            ("string", None, true),
+            ("number", None, true),
+            ("date", None, true),
+            ("datetime", None, true),
+            ("issuelink", None, true),
+            ("array", None, true),
+            ("array", Some("string"), true),
+            ("array", Some("component"), true),
+            ("array", Some("attachment"), false),
+            ("array", Some("json"), false),
+            ("comments-page", None, false),
+            ("user", None, false),
+            ("timetracking", None, false),
+            ("any", None, false),
+        ] {
+            let schema = EditMetaSchema {
+                kind: kind.to_string(),
+                items: items.map(str::to_string),
+                ..EditMetaSchema::default()
+            };
+            let editmeta = meta_with_schema("f", "F", schema);
+            let field = &editmeta.fields["f"];
+            assert_eq!(accepts_document_value(field), accepted, "{kind} {items:?}");
+            if accepted {
+                let value = match kind {
+                    "number" => serde_norway::Value::Number(1.into()),
+                    _ => serde_norway::Value::String("PROJ-1".to_string()),
+                };
+                scalar_to_api_value(&value, field, "f").unwrap();
+            }
+        }
     }
 
     // ── user_field_value ──────────────────────────────────────

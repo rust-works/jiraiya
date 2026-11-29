@@ -229,7 +229,14 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
 
     let mut custom_scalars: BTreeMap<String, serde_norway::Value> = BTreeMap::new();
     for field in &issue.custom_fields {
-        render_custom_field(field, &mut body, &mut custom_scalars)?;
+        // Fields that share a name are keyed by ID, or all but one would be
+        // lost from the map.
+        let shared = issue
+            .custom_fields
+            .iter()
+            .any(|other| other.name == field.name && other.id != field.id);
+        let key = if shared { &field.id } else { &field.name };
+        render_custom_field(field, key, &mut body, &mut custom_scalars)?;
     }
 
     Ok(JfmDocument {
@@ -250,9 +257,10 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
 }
 
 /// Renders a single custom field into either the body (rich text) or the
-/// frontmatter scalar map.
+/// frontmatter scalar map, under `key`.
 fn render_custom_field(
     field: &JiraCustomField,
+    key: &str,
     body: &mut String,
     scalars: &mut BTreeMap<String, serde_norway::Value>,
 ) -> Result<()> {
@@ -262,7 +270,7 @@ fn render_custom_field(
         let section_md = adf_to_markdown(&adf_doc)?;
         append_custom_section(body, field, &section_md);
     } else if let Some(scalar) = extract_custom_field_scalar(&field.value) {
-        scalars.insert(field.name.clone(), scalar);
+        scalars.insert(key.to_string(), scalar);
     }
     // Otherwise the field is null or an unrecognized shape — omit it.
     Ok(())
@@ -1267,6 +1275,28 @@ mod tests {
         assert_eq!(sections[0].id, "customfield_10088");
         assert_eq!(sections[0].name, "Acceptance Criteria");
         assert!(sections[0].body.contains("AC line"));
+    }
+
+    #[test]
+    fn custom_fields_sharing_a_name_are_keyed_by_id() {
+        let mut issue = sample_issue();
+        issue.custom_fields = ["customfield_1", "customfield_2", "customfield_3"]
+            .into_iter()
+            .zip(["Team", "Team", "Points"])
+            .map(|(id, name)| JiraCustomField {
+                id: id.to_string(),
+                name: name.to_string(),
+                value: serde_json::json!(id),
+            })
+            .collect();
+        let doc = issue_to_jfm_document(&issue, "https://example.atlassian.net").unwrap();
+        let keys: Vec<_> = doc
+            .frontmatter
+            .jira_custom_fields()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(keys, ["Points", "customfield_1", "customfield_2"]);
     }
 
     #[test]

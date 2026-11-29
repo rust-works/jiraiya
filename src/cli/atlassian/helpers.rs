@@ -1380,7 +1380,17 @@ mod tests {
 
     #[tokio::test]
     async fn run_read_jira_with_fields_jfm_to_stdout() {
-        let (_server, client) = setup_jira_fields_mock().await;
+        let (server, client) = setup_jira_fields_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "customfield_10088", "name": "Acceptance Criteria", "custom": true}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
         let instance_url = client.instance_url().to_string();
 
         let result = run_read_jira_with_fields(

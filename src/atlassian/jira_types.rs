@@ -61,7 +61,8 @@ pub enum FieldSelection {
 
     /// Standard fields plus the named custom fields. Each entry may be a
     /// field ID (e.g., `customfield_10088`) or a human name (e.g.,
-    /// `Acceptance Criteria`); the REST API accepts either.
+    /// `Acceptance Criteria`); names are resolved to IDs before the request,
+    /// since the issue endpoint ignores them.
     Named(Vec<String>),
 
     /// Every field populated on the issue, including all custom fields.
