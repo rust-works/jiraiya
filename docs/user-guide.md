@@ -591,8 +591,8 @@ jiraiya confluence compare section --cursor CURSOR --format side-by-side
 | a number       | That version                                                                                                |
 | a date or time | The newest created at or before it (ISO 8601; UTC unless it has an offset; a date alone means its midnight) |
 
-For `--to`, `previous` and `v-N` count back from the newest version. Only the
-newest 200 versions of a page can be selected.
+For `--to`, `previous` and `v-N` count back from the newest version. Every
+version of the page can be selected; the whole history is listed to find it.
 
 **Detail levels** (`--detail`):
 
@@ -604,9 +604,9 @@ newest 200 versions of a page can be selected.
 
 **Other options:**
 
-- `--include` chooses from `body`, `title`, `labels` and `metadata` (default
-  `body,title,metadata`). Label history is not compared: the label lists are
-  empty.
+- `--include` chooses from `body`, `title` and `metadata` (default
+  `body,title,metadata`). Confluence keeps no history of labels, so `labels` is
+  refused.
 - `--filter-section PATH` keeps only the given sections, such as `/h2#design`.
   Repeat it for more.
 - `--min-change-chars N` drops sections with fewer than `N` changed characters.
