@@ -1519,6 +1519,14 @@ mod tests {
                 ))
                 .mount(&server)
                 .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"key": "ENG"})),
+                )
+                .mount(&server)
+                .await;
             mount_inline_comments(
                 &server,
                 "12345",
