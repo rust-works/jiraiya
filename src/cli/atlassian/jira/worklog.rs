@@ -1,5 +1,7 @@
 //! CLI commands for JIRA issue worklogs.
 
+use std::fmt::Write as _;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -221,17 +223,32 @@ impl DeleteCommand {
     }
 }
 
+/// Longest comment shown in the worklog table, in characters.
+const COMMENT_WIDTH: usize = 60;
+
 /// Prints worklogs as a formatted table.
 fn print_worklogs(result: &JiraWorklogList) {
+    print!("{}", render_worklogs(result));
+}
+
+/// Renders worklogs as a table led by the worklog ID, which `worklog edit` and
+/// `worklog delete` take.
+fn render_worklogs(result: &JiraWorklogList) -> String {
     if result.worklogs.is_empty() {
-        println!("No worklogs.");
-        return;
+        return "No worklogs.\n".to_string();
     }
 
+    let id_width = result
+        .worklogs
+        .iter()
+        .map(|w| w.id.len())
+        .max()
+        .unwrap_or(2)
+        .max(2);
     let author_width = result
         .worklogs
         .iter()
-        .map(|w| w.author.len())
+        .map(|w| w.author.chars().count())
         .max()
         .unwrap_or(6)
         .max(6);
@@ -243,13 +260,15 @@ fn print_worklogs(result: &JiraWorklogList) {
         .unwrap_or(5)
         .max(5);
 
-    println!(
-        "{:<author_width$}  {:<time_width$}  STARTED     COMMENT",
-        "AUTHOR", "SPENT"
+    let mut out = format!(
+        "{:<id_width$}  {:<author_width$}  {:<time_width$}  STARTED     COMMENT\n",
+        "ID", "AUTHOR", "SPENT"
     );
     let comment_sep = "-".repeat(7);
-    println!(
-        "{:<author_width$}  {:<time_width$}  ----------  {comment_sep}",
+    let _ = writeln!(
+        out,
+        "{}  {}  {}  ----------  {comment_sep}",
+        "-".repeat(id_width),
         "-".repeat(author_width),
         "-".repeat(time_width),
     );
@@ -258,24 +277,28 @@ fn print_worklogs(result: &JiraWorklogList) {
         let started = format_date(&worklog.started);
         let comment = worklog.comment.as_deref().unwrap_or("-");
         // Truncate long comments for table display.
-        let comment_display = if comment.len() > 60 {
-            format!("{}...", &comment[..57])
+        let comment_display = if comment.chars().count() > COMMENT_WIDTH {
+            let head: String = comment.chars().take(COMMENT_WIDTH - 3).collect();
+            format!("{head}...")
         } else {
             comment.to_string()
         };
-        println!(
-            "{:<author_width$}  {:<time_width$}  {:<10}  {}",
-            worklog.author, worklog.time_spent, started, comment_display
+        let _ = writeln!(
+            out,
+            "{:<id_width$}  {:<author_width$}  {:<time_width$}  {:<10}  {}",
+            worklog.id, worklog.author, worklog.time_spent, started, comment_display
         );
     }
 
     if result.total > result.worklogs.len() as u32 {
-        println!(
+        let _ = writeln!(
+            out,
             "\nShowing {} of {} worklogs.",
             result.worklogs.len(),
             result.total
         );
     }
+    out
 }
 
 /// Formats an ISO date string to just the date portion.
@@ -401,6 +424,45 @@ mod tests {
             total: 1,
         };
         print_worklogs(&result);
+    }
+
+    #[test]
+    fn rendered_worklogs_show_their_ids() {
+        let result = JiraWorklogList {
+            worklogs: vec![
+                sample_worklog("10001", "Alice", "2h", 7200, "2026-04-16", Some("Fix")),
+                sample_worklog("7", "Bob", "1d", 28800, "2026-04-15", None),
+            ],
+            total: 3,
+        };
+        assert_eq!(
+            render_worklogs(&result),
+            "ID     AUTHOR  SPENT  STARTED     COMMENT\n\
+             -----  ------  -----  ----------  -------\n\
+             10001  Alice   2h     2026-04-16  Fix\n\
+             7      Bob     1d     2026-04-15  -\n\
+             \nShowing 2 of 3 worklogs.\n"
+        );
+    }
+
+    /// Truncation counts characters, so a multi-byte comment cannot be cut
+    /// inside one.
+    #[test]
+    fn long_multibyte_comments_are_truncated_between_characters() {
+        let comment = "é".repeat(100);
+        let result = JiraWorklogList {
+            worklogs: vec![sample_worklog(
+                "1",
+                "Alice",
+                "1h",
+                3600,
+                "2026-04-16",
+                Some(&comment),
+            )],
+            total: 1,
+        };
+        let expected = format!("{}...", "é".repeat(COMMENT_WIDTH - 3));
+        assert!(render_worklogs(&result).contains(&expected));
     }
 
     // ── dispatch ───────────────────────────────────────────────────
