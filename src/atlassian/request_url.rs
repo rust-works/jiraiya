@@ -624,8 +624,15 @@ mod builder_tests {
         sends!(
             s,
             api.get_children(RAW),
-            format!("GET {content}/child/page?limit=50")
+            format!("GET {page}/direct-children?limit=250")
         );
+        for (content_type, collection) in [("folder", "folders"), ("database", "databases")] {
+            sends!(
+                s,
+                api.get_children_of(RAW, content_type),
+                format!("GET /wiki/api/v2/{collection}/{ENC}/direct-children?limit=250")
+            );
+        }
         sends!(
             s,
             api.move_page(RAW, RAW, MovePosition::Append),
@@ -716,6 +723,7 @@ mod builder_tests {
             rejects!(s, bad, api.list_page_versions(bad, None, 1));
             rejects!(s, bad, api.list_attachments(bad, None, 1));
             rejects!(s, bad, api.get_children(bad));
+            rejects!(s, bad, api.get_children_of(bad, "folder"));
             rejects!(s, bad, api.move_page(bad, "1", MovePosition::Append));
             rejects!(s, bad, api.move_page("1", bad, MovePosition::Append));
             rejects!(s, bad, api.copy_page(bad, "1", "t"));

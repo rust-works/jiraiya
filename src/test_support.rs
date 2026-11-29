@@ -5,6 +5,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// Mocks the search for folders and other non-page content at the top of a
+/// space, finding none.
+pub(crate) async fn mount_no_root_containers(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Mocks the two reads that precede an attachment update: attachment `id`
 /// belongs to page `page_id`, is called `title`, and is the only one there.
 pub(crate) async fn mount_attachment_on_page(
