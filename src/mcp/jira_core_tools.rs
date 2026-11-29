@@ -19,14 +19,13 @@ use crate::atlassian::adf_validated::{
 };
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
-    create_resolved_jira_issue, prepend_warnings, resolve_create_custom_fields, resolve_jira_create,
+    create_planned_jira_issue, plan_create_fields, prepend_lines, resolve_create_custom_fields,
+    resolve_jira_create,
 };
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
 };
-use crate::atlassian::document::{
-    issue_to_jfm_document, opens_frontmatter, strip_bom, CustomFieldSection,
-};
+use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_types::{
     EditMeta, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
@@ -95,10 +94,13 @@ pub struct JiraSearchParams {
 pub struct JiraCreateParams {
     /// Full JFM document (YAML frontmatter + markdown body), e.g. the output
     /// of `jira_read` with the frontmatter edited. When provided, `project`,
-    /// `summary`, `issue_type`, labels and custom fields are taken from the
-    /// frontmatter (the project derives from `key:` when no `project:` is set)
-    /// and the body becomes the description — so the read → edit → create
-    /// round-trip works without re-specifying fields. The `project`/`summary`/
+    /// `summary`, `issue_type`, `assignee`, `priority`, labels and custom
+    /// fields are taken from the frontmatter (the project derives from `key:`
+    /// when no `project:` is set) and the body becomes the description — so the
+    /// read → edit → create round-trip works without re-specifying fields.
+    /// `key`, `status` and custom fields the create cannot set are skipped
+    /// with a warning in the result; an unknown frontmatter key or custom field
+    /// name is an error. The `project`/`summary`/
     /// `issue_type` parameters below still override their frontmatter
     /// counterparts (a warning is returned when they do); passing `description`
     /// or `custom_fields` together with `document` is an error (put custom fields
@@ -590,38 +592,26 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
             params.issue_type.as_deref(),
             vec![],
         )?;
-        for shadowed in &resolved.shadowed {
-            tracing::warn!("{}", shadowed.warning_line());
+        let plan = plan_create_fields(client, &resolved).await?;
+        let mut warnings = resolved.warning_lines();
+        warnings.extend(plan.warnings);
+        for line in &warnings {
+            tracing::warn!("{line}");
         }
 
-        if params.dry_run {
-            let preview = jira_create_dry_run_preview(
-                client,
+        let body = if params.dry_run {
+            jira_create_dry_run_preview(
                 &resolved.project,
                 &resolved.issue_type,
                 &resolved.summary,
                 Some(&resolved.adf),
                 &resolved.labels,
-                &resolved.custom_scalars,
-                &resolved.custom_sections,
-            )
-            .await?;
-            return Ok(prepend_warnings(&resolved.shadowed, preview));
-        }
-
-        let created = create_resolved_jira_issue(
-            client,
-            &resolved.project,
-            &resolved.issue_type,
-            &resolved.summary,
-            &resolved.adf,
-            &resolved.labels,
-            &resolved.custom_scalars,
-            &resolved.custom_sections,
-        )
-        .await?;
-
-        return Ok(prepend_warnings(&resolved.shadowed, yaml_result(&created)?));
+                &plan.fields,
+            )?
+        } else {
+            yaml_result(&create_planned_jira_issue(client, &resolved, &plan.fields).await?)?
+        };
+        return Ok(prepend_lines(&warnings, body));
     }
 
     let project = params.project.as_deref().ok_or_else(|| {
@@ -647,23 +637,19 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         None => std::collections::BTreeMap::new(),
     };
 
+    let resolved =
+        resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
+
     if params.dry_run {
-        let preview = jira_create_dry_run_preview(
-            client,
+        return jira_create_dry_run_preview(
             project,
             issue_type,
             summary,
             adf.as_ref(),
             &[],
-            &custom_scalars,
-            &[],
-        )
-        .await?;
-        return Ok(preview);
+            &resolved,
+        );
     }
-
-    let resolved =
-        resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
 
     let created = client
         .create_issue_with_custom_fields(project, issue_type, summary, adf.as_ref(), &[], &resolved)
@@ -823,20 +809,14 @@ async fn run_jira_bulk_create(
 /// (`create_resolved_jira_issue` / `create_issue_with_custom_fields`) would, but
 /// returning the payload as YAML instead of sending it.
 #[allow(clippy::too_many_arguments)]
-async fn jira_create_dry_run_preview(
-    client: &AtlassianClient,
+fn jira_create_dry_run_preview(
     project: &str,
     issue_type: &str,
     summary: &str,
     adf: Option<&ValidatedAdfDocument>,
     labels: &[String],
-    custom_scalars: &std::collections::BTreeMap<String, serde_norway::Value>,
-    custom_sections: &[CustomFieldSection],
+    custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<String> {
-    let custom_fields =
-        resolve_create_custom_fields(client, project, issue_type, custom_scalars, custom_sections)
-            .await?;
-
     let mut fields = serde_json::Map::new();
     fields.insert("project".to_string(), serde_json::json!({ "key": project }));
     fields.insert(
@@ -856,7 +836,7 @@ async fn jira_create_dry_run_preview(
     if !labels.is_empty() {
         fields.insert("labels".to_string(), serde_json::to_value(labels)?);
     }
-    for (id, value) in &custom_fields {
+    for (id, value) in custom_fields {
         fields.insert(id.clone(), value.clone());
     }
 
@@ -2314,8 +2294,36 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("PROJ-100"));
-        // No override → no warning line.
-        assert!(!yaml.contains("warning:"));
+        // No override, so the only warning is that the document's key is not
+        // the new issue's.
+        assert_eq!(yaml.matches("warning:").count(), 1, "{yaml}");
+        assert!(yaml.contains("`key: PROJ-7` is not applied"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_document_dry_run_applies_priority_and_reports_skips() {
+        let doc =
+            "---\ntype: jira\nproject: PROJ\nsummary: S\npriority: Major\nstatus: Done\n---\n\nB\n";
+        let client = mock_client("http://127.0.0.1:1");
+        let mut params = jira_create_doc_params(doc, None);
+        params.dry_run = true;
+
+        let yaml = run_jira_create(&client, &params).await.unwrap();
+
+        assert!(yaml.starts_with("warning: `status` is read-only"), "{yaml}");
+        assert!(yaml.contains("name: Major"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_rejects_an_unknown_frontmatter_key() {
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: S\ndue_date: 2026-01-01\n---\n";
+        let client = mock_client("http://127.0.0.1:1");
+
+        let error = run_jira_create(&client, &jira_create_doc_params(doc, None))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("due_date"), "{error}");
     }
 
     #[tokio::test]
@@ -2703,7 +2711,7 @@ mod tests {
         })
     }
 
-    const EDITED_DOCUMENT: &str = "---\ntype: jira\ninstance: https://org.atlassian.net\n\
+    const EDITED_DOCUMENT: &str = "---\ntype: jira\ninstance: ''\n\
         key: PROJ-1\nsummary: New\nstatus: Done\nlabels:\n- new\ncustom_fields:\n  Points: 5\n---\n\n\
         Body\n\n---\n<!-- field: Notes (customfield_2) -->\n\nA note\n";
 
@@ -2736,7 +2744,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
+        let content = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
         let report = write_content(&server, content, false).await.unwrap();
         assert!(report.starts_with("Updated PROJ-1.\n"), "{report}");
     }
@@ -2869,7 +2877,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_write_target(&server).await;
 
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-2\nsummary: T\n---\n\nBody\n";
+        let content = "---\ntype: jira\ninstance: ''\nkey: PROJ-2\nsummary: T\n---\n\nBody\n";
         for dry_run in [false, true] {
             let err = write_content(&server, content, dry_run).await.unwrap_err();
             assert!(err.to_string().contains("PROJ-2"), "{err}");
@@ -2894,7 +2902,7 @@ mod tests {
             "labels".to_string(),
             serde_json::json!(["param"]),
         )]);
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nsummary: T\nassignee: Someone\nlabels:\n- doc\n---\n\nBody\n";
+        let content = "---\ntype: jira\ninstance: ''\nsummary: T\nassignee: Someone\nlabels:\n- doc\n---\n\nBody\n";
         let report = run_jira_write(
             &mock_client(&server.uri()),
             &mock_cache(),

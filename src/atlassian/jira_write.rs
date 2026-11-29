@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{accepts_document_value, resolve_custom_fields};
 use crate::atlassian::document::{
@@ -26,7 +27,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 
 /// Frontmatter keys a `type: jira` document may carry.
-const FRONTMATTER_KEYS: [&str; 11] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 11] = [
     "type",
     "instance",
     "key",
@@ -157,14 +158,24 @@ impl JiraDocument {
         self.present.contains(key)
     }
 
-    /// Fails when the document names an issue other than the one targeted.
-    /// `current_key` covers an issue that has moved to a new key.
-    fn check_key(&self, target: &str, current_key: &str) -> Result<()> {
+    /// Fails when the document names an issue other than the one targeted: by
+    /// its key, or by the site that key belongs to. `current_key` covers an
+    /// issue that has moved to a new key.
+    fn check_target(&self, target: &str, current_key: &str, instance_url: &str) -> Result<()> {
         let key = self.frontmatter.key.trim();
-        if key.is_empty()
-            || key.eq_ignore_ascii_case(target)
-            || key.eq_ignore_ascii_case(current_key)
-        {
+        if key.is_empty() {
+            return Ok(());
+        }
+        if key.eq_ignore_ascii_case(target) || key.eq_ignore_ascii_case(current_key) {
+            let instance = self.frontmatter.instance.trim();
+            if !instance.is_empty() && !same_site(instance, instance_url) {
+                // A key only identifies an issue together with its site.
+                bail!(
+                    "The document is for issue {key} on {instance} but the write targets \
+                     {target} on {instance_url}. Write it to that site, or change its \
+                     `instance:` line to apply it here"
+                );
+            }
             return Ok(());
         }
         bail!(
@@ -239,9 +250,18 @@ pub async fn plan_document_fields(
     explicit: &BTreeMap<String, serde_json::Value>,
     editmeta: &mut Option<EditMeta>,
 ) -> Result<FieldPlan> {
-    document.check_key(key, &current.key)?;
+    document.check_target(key, &current.key, client.instance_url())?;
 
     let mut plan = FieldPlan::default();
+    // Without a `key` the document is not tied to an issue, so another site is
+    // only worth mentioning.
+    let instance = document.frontmatter.instance.trim();
+    if !instance.is_empty() && !same_site(instance, client.instance_url()) {
+        plan.warnings.push(format!(
+            "the document's `instance` is {instance}, but it is being written to {}",
+            client.instance_url()
+        ));
+    }
     plan_standard_fields(client, document, current, explicit, &mut plan).await?;
 
     if document.has_custom_values() {
@@ -337,7 +357,13 @@ async fn plan_standard_fields(
                     preview_optional(""),
                 );
             } else {
-                let account_id = resolve_assignee(client, requested).await?;
+                let account_id = resolve_assignee(
+                    client,
+                    requested,
+                    "Find the account ID with `jira user search` (`jira_user_search`) and \
+                     pass it as `jira write --assignee` (the `assignee` parameter)",
+                )
+                .await?;
                 plan.set(
                     "assignee",
                     "assignee",
@@ -390,8 +416,13 @@ async fn plan_standard_fields(
     Ok(())
 }
 
-/// Finds the one active user a frontmatter `assignee` names.
-async fn resolve_assignee(client: &AtlassianClient, assignee: &str) -> Result<String> {
+/// Finds the one active user a frontmatter `assignee` names. `otherwise` tells
+/// the caller what to do when there is no such single user.
+pub(crate) async fn resolve_assignee(
+    client: &AtlassianClient,
+    assignee: &str,
+    otherwise: &str,
+) -> Result<String> {
     let found = client
         .search_jira_users(assignee, 50)
         .await
@@ -411,9 +442,7 @@ async fn resolve_assignee(client: &AtlassianClient, assignee: &str) -> Result<St
     match matches.as_slice() {
         [user] => Ok(user.account_id.clone()),
         _ => bail!(
-            "assignee `{assignee}` matches {} active users, so it cannot be applied. Find the \
-             account ID with `jira user search` (`jira_user_search`) and pass it as \
-             `jira write --assignee` (the `assignee` parameter)",
+            "assignee `{assignee}` matches {} active users, so it cannot be applied. {otherwise}",
             matches.len()
         ),
     }
@@ -577,7 +606,7 @@ fn single(
 }
 
 /// Editable field IDs that `name` refers to, preferring an exact ID.
-fn matching_ids<'a>(editmeta: &'a EditMeta, name: &str) -> Vec<&'a str> {
+pub(crate) fn matching_ids<'a>(editmeta: &'a EditMeta, name: &str) -> Vec<&'a str> {
     if let Some((id, _)) = editmeta.fields.get_key_value(name) {
         return vec![id.as_str()];
     }
@@ -783,18 +812,31 @@ mod tests {
             .await;
     }
 
+    /// The `instance` of the test documents, which [`plan`] takes to mean the
+    /// mock server.
+    const SITE: &str = "https://example.atlassian.net";
+
     fn document(frontmatter: &str, body: &str) -> JiraDocument {
         JiraDocument::parse(&format!(
-            "---\ntype: jira\ninstance: https://example.atlassian.net\n{frontmatter}---\n\n{body}"
+            "---\ntype: jira\ninstance: {SITE}\n{frontmatter}---\n\n{body}"
         ))
         .unwrap()
+    }
+
+    /// `doc` as read from `server`, unless it names a site of its own.
+    fn on_site(doc: &JiraDocument, server: &MockServer) -> JiraDocument {
+        let mut doc = doc.clone();
+        if doc.frontmatter.instance == SITE {
+            doc.frontmatter.instance = server.uri();
+        }
+        doc
     }
 
     async fn plan(server: &MockServer, doc: &JiraDocument) -> Result<FieldPlan> {
         plan_document_fields(
             &client(&server.uri()),
             "PROJ-1",
-            doc,
+            &on_site(doc, server),
             &issue(),
             &BTreeMap::new(),
             &mut None,
@@ -916,12 +958,57 @@ mod tests {
         assert!(err.to_string().contains("is for issue PROJ-2"), "{err}");
     }
 
+    #[tokio::test]
+    async fn a_document_from_another_site_is_rejected() {
+        let server = MockServer::start().await;
+        let mut doc = document("key: PROJ-1\nsummary: New summary\n", "Body\n");
+        doc.frontmatter.instance = "https://other.atlassian.net".to_string();
+
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+
+        assert!(
+            err.contains("PROJ-1 on https://other.atlassian.net"),
+            "{err}"
+        );
+        assert!(err.contains("`instance:`"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_site_is_only_mentioned_when_the_document_names_no_issue() {
+        let server = MockServer::start().await;
+        let mut doc = document("summary: New summary\n", "Body\n");
+        doc.frontmatter.instance = "https://other.atlassian.net".to_string();
+
+        let plan = plan(&server, &doc).await.unwrap();
+
+        assert!(plan.fields.contains_key("summary"));
+        assert!(
+            plan.warnings[0].contains("https://other.atlassian.net"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn the_same_site_spelled_differently_is_accepted() {
+        let mut doc = document("key: PROJ-1\nsummary: S\n", "");
+        for instance in [
+            "HTTPS://Example.atlassian.net/",
+            "example.atlassian.net",
+            "",
+        ] {
+            doc.frontmatter.instance = instance.to_string();
+            doc.check_target("PROJ-1", "PROJ-1", SITE).unwrap();
+        }
+    }
+
     #[test]
     fn a_moved_issue_accepts_either_key() {
         let doc = document("key: NEW-9\nsummary: S\n", "");
-        doc.check_key("OLD-1", "NEW-9").unwrap();
-        doc.check_key("new-9", "NEW-9").unwrap();
-        assert!(doc.check_key("OLD-1", "OTHER-2").is_err());
+        doc.check_target("OLD-1", "NEW-9", SITE).unwrap();
+        doc.check_target("new-9", "NEW-9", SITE).unwrap();
+        assert!(doc.check_target("OLD-1", "OTHER-2", SITE).is_err());
     }
 
     #[test]
@@ -1028,7 +1115,7 @@ mod tests {
         let plan = plan_document_fields(
             &client(&server.uri()),
             "PROJ-1",
-            &doc,
+            &on_site(&doc, &server),
             &current,
             &BTreeMap::new(),
             &mut None,
@@ -1056,7 +1143,7 @@ mod tests {
         let plan = plan_document_fields(
             &client(&server.uri()),
             "PROJ-1",
-            &doc,
+            &on_site(&doc, &server),
             &current,
             &BTreeMap::new(),
             &mut None,
@@ -1109,7 +1196,7 @@ mod tests {
         let plan = plan_document_fields(
             &client(&server.uri()),
             "PROJ-1",
-            &doc,
+            &on_site(&doc, &server),
             &issue(),
             &explicit,
             &mut None,

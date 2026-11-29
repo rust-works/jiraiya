@@ -14,12 +14,15 @@ use anyhow::{Context, Result};
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
-use crate::atlassian::custom_fields::{merge_set_field_overrides, resolve_custom_fields};
+use crate::atlassian::custom_fields::{
+    accepts_document_value, merge_set_field_overrides, resolve_custom_fields,
+};
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
     JiraCreateFrontmatter,
 };
-use crate::atlassian::jira_types::JiraCreatedIssue;
+use crate::atlassian::jira_types::{EditMeta, JiraCreatedIssue, JiraField};
+use crate::atlassian::jira_write::{matching_ids, resolve_assignee, FRONTMATTER_KEYS};
 
 // ── override warnings ───────────────────────────────────────────────────────
 
@@ -75,12 +78,15 @@ fn resolve_override(
 /// Prepends one warning line per shadowed field to `body`, for in-band (MCP)
 /// surfacing. Returns `body` unchanged when nothing was shadowed.
 pub fn prepend_warnings(shadowed: &[ShadowedField], body: String) -> String {
-    if shadowed.is_empty() {
-        return body;
-    }
+    let lines: Vec<String> = shadowed.iter().map(ShadowedField::warning_line).collect();
+    prepend_lines(&lines, body)
+}
+
+/// Prepends `lines` to `body`, one per line.
+pub fn prepend_lines(lines: &[String], body: String) -> String {
     let mut out = String::new();
-    for s in shadowed {
-        out.push_str(&s.warning_line());
+    for line in lines {
+        out.push_str(line);
         out.push('\n');
     }
     out.push_str(&body);
@@ -102,18 +108,101 @@ pub struct ResolvedJiraCreate {
     pub labels: Vec<String>,
     /// Validated ADF body.
     pub adf: ValidatedAdfDocument,
-    /// Scalar custom field values keyed by human-readable name.
+    /// Priority name from the document.
+    pub priority: Option<String>,
+    /// Assignee as the document names them: a display name or email.
+    pub assignee: Option<String>,
+    /// Custom field values from the document, keyed by name or ID. Those the
+    /// create cannot set, as in a document read from an issue, are skipped.
     pub custom_scalars: BTreeMap<String, serde_norway::Value>,
     /// Rich-text custom field sections extracted from the body.
     pub custom_sections: Vec<CustomFieldSection>,
+    /// Values supplied outside the document (`--set-field`), which must apply
+    /// and take precedence over it.
+    pub set_fields: BTreeMap<String, serde_norway::Value>,
     /// Frontmatter values shadowed by an explicit override.
     pub shadowed: Vec<ShadowedField>,
+    /// Frontmatter the create does not apply, one sentence each.
+    pub notices: Vec<String>,
+}
+
+impl ResolvedJiraCreate {
+    /// Whether the create has to read the site before it can be sent.
+    pub fn needs_lookup(&self) -> bool {
+        self.has_custom_values() || self.assignee.is_some()
+    }
+
+    /// Whether any value has to be resolved against the create screen.
+    fn has_custom_values(&self) -> bool {
+        !self.custom_scalars.is_empty()
+            || !self.custom_sections.is_empty()
+            || !self.set_fields.is_empty()
+    }
+
+    /// One line for each part of the document that will not be applied, as far
+    /// as can be told without reading the site.
+    pub fn warning_lines(&self) -> Vec<String> {
+        self.shadowed
+            .iter()
+            .map(ShadowedField::warning_line)
+            .chain(self.notices.iter().map(|notice| warning(notice)))
+            .collect()
+    }
+}
+
+/// A notice as a warning line.
+fn warning(notice: &str) -> String {
+    format!("warning: {notice}")
+}
+
+/// Reads the frontmatter of a document a new issue is created from, rejecting
+/// what `jira write` would reject.
+fn parse_jira_create_frontmatter(yaml: Option<&str>) -> Result<JiraCreateFrontmatter> {
+    let Some(yaml) = yaml else {
+        return Ok(JiraCreateFrontmatter::default());
+    };
+    let mut value: serde_norway::Value =
+        serde_norway::from_str(yaml).context("Failed to parse JFM frontmatter YAML")?;
+    if value.is_null() {
+        return Ok(JiraCreateFrontmatter::default());
+    }
+    if let serde_norway::Value::Mapping(mapping) = &mut value {
+        match mapping.get("type").and_then(serde_norway::Value::as_str) {
+            Some("confluence") => {
+                anyhow::bail!("Cannot create a JIRA issue from Confluence frontmatter")
+            }
+            Some("jira") | None => {}
+            Some(other) => anyhow::bail!("Expected a `type: jira` document, got `type: {other}`"),
+        }
+        let unknown: Vec<String> = mapping
+            .keys()
+            .map(|key| match key.as_str() {
+                Some(key) => key.to_string(),
+                None => format!("{key:?}"),
+            })
+            .filter(|key| !FRONTMATTER_KEYS.contains(&key.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "Unknown JIRA frontmatter key(s): {}. Supported keys are {}; put any other \
+                 field under `custom_fields:`",
+                unknown.join(", "),
+                FRONTMATTER_KEYS.join(", ")
+            );
+        }
+        // A bare `labels:` or `priority:` is how an editor leaves an emptied
+        // value.
+        mapping.retain(|_, value| !value.is_null());
+    }
+    serde_norway::from_value(value).context("Failed to parse JFM frontmatter YAML")
 }
 
 /// Resolves a JFM `document` plus explicit overrides into JIRA create fields.
 ///
 /// Frontmatter is optional — a body with no `---` block is treated entirely as
 /// the issue body. Precedence is override → frontmatter → derived/default.
+/// Frontmatter keys are those of `jira write`: an unknown one is rejected, and
+/// `key` and `status`, which a create cannot set, are noted.
 /// `set_field_overrides` are `NAME=VALUE` custom-field overrides (the CLI's
 /// `--set-field`); the MCP passes an empty vec.
 pub fn resolve_jira_create(
@@ -124,17 +213,7 @@ pub fn resolve_jira_create(
     set_field_overrides: Vec<(String, serde_norway::Value)>,
 ) -> Result<ResolvedJiraCreate> {
     let (fm_yaml, raw_body) = split_frontmatter(document)?;
-
-    let fm: JiraCreateFrontmatter = match fm_yaml {
-        Some(yaml) => {
-            serde_norway::from_str(yaml).context("Failed to parse JFM frontmatter YAML")?
-        }
-        None => JiraCreateFrontmatter::default(),
-    };
-
-    if fm.r#type.as_deref() == Some("confluence") {
-        anyhow::bail!("Cannot create a JIRA issue from Confluence frontmatter");
-    }
+    let fm = parse_jira_create_frontmatter(fm_yaml)?;
 
     let (body_md, custom_sections) = split_custom_sections(&raw_body);
     let adf = markdown_to_validated_adf(&body_md)?;
@@ -166,12 +245,23 @@ pub fn resolve_jira_create(
     let issue_type = resolve_override(
         "issue_type",
         override_issue_type,
-        fm.issue_type,
+        non_blank(fm.issue_type),
         &mut shadowed,
     )
     .unwrap_or_else(|| "Task".to_string());
 
-    let custom_scalars = merge_set_field_overrides(fm.custom_fields, set_field_overrides);
+    let mut notices = Vec::new();
+    if let Some(key) = non_blank(Some(fm.key)) {
+        notices.push(format!(
+            "`key: {key}` is not applied: a create makes a new issue, with a key of its own"
+        ));
+    }
+    if let Some(status) = non_blank(fm.status) {
+        notices.push(format!(
+            "`status` is read-only here: the new issue starts in its workflow's first status; use \
+             `jira transition` to move it to {status:?}"
+        ));
+    }
 
     Ok(ResolvedJiraCreate {
         project,
@@ -179,18 +269,29 @@ pub fn resolve_jira_create(
         summary,
         labels: fm.labels,
         adf,
-        custom_scalars,
+        priority: non_blank(fm.priority),
+        assignee: non_blank(fm.assignee),
+        custom_scalars: fm.custom_fields,
         custom_sections,
+        set_fields: merge_set_field_overrides(BTreeMap::new(), set_field_overrides),
         shadowed,
+        notices,
     })
+}
+
+/// The trimmed value, unless there is nothing but space in it.
+fn non_blank(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Resolves the custom fields of a new issue against the project's create
 /// screen, keyed by field ID. Reads `createmeta` only when custom fields are
-/// given.
+/// given. Every field given must be one the create can set.
 ///
-/// This is every check a create makes before its POST, so the create dry runs
-/// use it to reject the same input.
+/// This is every check a create with explicit custom fields makes before its
+/// POST, so the create dry runs use it to reject the same input.
 pub async fn resolve_create_custom_fields(
     client: &AtlassianClient,
     project: &str,
@@ -201,6 +302,16 @@ pub async fn resolve_create_custom_fields(
     if custom_scalars.is_empty() && custom_sections.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let createmeta = read_create_screen(client, project, issue_type).await?;
+    resolve_custom_fields(custom_scalars, custom_sections, &createmeta)
+}
+
+/// The create screen of a project and issue type, which must have fields.
+async fn read_create_screen(
+    client: &AtlassianClient,
+    project: &str,
+    issue_type: &str,
+) -> Result<EditMeta> {
     let createmeta = client.get_createmeta(project, issue_type).await?;
     if createmeta.fields.is_empty() {
         anyhow::bail!(
@@ -208,37 +319,246 @@ pub async fn resolve_create_custom_fields(
              that both exist and that you may create issues in the project"
         );
     }
-    resolve_custom_fields(custom_scalars, custom_sections, &createmeta)
+    Ok(createmeta)
 }
 
-/// Creates a JIRA issue from resolved fields.
-///
-/// Fast path when no custom fields are requested: one POST to
-/// `/rest/api/3/issue`. With custom fields, they are first resolved by
-/// [`resolve_create_custom_fields`].
-#[allow(clippy::too_many_arguments)]
-pub async fn create_resolved_jira_issue(
-    client: &AtlassianClient,
-    project: &str,
-    issue_type: &str,
-    summary: &str,
-    adf: &ValidatedAdfDocument,
-    labels: &[String],
-    custom_scalars: &BTreeMap<String, serde_norway::Value>,
-    custom_sections: &[CustomFieldSection],
-) -> Result<JiraCreatedIssue> {
-    let custom_fields =
-        resolve_create_custom_fields(client, project, issue_type, custom_scalars, custom_sections)
-            .await?;
+/// What a create from a document sends beyond its project, issue type, summary,
+/// description and labels.
+#[derive(Debug, Default)]
+pub struct CreateFields {
+    /// API values keyed by field ID.
+    pub fields: BTreeMap<String, serde_json::Value>,
+    /// Parts of the document that will not be applied, as warning lines.
+    pub warnings: Vec<String>,
+}
 
+/// The fields of a create that need nothing read from the site.
+pub fn offline_create_fields(create: &ResolvedJiraCreate) -> BTreeMap<String, serde_json::Value> {
+    create
+        .priority
+        .iter()
+        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })))
+        .collect()
+}
+
+/// Resolves everything a create sends that depends on the site: the assignee,
+/// and custom fields against the create screen.
+///
+/// This is every check a create makes before its POST, so the create dry runs
+/// use it to reject the same input. Explicit values must apply. A document
+/// value for a field the site has but the create cannot set, as a document read
+/// from an issue carries, is skipped with a warning; a name that is no field's
+/// is rejected.
+pub async fn plan_create_fields(
+    client: &AtlassianClient,
+    create: &ResolvedJiraCreate,
+) -> Result<CreateFields> {
+    let screen = if create.has_custom_values() {
+        Some(read_create_screen(client, &create.project, &create.issue_type).await?)
+    } else {
+        None
+    };
+    let explicit = match &screen {
+        Some(screen) => resolve_custom_fields(&create.set_fields, &[], screen)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut plan = CreateFields {
+        fields: offline_create_fields(create),
+        warnings: Vec::new(),
+    };
+    if !create.labels.is_empty() && explicit.contains_key("labels") {
+        plan.overridden("labels");
+    }
+    if explicit.contains_key("priority") && plan.fields.remove("priority").is_some() {
+        plan.overridden("priority");
+    }
+    if let Some(assignee) = &create.assignee {
+        if explicit.contains_key("assignee") {
+            plan.overridden("assignee");
+        } else {
+            let account_id = resolve_assignee(
+                client,
+                assignee,
+                "Give their display name or email in `assignee:`, or remove the line and assign \
+                 the new issue with `jira write --assignee <account ID>` (the `assignee` \
+                 parameter of `jira_write`)",
+            )
+            .await?;
+            plan.fields.insert(
+                "assignee".to_string(),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+    }
+
+    if let Some(screen) = &screen {
+        plan_document_custom_fields(client, create, screen, &explicit, &mut plan).await?;
+    }
+    plan.fields.extend(explicit);
+    Ok(plan)
+}
+
+impl CreateFields {
+    /// Notes that a document value lost to an explicit one.
+    fn overridden(&mut self, name: &str) {
+        self.warnings.push(warning(&format!(
+            "the document's `{name}` was not applied: an explicitly supplied value overrides it"
+        )));
+    }
+
+    /// Adds a document value, unless another already sets its field.
+    fn add(
+        &mut self,
+        create: &ResolvedJiraCreate,
+        name: &str,
+        id: String,
+        value: serde_json::Value,
+    ) -> Result<()> {
+        if id == "description" {
+            anyhow::bail!(
+                "`{name}` is the description; edit the document body, not `custom_fields`"
+            );
+        }
+        let has_own_key = matches!(id.as_str(), "project" | "issuetype" | "summary")
+            || (id == "labels" && !create.labels.is_empty());
+        if has_own_key || self.fields.contains_key(&id) {
+            anyhow::bail!(
+                "`custom_fields` entry `{name}` and another frontmatter entry both set field \
+                 `{id}`; keep one of them"
+            );
+        }
+        self.fields.insert(id, value);
+        Ok(())
+    }
+}
+
+/// Adds the document's `custom_fields:` and body sections to `plan`.
+async fn plan_document_custom_fields(
+    client: &AtlassianClient,
+    create: &ResolvedJiraCreate,
+    screen: &EditMeta,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    plan: &mut CreateFields,
+) -> Result<()> {
+    // Every field of the site, read only for a name the screen does not have.
+    let mut site: Option<Vec<JiraField>> = None;
+    let mut off_screen = Vec::new();
+    let mut unsupported = Vec::new();
+
+    for (name, value) in &create.custom_scalars {
+        // An explicit value of the same name replaces the document's.
+        if create.set_fields.contains_key(name) {
+            continue;
+        }
+        let one = BTreeMap::from([(name.clone(), value.clone())]);
+        match matching_ids(screen, name).as_slice() {
+            [] if site_has_field(client, &mut site, &[name]).await? => {
+                off_screen.push(name.clone());
+                continue;
+            }
+            [id] => {
+                if explicit.contains_key(*id) {
+                    plan.overridden(name);
+                    continue;
+                }
+                if !screen.fields.get(*id).is_some_and(accepts_document_value) {
+                    unsupported.push(name.clone());
+                    continue;
+                }
+                if is_empty_value(value) {
+                    continue;
+                }
+            }
+            // No field or several: the resolver says which.
+            _ => {}
+        }
+        for (id, payload) in resolve_custom_fields(&one, &[], screen)? {
+            plan.add(create, name, id, payload)?;
+        }
+    }
+
+    for section in &create.custom_sections {
+        let on_screen = screen.fields.contains_key(&section.id)
+            || !matching_ids(screen, &section.name).is_empty();
+        if !on_screen && site_has_field(client, &mut site, &[&section.id, &section.name]).await? {
+            off_screen.push(section.name.clone());
+            continue;
+        }
+        let one = std::slice::from_ref(section);
+        for (id, payload) in resolve_custom_fields(&BTreeMap::new(), one, screen)? {
+            if explicit.contains_key(&id) {
+                plan.overridden(&section.name);
+            } else {
+                plan.add(create, &section.name, id, payload)?;
+            }
+        }
+    }
+
+    if !off_screen.is_empty() {
+        plan.warnings.push(warning(&format!(
+            "not set, as the create screen of {} {} does not have them: {}",
+            create.project,
+            create.issue_type,
+            quoted(&off_screen)
+        )));
+    }
+    if !unsupported.is_empty() {
+        plan.warnings.push(warning(&format!(
+            "not set, as a document cannot set fields of their types: {}",
+            quoted(&unsupported)
+        )));
+    }
+    Ok(())
+}
+
+/// Whether the site has a field with one of `names` as its ID or name.
+async fn site_has_field(
+    client: &AtlassianClient,
+    site: &mut Option<Vec<JiraField>>,
+    names: &[&str],
+) -> Result<bool> {
+    let fields = match site {
+        Some(fields) => fields,
+        None => site.insert(client.get_fields().await?),
+    };
+    Ok(fields
+        .iter()
+        .any(|field| names.iter().any(|n| field.id == *n || field.name == *n)))
+}
+
+/// Whether a document value holds nothing to set on a new issue.
+fn is_empty_value(value: &serde_norway::Value) -> bool {
+    match value {
+        serde_norway::Value::Null => true,
+        serde_norway::Value::String(s) => s.is_empty(),
+        serde_norway::Value::Sequence(items) => items.is_empty(),
+        serde_norway::Value::Mapping(entries) => entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// Field names for a message, each in backticks.
+fn quoted(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    quoted.join(", ")
+}
+
+/// Creates the issue `create` describes, with the fields
+/// [`plan_create_fields`] resolved for it.
+pub async fn create_planned_jira_issue(
+    client: &AtlassianClient,
+    create: &ResolvedJiraCreate,
+    fields: &BTreeMap<String, serde_json::Value>,
+) -> Result<JiraCreatedIssue> {
     client
         .create_issue_with_custom_fields(
-            project,
-            issue_type,
-            summary,
-            Some(adf),
-            labels,
-            &custom_fields,
+            &create.project,
+            &create.issue_type,
+            &create.summary,
+            Some(&create.adf),
+            &create.labels,
+            fields,
         )
         .await
 }
@@ -479,5 +799,278 @@ mod tests {
     #[test]
     fn prepend_warnings_noop_when_empty() {
         assert_eq!(prepend_warnings(&[], "body".to_string()), "body");
+    }
+
+    // ── frontmatter handled as `jira write` handles it ──────────────
+
+    fn resolve(frontmatter: &str) -> Result<ResolvedJiraCreate> {
+        let doc = format!("---\ntype: jira\nproject: PROJ\nsummary: S\n{frontmatter}---\n\nB\n");
+        resolve_jira_create(&doc, None, None, None, vec![])
+    }
+
+    #[test]
+    fn jira_create_reads_priority_and_assignee() {
+        let r = resolve("priority: Major\nassignee: Alice\n").unwrap();
+        assert_eq!(r.priority.as_deref(), Some("Major"));
+        assert_eq!(r.assignee.as_deref(), Some("Alice"));
+        assert!(r.needs_lookup());
+        assert!(r.warning_lines().is_empty());
+        assert_eq!(
+            offline_create_fields(&r)["priority"],
+            serde_json::json!({"name": "Major"})
+        );
+    }
+
+    #[test]
+    fn jira_create_treats_emptied_values_as_absent() {
+        let r = resolve(
+            "priority:\nassignee: ''\nstatus:\nlabels:\ncustom_fields:\nissue_type:\nkey:\n",
+        )
+        .unwrap();
+        assert_eq!(r.priority, None);
+        assert_eq!(r.assignee, None);
+        assert_eq!(r.issue_type, "Task");
+        assert!(r.labels.is_empty());
+        assert!(!r.needs_lookup());
+        assert!(r.warning_lines().is_empty());
+    }
+
+    #[test]
+    fn jira_create_notes_what_it_cannot_set() {
+        let r = resolve("key: PROJ-9\nstatus: Done\n").unwrap();
+        let lines = r.warning_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("warning: `key: PROJ-9` is not applied"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("`status` is read-only") && lines[1].contains("\"Done\""),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn jira_create_rejects_unknown_frontmatter() {
+        let error = resolve("due_date: 2026-01-01\nissuetype: Bug\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Unknown JIRA frontmatter key(s): due_date, issuetype."),
+            "{error}"
+        );
+        let error = resolve_jira_create(
+            "---\ntype: story\nsummary: S\n---\n",
+            Some("P"),
+            None,
+            None,
+            vec![],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("type: story"), "{error}");
+    }
+
+    /// A site whose `PROJ` Task create screen has a due date, a labels field, a
+    /// text field, an attachment field and a reporter, and which also has a
+    /// `Created` field that is not on that screen.
+    async fn create_site() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let field = |name: &str, kind: &str, items: Option<&str>| {
+            let mut schema = serde_json::json!({"type": kind});
+            if let Some(items) = items {
+                schema["items"] = items.into();
+            }
+            serde_json::json!({"name": name, "schema": schema})
+        };
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "projects": [{"issuetypes": [{"fields": {
+                        "summary": field("Summary", "string", None),
+                        "description": field("Description", "string", None),
+                        "priority": field("Priority", "priority", None),
+                        "labels": field("Labels", "array", Some("string")),
+                        "duedate": field("Due date", "date", None),
+                        "attachment": field("Attachment", "array", Some("attachment")),
+                        "reporter": field("Reporter", "user", None),
+                        "customfield_1": field("Team notes", "string", None),
+                    }}]}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let site: Vec<_> = [
+            ("created", "Created"),
+            ("comment", "Comment"),
+            ("customfield_9", "Elsewhere"),
+        ]
+        .iter()
+        .map(|(id, name)| serde_json::json!({"id": id, "name": name, "custom": false}))
+        .collect();
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(site))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"accountId": "abc", "displayName": "Alice", "active": true}
+                ])),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn client(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    async fn plan(
+        frontmatter: &str,
+        set_fields: &[(&str, &str)],
+    ) -> Result<(CreateFields, wiremock::MockServer)> {
+        let mut create = resolve(frontmatter)?;
+        create.set_fields = set_fields
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).into()))
+            .collect();
+        let server = create_site().await;
+        let plan = plan_create_fields(&client(&server), &create).await?;
+        Ok((plan, server))
+    }
+
+    #[tokio::test]
+    async fn plan_sets_what_it_can_and_skips_the_rest_with_a_warning() {
+        let (plan, _server) = plan(
+            "priority: Major\nassignee: Alice\ncustom_fields:\n  Due date: 2026-01-01\n  \
+             Team notes: ''\n  Attachment:\n  - id: '1'\n    filename: a.txt\n  \
+             Reporter: Alice\n  Comment:\n    total: 0\n  Created: 2026-01-01T00:00:00.000+0000\n",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "priority": {"name": "Major"},
+                "assignee": {"accountId": "abc"},
+                "duedate": "2026-01-01"
+            })
+        );
+        assert_eq!(
+            plan.warnings,
+            [
+                "warning: not set, as the create screen of PROJ Task does not have them: \
+                 `Comment`, `Created`",
+                "warning: not set, as a document cannot set fields of their types: \
+                 `Attachment`, `Reporter`",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_a_name_no_field_has() {
+        let error = plan("custom_fields:\n  Due dat: 2026-01-01\n", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Unknown custom field 'Due dat'"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_skips_a_section_for_a_field_the_screen_lacks() {
+        let create = resolve_jira_create(
+            "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n<!-- field: Elsewhere \
+             (customfield_9) -->\n\ntext\n",
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(create.custom_sections.len(), 1);
+        let server = create_site().await;
+
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(
+            plan.warnings[0].contains("`Elsewhere`"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_value_must_apply() {
+        // Unlike a document's, these are not skipped.
+        for name in ["Reporter", "Created", "Nothing"] {
+            let error = plan("", &[(name, "x")]).await.unwrap_err();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_value_overrides_the_document() {
+        let (plan, _server) = plan(
+            "labels: [a]\npriority: Major\ncustom_fields:\n  Due date: 2026-01-01\n",
+            &[("Labels", "b"), ("duedate", "2027-02-02")],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({
+                "priority": {"name": "Major"},
+                "labels": ["b"],
+                "duedate": "2027-02-02"
+            })
+        );
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("`labels`"), "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[1].contains("`Due date`"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_rejects_two_values_for_one_field() {
+        for (frontmatter, name) in [
+            (
+                "priority: Major\ncustom_fields:\n  Team notes: a\n  customfield_1: b\n",
+                "customfield_1",
+            ),
+            ("labels: [a]\ncustom_fields:\n  Labels: b\n", "Labels"),
+            ("custom_fields:\n  Summary: other\n", "Summary"),
+        ] {
+            let error = plan(frontmatter, &[]).await.unwrap_err().to_string();
+            assert!(error.contains("both set field"), "{name}: {error}");
+        }
+        let error = plan("custom_fields:\n  Description: other\n", &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("document body"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn plan_names_how_to_assign_when_no_user_matches() {
+        let error = plan("assignee: Bob\n", &[]).await.unwrap_err().to_string();
+        assert!(error.contains("matches 0 active users"), "{error}");
+        assert!(error.contains("the new issue"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn plan_without_site_values_reads_nothing() {
+        let create = resolve("priority: Major\n").unwrap();
+        let server = wiremock::MockServer::start().await;
+        plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

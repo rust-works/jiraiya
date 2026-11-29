@@ -427,7 +427,7 @@ fn check_version(
 
 /// Whether two instance URLs name the same site. The scheme, the host's case,
 /// a default port, a trailing slash and a trailing `/wiki` are ignored.
-fn same_site(a: &str, b: &str) -> bool {
+pub(crate) fn same_site(a: &str, b: &str) -> bool {
     fn site(url: &str) -> String {
         let url = url.trim().trim_end_matches('/');
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);

@@ -101,9 +101,9 @@ pub struct JiraFrontmatter {
 /// round-trip and requires `instance` and `summary` — every field here is
 /// optional, so the create command can fall back to CLI flags for anything
 /// the document omits (or accept a document with no frontmatter at all).
-/// Unknown fields carried over from a round-tripped issue (`instance`,
-/// `status`, `assignee`, …) are ignored: `instance` is irrelevant to create
-/// because the client is built from auth config, not the document.
+/// `instance` is irrelevant to create because the client is built from auth
+/// config, not the document. Keys no document may carry are rejected before
+/// this type is built (see [`crate::atlassian::create::resolve_jira_create`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct JiraCreateFrontmatter {
@@ -122,6 +122,15 @@ pub struct JiraCreateFrontmatter {
 
     /// Issue type name (Bug, Story, Task, etc.).
     pub issue_type: Option<String>,
+
+    /// Status name, which a create cannot set.
+    pub status: Option<String>,
+
+    /// Assignee display name or email.
+    pub assignee: Option<String>,
+
+    /// Priority name.
+    pub priority: Option<String>,
 
     /// Labels applied to the issue.
     pub labels: Vec<String>,
@@ -871,12 +880,14 @@ mod tests {
     #[test]
     fn jira_create_frontmatter_tolerates_round_tripped_fields() {
         // A full round-tripped issue (instance/status/assignee present) must
-        // parse — the create-irrelevant fields are simply ignored.
+        // parse.
         let yaml = "type: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nproject: PROJ\nsummary: Title\nstatus: Open\nassignee: alice\nlabels:\n  - a\n";
         let fm: JiraCreateFrontmatter = serde_norway::from_str(yaml).unwrap();
         assert_eq!(fm.r#type.as_deref(), Some("jira"));
         assert_eq!(fm.project.as_deref(), Some("PROJ"));
         assert_eq!(fm.summary.as_deref(), Some("Title"));
+        assert_eq!(fm.status.as_deref(), Some("Open"));
+        assert_eq!(fm.assignee.as_deref(), Some("alice"));
         assert_eq!(fm.labels, vec!["a"]);
     }
 

@@ -362,7 +362,8 @@ mod tests {
     fn dry_run_does_not_call_api() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Test\n---\n\nBody content\n";
+        let content =
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: Test\n---\n\nBody content\n";
         fs::write(&file_path, content).unwrap();
 
         let mut c = cmd("PROJ-1");
@@ -429,8 +430,7 @@ mod tests {
     fn dry_run_with_set_field_prints_custom_fields() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
-        let content =
-            "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
+        let content = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
         fs::write(&file_path, content).unwrap();
 
         let mut c = cmd("PROJ-1");
@@ -607,9 +607,8 @@ mod tests {
 
     fn write_jfm_file(dir: &tempfile::TempDir, body: &str) -> String {
         let p = dir.path().join("issue.md");
-        let content = format!(
-            "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: T\n---\n\n{body}\n"
-        );
+        let content =
+            format!("---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\n{body}\n");
         fs::write(&p, content).unwrap();
         p.to_str().unwrap().to_string()
     }
@@ -724,9 +723,7 @@ mod tests {
 
     fn write_document(dir: &tempfile::TempDir, frontmatter: &str) -> String {
         let p = dir.path().join("issue.md");
-        let content = format!(
-            "---\ntype: jira\ninstance: https://org.atlassian.net\n{frontmatter}---\n\nBody\n"
-        );
+        let content = format!("---\ntype: jira\ninstance: ''\n{frontmatter}---\n\nBody\n");
         fs::write(&p, content).unwrap();
         p.to_str().unwrap().to_string()
     }

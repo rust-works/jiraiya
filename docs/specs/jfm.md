@@ -85,7 +85,8 @@ Page body content here.
 > `jiraiya jira create --instance <URL>` (when given), otherwise from
 > the `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. It is
 > required by the canonical format above (the read → edit → write round-trip,
-> and `read` populates it), but **`jira create` is lenient**: it treats every
+> and `read` populates it), and a write refuses a document that names an issue
+> or page on another site. **`jira create` is lenient**: it treats every
 > frontmatter field — `instance` included — as optional, filling any gaps from
 > CLI flags, and even accepts a body with no frontmatter block at all.
 
@@ -189,14 +190,17 @@ from it is sent in the same request as the description.
 | `custom_fields`, body sections  | Changed values are resolved against the edit screen; `null` clears a field  |
 | `status`, `project`             | Read-only: a changed value produces a warning                               |
 | `key`                           | Must name the target issue, or be removed; another issue's key is rejected  |
-| `instance`, `type`              | Not written (`type` must be `jira`)                                         |
+| `instance`                      | Must name the target site when the document has a `key`; otherwise a warning |
+| `type`                          | Must be `jira`                                                              |
 | any other key                   | Rejected; put other fields under `custom_fields:`                           |
 
 A key that is **omitted** leaves the field alone, so deleting a line never
-clears anything. A changed `custom_fields` value for a field that is not on the
-edit screen, or whose type a document cannot express (comments, worklogs,
-attachments, issue links, users, time tracking and similar), is skipped with a
-warning. An unknown field name is an error.
+clears anything. `instance` is compared as for a
+[Confluence write](#writing-a-confluence-document-back). A changed
+`custom_fields` value for a field that is not on the edit screen, or whose type a
+document cannot express (comments, worklogs, attachments, issue links, users,
+time tracking and similar), is skipped with a warning. An unknown field name is
+an error.
 
 Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
 `assignee`, `reporter` and `fields` parameters) take precedence over the
@@ -221,19 +225,44 @@ body and/or frontmatter, and send the whole document back as a create.
   derived from the prefix of `key:` (e.g. `PROJ` from `PROJ-123`).
 - **MCP:** the `jira_create` / `confluence_create` tools take an optional
   **`document`** parameter holding the full JFM document (the output of
-  `jira_read` / `confluence_read`). Its body becomes the description/page body;
-  `project`/`summary`/`issue_type`/`labels`/`custom_fields` (JIRA) or
-  `space_key`/`title`/`parent_id` (Confluence) come from its frontmatter. Passing
-  both `document` and `description`/`content` is an error.
+  `jira_read` / `confluence_read`). Its body becomes the description/page body,
+  and the fields in the table below (JIRA) or `space_key`/`title`/`parent_id`
+  (Confluence) come from its frontmatter. Passing both `document` and
+  `description`/`content` is an error.
+
+A JIRA create takes the same frontmatter keys as a write, and does with each
+what it can for a new issue:
+
+| Frontmatter                    | On create                                                                         |
+|--------------------------------|-----------------------------------------------------------------------------------|
+| body                           | Becomes the description                                                           |
+| `project`, `summary`           | Applied. Without `project`, the prefix of `key` is used                           |
+| `issue_type`                   | Applied; `Task` when absent                                                       |
+| `priority`                     | Applied by name                                                                   |
+| `assignee`                     | A display name or email matching exactly one active user                          |
+| `labels`                       | Applied                                                                           |
+| `custom_fields`, body sections | Resolved against the create screen (see below)                                    |
+| `key`, `status`                | Not applied, with a warning: a new issue has its own key and its first status     |
+| `instance`, `type`             | Not sent (`type`, when present, must be `jira`)                                   |
+| any other key                  | Rejected; put other fields under `custom_fields:`                                 |
+
+An empty value is the same as an absent one. A document read with
+`--all-fields` carries many fields a new issue cannot be given. A
+`custom_fields` entry or body section whose field is not on the create screen, or
+whose type a document cannot express (attachments, comments, users and similar),
+is skipped with a warning. A name that is no field's is an error, as are two
+entries setting one field. `--set-field` values (and the `custom_fields`
+parameter without a document) are explicit: they must apply, and take precedence
+over the document.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft. The `historical` status of an older version publishes
 too. Any other status, such as `trashed`, is an error.
 
 A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would
-check before writing: JIRA custom fields are resolved against the create screen,
-and a Confluence space is looked up. Without credentials it says that these were
-not checked.
+check before writing: a JIRA assignee is looked up and custom fields are resolved
+against the create screen, and a Confluence space is looked up. Without
+credentials it says that these were not checked.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an
