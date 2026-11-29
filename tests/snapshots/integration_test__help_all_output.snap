@@ -111,7 +111,9 @@ Commands:
   edit         Interactive fetch-edit-push cycle for a Confluence page
   search       Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
   create       Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
-  delete       Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
+  delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
+  publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
+  restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
   move         Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
   label        Manages labels on Confluence pages
@@ -566,9 +568,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence delete - Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
+jiraiya confluence delete - Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
 
-Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
+Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
 
 Usage: delete [OPTIONS] <ID>
 
@@ -579,6 +581,7 @@ Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be deleted without deleting it. Reads the page to name it
       --purge    Deletes the page permanently instead of moving it to the trash (requires space admin). A page not yet in the trash is moved there first; a page already there can only be purged
+      --draft    Discards a draft that has never been published. Confluence deletes it permanently: it does not go to the trash
   -h, --help     Print help
 
 
@@ -726,6 +729,23 @@ Options:
 
 ================================================================================
 
+jiraiya confluence publish - Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
+
+Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
+
+Usage: publish [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page ID (e.g., 12345678)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be published without publishing it. Reads the page
+  -h, --help     Print help
+
+
+================================================================================
+
 jiraiya confluence read - Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
 
 Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
@@ -740,6 +760,26 @@ Options:
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest
   -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence restore - Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
+
+Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
+
+Usage: restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence page ID (e.g., 12345678)
+
+Options:
+      --version <VERSION>  Restores this earlier version of a published page, as a new version, instead of restoring the page from the trash
+      --message <MESSAGE>  The message of the new version that `--version` makes
+      --restore-title      Also restores the title the version had (with `--version`)
+      --force              Skips the confirmation prompt
+      --dry-run            Prints what would be restored without restoring it. Reads the page
+  -h, --help               Print help
 
 
 ================================================================================

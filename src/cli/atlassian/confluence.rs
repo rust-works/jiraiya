@@ -12,7 +12,9 @@ pub(crate) mod edit;
 pub(crate) mod history;
 pub(crate) mod label;
 pub(crate) mod move_page;
+pub(crate) mod publish;
 pub(crate) mod read;
+pub(crate) mod restore;
 pub(crate) mod restriction;
 pub(crate) mod search;
 pub(crate) mod space;
@@ -63,8 +65,12 @@ pub enum ConfluenceSubcommands {
     Search(search::SearchCommand),
     /// Creates a new Confluence page (mirrors the `confluence_create` MCP tool).
     Create(create::CreateCommand),
-    /// Deletes a Confluence page (mirrors the `confluence_delete` MCP tool).
+    /// Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool).
     Delete(delete::DeleteCommand),
+    /// Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool).
+    Publish(publish::PublishCommand),
+    /// Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool).
+    Restore(restore::RestoreCommand),
     /// Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool).
     Move(move_page::MoveCommand),
     /// Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool).
@@ -105,6 +111,8 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Label(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Attachment(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Delete(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Publish(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Restore(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Move(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Copy(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
@@ -252,6 +260,7 @@ mod tests {
                 force: true,
                 dry_run: false,
                 purge: false,
+                draft: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
@@ -669,6 +678,41 @@ mod tests {
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
         let _ = cmd.execute().await;
+
+        clear_credentials_env();
+    }
+
+    /// Exercises the `Publish` and `Restore` dispatch arms in
+    /// `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_publish_and_restore_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        for command in [
+            ConfluenceSubcommands::Publish(publish::PublishCommand {
+                id: "12345".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+            ConfluenceSubcommands::Restore(restore::RestoreCommand {
+                id: "12345".to_string(),
+                version: None,
+                message: None,
+                restore_title: false,
+                force: true,
+                dry_run: false,
+            }),
+        ] {
+            let cmd = ConfluenceCommand {
+                command,
+                instance: crate::cli::atlassian::InstanceArg::default(),
+            };
+            assert!(cmd.execute().await.is_err());
+        }
 
         clear_credentials_env();
     }
