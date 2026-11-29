@@ -22,17 +22,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Path-split gate, meant to let docs-only PRs skip the heavy jobs while still
-  # publishing every required status context. A single gate is the source of
-  # truth for the split, and non-PR events (main pushes, release tags, merge
-  # queue entries) always take the full path.
+  # Path-split gate: docs-only PRs skip the heavy jobs while still publishing
+  # every required status context. A single gate is the source of truth for the
+  # split, and non-PR events (main pushes, release tags, merge queue entries)
+  # always take the full path.
   #
-  # As written, the filter skips nothing: under the action's default
-  # `predicate-quantifier` (`some`) a file counts if any one pattern matches it,
-  # and `**` matches every file, so every PR takes the full path. If the
-  # exclusions are ever made to apply, `docs/**` must not take
-  # `docs/specs/jfm.md` with it: that file is compiled into the binary
-  # (`src/resources.rs`) and covered by tests.
+  # `predicate-quantifier: every` makes a file count as code only when it
+  # matches all of the `code` patterns, so the `!` exclusions apply; under the
+  # default (`some`) `**` alone matched every file and nothing was ever skipped.
+  # `docs/specs/jfm.md` is compiled into the binary (`src/resources.rs`) and
+  # covered by tests, so the `spec` filter puts it back on the full path.
   gate:
     name: Gate
     runs-on: ubuntu-latest
@@ -44,18 +43,25 @@ jobs:
       id: filter
       if: github.event_name == 'pull_request'
       with:
+        predicate-quantifier: 'every'
         filters: |
           code:
             - '**'
             - '!*.md'
             - '!docs/**'
             - '!.claude/skills/**'
+          spec:
+            - 'docs/specs/jfm.md'
     - id: decide
       run: |
         if [ "${{ github.event_name }}" != "pull_request" ]; then
           echo "code=true" >> "$GITHUB_OUTPUT"
         else
-          echo "code=${{ steps.filter.outputs.code }}" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.filter.outputs.code }}" = "true" ] || [ "${{ steps.filter.outputs.spec }}" = "true" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
         fi
 
   # Required-context jobs (Test, Clippy, Rustfmt, Docs) always run so their
