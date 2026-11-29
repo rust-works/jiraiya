@@ -330,7 +330,7 @@ ADF v1.
 | `date`            | `:date[YYYY-MM-DD]{timestamp=EPOCHMS}`               |
 | `mention`         | `:mention[Name]{id=... userType=... accessLevel=...}`|
 | `inlineCard`      | `:card[url]{localId=...}`                            |
-| `placeholder`     | `:placeholder[text]`                                 |
+| `placeholder`     | `:placeholder[text]{localId=...}`                    |
 | `mediaInline`     | `:media-inline[]{type=... id=... collection=...}`    |
 | `inlineExtension` | `:extension[fallback]{type=... key=...}`             |
 
@@ -392,6 +392,17 @@ ADF v1.
 > conflicting marks (issue #1047). Without that validator the API would
 > reject such a document as an opaque `INVALID_INPUT`.
 
+### Nodes JFM Cannot Hold
+
+A node with an attribute or mark that its JFM syntax cannot express is written
+as JSON in an `adf-unsupported` block, or `:adf-unsupported[]{json="..."}`
+inline, so that nothing of it is lost. This covers blocks and images with other
+marks (such as `dataConsumer`), tables, panels, code blocks and layouts with
+attributes JFM does not know, media of type `link`, a link mark with more than
+an `href` on an image, an inline node that is not text with a link, border or
+data mark, and a line break with a comment on it. Attributes whose names start
+`__`, which Atlassian's editors add for their own use, are not carried.
+
 ### Unsupported Node Handling
 
 ADF nodes that cannot be represented in markdown are serialized as fenced
@@ -438,6 +449,15 @@ it. It uses tildes when the language contains a backtick.
 echo hi
 ```
 ~~~
+````
+
+A code block's other attributes follow it on a line of their own:
+
+````markdown
+```rust
+fn main() {}
+```
+{wrap=true hideLineNumbers=true}
 ````
 
 ## Content Model Constraints
@@ -767,8 +787,17 @@ Block-level attributes can follow a block on a separate line:
 {align=center breakout=wide}
 ```
 
-Supported attributes: `align`, `indent`, `breakout`, `localId`, `order` (on
-`orderedList`), and `list` (on any list).
+Supported attributes: `align`, `indent`, `breakout` (with `breakoutWidth`),
+`fontSize`, `localId`, `order` (on `orderedList`), `wrap`, `hideLineNumbers`
+and `uniqueId` (on a code block), and `list` (on any list).
+
+An indented line holding marks, directly under a list item's text, applies to
+the item's first paragraph:
+
+```markdown
+- Centred item
+  {align=center}
+```
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs
@@ -844,6 +873,14 @@ comment system. JFM preserves these marks for round-trip fidelity:
   `[**bold comment**]{annotation-id="abc123" annotation-type=inlineComment}`
 - A bracket of the highlighted text that has no partner is escaped, as in any
   bracketed or `:span` wrapper: `[item 12\] in the list]{annotation-id=...}`
+
+## Panels and Layouts
+
+- `:::panel` takes `type`, `icon`, `iconId`, `iconText` and `color` (the
+  `panelType`, `panelIcon`, `panelIconId`, `panelIconText` and `panelColor`
+  attributes).
+- `:::column` takes `width`, `valign` (`top`, `middle` or `bottom`) and
+  `localId`.
 
 ## Decision Lists
 
@@ -928,8 +965,17 @@ Simple cell
 ::::
 ```
 
-Table-level attributes include `layout`, `width`, `numbered`/`numbered=false`,
-and `isNumberColumnEnabled`.
+Table-level attributes are `layout`, `width`, `numbered`/`numbered=false` (the
+`isNumberColumnEnabled` attribute), `displayMode` and `localId`, and a
+`fragment` mark is written `fragmentLocalId=... fragmentName=...`. They go on
+the `::::table` line, or on the line after a pipe table.
+
+Cells take `colspan`, `rowspan`, `bg`, `colwidth`, `valign` and `localId`.
+
+A pipe table's first row is its header row, and its separator row gives every
+cell of a column the alignment of its header. A table whose first row is not all
+headers, in which some cell differs from its column, or whose rows have
+`localId`s, is written in directive form.
 
 ## Media Nodes
 
@@ -954,6 +1000,20 @@ External media:
 ![alt](https://example.com/image.png){layout=center width=600}
 ```
 
+In both forms `layout`, `widthType` and `mode` belong to the `mediaSingle`. Its
+`width` is `mediaWidth` for a file and `width` for an external image; the size
+of an external image itself is `imageWidth` and `imageHeight`.
+
+### Links and Comments on Media
+
+`link=URL` is a link mark on the `media`, and `mediaLink=URL` one on the
+`mediaSingle`. An inline comment is `annotation-id=... annotation-type=...`,
+repeated for each comment. Marks keep the order their keys are written in.
+
+```markdown
+![alt](){type=file id=UUID collection=NAME link=https://example.com annotation-id="abc123" annotation-type=inlineComment}
+```
+
 In the alt text, as in directive content, a backslash before `\`, `[`, `]` or a
 backtick stands for that character and `\n` for a line break. Brackets that
 pair up need no escape.
@@ -974,7 +1034,9 @@ The caption's `localId` is optional.
 
 ### `mediaInline`
 
-Inline media uses the `:media-inline` directive:
+Inline media uses the `:media-inline` directive, with `type`, `id`,
+`collection`, `occurrenceKey`, `url`, `alt`, `width`, `height`, `data` (JSON)
+and `localId`:
 
 ```markdown
 Text with :media-inline[]{type=file id=UUID collection=NAME} embedded.
@@ -1053,9 +1115,10 @@ direct inline content.
 
 ### Special Cases
 
-- `expand` and `nestedExpand` store `localId` as a top-level ADF field
-  (`node.local_id`) rather than inside `attrs`. JFM renders it in the
-  directive attributes alongside `title` and `params`.
+- The `localId` of `expand` and `nestedExpand` is an attribute, written in the
+  directive alongside `title` and `params`. One found beside the attributes,
+  where Confluence and JIRA refuse it, is written the same way and read back
+  among them.
 - `listItem` nodes with a `mediaSingle` first child preserve their `localId`
   in the trailing inline attributes.
 

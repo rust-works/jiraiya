@@ -518,7 +518,6 @@ impl AdfNode {
             attrs: Some(serde_json::json!({
                 "text": text,
                 "color": color,
-                "localId": uuid_placeholder(),
             })),
             content: None,
             text: None,

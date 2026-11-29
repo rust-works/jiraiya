@@ -17,6 +17,7 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 
 mod cards;
 mod escape;
+mod media;
 
 use escape::{
     append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
@@ -46,6 +47,11 @@ const DECISION_ITEM_KEYS: [&str; 2] = ["localId", "state"];
 
 /// The state of a decision item that names none.
 const DECIDED: &str = "DECIDED";
+
+/// The `:::panel` keys for the identifier and text of a custom icon, and the
+/// attribute each holds.
+const PANEL_ICON_ATTRS: [(&str, &str); 2] =
+    [("iconId", "panelIconId"), ("iconText", "panelIconText")];
 
 /// The JFM block-attr key that keeps two adjacent lists from being read as
 /// one CommonMark loose list (`{list=separate}`); see
@@ -90,7 +96,7 @@ fn is_directive_block(line: &str) -> bool {
 /// being the item's first paragraph.
 fn starts_item_block(text: &str) -> bool {
     CodeFence::open(text).is_some()
-        || try_parse_media_single_from_line(text).is_some()
+        || media::parse_media_single_from_line(text).is_some()
         || is_directive_block(text)
         || starts_nested_list(text)
         || split_leading_item_ids(text).is_some()
@@ -935,21 +941,14 @@ impl<'a> MarkdownParser<'a> {
             return;
         };
 
-        let mut marks = Vec::new();
-        if let Some(align) = attrs.get("align") {
-            marks.push(AdfMark::alignment(align));
-        }
-        if let Some(indent) = attrs.get("indent") {
-            if let Ok(level) = indent.parse::<u32>() {
-                marks.push(AdfMark::indentation(level));
-            }
-        }
-        if let Some(mode) = attrs.get("breakout") {
-            let width = attrs
-                .get("breakoutWidth")
-                .and_then(|w| w.parse::<u32>().ok());
-            marks.push(AdfMark::breakout(mode, width));
-        }
+        let marks = block_marks(&attrs);
+
+        // What a fence's info string cannot say about a code block.
+        let code_attrs = if node.node_type == "codeBlock" {
+            code_block_attrs(&attrs)
+        } else {
+            serde_json::Map::new()
+        };
 
         // Parse localId from block attrs
         let local_id = attrs.get("localId").map(str::to_string);
@@ -968,8 +967,16 @@ impl<'a> MarkdownParser<'a> {
         let list_separate =
             attrs.get(LIST_SEPARATE_ATTR) == Some("separate") && is_list_node_type(&node.node_type);
 
-        let has_attrs = !marks.is_empty() || local_id.is_some() || order.is_some() || list_separate;
+        let has_attrs = !marks.is_empty()
+            || !code_attrs.is_empty()
+            || local_id.is_some()
+            || order.is_some()
+            || list_separate;
         if has_attrs {
+            for (key, value) in code_attrs {
+                let node_attrs = node.attrs.get_or_insert_with(|| serde_json::json!({}));
+                node_attrs[key] = value;
+            }
             if !marks.is_empty() {
                 let existing = node.marks.get_or_insert_with(Vec::new);
                 existing.extend(marks);
@@ -1021,6 +1028,11 @@ impl<'a> MarkdownParser<'a> {
                         if let Some(color) = attrs.get("color") {
                             node_attrs["panelColor"] = serde_json::Value::String(color.to_string());
                         }
+                        for (key, attr) in PANEL_ICON_ATTRS {
+                            if let Some(value) = attrs.get(key) {
+                                node_attrs[attr] = serde_json::Value::String(value.to_string());
+                            }
+                        }
                     }
                 }
                 node
@@ -1049,30 +1061,17 @@ impl<'a> MarkdownParser<'a> {
             "decisions" => AdfNode::decision_list(parse_decision_items(&inner_text)?),
             "table" => {
                 let rows = self.parse_directive_table_rows(&inner_text)?;
-                let mut table_attrs = serde_json::json!({});
-                if let Some(ref attrs) = d.attrs {
-                    if let Some(layout) = attrs.get("layout") {
-                        table_attrs["layout"] = serde_json::Value::String(layout.to_string());
-                    }
-                    if attrs.has_flag("numbered") {
-                        table_attrs["isNumberColumnEnabled"] = serde_json::json!(true);
-                    } else if attrs.get("numbered") == Some("false") {
-                        table_attrs["isNumberColumnEnabled"] = serde_json::json!(false);
-                    }
-                    if let Some(tw) = attrs.get("width") {
-                        if let Some(w) = parse_numeric_attr(tw) {
-                            table_attrs["width"] = w;
-                        }
-                    }
-                    if let Some(local_id) = attrs.get("localId") {
-                        table_attrs["localId"] = serde_json::Value::String(local_id.to_string());
-                    }
-                }
-                if table_attrs == serde_json::json!({}) {
+                let (table_attrs, marks) = d.attrs.as_ref().map_or_else(
+                    || (serde_json::json!({}), Vec::new()),
+                    table_attrs_and_marks,
+                );
+                let mut table = if table_attrs == serde_json::json!({}) {
                     AdfNode::table(rows)
                 } else {
                     AdfNode::table_with_attrs(rows, table_attrs)
-                }
+                };
+                table.marks = (!marks.is_empty()).then_some(marks);
+                table
             }
             "extension" => {
                 let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
@@ -1085,8 +1084,10 @@ impl<'a> MarkdownParser<'a> {
                     if let Some(layout) = dir_attrs.get("layout") {
                         node_attrs["layout"] = serde_json::Value::String(layout.to_string());
                     }
-                    if let Some(local_id) = dir_attrs.get("localId") {
-                        node_attrs["localId"] = serde_json::Value::String(local_id.to_string());
+                    for key in ["localId", "text"] {
+                        if let Some(value) = dir_attrs.get(key) {
+                            node_attrs[key] = serde_json::Value::String(value.to_string());
+                        }
                     }
                     if let Some(params_str) = dir_attrs.get("params") {
                         if let Ok(params_val) =
@@ -1151,7 +1152,7 @@ impl<'a> MarkdownParser<'a> {
                         let blocks =
                             MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
                         let mut col = AdfNode::layout_column(current_width.clone(), blocks);
-                        pass_through_local_id(&current_dir_attrs, &mut col);
+                        pass_through_column_attrs(&current_dir_attrs, &mut col);
                         columns.push(col);
                         current_column_lines.clear();
                     }
@@ -1182,7 +1183,7 @@ impl<'a> MarkdownParser<'a> {
                 let blocks =
                     MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
                 let mut col = AdfNode::layout_column(current_width.clone(), blocks);
-                pass_through_local_id(&current_dir_attrs, &mut col);
+                pass_through_column_attrs(&current_dir_attrs, &mut col);
                 columns.push(col);
                 current_column_lines.clear();
                 current_dir_attrs = None;
@@ -1201,7 +1202,7 @@ impl<'a> MarkdownParser<'a> {
             let col_text = current_column_lines.join("\n");
             let blocks = MarkdownParser::with_depth(&col_text, self.depth + 1).parse_blocks()?;
             let mut col = AdfNode::layout_column(current_width, blocks);
-            pass_through_local_id(&current_dir_attrs, &mut col);
+            pass_through_column_attrs(&current_dir_attrs, &mut col);
             columns.push(col);
         }
 
@@ -1253,11 +1254,7 @@ impl<'a> MarkdownParser<'a> {
                         caption_lines.push(lines[i]);
                         i += 1;
                     }
-                    let caption_text = caption_lines.join("\n");
-                    let inline_nodes = parse_inline(&caption_text);
-                    let mut caption = AdfNode::caption(inline_nodes);
-                    pass_through_local_id(&dir_attrs, &mut caption);
-                    rows.push(caption);
+                    rows.push(parse_caption(&caption_lines.join("\n"), &dir_attrs));
                     continue;
                 }
             }
@@ -1339,7 +1336,6 @@ impl<'a> MarkdownParser<'a> {
             .as_ref()
             .map(build_border_marks)
             .unwrap_or_default();
-
         let cell = if cell_marks.is_empty() {
             if is_header {
                 if let Some(attrs) = adf_attrs {
@@ -1384,8 +1380,10 @@ impl<'a> MarkdownParser<'a> {
                     if let Some(layout) = dir_attrs.get("layout") {
                         node_attrs["layout"] = serde_json::Value::String(layout.to_string());
                     }
-                    if let Some(local_id) = dir_attrs.get("localId") {
-                        node_attrs["localId"] = serde_json::Value::String(local_id.to_string());
+                    for key in ["localId", "text"] {
+                        if let Some(value) = dir_attrs.get(key) {
+                            node_attrs[key] = serde_json::Value::String(value.to_string());
+                        }
                     }
                 }
                 node
@@ -1408,7 +1406,7 @@ impl<'a> MarkdownParser<'a> {
 
     fn try_image(&mut self) -> Option<AdfNode> {
         let line = self.current_line().trim();
-        let mut node = try_parse_media_single_from_line(line)?;
+        let mut node = media::parse_media_single_from_line(line)?;
         self.advance();
 
         // Check for a trailing :::caption directive
@@ -1426,12 +1424,8 @@ impl<'a> MarkdownParser<'a> {
                         caption_lines.push(self.current_line());
                         self.advance();
                     }
-                    let caption_text = caption_lines.join("\n");
-                    let inline_nodes = parse_inline(&caption_text);
-                    let mut caption = AdfNode::caption(inline_nodes);
-                    pass_through_local_id(&dir_attrs, &mut caption);
                     if let Some(ref mut content) = node.content {
-                        content.push(caption);
+                        content.push(parse_caption(&caption_lines.join("\n"), &dir_attrs));
                     }
                 }
             }
@@ -1527,25 +1521,11 @@ impl<'a> MarkdownParser<'a> {
             let next = self.current_line().trim();
             if next.starts_with('{') {
                 if let Some((_, attrs)) = parse_attrs(next, 0) {
-                    let mut table_attrs = serde_json::json!({});
-                    if let Some(layout) = attrs.get("layout") {
-                        table_attrs["layout"] = serde_json::Value::String(layout.to_string());
-                    }
-                    if attrs.has_flag("numbered") {
-                        table_attrs["isNumberColumnEnabled"] = serde_json::json!(true);
-                    } else if attrs.get("numbered") == Some("false") {
-                        table_attrs["isNumberColumnEnabled"] = serde_json::json!(false);
-                    }
-                    if let Some(tw) = attrs.get("width") {
-                        if let Some(w) = parse_numeric_attr(tw) {
-                            table_attrs["width"] = w;
-                        }
-                    }
-                    if let Some(local_id) = attrs.get("localId") {
-                        table_attrs["localId"] = serde_json::Value::String(local_id.to_string());
-                    }
-                    if table_attrs != serde_json::json!({}) {
-                        table.attrs = Some(table_attrs);
+                    let (table_attrs, marks) = table_attrs_and_marks(&attrs);
+                    let has_attrs = table_attrs != serde_json::json!({});
+                    if has_attrs || !marks.is_empty() {
+                        table.attrs = has_attrs.then_some(table_attrs);
+                        table.marks = (!marks.is_empty()).then_some(marks);
                         self.advance(); // consume the attrs line
                     }
                 }
@@ -1586,7 +1566,7 @@ impl<'a> MarkdownParser<'a> {
             // the paragraph before it.
             if !lines.is_empty()
                 && !is_hardbreak_cont
-                && (try_parse_media_single_from_line(line).is_some() || is_directive_block(line))
+                && (media::parse_media_single_from_line(line).is_some() || is_directive_block(line))
             {
                 break;
             }
@@ -1616,6 +1596,106 @@ impl<'a> MarkdownParser<'a> {
     }
 }
 
+/// The caption whose text is between the fences of a `:::caption`.
+fn parse_caption(text: &str, dir_attrs: &Option<Attrs>) -> AdfNode {
+    let mut caption = AdfNode::caption(parse_inline(text));
+    if caption.content.as_ref().is_some_and(Vec::is_empty) {
+        caption.content = None;
+    }
+    pass_through_local_id(dir_attrs, &mut caption);
+    caption
+}
+
+/// The marks that a block attributes line gives a block, in the order written.
+fn block_marks(attrs: &Attrs) -> Vec<AdfMark> {
+    let mut marks: Vec<AdfMark> = Vec::new();
+    for key in attrs.keys_in_order() {
+        let Some(value) = attrs.get(key) else {
+            continue;
+        };
+        let mark = match key {
+            "align" => AdfMark::alignment(value),
+            "indent" => match value.parse::<u32>() {
+                Ok(level) => AdfMark::indentation(level),
+                Err(_) => continue,
+            },
+            "breakout" => {
+                let mut mark = AdfMark::breakout(value, None);
+                let width = attrs.get("breakoutWidth").and_then(parse_numeric_attr);
+                if let (Some(width), Some(mark_attrs)) = (width, mark.attrs.as_mut()) {
+                    mark_attrs["width"] = width;
+                }
+                mark
+            }
+            "fontSize" => AdfMark {
+                mark_type: "fontSize".to_string(),
+                attrs: Some(serde_json::json!({"fontSize": value})),
+            },
+            _ => continue,
+        };
+        if !marks.iter().any(|m| m.mark_type == mark.mark_type) {
+            marks.push(mark);
+        }
+    }
+    marks
+}
+
+/// The attributes of a code block that a block attributes line holds.
+fn code_block_attrs(attrs: &Attrs) -> serde_json::Map<String, serde_json::Value> {
+    let mut found = serde_json::Map::new();
+    for key in ["wrap", "hideLineNumbers"] {
+        if let Some(value) = attrs.get(key).and_then(|v| v.parse::<bool>().ok()) {
+            found.insert(key.to_string(), value.into());
+        }
+    }
+    if let Some(id) = attrs.get("uniqueId") {
+        found.insert("uniqueId".to_string(), id.into());
+    }
+    found
+}
+
+/// Copies the `localId` and `valign` of a `:::column` to its node.
+fn pass_through_column_attrs(dir_attrs: &Option<Attrs>, column: &mut AdfNode) {
+    pass_through_local_id(dir_attrs, column);
+    let valign = dir_attrs.as_ref().and_then(|a| a.get("valign"));
+    if let (Some(valign), Some(attrs)) = (valign, column.attrs.as_mut()) {
+        attrs["valign"] = serde_json::Value::String(valign.to_string());
+    }
+}
+
+/// The attributes and marks that the `{…}` of a table gives it.
+fn table_attrs_and_marks(attrs: &Attrs) -> (serde_json::Value, Vec<AdfMark>) {
+    let mut table = serde_json::json!({});
+    for key in ["layout", "localId", "displayMode"] {
+        if let Some(value) = attrs.get(key) {
+            table[key] = serde_json::Value::String(value.to_string());
+        }
+    }
+    if attrs.has_flag("numbered") {
+        table["isNumberColumnEnabled"] = serde_json::json!(true);
+    } else if attrs.get("numbered") == Some("false") {
+        table["isNumberColumnEnabled"] = serde_json::json!(false);
+    }
+    if let Some(width) = attrs.get("width").and_then(parse_numeric_attr) {
+        table["width"] = width;
+    }
+    let marks = attrs
+        .get("fragmentLocalId")
+        .map(|local_id| {
+            let mut mark_attrs = serde_json::json!({"localId": local_id});
+            if let Some(name) = attrs.get("fragmentName") {
+                mark_attrs["name"] = serde_json::Value::String(name.to_string());
+            }
+            AdfMark {
+                mark_type: "fragment".to_string(),
+                attrs: Some(mark_attrs),
+            }
+        })
+        .into_iter()
+        .collect();
+    (table, marks)
+}
+
 /// Builds ADF cell attributes from JFM directive attrs.
 /// Maps: `bg` → `background`, `colspan` → number, `rowspan` → number, `colwidth` → array.
 fn build_cell_attrs(attrs: &crate::atlassian::attrs::Attrs) -> serde_json::Value {
@@ -1624,13 +1704,13 @@ fn build_cell_attrs(attrs: &crate::atlassian::attrs::Attrs) -> serde_json::Value
         adf["background"] = serde_json::Value::String(bg.to_string());
     }
     if let Some(colspan) = attrs.get("colspan") {
-        if let Ok(n) = colspan.parse::<u32>() {
-            adf["colspan"] = serde_json::json!(n);
+        if let Some(n) = parse_numeric_attr(colspan) {
+            adf["colspan"] = n;
         }
     }
     if let Some(rowspan) = attrs.get("rowspan") {
-        if let Ok(n) = rowspan.parse::<u32>() {
-            adf["rowspan"] = serde_json::json!(n);
+        if let Some(n) = parse_numeric_attr(rowspan) {
+            adf["rowspan"] = n;
         }
     }
     if let Some(colwidth) = attrs.get("colwidth") {
@@ -1642,8 +1722,10 @@ fn build_cell_attrs(attrs: &crate::atlassian::attrs::Attrs) -> serde_json::Value
             adf["colwidth"] = serde_json::Value::Array(widths);
         }
     }
-    if let Some(local_id) = attrs.get("localId") {
-        adf["localId"] = serde_json::Value::String(local_id.to_string());
+    for key in ["localId", "valign"] {
+        if let Some(value) = attrs.get(key) {
+            adf[key] = serde_json::Value::String(value.to_string());
+        }
     }
     adf
 }
@@ -1655,8 +1737,14 @@ fn build_border_marks(attrs: &crate::atlassian::attrs::Attrs) -> Vec<AdfMark> {
     let border_size = attrs.get("border-size");
     if border_color.is_some() || border_size.is_some() {
         let color = border_color.unwrap_or("#000000");
-        let size = border_size.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-        marks.push(AdfMark::border(color, size));
+        let size = border_size
+            .and_then(parse_numeric_attr)
+            .unwrap_or_else(|| serde_json::json!(1));
+        let mut mark = AdfMark::border(color, 1);
+        if let Some(ref mut mark_attrs) = mark.attrs {
+            mark_attrs["size"] = size;
+        }
+        marks.push(mark);
     }
     marks
 }
@@ -1699,6 +1787,13 @@ fn is_attrs_block(line: &str) -> bool {
     parse_attrs(trimmed, 0).is_some_and(|(end, _)| end == trimmed.len())
 }
 
+/// Whether a line is a block attributes line that holds marks.
+fn has_block_marks(line: &str) -> bool {
+    let line = line.trim();
+    is_attrs_block(line)
+        && parse_attrs(line, 0).is_some_and(|(_, attrs)| !block_marks(&attrs).is_empty())
+}
+
 /// Checks if a line is a standalone block-level attrs line like `{align=center}`.
 fn is_block_attrs_line(line: &str) -> bool {
     let trimmed = line.trim();
@@ -1711,6 +1806,7 @@ fn is_block_attrs_line(line: &str) -> bool {
             || attrs.get("indent").is_some()
             || attrs.get("breakout").is_some()
             || attrs.get("breakoutWidth").is_some()
+            || attrs.get("fontSize").is_some()
             || attrs.get("localId").is_some()
     } else {
         false
@@ -2228,140 +2324,6 @@ fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
     } else {
         (cell_text.to_string(), None)
     }
-}
-
-/// Tries to parse a line as a block-level image and return a mediaSingle ADF node.
-/// Used by both `try_image` (top-level blocks) and list item parsing.
-///
-/// The line has to hold nothing but the image and its attributes (and perhaps a
-/// hardBreak, which has nothing to break after a block): text beside them would
-/// be lost, so such a line is a paragraph's.
-fn try_parse_media_single_from_line(line: &str) -> Option<AdfNode> {
-    let line = line.trim();
-    if !line.starts_with("![") {
-        return None;
-    }
-
-    let (alt, destination) = parse_image_syntax(line)?;
-    let url = &*unescape_destination(destination);
-    let alt = unescape_directive_text(alt);
-    let alt_opt = (!alt.is_empty()).then_some(&*alt);
-
-    let paren_open = image_alt_end(line)? + 1; // index of '('
-    let img_end = find_closing_paren(line, paren_open)? + 1;
-    let after_img = line[img_end..].trim_start();
-    let (attrs_end, attrs) = match parse_attrs(after_img, 0) {
-        Some((end, attrs)) => (end, Some(attrs)),
-        None => (0, None),
-    };
-    if !matches!(after_img[attrs_end..].trim(), "" | "\\") {
-        return None;
-    }
-
-    let Some(attrs) = attrs else {
-        return Some(AdfNode::media_single(url, alt_opt));
-    };
-
-    // Confluence file attachment — reconstruct type:file media node
-    if attrs.get("type") == Some("file") || attrs.get("id").is_some() {
-        let mut media_attrs = serde_json::json!({"type": "file"});
-        if let Some(id) = attrs.get("id") {
-            media_attrs["id"] = serde_json::Value::String(id.to_string());
-        }
-        if let Some(collection) = attrs.get("collection") {
-            media_attrs["collection"] = serde_json::Value::String(collection.to_string());
-        }
-        if let Some(occurrence_key) = attrs.get("occurrenceKey") {
-            media_attrs["occurrenceKey"] = serde_json::Value::String(occurrence_key.to_string());
-        }
-        if let Some(height) = attrs.get("height") {
-            if let Some(h) = parse_numeric_attr(height) {
-                media_attrs["height"] = h;
-            }
-        }
-        if let Some(width) = attrs.get("width") {
-            if let Some(w) = parse_numeric_attr(width) {
-                media_attrs["width"] = w;
-            }
-        }
-        if let Some(alt_text) = alt_opt {
-            media_attrs["alt"] = serde_json::Value::String(alt_text.to_string());
-        }
-        if let Some(local_id) = attrs.get("localId") {
-            media_attrs["localId"] = serde_json::Value::String(local_id.to_string());
-        }
-        let mut ms_attrs = serde_json::json!({"layout": "center"});
-        if let Some(layout) = attrs.get("layout") {
-            ms_attrs["layout"] = serde_json::Value::String(layout.to_string());
-        }
-        if let Some(ms_width) = attrs.get("mediaWidth") {
-            if let Some(w) = parse_numeric_attr(ms_width) {
-                ms_attrs["width"] = w;
-            }
-        }
-        if let Some(wt) = attrs.get("widthType") {
-            ms_attrs["widthType"] = serde_json::Value::String(wt.to_string());
-        }
-        if let Some(mode) = attrs.get("mode") {
-            ms_attrs["mode"] = serde_json::Value::String(mode.to_string());
-        }
-        let border_marks = build_border_marks(&attrs);
-        let media_marks = if border_marks.is_empty() {
-            None
-        } else {
-            Some(border_marks)
-        };
-        return Some(AdfNode {
-            node_type: "mediaSingle".to_string(),
-            attrs: Some(ms_attrs),
-            content: Some(vec![AdfNode {
-                node_type: "media".to_string(),
-                attrs: Some(media_attrs),
-                content: None,
-                text: None,
-                marks: media_marks,
-                local_id: None,
-                parameters: None,
-            }]),
-            text: None,
-            marks: None,
-            local_id: None,
-            parameters: None,
-        });
-    }
-
-    // External image — apply layout/width/widthType to mediaSingle attrs
-    let mut node = AdfNode::media_single(url, alt_opt);
-    if let Some(ref mut node_attrs) = node.attrs {
-        if let Some(layout) = attrs.get("layout") {
-            node_attrs["layout"] = serde_json::Value::String(layout.to_string());
-        }
-        if let Some(width) = attrs.get("width") {
-            if let Some(w) = parse_numeric_attr(width) {
-                node_attrs["width"] = w;
-            }
-        }
-        if let Some(wt) = attrs.get("widthType") {
-            node_attrs["widthType"] = serde_json::Value::String(wt.to_string());
-        }
-        if let Some(mode) = attrs.get("mode") {
-            node_attrs["mode"] = serde_json::Value::String(mode.to_string());
-        }
-    }
-    if let Some(ref mut content) = node.content {
-        if let Some(media) = content.first_mut() {
-            if let Some(local_id) = attrs.get("localId") {
-                if let Some(ref mut media_attrs) = media.attrs {
-                    media_attrs["localId"] = serde_json::Value::String(local_id.to_string());
-                }
-            }
-            let border_marks = build_border_marks(&attrs);
-            if !border_marks.is_empty() {
-                media.marks = Some(border_marks);
-            }
-        }
-    }
-    Some(node)
 }
 
 /// Returns the index of the `]` between the alt text and the destination of an
@@ -3107,36 +3069,13 @@ fn try_dispatch_inline_directive(
                 return Some((with_outer_marks(inner, &marks), d.end_pos));
             }
         }
-        "placeholder" => AdfNode::placeholder(&plain()),
-        "media-inline" => {
-            let mut json_attrs = serde_json::Map::new();
-            if let Some(ref attrs) = d.attrs {
-                for key in &["type", "id", "collection", "url", "alt", "width", "height"] {
-                    if let Some(val) = attrs.get(key) {
-                        if *key == "width" || *key == "height" {
-                            if let Ok(n) = val.parse::<u64>() {
-                                json_attrs.insert(
-                                    (*key).to_string(),
-                                    serde_json::Value::Number(n.into()),
-                                );
-                                continue;
-                            }
-                        }
-                        json_attrs.insert(
-                            (*key).to_string(),
-                            serde_json::Value::String(val.to_string()),
-                        );
-                    }
-                }
-                if let Some(local_id) = attrs.get("localId") {
-                    json_attrs.insert(
-                        "localId".to_string(),
-                        serde_json::Value::String(local_id.to_string()),
-                    );
-                }
-            }
-            AdfNode::media_inline(serde_json::Value::Object(json_attrs))
+        "placeholder" => {
+            let mut node = AdfNode::placeholder(&plain());
+            pass_through_local_id(&d.attrs, &mut node);
+            node
         }
+        // One whose `data` cannot be read is left as the text it is.
+        "media-inline" => media::parse_media_inline(d.attrs.as_ref())?,
         "extension" => {
             let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
             let ext_key = d.attrs.as_ref().and_then(|a| a.get("key")).unwrap_or("");
@@ -3378,16 +3317,17 @@ fn pass_through_local_id(dir_attrs: &Option<crate::atlassian::attrs::Attrs>, nod
     }
 }
 
-/// Copies `localId` from directive attrs to the node's top-level `local_id` field,
-/// and parses `params` JSON from directive attrs into the node's `parameters` field.
+/// Copies `localId` from directive attrs to an expand's attrs, and parses
+/// `params` JSON from directive attrs into the node's top-level `parameters`.
+///
+/// The ADF schema has the `localId` among the attributes, and Confluence and
+/// JIRA refuse one beside them.
 fn pass_through_expand_params(
     dir_attrs: &Option<crate::atlassian::attrs::Attrs>,
     node: &mut AdfNode,
 ) {
     if let Some(ref attrs) = dir_attrs {
-        if let Some(local_id) = attrs.get("localId") {
-            node.local_id = Some(local_id.to_string());
-        }
+        pass_through_local_id(dir_attrs, node);
         if let Some(params_str) = attrs.get("params") {
             if let Ok(params) = serde_json::from_str(params_str) {
                 node.parameters = Some(params);
@@ -3473,20 +3413,16 @@ fn parse_list_item_first_line(
         let nested = MarkdownParser::with_depth(&combined, depth).parse_blocks()?;
         Ok(list_item_with_local_id(nested, local_id, para_local_id))
     } else {
-        let first_node = AdfNode::paragraph(parse_inline(item_text));
-        if sub_lines.is_empty() {
-            Ok(list_item_with_local_id(
-                vec![first_node],
-                local_id,
-                para_local_id,
-            ))
-        } else {
-            let sub_text = sub_lines.join("\n");
-            let mut nested = MarkdownParser::with_depth(&sub_text, depth).parse_blocks()?;
-            let mut content = vec![first_node];
-            content.append(&mut nested);
-            Ok(list_item_with_local_id(content, local_id, para_local_id))
+        let mut first_node = AdfNode::paragraph(parse_inline(item_text));
+        let sub_text = sub_lines.join("\n");
+        let mut parser = MarkdownParser::with_depth(&sub_text, depth);
+        // An attributes line under the text gives the first paragraph its marks.
+        if sub_lines.first().is_some_and(|line| has_block_marks(line)) {
+            parser.try_apply_block_attrs(&mut first_node);
         }
+        let mut content = vec![first_node];
+        content.append(&mut parser.parse_blocks()?);
+        Ok(list_item_with_local_id(content, local_id, para_local_id))
     }
 }
 
@@ -3652,6 +3588,10 @@ fn render_block_node_separated(
     opts: &RenderOptions,
     separate_from_next: bool,
 ) {
+    if !is_writable_block(node) {
+        render_unsupported_block(node, output);
+        return;
+    }
     match node.node_type.as_str() {
         "paragraph" => {
             let is_empty = node.content.as_ref().is_none_or(Vec::is_empty);
@@ -3766,7 +3706,12 @@ fn render_block_node_separated(
                     // The space after an ordered marker swallows any that
                     // the item's text starts with.
                     if output[content_start..].starts_with([' ', '\t']) {
-                        output.insert(content_start, '\\');
+                        if has_no_text(item) {
+                            // Only the space ahead of the item's ids.
+                            output.remove(content_start);
+                        } else {
+                            output.insert(content_start, '\\');
+                        }
                     }
                 }
             }
@@ -3809,29 +3754,9 @@ fn render_block_node_separated(
             render_table(node, output, opts);
         }
         "mediaSingle" => {
-            if let Some(ref content) = node.content {
-                for child in content {
-                    if child.node_type == "media" {
-                        render_media(child, node.attrs.as_ref(), output, opts);
-                    }
-                }
-                for child in content {
-                    if child.node_type == "caption" {
-                        let mut cap_parts = Vec::new();
-                        if let Some(ref attrs) = child.attrs {
-                            maybe_push_local_id(attrs, &mut cap_parts, opts);
-                        }
-                        if cap_parts.is_empty() {
-                            output.push_str(":::caption\n");
-                        } else {
-                            output.push_str(&format!(":::caption{{{}}}\n", cap_parts.join(" ")));
-                        }
-                        if let Some(ref caption_content) = child.content {
-                            render_caption_content(caption_content, output, opts);
-                        }
-                        output.push_str(":::\n");
-                    }
-                }
+            if !media::render_media_single(node, output, opts) {
+                render_unsupported_block(node, output);
+                return;
             }
         }
         "blockCard" | "embedCard" => {
@@ -3859,6 +3784,9 @@ fn render_block_node_separated(
                         attr_parts.push(format_single_quoted("params", &json_str));
                     }
                 }
+                if let Some(text) = attrs.get("text").and_then(serde_json::Value::as_str) {
+                    attr_parts.push(format_quoted("text", text));
+                }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
                 output.push_str(&format!("::extension{{{}}}\n", attr_parts.join(" ")));
             }
@@ -3877,6 +3805,11 @@ fn render_block_node_separated(
                 }
                 if let Some(color) = attrs.get("panelColor").and_then(serde_json::Value::as_str) {
                     attr_parts.push(format_quoted("color", color));
+                }
+                for (key, attr) in PANEL_ICON_ATTRS {
+                    if let Some(value) = attrs.get(attr).and_then(serde_json::Value::as_str) {
+                        attr_parts.push(format_quoted(key, value));
+                    }
                 }
             }
             output.push_str(&format!(":::panel{{{}}}\n", attr_parts.join(" ")));
@@ -3900,11 +3833,10 @@ fn render_block_node_separated(
             {
                 attr_parts.push(format_quoted("title", t));
             }
-            // Check top-level localId first, then fall back to attrs.localId
+            // A `localId` beside the attributes, where the API refuses it, is
+            // written like one among them, so that it is read back there.
             if let Some(ref lid) = node.local_id {
-                if !opts.strip_local_ids && lid != "00000000-0000-0000-0000-000000000000" {
-                    attr_parts.push(format_kv("localId", lid));
-                }
+                maybe_push_local_id(&serde_json::json!({"localId": lid}), &mut attr_parts, opts);
             } else if let Some(ref attrs) = node.attrs {
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
             }
@@ -3941,6 +3873,11 @@ fn render_block_node_separated(
                         let mut parts = vec![format!("width={width_str}")];
                         if let Some(ref attrs) = child.attrs {
                             maybe_push_local_id(attrs, &mut parts, opts);
+                            if let Some(valign) =
+                                attrs.get("valign").and_then(serde_json::Value::as_str)
+                            {
+                                parts.push(format_kv("valign", valign));
+                            }
                         }
                         output.push_str(&format!(":::column{{{}}}\n", parts.join(" ")));
                         if let Some(ref col_content) = child.content {
@@ -3978,6 +3915,9 @@ fn render_block_node_separated(
                         attr_parts.push(format_single_quoted("params", &json_str));
                     }
                 }
+                if let Some(text) = attrs.get("text").and_then(serde_json::Value::as_str) {
+                    attr_parts.push(format_quoted("text", text));
+                }
                 maybe_push_local_id(attrs, &mut attr_parts, opts);
                 output.push_str(&format!(":::extension{{{}}}\n", attr_parts.join(" ")));
                 if let Some(ref content) = node.content {
@@ -3993,49 +3933,16 @@ fn render_block_node_separated(
     }
 
     // Emit block-level attribute marks (align, indent, breakout) and localId
-    let mut parts = Vec::new();
-    if let Some(ref marks) = node.marks {
-        for mark in marks {
-            match mark.mark_type.as_str() {
-                "alignment" => {
-                    if let Some(align) = mark
-                        .attrs
-                        .as_ref()
-                        .and_then(|a| a.get("align"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        parts.push(format_kv("align", align));
-                    }
+    let mut parts = block_mark_parts(node);
+    if node.node_type == "codeBlock" {
+        if let Some(ref attrs) = node.attrs {
+            for key in ["wrap", "hideLineNumbers"] {
+                if let Some(value) = attrs.get(key).and_then(serde_json::Value::as_bool) {
+                    parts.push(format!("{key}={value}"));
                 }
-                "indentation" => {
-                    if let Some(level) = mark
-                        .attrs
-                        .as_ref()
-                        .and_then(|a| a.get("level"))
-                        .and_then(serde_json::Value::as_u64)
-                    {
-                        parts.push(format!("indent={level}"));
-                    }
-                }
-                "breakout" => {
-                    if let Some(mode) = mark
-                        .attrs
-                        .as_ref()
-                        .and_then(|a| a.get("mode"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        parts.push(format_kv("breakout", mode));
-                    }
-                    if let Some(width) = mark
-                        .attrs
-                        .as_ref()
-                        .and_then(|a| a.get("width"))
-                        .and_then(serde_json::Value::as_u64)
-                    {
-                        parts.push(format!("breakoutWidth={width}"));
-                    }
-                }
-                _ => {}
+            }
+            if let Some(id) = attrs.get("uniqueId").and_then(serde_json::Value::as_str) {
+                parts.push(format_kv("uniqueId", id));
             }
         }
     }
@@ -4081,12 +3988,112 @@ fn render_block_node_separated(
     }
 }
 
+/// The parts of a block attributes line that stand for the marks of `node`.
+fn block_mark_parts(node: &AdfNode) -> Vec<String> {
+    let mut parts = Vec::new();
+    for mark in node.marks.iter().flatten() {
+        let Some(attrs) = mark.attrs.as_ref() else {
+            continue;
+        };
+        let string = |key| attrs.get(key).and_then(serde_json::Value::as_str);
+        match mark.mark_type.as_str() {
+            "alignment" => parts.extend(string("align").map(|v| format_kv("align", v))),
+            "indentation" => parts.extend(
+                attrs
+                    .get("level")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|level| format!("indent={level}")),
+            ),
+            "breakout" => {
+                parts.extend(string("mode").map(|v| format_kv("breakout", v)));
+                parts.extend(
+                    attrs
+                        .get("width")
+                        .and_then(fmt_numeric_attr)
+                        .map(|width| format!("breakoutWidth={width}")),
+                );
+            }
+            "fontSize" => parts.extend(string("fontSize").map(|v| format_kv("fontSize", v))),
+            _ => {}
+        }
+    }
+    parts
+}
+
+/// Whether a block attributes line can hold `mark`.
+fn is_attrs_line_mark(mark: &AdfMark) -> bool {
+    let keys: &[&str] = match mark.mark_type.as_str() {
+        "alignment" => &["align"],
+        "indentation" => &["level"],
+        "breakout" => &["mode", "width"],
+        "fontSize" => &["fontSize"],
+        _ => return false,
+    };
+    mark.attrs
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|attrs| {
+            attrs.contains_key(keys[0]) && attrs.keys().all(|k| keys.contains(&k.as_str()))
+        })
+}
+
+/// Whether JFM can hold the marks of a block node, and the attributes of those
+/// whose directives say what they may have.  A node that it cannot is preserved
+/// as JSON.
+fn is_writable_block(node: &AdfNode) -> bool {
+    // Tables and images write their own marks, and check them.
+    let writes_own_marks = matches!(node.node_type.as_str(), "table" | "mediaSingle");
+    if !writes_own_marks && !node.marks.iter().flatten().all(is_attrs_line_mark) {
+        return false;
+    }
+    match node.node_type.as_str() {
+        "table" => is_writable_table(node),
+        "panel" => has_only_attrs(
+            node,
+            &[
+                "panelType",
+                "panelIcon",
+                "panelIconId",
+                "panelIconText",
+                "panelColor",
+                "localId",
+            ],
+        ),
+        "layoutSection" => node.content.iter().flatten().all(|column| {
+            column.node_type == "layoutColumn"
+                && column.marks.is_none()
+                && has_only_attrs(column, &["width", "valign", "localId"])
+        }),
+        _ => true,
+    }
+}
+
+/// Whether `node` has no attribute besides those named, and those Atlassian's
+/// editors add for their own use, whose names start `__`.
+fn has_only_attrs(node: &AdfNode, names: &[&str]) -> bool {
+    node.attrs.as_ref().is_none_or(|attrs| {
+        attrs.as_object().is_some_and(|attrs| {
+            attrs
+                .keys()
+                .all(|key| key.starts_with("__") || names.contains(&key.as_str()))
+        })
+    })
+}
+
 /// Renders a `codeBlock` as a fenced code block.
 ///
 /// Returns `false`, writing nothing, for the rare block a fence cannot hold
 /// exactly: a carriage return in the code (lines end at either character), a
-/// child that is not text, or a language the info string would not give back.
+/// child that is not text, a language the info string would not give back, or an
+/// attribute JFM does not have.
 fn render_code_block(node: &AdfNode, output: &mut String) -> bool {
+    let writable = has_only_attrs(
+        node,
+        &["language", "localId", "wrap", "hideLineNumbers", "uniqueId"],
+    );
+    if !writable {
+        return false;
+    }
     let language_value = node.attrs.as_ref().and_then(|a| a.get("language"));
     let language = language_value
         .and_then(serde_json::Value::as_str)
@@ -4161,7 +4168,9 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
     }
     let first = &content[0];
     let rest_start;
-    if first.node_type == "paragraph" {
+    // A paragraph with a mark no attributes line can hold is rendered as a
+    // block, which preserves it.
+    if first.node_type == "paragraph" && first.marks.iter().flatten().all(is_attrs_line_mark) {
         let mut buf = String::new();
         render_inline_content(first, &mut buf, opts);
         let ends_in_break = buf.ends_with('\n');
@@ -4183,8 +4192,18 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let list_follows = content
             .get(1)
             .is_some_and(|next| is_list_node_type(&next.node_type));
-        if ends_in_break && list_follows && ids.is_empty() {
+        // The paragraph's marks go on a line under its text.  (A task item
+        // holds no paragraph with marks in valid ADF.)
+        let marks = if item.node_type == "listItem" {
+            block_mark_parts(first)
+        } else {
+            Vec::new()
+        };
+        if ends_in_break && (list_follows || !marks.is_empty()) && ids.is_empty() {
             output.push_str("  \n");
+        }
+        if !marks.is_empty() {
+            output.push_str(&format!("  {{{}}}\n", marks.join(" ")));
         }
         rest_start = 1;
     } else if is_inline_node_type(&first.node_type) {
@@ -4332,6 +4351,16 @@ fn render_decision_item(item: &AdfNode, output: &mut String, opts: &RenderOption
     output.push('\n');
 }
 
+/// Whether a list item's first line holds none of its text, only its ids.
+fn has_no_text(item: &AdfNode) -> bool {
+    item.content
+        .as_ref()
+        .and_then(|content| content.first())
+        .is_none_or(|first| {
+            first.node_type == "paragraph" && first.content.iter().flatten().next().is_none()
+        })
+}
+
 /// Returns `true` if the given ADF node type is an inline node.
 fn is_inline_node_type(node_type: &str) -> bool {
     matches!(
@@ -4387,7 +4416,7 @@ fn render_table(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
         return;
     };
 
-    if table_qualifies_for_pipe_syntax(rows) {
+    if table_qualifies_for_pipe_syntax(rows, opts) {
         render_pipe_table(node, rows, output, opts);
     } else {
         render_directive_table(node, rows, output, opts);
@@ -4396,28 +4425,39 @@ fn render_table(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
 
 /// Checks whether all cells qualify for GFM pipe table syntax:
 /// - Every cell has exactly one paragraph child with only inline nodes
-/// - All `tableHeader` nodes appear exclusively in the first row
-/// - The first row must contain at least one `tableHeader` (pipe tables
-///   always treat the first row as headers, so `tableCell`-only first rows
-///   must use directive form to preserve the cell type)
-fn table_qualifies_for_pipe_syntax(rows: &[AdfNode]) -> bool {
+/// - The cells of the first row are all `tableHeader`, and no other cell is:
+///   a pipe table reads its first row as headers, so any other arrangement
+///   must use directive form to preserve each cell's type
+fn table_qualifies_for_pipe_syntax(rows: &[AdfNode], opts: &RenderOptions) -> bool {
     // Tables with caption nodes must use directive form
     if rows.iter().any(|n| n.node_type == "caption") {
         return false;
     }
     let mut first_row_has_header = false;
+    // What the separator row says of each column: the header's alignment.
+    let columns: Vec<Option<&str>> = rows
+        .first()
+        .and_then(|row| row.content.as_ref())
+        .map(|cells| cells.iter().map(get_cell_paragraph_alignment).collect())
+        .unwrap_or_default();
     for (row_idx, row) in rows.iter().enumerate() {
+        // A row has nowhere to write its attributes in pipe form.
+        let mut row_id = Vec::new();
+        if let Some(ref attrs) = row.attrs {
+            maybe_push_local_id(attrs, &mut row_id, opts);
+        }
+        if !row_id.is_empty() {
+            return false;
+        }
         let Some(ref cells) = row.content else {
             continue;
         };
-        for cell in cells {
-            // Header cells outside first row → must use directive form
-            if row_idx > 0 && cell.node_type == "tableHeader" {
+        for (column, cell) in cells.iter().enumerate() {
+            // The first row is read as headers and the others are not
+            if (row_idx == 0) != (cell.node_type == "tableHeader") {
                 return false;
             }
-            if row_idx == 0 && cell.node_type == "tableHeader" {
-                first_row_has_header = true;
-            }
+            first_row_has_header |= row_idx == 0;
             // Check cell has exactly one paragraph with only inline content
             let Some(ref content) = cell.content else {
                 continue;
@@ -4433,6 +4473,15 @@ fn table_qualifies_for_pipe_syntax(rows: &[AdfNode]) -> bool {
             // Cell-level marks (e.g., border) cannot be represented in pipe
             // form — fall back to directive form
             if cell.marks.as_ref().is_some_and(|m| !m.is_empty()) {
+                return false;
+            }
+            // Every paragraph of a column is read with the separator row's
+            // alignment, and no other mark.
+            let alignment = get_cell_paragraph_alignment(cell);
+            let marks = content[0].marks.as_deref().unwrap_or_default();
+            let only_alignment = marks.len() == usize::from(alignment.is_some())
+                && matches!(alignment, None | Some("center" | "end"));
+            if !only_alignment || alignment != columns.get(column).copied().flatten() {
                 return false;
             }
             // Paragraph-level localId would be lost in pipe form (the paragraph
@@ -4471,7 +4520,7 @@ fn render_pipe_table(node: &AdfNode, rows: &[AdfNode], output: &mut String, opts
         for cell in cells {
             output.push(' ');
             let mut cell_buf = String::new();
-            render_cell_attrs_prefix(cell, &mut cell_buf);
+            render_cell_attrs_prefix(cell, &mut cell_buf, opts);
             render_inline_content_from_first_paragraph(cell, &mut cell_buf, opts);
             output.push_str(&escape_pipes_in_cell(&cell_buf));
             output.push_str(" |");
@@ -4505,31 +4554,7 @@ fn render_directive_table(
     opts: &RenderOptions,
 ) {
     // Opening fence with attrs
-    let mut attr_parts = Vec::new();
-    if let Some(ref attrs) = node.attrs {
-        if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-            attr_parts.push(format_kv("layout", layout));
-        }
-        if let Some(numbered) = attrs
-            .get("isNumberColumnEnabled")
-            .and_then(serde_json::Value::as_bool)
-        {
-            if numbered {
-                attr_parts.push("numbered".to_string());
-            } else {
-                attr_parts.push("numbered=false".to_string());
-            }
-        }
-        if let Some(tw) = attrs.get("width").and_then(serde_json::Value::as_f64) {
-            let tw_str = if tw.fract() == 0.0 {
-                (tw as u64).to_string()
-            } else {
-                tw.to_string()
-            };
-            attr_parts.push(format!("width={tw_str}"));
-        }
-        maybe_push_local_id(attrs, &mut attr_parts, opts);
-    }
+    let attr_parts = table_attr_parts(node, opts);
     if attr_parts.is_empty() {
         output.push_str("::::table\n");
     } else {
@@ -4585,29 +4610,13 @@ fn render_directive_table(
                 }
             }
             // Append border mark attrs if present
-            if let Some(ref marks) = cell.marks {
-                for mark in marks {
-                    if mark.mark_type == "border" {
-                        if let Some(ref attrs) = mark.attrs {
-                            if let Some(color) =
-                                attrs.get("color").and_then(serde_json::Value::as_str)
-                            {
-                                if !cell_attr_str.is_empty() {
-                                    cell_attr_str.push(' ');
-                                }
-                                cell_attr_str.push_str(&format_kv("border-color", color));
-                            }
-                            if let Some(size) =
-                                attrs.get("size").and_then(serde_json::Value::as_u64)
-                            {
-                                if !cell_attr_str.is_empty() {
-                                    cell_attr_str.push(' ');
-                                }
-                                cell_attr_str.push_str(&format!("border-size={size}"));
-                            }
-                        }
-                    }
+            let mut border = Vec::new();
+            push_border_mark_attrs(cell.marks.as_deref().unwrap_or_default(), &mut border);
+            if !border.is_empty() {
+                if !cell_attr_str.is_empty() {
+                    cell_attr_str.push(' ');
                 }
+                cell_attr_str.push_str(&border.join(" "));
             }
             let has_marks = cell.marks.as_ref().is_some_and(|m| !m.is_empty());
             if cell_attr_str.is_empty() && cell.attrs.is_none() && !has_marks {
@@ -4639,11 +4648,10 @@ fn build_cell_attrs_string(cell: &AdfNode) -> String {
         return String::new();
     };
     let mut parts = Vec::new();
-    if let Some(colspan) = attrs.get("colspan").and_then(serde_json::Value::as_u64) {
-        parts.push(format!("colspan={colspan}"));
-    }
-    if let Some(rowspan) = attrs.get("rowspan").and_then(serde_json::Value::as_u64) {
-        parts.push(format!("rowspan={rowspan}"));
+    for key in ["colspan", "rowspan"] {
+        if let Some(span) = attrs.get(key).and_then(fmt_numeric_attr) {
+            parts.push(format!("{key}={span}"));
+        }
     }
     if let Some(bg) = attrs.get("background").and_then(serde_json::Value::as_str) {
         // Colours such as `rgb(1, 2, 3)` are quoted for their punctuation.
@@ -4677,15 +4685,24 @@ fn build_cell_attrs_string(cell: &AdfNode) -> String {
             parts.push(format!("colwidth={}", widths.join(",")));
         }
     }
+    if let Some(valign) = attrs.get("valign").and_then(serde_json::Value::as_str) {
+        parts.push(format_kv("valign", valign));
+    }
     parts.join(" ")
 }
 
 /// Renders `{attrs}` prefix for a pipe table cell (background, colspan, etc.).
-fn render_cell_attrs_prefix(cell: &AdfNode, output: &mut String) {
-    let Some(ref _attrs) = cell.attrs else {
+fn render_cell_attrs_prefix(cell: &AdfNode, output: &mut String, opts: &RenderOptions) {
+    let Some(ref attrs) = cell.attrs else {
         return;
     };
-    let attr_str = build_cell_attrs_string(cell);
+    let mut parts = Vec::new();
+    maybe_push_local_id(attrs, &mut parts, opts);
+    let cell_attrs = build_cell_attrs_string(cell);
+    if !cell_attrs.is_empty() {
+        parts.insert(0, cell_attrs);
+    }
+    let attr_str = parts.join(" ");
     if attr_str.is_empty() {
         output.push_str("{} ");
     } else {
@@ -4712,9 +4729,18 @@ fn get_cell_paragraph_alignment(cell: &AdfNode) -> Option<&str> {
 
 /// Emits table-level attributes if present.
 fn render_table_level_attrs(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
+    let parts = table_attr_parts(node, opts);
+    if !parts.is_empty() {
+        output.push_str(&format!("{{{}}}\n", parts.join(" ")));
+    }
+}
+
+/// The attributes of a table and its fragment mark, as both forms write them.
+fn table_attr_parts(node: &AdfNode, opts: &RenderOptions) -> Vec<String> {
+    let mut parts = Vec::new();
     if let Some(ref attrs) = node.attrs {
-        let mut parts = Vec::new();
-        if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
+        let string = |key| attrs.get(key).and_then(serde_json::Value::as_str);
+        if let Some(layout) = string("layout") {
             parts.push(format_kv("layout", layout));
         }
         if let Some(numbered) = attrs
@@ -4727,14 +4753,74 @@ fn render_table_level_attrs(node: &AdfNode, output: &mut String, opts: &RenderOp
                 parts.push("numbered=false".to_string());
             }
         }
-        if let Some(tw_str) = attrs.get("width").and_then(fmt_numeric_attr) {
-            parts.push(format!("width={tw_str}"));
+        if let Some(width) = attrs.get("width").and_then(fmt_numeric_attr) {
+            parts.push(format!("width={width}"));
         }
         maybe_push_local_id(attrs, &mut parts, opts);
-        if !parts.is_empty() {
-            output.push_str(&format!("{{{}}}\n", parts.join(" ")));
+        if let Some(mode) = string("displayMode") {
+            parts.push(format_kv("displayMode", mode));
         }
     }
+    for attrs in node.marks.iter().flatten().filter_map(|m| m.attrs.as_ref()) {
+        for (key, attr) in [("fragmentLocalId", "localId"), ("fragmentName", "name")] {
+            if let Some(value) = attrs.get(attr).and_then(serde_json::Value::as_str) {
+                parts.push(format_kv(key, value));
+            }
+        }
+    }
+    parts
+}
+
+/// Whether a table, its rows and its cells have only what JFM can write.
+fn is_writable_table(node: &AdfNode) -> bool {
+    let fragment = |mark: &AdfMark| {
+        mark.mark_type == "fragment"
+            && mark
+                .attrs
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|attrs| {
+                    attrs
+                        .get("localId")
+                        .is_some_and(serde_json::Value::is_string)
+                        && attrs.iter().all(|(key, value)| {
+                            matches!(key.as_str(), "localId" | "name") && value.is_string()
+                        })
+                })
+    };
+    let border = |mark: &AdfMark| mark.mark_type == "border";
+    let marks = node.marks.as_deref().unwrap_or_default();
+    marks.len() <= 1
+        && marks.iter().all(fragment)
+        && has_only_attrs(
+            node,
+            &[
+                "layout",
+                "isNumberColumnEnabled",
+                "width",
+                "localId",
+                "displayMode",
+            ],
+        )
+        && node.content.iter().flatten().all(|row| {
+            row.node_type == "caption"
+                || row.marks.is_none()
+                    && has_only_attrs(row, &["localId"])
+                    && row.content.iter().flatten().all(|cell| {
+                        cell.marks.iter().flatten().all(border)
+                            && has_only_attrs(
+                                cell,
+                                &[
+                                    "colspan",
+                                    "rowspan",
+                                    "background",
+                                    "colwidth",
+                                    "localId",
+                                    "valign",
+                                ],
+                            )
+                    })
+        })
 }
 
 /// Renders inline content from the first paragraph child of a table cell.
@@ -4755,125 +4841,18 @@ fn render_inline_content_from_first_paragraph(
 }
 
 /// Appends border mark attributes (border-color, border-size) to a parts vec.
-fn push_border_mark_attrs(marks: &Option<Vec<AdfMark>>, parts: &mut Vec<String>) {
-    if let Some(ref marks) = marks {
-        for mark in marks {
-            if mark.mark_type == "border" {
-                if let Some(ref attrs) = mark.attrs {
-                    if let Some(color) = attrs.get("color").and_then(serde_json::Value::as_str) {
-                        parts.push(format_kv("border-color", color));
-                    }
-                    if let Some(size) = attrs.get("size").and_then(serde_json::Value::as_u64) {
-                        parts.push(format!("border-size={size}"));
-                    }
+fn push_border_mark_attrs(marks: &[AdfMark], parts: &mut Vec<String>) {
+    for mark in marks {
+        if mark.mark_type == "border" {
+            if let Some(ref attrs) = mark.attrs {
+                if let Some(color) = attrs.get("color").and_then(serde_json::Value::as_str) {
+                    parts.push(format_kv("border-color", color));
+                }
+                if let Some(size) = attrs.get("size").and_then(fmt_numeric_attr) {
+                    parts.push(format!("border-size={size}"));
                 }
             }
         }
-    }
-}
-
-/// Renders a media node as a markdown image, with optional parent (mediaSingle) attrs.
-fn render_media(
-    node: &AdfNode,
-    parent_attrs: Option<&serde_json::Value>,
-    output: &mut String,
-    opts: &RenderOptions,
-) {
-    if let Some(ref attrs) = node.attrs {
-        let media_type = attrs
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("external");
-        let alt = attrs
-            .get("alt")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-
-        if media_type == "file" {
-            // Confluence file attachment — encode metadata in {attrs} block so it survives round-trip
-            output.push_str(&format!("![{}]()", escape_directive_text(alt)));
-            let mut parts = vec!["type=file".to_string()];
-            if let Some(id) = attrs.get("id").and_then(serde_json::Value::as_str) {
-                parts.push(format_kv("id", id));
-            }
-            if let Some(collection) = attrs.get("collection").and_then(serde_json::Value::as_str) {
-                parts.push(format_kv("collection", collection));
-            }
-            if let Some(occurrence_key) = attrs
-                .get("occurrenceKey")
-                .and_then(serde_json::Value::as_str)
-            {
-                parts.push(format_kv("occurrenceKey", occurrence_key));
-            }
-            if let Some(height_str) = attrs.get("height").and_then(fmt_numeric_attr) {
-                parts.push(format!("height={height_str}"));
-            }
-            if let Some(width_str) = attrs.get("width").and_then(fmt_numeric_attr) {
-                parts.push(format!("width={width_str}"));
-            }
-            maybe_push_local_id(attrs, &mut parts, opts);
-            // Encode mediaSingle layout/width/widthType if non-default
-            if let Some(p_attrs) = parent_attrs {
-                if let Some(layout) = p_attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    if layout != "center" {
-                        parts.push(format_kv("layout", layout));
-                    }
-                }
-                if let Some(ms_width_str) = p_attrs.get("width").and_then(fmt_numeric_attr) {
-                    parts.push(format!("mediaWidth={ms_width_str}"));
-                }
-                if let Some(wt) = p_attrs.get("widthType").and_then(serde_json::Value::as_str) {
-                    parts.push(format_kv("widthType", wt));
-                }
-                if let Some(mode) = p_attrs.get("mode").and_then(serde_json::Value::as_str) {
-                    parts.push(format_kv("mode", mode));
-                }
-            }
-            push_border_mark_attrs(&node.marks, &mut parts);
-            output.push_str(&format!("{{{}}}", parts.join(" ")));
-        } else {
-            // External image
-            let url = attrs
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            output.push_str(&format!(
-                "![{}]({})",
-                escape_directive_text(alt),
-                link_destination(url, &[], false)
-            ));
-
-            // Emit {layout=... width=... widthType=... mode=... localId=...} if non-default attrs present
-            {
-                let mut parts = Vec::new();
-                if let Some(p_attrs) = parent_attrs {
-                    let layout = p_attrs.get("layout").and_then(serde_json::Value::as_str);
-                    let width_str = p_attrs.get("width").and_then(fmt_numeric_attr);
-                    let width_type = p_attrs.get("widthType").and_then(serde_json::Value::as_str);
-                    if let Some(l) = layout {
-                        if l != "center" {
-                            parts.push(format_kv("layout", l));
-                        }
-                    }
-                    if let Some(w) = width_str {
-                        parts.push(format!("width={w}"));
-                    }
-                    if let Some(wt) = width_type {
-                        parts.push(format_kv("widthType", wt));
-                    }
-                    if let Some(mode) = p_attrs.get("mode").and_then(serde_json::Value::as_str) {
-                        parts.push(format_kv("mode", mode));
-                    }
-                }
-                maybe_push_local_id(attrs, &mut parts, opts);
-                push_border_mark_attrs(&node.marks, &mut parts);
-                if !parts.is_empty() {
-                    output.push_str(&format!("{{{}}}", parts.join(" ")));
-                }
-            }
-        }
-
-        output.push('\n');
     }
 }
 
@@ -5019,15 +4998,28 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             };
             render_marked_text(text, marks, output);
         }
-        "hardBreak" => {
+        // A line break has no syntax for a comment on it.  Formatting on one
+        // shows nothing, and is not written.
+        "hardBreak" if !node.marks.iter().flatten().any(holds_information) => {
             output.syntax("\\\n");
         }
         other => {
             // Issue #471: Non-text inline nodes (emoji, status, date, mention, etc.)
             // may carry annotation marks. Render the node body first, then wrap it
-            // in bracketed-span syntax if annotation marks are present.
+            // in bracketed-span syntax if annotation marks are present.  There is
+            // syntax for no other mark that holds information, such as a link, so
+            // a node with one is preserved whole.
             let mut body = String::new();
-            render_non_text_inline_body(other, node, &mut body, opts);
+            let only_comments = node
+                .marks
+                .iter()
+                .flatten()
+                .all(|m| m.mark_type == "annotation" || !holds_information(m));
+            if only_comments && other != "hardBreak" {
+                render_non_text_inline_body(other, node, &mut body, opts);
+            } else {
+                render_unsupported_inline(node, &mut body);
+            }
 
             // A node preserved as JSON carries its marks with it.
             let preserved = body.starts_with(UNSUPPORTED_INLINE);
@@ -5069,6 +5061,22 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             }
         }
     }
+}
+
+/// Whether a mark on a node that is not text says something about the document,
+/// rather than only how text should look.
+fn holds_information(mark: &AdfMark) -> bool {
+    !matches!(
+        mark.mark_type.as_str(),
+        "strong"
+            | "em"
+            | "strike"
+            | "underline"
+            | "code"
+            | "subsup"
+            | "textColor"
+            | "backgroundColor"
+    )
 }
 
 /// Whether the whole of `text` reads as one or more `:name:` shortcodes, which
@@ -5182,6 +5190,11 @@ fn render_non_text_inline_body(
                     .unwrap_or("");
                 let text = escape_directive_text(text);
                 output.push_str(&format!(":placeholder[{text}]"));
+                let mut attr_parts = Vec::new();
+                maybe_push_local_id(attrs, &mut attr_parts, opts);
+                if !attr_parts.is_empty() {
+                    output.push_str(&format!("{{{}}}", attr_parts.join(" ")));
+                }
             }
         }
         "inlineExtension" => {
@@ -5203,33 +5216,8 @@ fn render_non_text_inline_body(
             }
         }
         "mediaInline" => {
-            if let Some(ref attrs) = node.attrs {
-                let mut attr_parts = Vec::new();
-                if let Some(media_type) = attrs.get("type").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("type", media_type));
-                }
-                if let Some(id) = attrs.get("id").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("id", id));
-                }
-                if let Some(collection) =
-                    attrs.get("collection").and_then(serde_json::Value::as_str)
-                {
-                    attr_parts.push(format_kv("collection", collection));
-                }
-                if let Some(url) = attrs.get("url").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("url", url));
-                }
-                if let Some(alt) = attrs.get("alt").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("alt", alt));
-                }
-                if let Some(width) = attrs.get("width").and_then(serde_json::Value::as_u64) {
-                    attr_parts.push(format!("width={width}"));
-                }
-                if let Some(height) = attrs.get("height").and_then(serde_json::Value::as_u64) {
-                    attr_parts.push(format!("height={height}"));
-                }
-                maybe_push_local_id(attrs, &mut attr_parts, opts);
-                output.push_str(&format!(":media-inline[]{{{}}}", attr_parts.join(" ")));
+            if !media::render_media_inline(node, output, opts) {
+                render_unsupported_inline(node, output);
             }
         }
         _ => render_unsupported_inline(node, output),
@@ -20517,10 +20505,11 @@ mod tests {
         let expand = &rt.content[0];
         assert_eq!(expand.node_type, "expand");
         assert_eq!(
-            expand.local_id.as_deref(),
-            Some("exp-001"),
+            expand.attrs.as_ref().unwrap()["localId"],
+            "exp-001",
             "expand localId should survive round-trip"
         );
+        assert!(expand.local_id.is_none(), "the API refuses it there");
         assert_eq!(
             expand.attrs.as_ref().unwrap()["title"],
             "Details",
@@ -20545,7 +20534,7 @@ mod tests {
         let rt = markdown_to_adf(&md).unwrap();
         let ne = &rt.content[0];
         assert_eq!(ne.node_type, "nestedExpand");
-        assert_eq!(ne.local_id.as_deref(), Some("ne-001"));
+        assert_eq!(ne.attrs.as_ref().unwrap()["localId"], "ne-001");
     }
 
     #[test]
@@ -20565,8 +20554,8 @@ mod tests {
         let ne = &rt.content[0];
         assert_eq!(ne.node_type, "nestedExpand");
         assert_eq!(
-            ne.local_id.as_deref(),
-            Some("exp-001"),
+            ne.attrs.as_ref().unwrap()["localId"],
+            "exp-001",
             "nestedExpand should preserve localId"
         );
         // Following paragraph should contain "after", not "{localId=...}"
@@ -20600,7 +20589,7 @@ mod tests {
             "should have localId without title: {md}"
         );
         let rt = markdown_to_adf(&md).unwrap();
-        assert_eq!(rt.content[0].local_id.as_deref(), Some("exp-002"));
+        assert_eq!(rt.content[0].attrs.as_ref().unwrap()["localId"], "exp-002");
     }
 
     #[test]
@@ -20623,10 +20612,13 @@ mod tests {
     }
 
     // ── Issue #444: top-level localId and parameters on expand ──
+    //
+    // The API refuses a `localId` beside the attributes, so one found there is
+    // written back among them.
 
     #[test]
     fn expand_top_level_localid_roundtrip() {
-        // localId as a top-level field (not inside attrs) should survive round-trip
+        // localId as a top-level field (not inside attrs) moves into attrs
         let adf_json = r#"{"version":1,"type":"doc","content":[
           {"type":"expand","attrs":{"title":"My Section"},"localId":"abc-123","content":[
             {"type":"paragraph","content":[{"type":"text","text":"hello"}]}
@@ -20642,7 +20634,8 @@ mod tests {
         let rt = markdown_to_adf(&md).unwrap();
         let expand = &rt.content[0];
         assert_eq!(expand.node_type, "expand");
-        assert_eq!(expand.local_id.as_deref(), Some("abc-123"));
+        assert!(expand.local_id.is_none());
+        assert_eq!(expand.attrs.as_ref().unwrap()["localId"], "abc-123");
         assert_eq!(
             expand.attrs.as_ref().unwrap()["title"],
             "My Section",
@@ -20681,7 +20674,7 @@ mod tests {
         let rt = markdown_to_adf(&md).unwrap();
         let expand = &rt.content[0];
         assert_eq!(expand.node_type, "expand");
-        assert_eq!(expand.local_id.as_deref(), Some("abc-123"));
+        assert_eq!(expand.attrs.as_ref().unwrap()["localId"], "abc-123");
         assert_eq!(expand.attrs.as_ref().unwrap()["title"], "My Section");
         let params = expand
             .parameters
@@ -20709,7 +20702,7 @@ mod tests {
         let rt = markdown_to_adf(&md).unwrap();
         let ne = &rt.content[0];
         assert_eq!(ne.node_type, "nestedExpand");
-        assert_eq!(ne.local_id.as_deref(), Some("ne-100"));
+        assert_eq!(ne.attrs.as_ref().unwrap()["localId"], "ne-100");
         assert_eq!(
             ne.parameters.as_ref().unwrap()["macroMetadata"]["macroId"]["value"],
             "nm-001"
@@ -20758,7 +20751,7 @@ mod tests {
 
     #[test]
     fn expand_localid_without_parameters() {
-        // top-level localId without parameters should work
+        // top-level localId without parameters moves into attrs
         let adf_json = r#"{"version":1,"type":"doc","content":[
           {"type":"expand","attrs":{"title":"L"},"localId":"lid-only","content":[
             {"type":"paragraph","content":[{"type":"text","text":"txt"}]}
@@ -20769,8 +20762,209 @@ mod tests {
         assert!(md.contains("localId=lid-only"), "has localId: {md}");
         assert!(!md.contains("params="), "no params: {md}");
         let rt = markdown_to_adf(&md).unwrap();
-        assert_eq!(rt.content[0].local_id.as_deref(), Some("lid-only"));
+        assert_eq!(rt.content[0].attrs.as_ref().unwrap()["localId"], "lid-only");
         assert!(rt.content[0].parameters.is_none());
+    }
+
+    // ── Issue #12: attributes and marks survive a round trip ──
+
+    /// Renders and re-reads `blocks`, which must come back as they were.
+    fn assert_survives(blocks: serde_json::Value) -> String {
+        let doc: AdfDocument = serde_json::from_value(
+            serde_json::json!({"version": 1, "type": "doc", "content": blocks}),
+        )
+        .unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(
+            serde_json::to_value(markdown_to_adf(&md).unwrap()).unwrap(),
+            serde_json::to_value(&doc).unwrap(),
+            "{md}"
+        );
+        md
+    }
+
+    #[test]
+    fn media_marks_and_external_dimensions_survive() {
+        let md = assert_survives(serde_json::json!([{"type": "mediaSingle",
+            "attrs": {"layout": "center"}, "content": [{"type": "media",
+            "attrs": {"type": "external", "url": "https://example.com/a.png", "width": 32, "height": 16},
+            "marks": [
+                {"type": "border", "attrs": {"color": "#091e4224", "size": 2}},
+                {"type": "annotation", "attrs": {"id": "c-1", "annotationType": "inlineComment"}},
+                {"type": "link", "attrs": {"href": "https://example.com/to"}}]}]}]));
+        assert_eq!(
+            md,
+            "![](https://example.com/a.png){imageWidth=32 imageHeight=16 border-color=#091e4224 \
+             border-size=2 annotation-id=\"c-1\" annotation-type=inlineComment \
+             link=https://example.com/to}\n"
+        );
+        assert!(!md.contains("adf-unsupported"), "{md}");
+    }
+
+    #[test]
+    fn media_single_link_survives() {
+        let md = assert_survives(serde_json::json!([{"type": "mediaSingle",
+            "attrs": {"layout": "center"},
+            "marks": [{"type": "link", "attrs": {"href": "https://example.com/to"}}],
+            "content": [{"type": "media", "attrs": {"type": "file", "id": "i", "collection": "c"}}]}]));
+        assert_eq!(
+            md,
+            "![](){type=file id=i collection=c mediaLink=https://example.com/to}\n"
+        );
+    }
+
+    #[test]
+    fn media_with_more_than_the_image_syntax_holds_is_preserved_as_json() {
+        for media in [
+            serde_json::json!({"type": "media", "attrs": {"type": "link", "id": "i", "collection": "c"}}),
+            serde_json::json!({"type": "media", "attrs": {"type": "file", "id": "i", "collection": "c"},
+                "marks": [{"type": "dataConsumer", "attrs": {"sources": ["s"]}}]}),
+        ] {
+            let md = assert_survives(serde_json::json!([{"type": "mediaSingle",
+                "attrs": {"layout": "center"}, "content": [media]}]));
+            assert!(md.starts_with("```adf-unsupported"), "{md}");
+        }
+    }
+
+    #[test]
+    fn editor_attributes_do_not_turn_a_node_into_json() {
+        let doc: AdfDocument = serde_json::from_value(serde_json::json!({"version": 1,
+            "type": "doc", "content": [
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [{"type": "media",
+                "attrs": {"type": "file", "id": "i", "collection": "c", "__fileName": "a.png"}}]},
+            {"type": "table", "attrs": {"__autoSize": false}, "content": [{"type": "tableRow",
+                "content": [{"type": "tableHeader", "content": [{"type": "paragraph"}]}]}]}]}))
+        .unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert!(!md.contains("adf-unsupported"), "{md}");
+    }
+
+    #[test]
+    fn annotated_hard_break_survives() {
+        let comment = serde_json::json!([{"type": "annotation",
+            "attrs": {"id": "c-1", "annotationType": "inlineComment"}}]);
+        assert_survives(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "a", "marks": comment},
+            {"type": "hardBreak", "marks": comment},
+            {"type": "text", "text": "b", "marks": comment}]}]));
+    }
+
+    #[test]
+    fn formatting_on_a_hard_break_is_not_written() {
+        let doc: AdfDocument = serde_json::from_value(serde_json::json!({"version": 1,
+            "type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "hardBreak", "marks": [{"type": "strong"}]},
+                {"type": "text", "text": "b"}]}]}))
+        .unwrap();
+        assert_eq!(adf_to_markdown(&doc).unwrap(), "a\\\n  b\n");
+    }
+
+    #[test]
+    fn body_cell_alignment_that_differs_from_the_header_survives() {
+        let aligned = |align: &str| {
+            serde_json::json!([{"type": "paragraph", "content": [{"type": "text", "text": "x"}],
+                "marks": [{"type": "alignment", "attrs": {"align": align}}]}])
+        };
+        let plain =
+            serde_json::json!([{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]);
+        for (header, body) in [
+            (plain.clone(), aligned("end")),
+            (aligned("end"), plain),
+            (aligned("end"), aligned("center")),
+        ] {
+            assert_survives(serde_json::json!([{"type": "table", "content": [
+                {"type": "tableRow", "content": [{"type": "tableHeader", "content": header}]},
+                {"type": "tableRow", "content": [{"type": "tableCell", "content": body}]}]}]));
+        }
+        // A column aligned alike stays a pipe table.
+        let md = assert_survives(serde_json::json!([{"type": "table", "content": [
+            {"type": "tableRow", "content": [{"type": "tableHeader", "content": aligned("end")}]},
+            {"type": "tableRow", "content": [{"type": "tableCell", "content": aligned("end")}]}]}]));
+        assert_eq!(md, "| x |\n| ---: |\n| x |\n");
+    }
+
+    #[test]
+    fn first_row_mixing_headers_and_cells_keeps_each_type() {
+        let cell = |cell_type: &str| {
+            serde_json::json!({"type": cell_type, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]})
+        };
+        for first_row in [["tableHeader", "tableCell"], ["tableCell", "tableHeader"]] {
+            let md = assert_survives(serde_json::json!([{"type": "table", "content": [
+                {"type": "tableRow", "content": [cell(first_row[0]), cell(first_row[1])]},
+                {"type": "tableRow", "content": [cell("tableCell"), cell("tableCell")]}]}]));
+            assert!(md.starts_with("::::table"), "{md}");
+        }
+    }
+
+    #[test]
+    fn table_display_mode_valign_and_fragment_survive() {
+        let md = assert_survives(serde_json::json!([{"type": "table",
+            "attrs": {"displayMode": "fixed", "width": 760.0},
+            "marks": [{"type": "fragment", "attrs": {"localId": "f-1", "name": "my table"}}],
+            "content": [{"type": "tableRow", "content": [{"type": "tableHeader",
+                "attrs": {"valign": "middle", "localId": "c-1"},
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]}]}]}]));
+        assert_eq!(
+            md,
+            "| {valign=middle localId=c-1} x |\n| --- |\n\
+             {width=760.0 displayMode=fixed fragmentLocalId=f-1 fragmentName=\"my table\"}\n"
+        );
+    }
+
+    #[test]
+    fn code_panel_and_column_attributes_survive() {
+        let p =
+            serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": "x"}]});
+        let md = assert_survives(serde_json::json!([
+            {"type": "codeBlock", "attrs": {"language": "rust", "wrap": true, "hideLineNumbers": true},
+                "content": [{"type": "text", "text": "fn x() {}"}]},
+            {"type": "panel", "attrs": {"panelType": "custom", "panelIconId": "1f680",
+                "panelIconText": "R"}, "content": [p]},
+            {"type": "layoutSection", "content": [
+                {"type": "layoutColumn", "attrs": {"width": 50, "valign": "middle"}, "content": [p]},
+                {"type": "layoutColumn", "attrs": {"width": 50, "valign": "bottom"}, "content": [p]}]}
+        ]));
+        for expected in [
+            "{wrap=true hideLineNumbers=true}",
+            "iconId=\"1f680\" iconText=\"R\"",
+            ":::column{width=50 valign=middle}",
+        ] {
+            assert!(md.contains(expected), "{expected}: {md}");
+        }
+    }
+
+    #[test]
+    fn list_item_first_paragraph_marks_survive() {
+        let md = assert_survives(serde_json::json!([{"type": "bulletList", "content": [
+            {"type": "listItem", "content": [{"type": "paragraph",
+                "marks": [{"type": "fontSize", "attrs": {"fontSize": "small"}}],
+                "content": [{"type": "text", "text": "small"}]}]},
+            {"type": "listItem", "content": [{"type": "paragraph",
+                "marks": [{"type": "alignment", "attrs": {"align": "center"}}],
+                "content": [{"type": "text", "text": "centred"}]}]}]}]));
+        assert_eq!(
+            md,
+            "- small\n  {fontSize=small}\n- centred\n  {align=center}\n"
+        );
+    }
+
+    #[test]
+    fn status_without_a_local_id_gains_none() {
+        let doc = markdown_to_adf(":status[x]{color=green}").unwrap();
+        let status = &doc.content[0].content.as_ref().unwrap()[0];
+        assert!(status.attrs.as_ref().unwrap().get("localId").is_none());
+    }
+
+    #[test]
+    fn expand_local_id_is_read_into_the_attributes() {
+        for directive in ["expand", "nested-expand"] {
+            let doc = markdown_to_adf(&format!(":::{directive}{{localId=e-1}}\nx\n:::\n")).unwrap();
+            let json = serde_json::to_value(&doc.content[0]).unwrap();
+            assert_eq!(json["attrs"]["localId"], "e-1", "{json}");
+            assert!(json.get("localId").is_none(), "{json}");
+        }
     }
 
     #[test]

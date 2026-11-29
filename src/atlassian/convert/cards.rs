@@ -155,7 +155,7 @@ fn open_card(attrs: &Map<String, Value>, node_type: &str, output: &mut String) -
 ///
 /// Returns `false`, writing nothing, for a card the directive cannot hold.
 pub(super) fn render_block_card(node: &AdfNode, output: &mut String) -> bool {
-    let Some(attrs) = writable_attrs(node).filter(|_| node.marks.is_none()) else {
+    let Some(attrs) = writable_attrs(node) else {
         return false;
     };
     output.push_str(if node.node_type == "embedCard" {

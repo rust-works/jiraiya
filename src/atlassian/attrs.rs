@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// Parsed attributes from a `{...}` block.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Attrs {
     /// Key-value pairs (e.g., `type=info`, `color="#ff5630"`).
     pub map: BTreeMap<String, String>,
@@ -14,7 +14,19 @@ pub struct Attrs {
     pub flags: Vec<String>,
     /// Keys that appear more than once (e.g., multiple `annotation-id` values).
     pub(crate) multi: BTreeMap<String, Vec<String>>,
+    /// The keys and flags in the order written, a repeated one each time.
+    order: Vec<String>,
 }
+
+/// Blocks with the same attributes and flags are equal, whatever order their
+/// keys were written in.
+impl PartialEq for Attrs {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map && self.flags == other.flags && self.multi == other.multi
+    }
+}
+
+impl Eq for Attrs {}
 
 impl Attrs {
     /// Returns true if there are no attributes or flags.
@@ -41,6 +53,12 @@ impl Attrs {
         } else {
             vec![]
         }
+    }
+
+    /// Returns the keys and flags in the order they were written, for syntax
+    /// where that order carries over to the document.
+    pub(crate) fn keys_in_order(&self) -> impl Iterator<Item = &str> {
+        self.order.iter().map(String::as_str)
     }
 
     /// Returns true if the given flag is present.
@@ -169,6 +187,7 @@ fn parse_inner(inner: &str) -> Option<Attrs> {
 
         let key = &rest[..key_end];
         rest = rest[key_end..].trim_start();
+        attrs.order.push(key.to_string());
 
         if rest.starts_with('=') {
             // Key-value pair (no trim after '=' so empty values like key= are detected)

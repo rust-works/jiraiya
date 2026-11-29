@@ -22,14 +22,18 @@ use crate::atlassian::directive::{
 };
 
 /// The attribute keys that make a `{…}` line apply to the block above it.
-const BLOCK_ATTR_KEYS: [&str; 7] = [
+const BLOCK_ATTR_KEYS: [&str; 11] = [
     "align",
     "indent",
     "breakout",
     "breakoutWidth",
+    "fontSize",
     "localId",
     "order",
     "list",
+    "wrap",
+    "hideLineNumbers",
+    "uniqueId",
 ];
 
 /// Rendered inline content which remembers what is document text and what is
