@@ -60,6 +60,7 @@ use crate::atlassian::confluence_types::{
     MovePosition,
     MovedPage,
     PageMetadata,
+    PageStatus,
     PageSummary,
     PageSummaryPage,
     PageVersion,
@@ -211,12 +212,15 @@ impl AtlassianApi for ConfluenceApi {
         base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            // Fetch current page to get version number and title.
+            // Fetch current page to get its status, version number and title.
             let current = self.get_content(id).await?;
-            let current_version = match &current.metadata {
-                ContentMetadata::Confluence { version, .. } => version.unwrap_or(1),
-                ContentMetadata::Jira { .. } => 1,
+            let (current_version, current_status) = match &current.metadata {
+                ContentMetadata::Confluence {
+                    version, status, ..
+                } => (version.unwrap_or(1), status.as_deref()),
+                ContentMetadata::Jira { .. } => (1, None),
             };
+            let status = PageStatus::of_page(id, current_status)?;
             let current_title = current.title;
 
             if let Some(based_on) = base_version.filter(|v| *v != current_version) {
@@ -231,9 +235,11 @@ impl AtlassianApi for ConfluenceApi {
             let adf_json =
                 serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
+            let version = status.next_version(current_version);
             debug!(
                 page_id = id,
-                version = current_version + 1,
+                status = status.as_str(),
+                version,
                 adf_bytes = adf_json.len(),
                 "Updating Confluence page"
             );
@@ -245,14 +251,14 @@ impl AtlassianApi for ConfluenceApi {
 
             let update = ConfluenceUpdateRequest {
                 id: id.to_string(),
-                status: "current".to_string(),
+                status: status.as_str().to_string(),
                 title: title.unwrap_or(&current_title).to_string(),
                 body: ConfluenceUpdateBody {
                     representation: "atlas_doc_format".to_string(),
                     value: adf_json,
                 },
                 version: ConfluenceUpdateVersion {
-                    number: current_version + 1,
+                    number: version,
                     message: None,
                 },
             };
@@ -483,13 +489,14 @@ impl ConfluenceApi {
         })
     }
 
-    /// Creates a new Confluence page.
+    /// Creates a new Confluence page, published or as a draft.
     pub async fn create_page(
         &self,
         space_key: &str,
         title: &str,
         body_adf: &ValidatedAdfDocument,
         parent_id: Option<&str>,
+        status: PageStatus,
     ) -> Result<String> {
         let space_id = self.resolve_space_id(space_key).await?;
 
@@ -504,7 +511,7 @@ impl ConfluenceApi {
                 value: adf_json,
             },
             parent_id: parent_id.map(String::from),
-            status: "current".to_string(),
+            status: status.as_str().to_string(),
         };
 
         let url = format!("{}/wiki/api/v2/pages", self.client.instance_url());
@@ -2935,6 +2942,67 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("HTTP 409"));
     }
 
+    /// Updates a page in `status` at version 1, based on that version.
+    async fn update_page_in(status: &str) -> (Result<()>, Vec<serde_json::Value>) {
+        use crate::atlassian::api::AtlassianApi;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Test Page",
+                    "status": status,
+                    "spaceId": "98765",
+                    "version": {"number": 1}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = ConfluenceApi::new(client)
+            .update_content("12345", &ValidatedAdfDocument::empty(), None, Some(1))
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn update_content_keeps_a_draft_a_draft() {
+        let (result, sent) = update_page_in("draft").await;
+        result.unwrap();
+        assert_eq!(sent[0]["status"], "draft");
+        assert_eq!(sent[0]["version"]["number"], 1);
+        assert_eq!(sent[0]["title"], "Test Page");
+    }
+
+    #[tokio::test]
+    async fn update_content_sends_nothing_to_a_trashed_or_archived_page() {
+        for status in ["trashed", "archived"] {
+            let (result, sent) = update_page_in(status).await;
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::PageNotWritable { .. })
+            ));
+            assert!(sent.is_empty(), "{status}");
+        }
+    }
+
     #[tokio::test]
     async fn update_content_api_error() {
         use crate::atlassian::api::AtlassianApi;
@@ -3571,7 +3639,45 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
         let id = api
-            .create_page("ENG", "New Page", &adf, None)
+            .create_page("ENG", "New Page", &adf, None, PageStatus::Current)
+            .await
+            .unwrap();
+        assert_eq!(id, "54321");
+    }
+
+    #[tokio::test]
+    async fn create_page_as_a_draft() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"status": "draft", "title": "Draft"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "54321"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let id = ConfluenceApi::new(client)
+            .create_page(
+                "ENG",
+                "Draft",
+                &ValidatedAdfDocument::empty(),
+                None,
+                PageStatus::Draft,
+            )
             .await
             .unwrap();
         assert_eq!(id, "54321");
@@ -3603,7 +3709,13 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
         let id = api
-            .create_page("ENG", "Child Page", &adf, Some("11111"))
+            .create_page(
+                "ENG",
+                "Child Page",
+                &adf,
+                Some("11111"),
+                PageStatus::Current,
+            )
             .await
             .unwrap();
         assert_eq!(id, "54322");
@@ -3632,7 +3744,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
         let err = api
-            .create_page("ENG", "Fail", &adf, None)
+            .create_page("ENG", "Fail", &adf, None, PageStatus::Current)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
@@ -3662,7 +3774,10 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::trust(adf_with_panel_expand());
-        let err = api.create_page("ENG", "Bad", &adf, None).await.unwrap_err();
+        let err = api
+            .create_page("ENG", "Bad", &adf, None, PageStatus::Current)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"), "missing status in: {msg}");
         assert!(

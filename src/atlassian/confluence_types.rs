@@ -9,6 +9,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::error::AtlassianError;
+
 /// A single hit from a Confluence CQL search (`GET /wiki/rest/api/content/search`).
 ///
 /// See [`ConfluenceSearchResults`] for the paginated wrapper.
@@ -1003,6 +1005,58 @@ pub(crate) struct ConfluenceUpdateBody {
 pub(crate) struct ConfluenceUpdateVersion {
     pub(crate) number: u32,
     pub(crate) message: Option<String>,
+}
+
+// ── Page status ────────────────────────────────────────────────────
+
+/// A status in which a page's content can be written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageStatus {
+    /// Published.
+    #[default]
+    Current,
+    /// Not yet published.
+    Draft,
+}
+
+impl PageStatus {
+    /// Parses a writable status, ignoring case. Any other status, such as
+    /// `trashed` or `archived`, is `None`.
+    pub fn parse(status: &str) -> Option<Self> {
+        [Self::Current, Self::Draft]
+            .into_iter()
+            .find(|s| s.as_str().eq_ignore_ascii_case(status.trim()))
+    }
+
+    /// The status of page `page_id`, as reported by Confluence, if a write may
+    /// be sent to it. A page that reports no status is current.
+    pub fn of_page(page_id: &str, status: Option<&str>) -> Result<Self> {
+        let Some(status) = status else {
+            return Ok(Self::Current);
+        };
+        let writable = Self::parse(status).ok_or_else(|| AtlassianError::PageNotWritable {
+            page_id: page_id.to_string(),
+            status: status.to_string(),
+        })?;
+        Ok(writable)
+    }
+
+    /// The value the API uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Draft => "draft",
+        }
+    }
+
+    /// The version number an update of a page at version `current` must carry.
+    /// A draft has only version 1 until it is published.
+    pub fn next_version(self, current: u32) -> u32 {
+        match self {
+            Self::Current => current.saturating_add(1),
+            Self::Draft => 1,
+        }
+    }
 }
 
 // ── Move types ─────────────────────────────────────────────────────

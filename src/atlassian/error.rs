@@ -37,6 +37,20 @@ pub enum AtlassianError {
         current: Option<u32>,
     },
 
+    /// A write was addressed to a page that is neither current nor a draft.
+    /// Confluence answers an update of a trashed page by restoring it and
+    /// discarding the new content, so none is sent.
+    #[error(
+        "Page {page_id} is {status}, so nothing was written: only current and draft pages can be \
+         written. Restore the page in Confluence, then read it again and reapply your change"
+    )]
+    PageNotWritable {
+        /// Page ID.
+        page_id: String,
+        /// The page's status.
+        status: String,
+    },
+
     /// A Confluence write/update/create returned HTTP 500 and the submitted ADF
     /// payload contains a known schema violation that is the likely cause.
     ///

@@ -16,6 +16,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
@@ -116,6 +117,16 @@ impl PageContent {
         })
     }
 
+    /// The writable status the document names, if any.
+    pub fn status(&self) -> Option<PageStatus> {
+        match &self.frontmatter {
+            Some(JfmFrontmatter::Confluence(frontmatter)) => {
+                frontmatter.status.as_deref().and_then(PageStatus::parse)
+            }
+            _ => None,
+        }
+    }
+
     /// The title the document asks for, when it names one.
     pub fn title(&self) -> Option<&str> {
         self.frontmatter
@@ -150,6 +161,9 @@ pub struct PageWritePlan {
     /// Title to set; `None` keeps the current one.
     pub title: Option<String>,
 
+    /// The page's status, which the write keeps.
+    pub status: PageStatus,
+
     /// The version of the page the write was planned against. The update is to
     /// be sent on that condition, so that a later change is not overwritten.
     pub base_version: Option<u32>,
@@ -162,6 +176,12 @@ pub struct PageWritePlan {
 }
 
 impl PageWritePlan {
+    /// The version number the update will carry, when the page has one.
+    pub fn next_version(&self) -> Option<u32> {
+        self.base_version
+            .map(|version| self.status.next_version(version))
+    }
+
     /// The title the page has after the write.
     pub fn resulting_title(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.current_title)
@@ -210,8 +230,8 @@ pub fn check_target(
 
 /// Plans writing `content` to `current`, the page `page_id` as it stands.
 ///
-/// Fails when the document describes something else (see [`check_target`]),
-/// asks for a change to `space_key`, `parent_id` or `status`, none of which a
+/// Fails when the page is neither current nor a draft, or when the document
+/// describes something else (see [`check_target`]), asks for a change to `space_key`, `parent_id` or `status`, none of which a
 /// write can make, or carries a `version` other than the page's (unless
 /// `on_stale` allows it).
 pub fn plan_page_write(
@@ -224,12 +244,15 @@ pub fn plan_page_write(
 ) -> Result<PageWritePlan> {
     let mismatches = check_target(content, page_id, Some(instance_url), on_mismatch)?;
 
-    let base_version = match &current.metadata {
-        ContentMetadata::Confluence { version, .. } => *version,
-        ContentMetadata::Jira { .. } => None,
+    let (base_version, status) = match &current.metadata {
+        ContentMetadata::Confluence {
+            version, status, ..
+        } => (*version, status.as_deref()),
+        ContentMetadata::Jira { .. } => (None, None),
     };
     let mut plan = PageWritePlan {
         title: None,
+        status: PageStatus::of_page(page_id, status)?,
         base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
@@ -689,6 +712,65 @@ mod tests {
         );
         let plan = plan(&foreign, OnMismatch::Allow).unwrap();
         assert_eq!(plan.base_version, Some(3));
+    }
+
+    fn page_with_status(status: &str) -> ContentItem {
+        let mut page = page();
+        if let ContentMetadata::Confluence {
+            status: current,
+            version,
+            ..
+        } = &mut page.metadata
+        {
+            *current = Some(status.to_string());
+            *version = Some(1);
+        }
+        page
+    }
+
+    fn plan_for(document: &PageContent, page: &ContentItem) -> Result<PageWritePlan> {
+        plan_page_write(
+            document,
+            "12345",
+            page,
+            SITE,
+            OnMismatch::Allow,
+            OnStaleVersion::Overwrite,
+        )
+    }
+
+    #[test]
+    fn a_draft_is_written_as_a_draft_at_version_one() {
+        let draft = content("status: current", "status: draft");
+        let plan = plan_for(&draft, &page_with_status("draft")).unwrap();
+        assert_eq!(plan.status, PageStatus::Draft);
+        assert_eq!(plan.next_version(), Some(1));
+    }
+
+    #[test]
+    fn a_current_page_gets_the_next_version() {
+        let plan = plan(&content("Body", "Body"), OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(plan.status, PageStatus::Current);
+        assert_eq!(plan.next_version(), Some(4));
+    }
+
+    #[test]
+    fn pages_that_are_neither_current_nor_draft_are_not_written() {
+        for status in ["trashed", "archived", "historical"] {
+            for document in [
+                PageContent::from_markdown("Body").unwrap(),
+                // Read from the page as it stands.
+                content("status: current", &format!("status: {status}")),
+            ] {
+                let message = plan_for(&document, &page_with_status(status))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    message.contains(&format!("is {status}, so nothing was written")),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]

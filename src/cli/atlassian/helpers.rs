@@ -7,9 +7,10 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{validate_with_source, ValidatedAdfDocument};
-use crate::atlassian::api::{AtlassianApi, ContentItem};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::{
     plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
@@ -148,10 +149,19 @@ pub fn prepare_write(
 /// Takes a raw [`AdfDocument`] (not [`ValidatedAdfDocument`]) so callers on
 /// the dry-run path can show the ADF *and* the violation diagnosis even when
 /// the document would otherwise be rejected by [`ValidatedAdfDocument::try_new`].
-pub fn print_dry_run(id: &str, adf: &AdfDocument, title: &str, source: Option<&str>) -> Result<()> {
+pub fn print_dry_run(
+    id: &str,
+    adf: &AdfDocument,
+    title: &str,
+    status: Option<&str>,
+    source: Option<&str>,
+) -> Result<()> {
     println!("Dry run for {id}:");
     if !title.is_empty() {
         println!("  Title: {title}");
+    }
+    if let Some(status) = status {
+        println!("  Status: {status}");
     }
     print_adf_and_validation(adf, source)
 }
@@ -456,6 +466,10 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
     // 1. Fetch the content
     println!("Fetching {id}...");
     let item = api.get_content(id).await?;
+    // Refuse a page that cannot be written before any work is put into it.
+    if let ContentMetadata::Confluence { status, .. } = &item.metadata {
+        PageStatus::of_page(id, status.as_deref())?;
+    }
 
     // 2. Convert to JFM document
     let doc = content_item_to_document(&item, instance_url)?;
@@ -996,7 +1010,7 @@ mod tests {
     #[test]
     fn print_dry_run_with_title() {
         let adf = AdfDocument::default();
-        let result = print_dry_run("PROJ-1", &adf, "My Title", None);
+        let result = print_dry_run("PROJ-1", &adf, "My Title", None, None);
         assert!(result.is_ok());
     }
 
@@ -1030,7 +1044,7 @@ mod tests {
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
 
-        let result = print_dry_run("12345", &adf, "Title", None);
+        let result = print_dry_run("12345", &adf, "Title", None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         // Two `expand` children inside a `panel` produce three violations:
@@ -1062,7 +1076,7 @@ mod tests {
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
 
-        let result = print_dry_run("12345", &adf, "Title", None);
+        let result = print_dry_run("12345", &adf, "Title", None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(err.contains("ADF validation failed"), "got: {err}");
@@ -1071,7 +1085,7 @@ mod tests {
     #[test]
     fn print_dry_run_without_title() {
         let adf = AdfDocument::default();
-        let result = print_dry_run("PROJ-1", &adf, "", None);
+        let result = print_dry_run("PROJ-1", &adf, "", None, None);
         assert!(result.is_ok());
     }
 
@@ -1090,7 +1104,7 @@ mod tests {
             }]
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
-        let result = print_dry_run("12345", &adf, "Title", None);
+        let result = print_dry_run("12345", &adf, "Title", None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(
@@ -1115,7 +1129,7 @@ mod tests {
             }]
         }"#;
         let adf = AdfDocument::from_json_str(adf_json).unwrap();
-        let result = print_dry_run("12345", &adf, "Title", None);
+        let result = print_dry_run("12345", &adf, "Title", None, None);
         assert!(result.is_err());
         let err = format!("{}", result.unwrap_err());
         assert!(
@@ -1732,6 +1746,19 @@ mod tests {
         let changed = original.replace(from, to);
         let result = apply_page_edit("12345", &api, SITE, &api.content, &changed).await;
         (result, api.was_update_called())
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_a_trashed_page_before_editing() {
+        let mut api = MockApi::confluence_page(None);
+        if let ContentMetadata::Confluence { status, .. } = &mut api.content.metadata {
+            *status = Some("trashed".to_string());
+        }
+        let err = run_edit("12345", &api, "https://example.atlassian.net")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("is trashed"), "{err}");
+        assert!(!api.was_update_called());
     }
 
     #[tokio::test]

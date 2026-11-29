@@ -24,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
-    PageSummaryPage, PAGE_CONTENT_TYPE,
+    PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -1602,7 +1602,8 @@ impl JiraiyaServer {
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
                        disk — prefer it when the body is already on disk, to avoid emitting a large \
-                       body inline. Set `dry_run: true` first when uncertain about \
+                       body inline. The page is published unless the document says \
+                       `status: draft`. Set `dry_run: true` first when uncertain about \
                        required fields or formatting — validates the input and returns the request \
                        that would be sent (method, path, body) without creating the page. \
                        Returns the new page's ID. \
@@ -1641,6 +1642,7 @@ impl JiraiyaServer {
                        The frontmatter `version` is an optimistic lock: if the page has changed \
                        since, the write fails with a version conflict — read the page again and \
                        reapply the change (`ignore_version: true` overwrites the newer version). \
+                       A draft is updated as a draft; a trashed or archived page is not written. \
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input, reads the page, and returns the \
                        request that would be sent (method, path, body) without updating it. \
@@ -2627,6 +2629,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
                 &resolved.space_key,
                 &resolved.title,
                 resolved.parent_id.as_deref(),
+                resolved.status,
                 &resolved.adf,
             )?;
             return Ok(prepend_warnings(&resolved.shadowed, preview));
@@ -2640,6 +2643,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
                 &resolved.title,
                 &resolved.adf,
                 resolved.parent_id.as_deref(),
+                resolved.status,
             )
             .await?;
         return Ok(prepend_warnings(&resolved.shadowed, id));
@@ -2671,6 +2675,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
             space_key,
             title,
             params.parent_id.as_deref(),
+            PageStatus::Current,
             &adf,
         );
     }
@@ -2678,7 +2683,13 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let id = api
-        .create_page(space_key, title, &adf, params.parent_id.as_deref())
+        .create_page(
+            space_key,
+            title,
+            &adf,
+            params.parent_id.as_deref(),
+            PageStatus::Current,
+        )
         .await?;
     Ok(id)
 }
@@ -2692,6 +2703,7 @@ fn confluence_create_dry_run_preview(
     space_key: &str,
     title: &str,
     parent_id: Option<&str>,
+    status: PageStatus,
     adf: &ValidatedAdfDocument,
 ) -> Result<String> {
     let mut body = serde_json::Map::new();
@@ -2711,7 +2723,7 @@ fn confluence_create_dry_run_preview(
     }
     body.insert(
         "status".to_string(),
-        serde_json::Value::String("current".to_string()),
+        serde_json::Value::String(status.as_str().to_string()),
     );
     body.insert(
         "body".to_string(),
@@ -2756,7 +2768,13 @@ async fn run_confluence_write(
         // A dry run stays usable as an offline check of the input; it just
         // cannot say how the page would change.
         Err(err) if dry_run => {
-            let preview = confluence_write_dry_run_preview(id, content.title(), None, &adf)?;
+            let preview = confluence_write_dry_run_preview(
+                id,
+                content.title(),
+                content.status().unwrap_or_default(),
+                None,
+                &adf,
+            )?;
             return Ok(format!(
                 "warning: the page was not read ({err:#}); only the input was checked\n{preview}"
             ));
@@ -2777,7 +2795,8 @@ async fn run_confluence_write(
         report.push_str(&confluence_write_dry_run_preview(
             id,
             Some(plan.resulting_title()),
-            plan.base_version,
+            plan.status,
+            plan.next_version(),
             &adf,
         )?);
         return Ok(report);
@@ -2800,20 +2819,21 @@ async fn run_confluence_write(
 fn confluence_write_dry_run_preview(
     id: &str,
     title: Option<&str>,
-    base_version: Option<u32>,
+    status: PageStatus,
+    version: Option<u32>,
     adf: &ValidatedAdfDocument,
 ) -> Result<String> {
     let mut body = serde_json::json!({
         "id": id,
-        "status": "current",
+        "status": status.as_str(),
         "title": title.unwrap_or("<current title kept at send time>"),
         "body": {
             "representation": "atlas_doc_format",
             "value": serde_json::to_value(adf).context("Failed to serialize ADF document")?,
         },
     });
-    if let Some(version) = base_version {
-        body["version"] = serde_json::json!({ "number": version.saturating_add(1) });
+    if let Some(version) = version {
+        body["version"] = serde_json::json!({ "number": version });
     }
     dry_run_request_yaml(
         "PUT",
@@ -4104,6 +4124,42 @@ mod tests {
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("title: New Title"));
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_makes_a_draft_from_a_draft_document() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"status": "draft"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "999"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: P\nspace_key: ENG\nstatus: draft\n---\n\nBody\n";
+        let mut params = confluence_create_doc_params(doc, None);
+        let id = run_confluence_create(&params).await.unwrap();
+        assert_eq!(id, "999");
+
+        params.dry_run = true;
+        let preview = run_confluence_create(&params).await.unwrap();
+        assert!(preview.contains("status: draft"), "{preview}");
     }
 
     // ── Tool handler bodies (direct invocation via Parameters) ────
@@ -6832,9 +6888,14 @@ mod tests {
 
     #[test]
     fn confluence_write_dry_run_preview_without_a_page_marks_the_title_unknown() {
-        let yaml =
-            confluence_write_dry_run_preview("12345", None, None, &ValidatedAdfDocument::empty())
-                .unwrap();
+        let yaml = confluence_write_dry_run_preview(
+            "12345",
+            None,
+            PageStatus::Draft,
+            None,
+            &ValidatedAdfDocument::empty(),
+        )
+        .unwrap();
         assert!(yaml.contains("<current title kept at send time>"));
     }
 
