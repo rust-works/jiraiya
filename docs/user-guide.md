@@ -151,7 +151,8 @@ jiraiya jira write PROJ-123 issue.md --force
 
 The body becomes the description, and every writable frontmatter field that
 differs from the issue is sent too. A key you remove is left alone. Read-only
-values such as `status` produce a warning, and unknown keys are rejected. The
+values such as `status` produce a warning, and unknown keys are rejected, as is
+a document whose `key` names another issue, or an issue on another site. The
 document is compared with the issue as it is now, so writing an old document
 restores its old values. The full rules are in
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
@@ -255,9 +256,14 @@ jiraiya jira create issue.md --dry-run
 Prints the new issue key. Frontmatter is optional. The project and summary are
 required, from flags or frontmatter (the project can also come from the prefix
 of `key:`); the issue type defaults to `Task`. The frontmatter `instance` never
-chooses the site. See
-[creating from frontmatter](specs/jfm.md#creating-from-frontmatter), and
-[projects](#projects) to find out which fields a project requires.
+chooses the site.
+
+A document's `priority`, `assignee`, `labels` and custom fields are applied,
+`key` and `status` produce a warning, and unknown keys are rejected. So a
+document from `jira read --all-fields` can be created again: its custom fields
+that the create screen lacks, or that a document cannot express, are skipped with
+a warning. See [creating from frontmatter](specs/jfm.md#creating-from-frontmatter),
+and [projects](#projects) to find out which fields a project requires.
 
 ### Transitions
 
