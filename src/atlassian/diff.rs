@@ -50,7 +50,7 @@ pub struct DiffStats {
     pub sections_removed: u32,
     /// Sections present on both sides with at least one delta.
     pub sections_modified: u32,
-    /// Sections present on both sides at different positions.
+    /// Unedited sections whose order relative to the others changed.
     pub sections_moved: u32,
     /// Paragraph-shaped block edits (paragraph, blockquote leaves, etc.).
     pub paragraphs_modified: u32,
@@ -92,9 +92,12 @@ pub enum ChangeKind {
     Removed,
     /// Section exists on both sides with content edits.
     Modified,
-    /// Section exists on both sides at the same position with no content edits.
+    /// Section exists on both sides, in the same order relative to the other
+    /// sections, with no content edits.
     Unchanged,
-    /// Section exists on both sides but at different positions.
+    /// Section exists on both sides with no content edits, but its order
+    /// relative to other sections changed. Shifting because a section was added
+    /// or removed is not a move.
     Moved,
 }
 
@@ -227,18 +230,16 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
     let from_sections = split_into_sections(&from.content, opts);
     let to_sections = split_into_sections(&to.content, opts);
 
-    // Build path → original_index lookup tables for O(1) match.
-    let mut from_by_path: HashMap<String, usize> = HashMap::with_capacity(from_sections.len());
-    for (idx, s) in from_sections.iter().enumerate() {
-        from_by_path.insert(s.path.clone(), idx);
-    }
+    let matches = match_sections(&from_sections, &to_sections, opts);
 
     let mut sections: Vec<SectionDiff> = Vec::new();
-    let mut matched_from: HashSet<usize> = HashSet::new();
 
-    for (to_idx, to_section) in to_sections.iter().enumerate() {
-        if let Some(&from_idx) = from_by_path.get(&to_section.path) {
-            matched_from.insert(from_idx);
+    // Where each section present on both sides was, in `to` order.
+    let kept: Vec<usize> = matches.iter().copied().flatten().collect();
+    let moved = moved_sections(&kept);
+
+    for (to_section, matched) in to_sections.iter().zip(&matches) {
+        if let Some(from_idx) = *matched {
             let from_section = &from_sections[from_idx];
             let mut deltas = match (&from_section.heading_node, &to_section.heading_node) {
                 (Some(from_heading), Some(to_heading)) => diff_node(from_heading, to_heading, opts),
@@ -247,7 +248,7 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
             deltas.extend(diff_blocks(&from_section.blocks, &to_section.blocks, opts));
             let change = if !deltas.is_empty() {
                 ChangeKind::Modified
-            } else if from_idx != to_idx {
+            } else if moved.contains(&from_idx) {
                 ChangeKind::Moved
             } else {
                 ChangeKind::Unchanged
@@ -268,12 +269,20 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
         }
     }
 
-    // Append removed sections in their original order.
+    // Append removed sections in their original order. One of a repeated title
+    // can have had the path a remaining section now has, so it is given another.
+    let matched_from: HashSet<usize> = kept.into_iter().collect();
+    let mut taken: HashSet<String> = sections.iter().map(|s| s.path.clone()).collect();
     for (from_idx, from_section) in from_sections.iter().enumerate() {
         if !matched_from.contains(&from_idx) {
+            let path = if taken.insert(from_section.path.clone()) {
+                from_section.path.clone()
+            } else {
+                claim_path(&from_section.title, &mut taken)
+            };
             sections.push(SectionDiff {
                 heading: from_section.heading.clone(),
-                path: from_section.path.clone(),
+                path,
                 change: ChangeKind::Removed,
                 deltas: snapshot_blocks(&from_section.blocks, NodeDelta::Removed),
             });
@@ -284,7 +293,102 @@ pub fn diff_documents(from: &AdfDocument, to: &AdfDocument, opts: &DiffOptions) 
     Diff { sections, stats }
 }
 
+/// A test of whether two sections of one title are to be paired.
+type SectionTest<'a> = &'a dyn Fn(&RawSection, &RawSection) -> bool;
+
+/// Finds the `from` section each `to` section came from: one with the same
+/// heading level and title.
+///
+/// Where a title is repeated, sections that read the same are paired first,
+/// then those with the same text, and the rest in order. Adding or removing one
+/// of them therefore does not pair the others with the wrong text.
+fn match_sections(
+    from: &[RawSection],
+    to: &[RawSection],
+    opts: &DiffOptions,
+) -> Vec<Option<usize>> {
+    let mut unused: HashMap<&SectionTitle, Vec<usize>> = HashMap::new();
+    for (idx, section) in from.iter().enumerate() {
+        unused.entry(&section.title).or_default().push(idx);
+    }
+
+    let text = |section: &RawSection| -> Vec<String> {
+        section
+            .blocks
+            .iter()
+            .map(|block| extract_text(block, opts))
+            .collect()
+    };
+    let same_shape = |a: &RawSection, b: &RawSection| {
+        shapes(a.heading_node.as_slice(), opts) == shapes(b.heading_node.as_slice(), opts)
+            && shapes(&a.blocks, opts) == shapes(&b.blocks, opts)
+    };
+    let same_text = |a: &RawSection, b: &RawSection| text(a) == text(b);
+    let any = |_: &RawSection, _: &RawSection| true;
+    let passes: [SectionTest<'_>; 3] = [&same_shape, &same_text, &any];
+
+    let mut matches = vec![None; to.len()];
+    for alike in passes {
+        for (section, matched) in to.iter().zip(&mut matches) {
+            if matched.is_some() {
+                continue;
+            }
+            let Some(candidates) = unused.get_mut(&section.title) else {
+                continue;
+            };
+            if let Some(at) = candidates.iter().position(|&i| alike(&from[i], section)) {
+                *matched = Some(candidates.remove(at));
+            }
+        }
+    }
+    matches
+}
+
+/// Picks out the sections that moved from `positions`: where each section on
+/// both sides was in `from`, listed in `to` order.
+///
+/// What counts is order relative to the other sections, so one that only
+/// shifted because a section was added or removed before it has not moved. A
+/// section stayed put when every longest run of sections that kept their order
+/// includes it: moving one section past others moves that one, and swapping two
+/// moves both.
+fn moved_sections(positions: &[usize]) -> HashSet<usize> {
+    let count = positions.len();
+    // The longest increasing run ending, and starting, at each section.
+    let mut ending = vec![1_usize; count];
+    let mut starting = vec![1_usize; count];
+    for later in 0..count {
+        for earlier in 0..later {
+            if positions[earlier] < positions[later] {
+                ending[later] = ending[later].max(ending[earlier] + 1);
+            }
+        }
+    }
+    for earlier in (0..count).rev() {
+        for later in earlier + 1..count {
+            if positions[earlier] < positions[later] {
+                starting[earlier] = starting[earlier].max(starting[later] + 1);
+            }
+        }
+    }
+    let longest = ending.iter().copied().max().unwrap_or(0);
+    let on_longest = |i: usize| ending[i] + starting[i] - 1 == longest;
+    // How many sections could fill each place of a longest run.
+    let mut candidates = vec![0_usize; longest + 1];
+    for i in (0..count).filter(|&i| on_longest(i)) {
+        candidates[ending[i]] += 1;
+    }
+    (0..count)
+        .filter(|&i| !(on_longest(i) && candidates[ending[i]] == 1))
+        .map(|i| positions[i])
+        .collect()
+}
+
 // ── Section split ────────────────────────────────────────────────────
+
+/// What a section is known by: its heading's level and slug. The preamble
+/// before the first heading has level 0 and no slug.
+type SectionTitle = (u8, String);
 
 #[derive(Debug, Clone)]
 struct RawSection {
@@ -292,7 +396,10 @@ struct RawSection {
     heading_node: Option<AdfNode>,
     /// Plain heading text (empty for the preamble).
     heading: String,
-    /// Stable section path (e.g. `/h2#background`), or empty for preamble.
+    /// Level and slug of the heading.
+    title: SectionTitle,
+    /// Section path, e.g. `/h2#background`, unique in its document; empty for
+    /// the preamble.
     path: String,
     /// Body blocks of the section (excluding the heading itself).
     blocks: Vec<AdfNode>,
@@ -300,7 +407,7 @@ struct RawSection {
 
 fn split_into_sections(content: &[AdfNode], opts: &DiffOptions) -> Vec<RawSection> {
     let mut sections: Vec<RawSection> = Vec::new();
-    let mut occurrences: HashMap<(u8, String), u32> = HashMap::new();
+    let mut taken: HashSet<String> = HashSet::new();
     let mut current_blocks: Vec<AdfNode> = Vec::new();
     let mut current_heading: Option<AdfNode> = None;
     let mut current_level: u8 = 0;
@@ -312,7 +419,7 @@ fn split_into_sections(content: &[AdfNode], opts: &DiffOptions) -> Vec<RawSectio
                 current_heading.take(),
                 current_level,
                 std::mem::take(&mut current_blocks),
-                &mut occurrences,
+                &mut taken,
                 opts,
             ));
             current_level = heading_level(node).unwrap_or(0);
@@ -325,7 +432,7 @@ fn split_into_sections(content: &[AdfNode], opts: &DiffOptions) -> Vec<RawSectio
         current_heading,
         current_level,
         current_blocks,
-        &mut occurrences,
+        &mut taken,
         opts,
     ));
 
@@ -342,7 +449,7 @@ fn build_section(
     heading_node: Option<AdfNode>,
     level: u8,
     blocks: Vec<AdfNode>,
-    occurrences: &mut HashMap<(u8, String), u32>,
+    taken: &mut HashSet<String>,
     opts: &DiffOptions,
 ) -> RawSection {
     let heading_text = heading_node
@@ -350,20 +457,31 @@ fn build_section(
         .map(|n| extract_text(n, opts))
         .unwrap_or_default();
     let heading_text = heading_text.trim().to_string();
-    let path = if heading_node.is_some() {
-        let slug = slugify(&heading_text);
-        let key = (level, slug.clone());
-        let count = occurrences.entry(key).or_insert(0);
-        *count += 1;
-        section_path(level, &slug, *count)
+    let (title, path) = if heading_node.is_some() {
+        let title = (level, slugify(&heading_text));
+        let path = claim_path(&title, taken);
+        (title, path)
     } else {
-        String::new()
+        ((0, String::new()), String::new())
     };
     RawSection {
         heading_node,
         heading: heading_text,
+        title,
         path,
         blocks,
+    }
+}
+
+/// Takes the first path for a section of this title that is not in `taken`.
+fn claim_path((level, slug): &SectionTitle, taken: &mut HashSet<String>) -> String {
+    let mut occurrence = 1;
+    loop {
+        let path = section_path(*level, slug, occurrence);
+        if taken.insert(path.clone()) {
+            return path;
+        }
+        occurrence += 1;
     }
 }
 
@@ -1326,6 +1444,7 @@ fn char_counts(from: &str, to: &str) -> (u32, u32) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::adf::AdfMark;
     use serde_json::json;
 
     fn doc(content: Vec<AdfNode>) -> AdfDocument {
@@ -1441,6 +1560,170 @@ mod tests {
         for s in &d.sections {
             assert_eq!(s.change, ChangeKind::Moved);
         }
+    }
+
+    /// A document of one section per name, each with its own body.
+    fn sections_named(names: &[&str]) -> AdfDocument {
+        doc(names
+            .iter()
+            .flat_map(|name| [h(2, name), p(&format!("body of {name}"))])
+            .collect())
+    }
+
+    /// The headings of the sections `compare` calls moved.
+    fn moved_headings(from: &AdfDocument, to: &AdfDocument) -> Vec<String> {
+        let diff = diff_documents(from, to, &DiffOptions::default());
+        let moved: Vec<String> = diff
+            .sections
+            .iter()
+            .filter(|s| s.change == ChangeKind::Moved)
+            .map(|s| s.heading.clone())
+            .collect();
+        assert_eq!(diff.stats.sections_moved as usize, moved.len());
+        moved
+    }
+
+    #[test]
+    fn sections_shifted_by_an_addition_or_removal_have_not_moved() {
+        let base = sections_named(&["A", "B", "C"]);
+        for other in [
+            sections_named(&["New", "A", "B", "C"]),
+            sections_named(&["A", "New", "B", "C"]),
+            sections_named(&["B", "C"]),
+            sections_named(&["A", "C"]),
+            sections_named(&["New", "C"]),
+        ] {
+            assert!(moved_headings(&base, &other).is_empty());
+            assert!(moved_headings(&other, &base).is_empty());
+        }
+        // A preamble pushes every section along too.
+        let mut preamble = base.clone();
+        preamble.content.insert(0, p("before the first heading"));
+        assert!(moved_headings(&base, &preamble).is_empty());
+        assert!(moved_headings(&preamble, &base).is_empty());
+    }
+
+    #[test]
+    fn only_the_section_moved_past_the_others_has_moved() {
+        let base = sections_named(&["A", "B", "C", "D"]);
+        for (order, moved) in [
+            (["D", "A", "B", "C"], "D"),
+            (["B", "C", "D", "A"], "A"),
+            (["A", "C", "D", "B"], "B"),
+        ] {
+            assert_eq!(moved_headings(&base, &sections_named(&order)), [moved]);
+        }
+    }
+
+    #[test]
+    fn a_swap_moves_both_sections_and_leaves_the_rest() {
+        let base = sections_named(&["A", "B", "C", "D"]);
+        let swapped = sections_named(&["B", "A", "C", "D"]);
+        assert_eq!(moved_headings(&base, &swapped), ["B", "A"]);
+    }
+
+    #[test]
+    fn a_move_is_still_found_among_additions_and_removals() {
+        let from = sections_named(&["A", "Old", "B", "C"]);
+        let to = sections_named(&["New", "C", "A", "B"]);
+        assert_eq!(moved_headings(&from, &to), ["C"]);
+    }
+
+    #[test]
+    fn moved_sections_of_nothing_and_of_a_reversal() {
+        assert!(moved_sections(&[]).is_empty());
+        assert!(moved_sections(&[3]).is_empty());
+        assert!(moved_sections(&[0, 2, 5]).is_empty());
+        assert_eq!(moved_sections(&[2, 1, 0]), HashSet::from([0, 1, 2]));
+    }
+
+    /// A document of `(title, body)` sections.
+    fn titled(sections: &[(&str, &str)]) -> AdfDocument {
+        doc(sections
+            .iter()
+            .flat_map(|(title, body)| [h(2, title), p(body)])
+            .collect())
+    }
+
+    /// Each section's path and change.
+    fn changes(from: &AdfDocument, to: &AdfDocument) -> Vec<(String, ChangeKind)> {
+        diff_documents(from, to, &DiffOptions::default())
+            .sections
+            .into_iter()
+            .map(|s| (s.path, s.change))
+            .collect()
+    }
+
+    fn change(path: &str, kind: ChangeKind) -> (String, ChangeKind) {
+        (path.to_string(), kind)
+    }
+
+    #[test]
+    fn removing_one_of_a_repeated_title_leaves_the_others_alone() {
+        let from = titled(&[("Notes", "first"), ("Other", "o"), ("Notes", "second")]);
+        let to = titled(&[("Other", "o"), ("Notes", "second")]);
+        assert_eq!(
+            changes(&from, &to),
+            [
+                change("/h2#other", ChangeKind::Unchanged),
+                change("/h2#notes", ChangeKind::Unchanged),
+                // The removed section's path is now the remaining one's.
+                change("/h2#notes-2", ChangeKind::Removed),
+            ]
+        );
+        assert_eq!(
+            changes(&to, &from),
+            [
+                change("/h2#notes", ChangeKind::Added),
+                change("/h2#other", ChangeKind::Unchanged),
+                change("/h2#notes-2", ChangeKind::Unchanged),
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_titles_are_paired_by_text_before_order() {
+        let from = titled(&[("Notes", "gone"), ("Notes", "kept"), ("Notes", "old")]);
+        let mut to = titled(&[("Notes", "kept"), ("Notes", "new")]);
+        // The kept section is also reformatted, so only its text still matches.
+        to.content[1] = AdfNode::paragraph(vec![AdfNode::text_with_marks(
+            "kept",
+            vec![AdfMark::strong()],
+        )]);
+        let diff = diff_documents(&from, &to, &DiffOptions::default());
+        let found: Vec<_> = diff
+            .sections
+            .iter()
+            .map(|s| (s.path.as_str(), s.change))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("/h2#notes", ChangeKind::Modified),
+                ("/h2#notes-2", ChangeKind::Modified),
+                ("/h2#notes-3", ChangeKind::Removed),
+            ]
+        );
+        assert_eq!(diff.stats.blocks_reformatted, 1);
+        assert_eq!(diff.sections[1].deltas.len(), 1, "{:?}", diff.sections[1]);
+        assert!(
+            matches!(&diff.sections[2].deltas[..], [NodeDelta::Removed(s)] if s.text == "old"),
+            "{:?}",
+            diff.sections[2]
+        );
+    }
+
+    #[test]
+    fn a_title_that_looks_numbered_does_not_share_a_path() {
+        let same = titled(&[("Notes", "a"), ("Notes", "b"), ("Notes 2", "c")]);
+        assert_eq!(
+            changes(&same, &same),
+            [
+                change("/h2#notes", ChangeKind::Unchanged),
+                change("/h2#notes-2", ChangeKind::Unchanged),
+                change("/h2#notes-2-2", ChangeKind::Unchanged),
+            ]
+        );
     }
 
     #[test]
