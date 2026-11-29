@@ -1028,7 +1028,7 @@ pub(crate) struct ConfluenceCreateResponse {
 
 // ── Update request ──────────────────────────────────────────────────
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct ConfluenceUpdateRequest {
     pub(crate) id: String,
     pub(crate) status: String,
@@ -1037,16 +1037,101 @@ pub(crate) struct ConfluenceUpdateRequest {
     pub(crate) version: ConfluenceUpdateVersion,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct ConfluenceUpdateBody {
     pub(crate) representation: String,
     pub(crate) value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct ConfluenceUpdateVersion {
     pub(crate) number: u32,
     pub(crate) message: Option<String>,
+}
+
+/// An update of a page's status that has been checked and is ready to send:
+/// publishing a draft, or restoring a page from the trash.
+///
+/// Made by [`ConfluenceApi::plan_publish`] or
+/// [`ConfluenceApi::plan_trash_restore`] and sent by
+/// [`ConfluenceApi::send_page_update`], so a dry run or a confirmation prompt
+/// can show what will be sent without reading the page twice.
+///
+/// [`ConfluenceApi::plan_publish`]: crate::atlassian::confluence_api::ConfluenceApi::plan_publish
+/// [`ConfluenceApi::plan_trash_restore`]: crate::atlassian::confluence_api::ConfluenceApi::plan_trash_restore
+/// [`ConfluenceApi::send_page_update`]: crate::atlassian::confluence_api::ConfluenceApi::send_page_update
+#[derive(Debug, Clone)]
+pub struct PageUpdate {
+    /// Page ID.
+    pub page_id: String,
+    /// The title the page will have.
+    pub title: String,
+    /// The version number the update carries.
+    pub version: u32,
+    /// The page's version when the update was planned.
+    pub based_on: u32,
+    /// The request body.
+    pub(crate) request: ConfluenceUpdateRequest,
+}
+
+impl PageUpdate {
+    /// The request body as JSON, with the ADF body as a JSON value rather than
+    /// a string, for a dry-run preview.
+    pub fn request_json(&self) -> serde_json::Value {
+        let mut json = serde_json::to_value(&self.request).unwrap_or_default();
+        if let Ok(adf) = serde_json::from_str::<serde_json::Value>(&self.request.body.value) {
+            json["body"]["value"] = adf;
+        }
+        json
+    }
+}
+
+/// A restore of an earlier version of a page that has been checked and is
+/// ready to send with
+/// [`ConfluenceApi::send_version_restore`](crate::atlassian::confluence_api::ConfluenceApi::send_version_restore).
+#[derive(Debug, Clone)]
+pub struct VersionRestore {
+    /// Page ID.
+    pub page_id: String,
+    /// The page's current title.
+    pub title: String,
+    /// The page's current version.
+    pub current_version: u32,
+    /// The version to restore.
+    pub version: u32,
+    /// The request body.
+    pub(crate) request: ConfluenceVersionRestoreRequest,
+}
+
+impl VersionRestore {
+    /// The request body as JSON, for a dry-run preview.
+    pub fn request_json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.request).unwrap_or_default()
+    }
+}
+
+/// `POST /wiki/rest/api/content/{id}/version`, restoring an earlier version.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ConfluenceVersionRestoreRequest {
+    #[serde(rename = "operationKey")]
+    pub(crate) operation_key: &'static str,
+    pub(crate) params: ConfluenceVersionRestoreParams,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfluenceVersionRestoreParams {
+    pub(crate) version_number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+    pub(crate) restore_title: bool,
+}
+
+/// The part of the version-restore response that is read: the version the
+/// restore created.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceVersionRestoreResponse {
+    pub(crate) number: u32,
 }
 
 // ── Page status ────────────────────────────────────────────────────

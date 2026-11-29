@@ -21,7 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
     CopiedPage, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
@@ -196,6 +196,44 @@ pub struct ConfluenceDeleteParams {
     /// Requires space admin permission.
     #[serde(default)]
     pub purge: Option<bool>,
+    /// Discards a draft that has never been published. Confluence deletes it
+    /// permanently: it does not go to the trash. Cannot be combined with
+    /// `purge`.
+    #[serde(default)]
+    pub draft: Option<bool>,
+}
+
+/// Parameters for the `confluence_publish` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluencePublishParams {
+    /// Confluence page ID.
+    pub id: String,
+    /// return the would-be request (method, path, body) without publishing
+    /// the page. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_restore` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceRestoreParams {
+    /// Confluence page ID.
+    pub id: String,
+    /// Restores this earlier version of a published page, as a new version.
+    /// Omit it to restore the page from the trash instead.
+    #[serde(default)]
+    pub version: Option<u32>,
+    /// The message of the new version that restoring `version` makes.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Also restores the title the version had (with `version`). Defaults to
+    /// `false`, which keeps the current title.
+    #[serde(default)]
+    pub restore_title: bool,
+    /// return the would-be request (method, path, body) without restoring
+    /// anything. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_move` tool.
@@ -1743,21 +1781,73 @@ impl JiraiyaServer {
     /// Tool: delete a Confluence page. Destructive — requires `confirm: true`.
     #[tool(
         description = "Delete a Confluence page. By default the page is moved to the space's \
-                       trash, from which it can be restored; set `purge: true` to delete it \
-                       permanently instead (requires space admin; a page already in the trash \
-                       can only be purged, and a never-published draft is refused). Requires \
-                       `confirm: true` to \
-                       prevent accidental deletions. Mirrors `jiraiya confluence delete --force`."
+                       trash, from which `confluence_restore` restores it; set `purge: true` to \
+                       delete it permanently instead (requires space admin; a page already in \
+                       the trash can only be purged). A draft that has never been published is \
+                       not deleted but discarded, with `draft: true`: it is deleted permanently \
+                       and does not go to the trash. The unpublished changes of a published page \
+                       cannot be discarded. Requires `confirm: true` to prevent accidental \
+                       deletions. Mirrors `jiraiya confluence delete --force` (and `--draft`)."
     )]
     pub async fn confluence_delete(
         &self,
         Parameters(params): Parameters<ConfluenceDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
-        run_confluence_delete(&params).await.map_err(tool_error)?;
-        Ok(build_truncated_result(format!(
-            "Deleted page {}",
-            params.id
-        )))
+        let text = run_confluence_delete(&params).await.map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
+
+    /// Tool: publish a Confluence draft.
+    #[tool(
+        description = "Publish a Confluence draft that has never been published (one created \
+                       with `status: draft`) as version 1 of the page. `confluence_write` never \
+                       publishes: it updates a draft as a draft. A published page is refused: \
+                       its unpublished changes must be published in the Confluence editor, as \
+                       the draft the API returns for it can be out of date. A trashed or \
+                       archived page is refused too. Set `dry_run: true` to read the page and \
+                       return the request that would be sent (method, path, body) without \
+                       publishing. Mirrors `jiraiya confluence publish --force` (and \
+                       `--dry-run`)."
+    )]
+    pub async fn confluence_publish(
+        &self,
+        Parameters(params): Parameters<ConfluencePublishParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            let (client, _url) = create_client()?;
+            publish_text(&ConfluenceApi::new(client), &params.id, params.dry_run).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
+
+    /// Tool: restore a Confluence page from the trash, or an earlier version.
+    #[tool(
+        description = "Restore a Confluence page. Without `version`, restores a trashed page \
+                       (one deleted with `confluence_delete`) as it was, at its old version; a \
+                       page that is not in the trash is refused. With `version`, restores that \
+                       earlier version of a published page on the server: Confluence makes a new \
+                       version holding that version's body exactly, with `message` as its \
+                       message, keeping the current title unless `restore_title: true`. Find \
+                       version numbers with `confluence_history`. Prefer this to reading an old \
+                       version and writing it back. Set `dry_run: true` to read the page and \
+                       return the request that would be sent (method, path, body) without \
+                       restoring anything. Mirrors `jiraiya confluence restore --force` (and \
+                       `--dry-run`)."
+    )]
+    pub async fn confluence_restore(
+        &self,
+        Parameters(params): Parameters<ConfluenceRestoreParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            check_restore_params(&params)?;
+            let (client, _url) = create_client()?;
+            restore_text(&ConfluenceApi::new(client), &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
     }
 
     /// Tool: move/reparent a Confluence page within its current space.
@@ -2974,14 +3064,92 @@ fn confluence_write_dry_run_preview(
     )
 }
 
-async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<()> {
+async fn run_confluence_delete(params: &ConfluenceDeleteParams) -> Result<String> {
     if !params.confirm {
         anyhow::bail!("confluence_delete deletes a page — pass `confirm: true` to proceed.");
     }
+    let purge = params.purge.unwrap_or(false);
+    let draft = params.draft.unwrap_or(false);
+    if draft && purge {
+        anyhow::bail!(
+            "`draft` and `purge` cannot be combined: a discarded draft is deleted permanently"
+        );
+    }
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
-    api.delete_page(&params.id, params.purge.unwrap_or(false))
-        .await
+    if draft {
+        api.discard_draft(&params.id).await?;
+        Ok(format!("Discarded draft {}", params.id))
+    } else {
+        api.delete_page(&params.id, purge).await?;
+        Ok(format!("Deleted page {}", params.id))
+    }
+}
+
+/// `/wiki/api/v2/pages/{id}`, the path a page update is sent to.
+fn page_path(id: &str) -> Result<String> {
+    Ok(format!(
+        "/wiki/api/v2/pages/{}",
+        path_segment("page ID", id)?
+    ))
+}
+
+/// Publishes draft `id`, or on a dry run returns the request that would.
+async fn publish_text(api: &ConfluenceApi, id: &str, dry_run: bool) -> Result<String> {
+    let update = api.plan_publish(id).await?;
+    if dry_run {
+        return dry_run_request_yaml("PUT", page_path(id)?, Some(update.request_json()));
+    }
+    api.send_page_update(&update).await?;
+    Ok(format!(
+        "Published page {id} ({}) as version {}.",
+        update.title, update.version
+    ))
+}
+
+/// Refuses the options of a version restore when no version is given.
+fn check_restore_params(params: &ConfluenceRestoreParams) -> Result<()> {
+    if params.version.is_none() && (params.message.is_some() || params.restore_title) {
+        anyhow::bail!(
+            "`message` and `restore_title` apply only to restoring a `version`; without one, \
+             the page is restored from the trash"
+        );
+    }
+    Ok(())
+}
+
+/// Restores a page from the trash, or an earlier version of it, or on a dry
+/// run returns the request that would.
+async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> Result<String> {
+    check_restore_params(params)?;
+    let id = params.id.as_str();
+    let Some(version) = params.version else {
+        let update = api.plan_trash_restore(id).await?;
+        if params.dry_run {
+            return dry_run_request_yaml("PUT", page_path(id)?, Some(update.request_json()));
+        }
+        api.send_page_update(&update).await?;
+        return Ok(format!(
+            "Restored page {id} ({}) from the trash.",
+            update.title
+        ));
+    };
+
+    let restore = api
+        .plan_version_restore(id, version, params.message.as_deref(), params.restore_title)
+        .await?;
+    if params.dry_run {
+        return dry_run_request_yaml(
+            "POST",
+            version_restore_path(id)?,
+            Some(restore.request_json()),
+        );
+    }
+    let made = api.send_version_restore(&restore).await?;
+    Ok(format!(
+        "Restored version {version} of page {id} ({}) as version {made}.",
+        restore.title
+    ))
 }
 
 /// Parses a `position` param (`"append"`/`"before"`/`"after"`, case-insensitive).
@@ -4068,6 +4236,7 @@ mod tests {
             id: "12345".to_string(),
             confirm: false,
             purge: None,
+            draft: None,
         };
         let err = run_confluence_delete(&params).await.unwrap_err();
         assert!(err.to_string().contains("confirm"));
@@ -4089,6 +4258,7 @@ mod tests {
             id: "12345".to_string(),
             confirm: true,
             purge: None,
+            draft: None,
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -4110,6 +4280,7 @@ mod tests {
             id: "12345".to_string(),
             confirm: true,
             purge: Some(true),
+            draft: None,
         };
         assert!(run_confluence_delete(&params).await.is_ok());
     }
@@ -5428,6 +5599,7 @@ mod tests {
                 id: "12345".to_string(),
                 confirm: true,
                 purge: None,
+                draft: None,
             }))
             .await
             .unwrap();
@@ -5442,6 +5614,7 @@ mod tests {
                 id: "12345".to_string(),
                 confirm: false,
                 purge: None,
+                draft: None,
             }))
             .await;
         assert!(result.is_err());
@@ -5648,6 +5821,8 @@ mod tests {
             "confluence_create",
             "confluence_write",
             "confluence_delete",
+            "confluence_publish",
+            "confluence_restore",
             "confluence_move",
             "confluence_download",
             "confluence_children",
@@ -7983,5 +8158,250 @@ mod tests {
         assert!(error.message.contains("confirm: true"), "{}", error.message);
 
         assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── confluence_publish, confluence_restore, draft discard (issue rust-works/jiraiya#91) ──
+
+    /// A server whose page 12345 is `status` (at version 1 as a draft, and
+    /// version 3 otherwise), with a body that says `pending`.
+    async fn lifecycle_server(status: &str) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let body = serde_json::json!({
+            "version": 1, "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "pending"}]}]
+        })
+        .to_string();
+        let version = if status == "draft" { 1 } else { 3 };
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Plan", "status": status, "spaceId": "1",
+                    "version": {"number": version},
+                    "body": {"atlas_doc_format": {"value": body}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/version"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"number": 4})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The requests `server` received with `verb`.
+    async fn received_with(server: &wiremock::MockServer, verb: &str) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == verb)
+            .collect()
+    }
+
+    fn restore_params(version: Option<u32>, dry_run: bool) -> ConfluenceRestoreParams {
+        ConfluenceRestoreParams {
+            id: "12345".to_string(),
+            version,
+            message: None,
+            restore_title: false,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_text_publishes_the_draft() {
+        let server = lifecycle_server("draft").await;
+        let text = publish_text(&phase2d_mock_api(&server), "12345", false)
+            .await
+            .unwrap();
+        assert_eq!(text, "Published page 12345 (Plan) as version 1.");
+        let puts = received_with(&server, "PUT").await;
+        let body: serde_json::Value = puts[0].body_json().unwrap();
+        assert_eq!(body["status"], "current");
+        assert_eq!(body["version"]["number"], 1);
+        assert!(body["body"]["value"].as_str().unwrap().contains("pending"));
+    }
+
+    #[tokio::test]
+    async fn publish_text_dry_run_returns_the_request() {
+        let server = lifecycle_server("draft").await;
+        let yaml = publish_text(&phase2d_mock_api(&server), "12345", true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("dry_run: true"), "{yaml}");
+        assert!(yaml.contains("method: PUT"), "{yaml}");
+        assert!(yaml.contains("path: /wiki/api/v2/pages/12345"), "{yaml}");
+        assert!(yaml.contains("status: current"), "{yaml}");
+        assert!(yaml.contains("text: pending"), "{yaml}");
+        assert!(received_with(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_text_refuses_a_published_page() {
+        let server = lifecycle_server("current").await;
+        let error = publish_text(&phase2d_mock_api(&server), "12345", false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already published"), "{error}");
+        assert!(received_with(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_text_restores_a_trashed_page() {
+        let server = lifecycle_server("trashed").await;
+        let api = phase2d_mock_api(&server);
+        let preview = restore_text(&api, &restore_params(None, true))
+            .await
+            .unwrap();
+        assert!(preview.contains("method: PUT"), "{preview}");
+        assert!(received_with(&server, "PUT").await.is_empty());
+
+        let text = restore_text(&api, &restore_params(None, false))
+            .await
+            .unwrap();
+        assert_eq!(text, "Restored page 12345 (Plan) from the trash.");
+        let body: serde_json::Value = received_with(&server, "PUT").await[0].body_json().unwrap();
+        assert_eq!(body["status"], "current");
+        assert_eq!(body["version"]["number"], 4);
+    }
+
+    #[tokio::test]
+    async fn restore_text_restores_a_version() {
+        let server = lifecycle_server("current").await;
+        let api = phase2d_mock_api(&server);
+        let mut params = restore_params(Some(2), true);
+        params.message = Some("Back".to_string());
+        params.restore_title = true;
+        let preview = restore_text(&api, &params).await.unwrap();
+        assert!(preview.contains("method: POST"), "{preview}");
+        assert!(
+            preview.contains("path: /wiki/rest/api/content/12345/version"),
+            "{preview}"
+        );
+        assert!(preview.contains("versionNumber: 2"), "{preview}");
+        assert!(received_with(&server, "POST").await.is_empty());
+
+        params.dry_run = false;
+        let text = restore_text(&api, &params).await.unwrap();
+        assert_eq!(
+            text,
+            "Restored version 2 of page 12345 (Plan) as version 4."
+        );
+        let body: serde_json::Value = received_with(&server, "POST").await[0].body_json().unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "operationKey": "restore",
+                "params": {"versionNumber": 2, "message": "Back", "restoreTitle": true}
+            })
+        );
+    }
+
+    #[test]
+    fn version_options_need_a_version() {
+        let mut params = restore_params(None, false);
+        params.restore_title = true;
+        assert!(check_restore_params(&params).is_err());
+        params.restore_title = false;
+        params.message = Some("m".to_string());
+        assert!(check_restore_params(&params).is_err());
+        params.version = Some(1);
+        check_restore_params(&params).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_delete_discards_a_draft() {
+        let _lock = env_lock();
+        let server = lifecycle_server("draft").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("draft", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let text = run_confluence_delete(&ConfluenceDeleteParams {
+            id: "12345".to_string(),
+            confirm: true,
+            purge: None,
+            draft: Some(true),
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "Discarded draft 12345");
+    }
+
+    #[tokio::test]
+    async fn run_confluence_delete_refuses_draft_with_purge() {
+        let error = run_confluence_delete(&ConfluenceDeleteParams {
+            id: "12345".to_string(),
+            confirm: true,
+            purge: Some(true),
+            draft: Some(true),
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be combined"), "{error}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_publish_and_restore_handlers_call_the_api() {
+        let _lock = env_lock();
+        let drafts = lifecycle_server("draft").await;
+        let server = lifecycle_server("current").await;
+        let tools = make_server();
+
+        let env = EnvGuard::set(&drafts.uri());
+        let published = tools
+            .confluence_publish(Parameters(ConfluencePublishParams {
+                id: "12345".to_string(),
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert!(!published.is_error.unwrap_or(false));
+        drop(env);
+
+        let _env = EnvGuard::set(&server.uri());
+        let restored = tools
+            .confluence_restore(Parameters(restore_params(Some(1), false)))
+            .await
+            .unwrap();
+        assert!(!restored.is_error.unwrap_or(false));
+        assert_eq!(received_with(&drafts, "PUT").await.len(), 1);
+        assert_eq!(received_with(&server, "POST").await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_publish_and_restore_handlers_report_errors() {
+        let _lock = env_lock();
+        clear_env();
+        let tools = make_server();
+        assert!(tools
+            .confluence_publish(Parameters(ConfluencePublishParams {
+                id: "12345".to_string(),
+                dry_run: false,
+            }))
+            .await
+            .is_err());
+        assert!(tools
+            .confluence_restore(Parameters(restore_params(None, false)))
+            .await
+            .is_err());
     }
 }

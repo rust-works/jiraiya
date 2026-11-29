@@ -65,7 +65,8 @@ pub enum AtlassianError {
     /// discarding the new content, so none is sent.
     #[error(
         "Page {page_id} is {status}, so nothing was written: only current and draft pages can be \
-         written. Restore the page in Confluence, then read it again and reapply your change"
+         written. Restore the page (`jiraiya confluence restore {page_id}` restores a trashed \
+         page), then read it again and reapply your change"
     )]
     PageNotWritable {
         /// Page ID.

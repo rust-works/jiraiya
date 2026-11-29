@@ -5,8 +5,8 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::api::AtlassianApi;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::api::{AtlassianApi, ContentMetadata};
+use crate::atlassian::confluence_api::{ensure_discardable, ConfluenceApi};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -30,6 +30,11 @@ pub struct DeleteCommand {
     /// first; a page already there can only be purged.
     #[arg(long)]
     pub purge: bool,
+
+    /// Discards a draft that has never been published. Confluence deletes it
+    /// permanently: it does not go to the trash.
+    #[arg(long, conflicts_with = "purge")]
+    pub draft: bool,
 }
 
 impl DeleteCommand {
@@ -53,10 +58,38 @@ impl DeleteCommand {
     ) -> Result<()> {
         if !self.force || self.dry_run {
             let item = api.get_content(&self.id).await?;
-            let suffix = if self.purge { " (purge)" } else { "" };
-            let prompt = format!("Delete page {} ({}){}? [y/N] ", self.id, item.title, suffix);
-            let dry_run_message =
-                format!("Would delete page {} ({}){}.", self.id, item.title, suffix);
+            let status = match &item.metadata {
+                ContentMetadata::Confluence { status, .. } => status.as_deref(),
+                ContentMetadata::Jira { .. } => None,
+            };
+            if self.draft {
+                ensure_discardable(&self.id, status.unwrap_or("current"))?;
+            } else if status == Some("draft") {
+                anyhow::bail!(
+                    "Page {} is a draft that has never been published: discard it with --draft, \
+                     which deletes it permanently",
+                    self.id
+                );
+            }
+            let (prompt, dry_run_message) = if self.draft {
+                (
+                    format!(
+                        "Discard draft {} ({})? It is deleted permanently, not moved to the \
+                         trash. [y/N] ",
+                        self.id, item.title
+                    ),
+                    format!(
+                        "Would discard draft {} ({}) permanently.",
+                        self.id, item.title
+                    ),
+                )
+            } else {
+                let suffix = if self.purge { " (purge)" } else { "" };
+                (
+                    format!("Delete page {} ({}){}? [y/N] ", self.id, item.title, suffix),
+                    format!("Would delete page {} ({}){}.", self.id, item.title, suffix),
+                )
+            };
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -75,8 +108,13 @@ impl DeleteCommand {
             }
         }
 
-        api.delete_page(&self.id, self.purge).await?;
-        writeln!(writer, "Deleted page {} from {}.", self.id, instance_url)?;
+        if self.draft {
+            api.discard_draft(&self.id).await?;
+            writeln!(writer, "Discarded draft {} from {}.", self.id, instance_url)?;
+        } else {
+            api.delete_page(&self.id, self.purge).await?;
+            writeln!(writer, "Deleted page {} from {}.", self.id, instance_url)?;
+        }
 
         Ok(())
     }
@@ -125,6 +163,7 @@ mod tests {
             force: false,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         assert_eq!(cmd.id, "12345");
         assert!(!cmd.force);
@@ -139,6 +178,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         assert!(cmd.force);
     }
@@ -150,6 +190,7 @@ mod tests {
             force: false,
             dry_run: true,
             purge: false,
+            draft: false,
         };
         assert!(cmd.dry_run);
     }
@@ -161,6 +202,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: true,
+            draft: false,
         };
         assert!(cmd.purge);
     }
@@ -180,6 +222,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -204,6 +247,7 @@ mod tests {
             force: false,
             dry_run: true,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -229,6 +273,7 @@ mod tests {
             force: false,
             dry_run: true,
             purge: true,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -259,6 +304,7 @@ mod tests {
             force: false,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -284,6 +330,7 @@ mod tests {
             force: false,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -324,6 +371,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: true,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -351,6 +399,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -382,6 +431,7 @@ mod tests {
             force: false,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -412,6 +462,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -437,6 +488,7 @@ mod tests {
             force: false,
             dry_run: true,
             purge: false,
+            draft: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -450,6 +502,138 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    /// A server holding page 12345 in `status`.
+    async fn setup_page_in(status: &str) -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Notes", "status": status, "spaceId": "98765",
+                "version": {"number": 1}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    fn discard(force: bool, dry_run: bool) -> DeleteCommand {
+        DeleteCommand {
+            id: "12345".to_string(),
+            force,
+            dry_run,
+            purge: false,
+            draft: true,
+        }
+    }
+
+    async fn run_with(
+        api: &ConfluenceApi,
+        cmd: DeleteCommand,
+        input: &[u8],
+    ) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = cmd
+            .execute_with_io(
+                api,
+                "https://example.atlassian.net",
+                &mut reader,
+                &mut output,
+            )
+            .await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    async fn deletes(server: &MockServer) -> Vec<Option<String>> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.query().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_discarded_after_asking() {
+        let (server, api) = setup_page_in("draft").await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("draft", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run_with(&api, discard(false, false), b"y\n").await;
+        result.unwrap();
+        assert!(out.starts_with(
+            "Discard draft 12345 (Notes)? It is deleted permanently, not moved to the trash."
+        ));
+        assert!(out.ends_with("Discarded draft 12345 from https://example.atlassian.net.\n"));
+        assert_eq!(deletes(&server).await, [Some("draft=true".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_discard_sends_nothing() {
+        let (server, api) = setup_page_in("draft").await;
+        let (result, out) = run_with(&api, discard(true, true), b"").await;
+        result.unwrap();
+        assert_eq!(out, "Would discard draft 12345 (Notes) permanently.\n");
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_forced_discard_still_checks_the_page_is_a_draft() {
+        let (server, api) = setup_page_in("current").await;
+        let (result, _) = run_with(&api, discard(true, false), b"").await;
+        assert!(result.unwrap_err().to_string().contains("is published"));
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discarding_a_published_page_is_refused_before_asking() {
+        let (server, api) = setup_page_in("current").await;
+        let (result, out) = run_with(&api, discard(false, false), b"y\n").await;
+        assert!(result.unwrap_err().to_string().contains("is published"));
+        assert!(out.is_empty());
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_draft_without_the_flag_is_refused() {
+        let (server, api) = setup_page_in("draft").await;
+        let cmd = DeleteCommand {
+            draft: false,
+            ..discard(false, false)
+        };
+        let (result, out) = run_with(&api, cmd, b"y\n").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("discard it with --draft"));
+        assert!(out.is_empty());
+        assert!(deletes(&server).await.is_empty());
+    }
+
+    #[test]
+    fn draft_and_purge_conflict() {
+        use clap::CommandFactory;
+        let err = DeleteCommand::command()
+            .try_get_matches_from(["delete", "1", "--draft", "--purge"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// End-to-end exercise of the public `execute()` wrapper.
@@ -471,6 +655,7 @@ mod tests {
             force: true,
             dry_run: false,
             purge: false,
+            draft: false,
         };
         cmd.execute().await.unwrap();
     }

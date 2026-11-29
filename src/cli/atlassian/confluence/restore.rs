@@ -1,0 +1,305 @@
+//! CLI command for restoring a Confluence page from the trash, or restoring
+//! an earlier version of it.
+
+use std::io::{self, BufRead, Write};
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+
+/// Restores a Confluence page from the trash, or restores an earlier version.
+///
+/// Without `--version`, a trashed page returns as it was, at its old version.
+/// With `--version`, Confluence makes a new version holding that version's
+/// body, keeping the current title unless `--restore-title` is given.
+#[derive(Parser)]
+pub struct RestoreCommand {
+    /// Confluence page ID (e.g., 12345678).
+    pub id: String,
+
+    /// Restores this earlier version of a published page, as a new version,
+    /// instead of restoring the page from the trash.
+    #[arg(long)]
+    pub version: Option<u32>,
+
+    /// The message of the new version that `--version` makes.
+    #[arg(long, requires = "version")]
+    pub message: Option<String>,
+
+    /// Also restores the title the version had (with `--version`).
+    #[arg(long, requires = "version")]
+    pub restore_title: bool,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be restored without restoring it. Reads the page.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl RestoreCommand {
+    /// Executes the restore command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        self.execute_with_io(&api, &mut reader, &mut writer).await
+    }
+
+    /// Asks whether to restore `what`, or previews it on a dry run. True when
+    /// the restore should go ahead.
+    fn confirm(
+        &self,
+        what: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<bool> {
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &format!("Restore {what}? [y/N] "),
+                dry_run_message: &format!("Would restore {what}."),
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        Ok(outcome == GuardOutcome::Proceed)
+    }
+
+    /// Inner form taking explicit API and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        api: &ConfluenceApi,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let Some(version) = self.version else {
+            let update = api.plan_trash_restore(&self.id).await?;
+            let what = format!("page {} ({}) from the trash", self.id, update.title);
+            if self.confirm(&what, reader, writer)? {
+                api.send_page_update(&update).await?;
+                writeln!(writer, "Restored {what}.")?;
+            }
+            return Ok(());
+        };
+
+        let restore = api
+            .plan_version_restore(
+                &self.id,
+                version,
+                self.message.as_deref(),
+                self.restore_title,
+            )
+            .await?;
+        let title = if self.restore_title {
+            " and its title"
+        } else {
+            ""
+        };
+        let what = format!(
+            "version {version}{title} of page {} ({}), now at version {}",
+            self.id, restore.title, restore.current_version
+        );
+        if self.confirm(&what, reader, writer)? {
+            let made = api.send_version_restore(&restore).await?;
+            writeln!(
+                writer,
+                "Restored version {version}{title} of page {} as version {made}.",
+                self.id
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::client::AtlassianClient;
+    use clap::CommandFactory;
+    use std::io::Cursor;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Page 12345 is `status` at version 4.
+    async fn setup(status: &str) -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": status, "spaceId": "1",
+                "version": {"number": 4},
+                "body": {"atlas_doc_format": {"value": "{\"type\":\"doc\",\"version\":1,\"content\":[]}"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/12345/version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"number": 5})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    fn command(version: Option<u32>) -> RestoreCommand {
+        RestoreCommand {
+            id: "12345".to_string(),
+            version,
+            message: None,
+            restore_title: false,
+            force: true,
+            dry_run: false,
+        }
+    }
+
+    async fn run(api: &ConfluenceApi, cmd: RestoreCommand, input: &[u8]) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = cmd.execute_with_io(api, &mut reader, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    /// The bodies of the requests `server` received with `verb`.
+    async fn sent(server: &MockServer, verb: &str) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == verb)
+            .map(|r| r.body_json().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restores_a_trashed_page() {
+        let (server, api) = setup("trashed").await;
+        let (result, out) = run(&api, command(None), b"").await;
+        result.unwrap();
+        assert_eq!(out, "Restored page 12345 (Plan) from the trash.\n");
+        let puts = sent(&server, "PUT").await;
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["status"], "current");
+        assert_eq!(puts[0]["version"]["number"], 5);
+    }
+
+    #[tokio::test]
+    async fn asks_before_restoring_from_the_trash() {
+        let (server, api) = setup("trashed").await;
+        let mut cmd = command(None);
+        cmd.force = false;
+        let (result, out) = run(&api, cmd, b"n\n").await;
+        result.unwrap();
+        assert!(out.starts_with("Restore page 12345 (Plan) from the trash? [y/N] "));
+        assert!(out.contains("Cancelled."));
+        assert!(sent(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_not_in_the_trash_is_refused() {
+        let (server, api) = setup("current").await;
+        let (result, _) = run(&api, command(None), b"").await;
+        assert!(result.unwrap_err().to_string().contains("not in the trash"));
+        assert!(sent(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restores_a_version() {
+        let (server, api) = setup("current").await;
+        let mut cmd = command(Some(2));
+        cmd.message = Some("Roll back".to_string());
+        cmd.restore_title = true;
+        let (result, out) = run(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Restored version 2 and its title of page 12345 as version 5.\n"
+        );
+        assert_eq!(
+            sent(&server, "POST").await,
+            [serde_json::json!({
+                "operationKey": "restore",
+                "params": {"versionNumber": 2, "message": "Roll back", "restoreTitle": true}
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_version_restore_sends_nothing() {
+        let (server, api) = setup("current").await;
+        let mut cmd = command(Some(3));
+        cmd.dry_run = true;
+        let (result, out) = run(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would restore version 3 of page 12345 (Plan), now at version 4.\n"
+        );
+        assert!(sent(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_out_of_range_is_refused() {
+        let (server, api) = setup("current").await;
+        let (result, _) = run(&api, command(Some(4)), b"").await;
+        assert!(result.unwrap_err().to_string().contains("from 1 to 3"));
+        assert!(sent(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_writer_is_an_error() {
+        use crate::test_support::failing_io::FailingWriter;
+        for (status, version) in [("trashed", None), ("current", Some(2))] {
+            let (_server, api) = setup(status).await;
+            let mut reader = Cursor::new(Vec::new());
+            let err = command(version)
+                .execute_with_io(&api, &mut reader, &mut FailingWriter)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated write failure"));
+        }
+    }
+
+    #[test]
+    fn message_and_restore_title_need_a_version() {
+        for flag in ["--message=x", "--restore-title"] {
+            let err = RestoreCommand::command()
+                .try_get_matches_from(["restore", "12345", flag])
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+        }
+        RestoreCommand::command()
+            .try_get_matches_from(["restore", "12345", "--version", "2", "--restore-title"])
+            .unwrap();
+    }
+
+    /// End-to-end exercise of the public `execute()` wrapper.
+    #[tokio::test]
+    async fn execute_reads_credentials_and_restores() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let (server, _api) = setup("trashed").await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        command(None).execute().await.unwrap();
+        assert_eq!(sent(&server, "PUT").await.len(), 1);
+    }
+}

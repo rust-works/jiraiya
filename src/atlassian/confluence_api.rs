@@ -59,6 +59,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceUpdateVersion,
     ConfluenceV1AttachmentEntry,
     ConfluenceV1AttachmentResponse,
+    ConfluenceVersionRestoreParams,
+    ConfluenceVersionRestoreRequest,
+    ConfluenceVersionRestoreResponse,
     ConfluenceVersionsResponse,
     ConfluenceWatchStatus,
     CopiedPage,
@@ -70,8 +73,10 @@ use crate::atlassian::confluence_types::{
     PageStatus,
     PageSummary,
     PageSummaryPage,
+    PageUpdate,
     PageVersion,
     SinceFilter,
+    VersionRestore,
     PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::error::{summarize_body, AtlassianError};
@@ -153,6 +158,54 @@ fn is_not_found(error: &anyhow::Error) -> bool {
 /// current content.
 fn is_current(status: Option<&str>) -> bool {
     status.is_none_or(|status| status == "current")
+}
+
+/// An empty ADF document, as a request body.
+const EMPTY_ADF: &str = r#"{"version":1,"type":"doc","content":[]}"#;
+
+/// An update that makes page `id` current, carrying `title`, the ADF `body`
+/// and `version`.
+fn status_update(id: &str, title: String, body: String, version: u32) -> ConfluenceUpdateRequest {
+    ConfluenceUpdateRequest {
+        id: id.to_string(),
+        status: PageStatus::Current.as_str().to_string(),
+        title,
+        body: ConfluenceUpdateBody {
+            representation: "atlas_doc_format".to_string(),
+            value: body,
+        },
+        version: ConfluenceUpdateVersion {
+            number: version,
+            message: None,
+        },
+    }
+}
+
+/// The path, relative to the site, of the v1 endpoint that restores a
+/// version of page `id`.
+pub fn version_restore_path(id: &str) -> Result<String> {
+    Ok(format!(
+        "/wiki/rest/api/content/{}/version",
+        path_segment("page ID", id)?
+    ))
+}
+
+/// Refuses to discard page `id`, whose status is `status`, unless it is a
+/// draft that has never been published. Confluence cannot discard a published
+/// page's unpublished changes.
+pub fn ensure_discardable(id: &str, status: &str) -> Result<()> {
+    match status {
+        "draft" => Ok(()),
+        "current" => anyhow::bail!(
+            "Page {id} is published, so it is not discarded: only a draft that has never been \
+             published can be, and Confluence cannot discard a published page's unpublished \
+             changes. Delete the page to move it to the trash"
+        ),
+        other => anyhow::bail!(
+            "Page {id} is {other}, not a draft: only a draft that has never been published can be \
+             discarded"
+        ),
+    }
 }
 
 /// Confluence Cloud REST API v2 backend.
@@ -919,7 +972,7 @@ impl ConfluenceApi {
     /// trashed first and then purged; a page already in the trash can only be
     /// purged; and a draft that has never been published is refused, since
     /// Confluence would delete it permanently (`draft=true`) rather than move
-    /// it to the trash.
+    /// it to the trash: [`Self::discard_draft`] does that.
     pub async fn delete_page(&self, id: &str, purge: bool) -> Result<()> {
         let response = self.client.get_json(&self.page_url(id)?).await?;
         if response.status().as_u16() == 404 {
@@ -937,7 +990,8 @@ impl ConfluenceApi {
         match (status, purge) {
             ("draft", _) => anyhow::bail!(
                 "Page {id} is a draft that has never been published, so it was not deleted: \
-                 Confluence deletes a draft permanently rather than moving it to the trash"
+                 discard it with `--draft` (`draft: true` over MCP), which deletes it \
+                 permanently rather than moving it to the trash"
             ),
             ("trashed", false) => anyhow::bail!(
                 "Page {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
@@ -978,6 +1032,211 @@ impl ConfluenceApi {
         }
 
         Ok(())
+    }
+
+    /// Discards draft `id`, a page that has never been published. Confluence
+    /// deletes it permanently: a discarded draft does not go to the trash.
+    ///
+    /// Any other page is refused before anything is sent (see
+    /// [`ensure_discardable`]).
+    pub async fn discard_draft(&self, id: &str) -> Result<()> {
+        let page = self.fetch_page(id, "").await?;
+        ensure_discardable(id, &page.status)?;
+
+        let url = format!("{}?draft=true", self.page_url(id)?);
+        let response = self.client.delete(&url).await?;
+        AtlassianClient::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Fetches page `id` as the v2 API reports it, with `query` (such as
+    /// `?body-format=atlas_doc_format`) appended.
+    async fn fetch_page(&self, id: &str, query: &str) -> Result<ConfluencePageResponse> {
+        let url = format!("{}{query}", self.page_url(id)?);
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence page")?;
+        AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence page response",
+        )
+        .await
+    }
+
+    /// Plans publishing draft `id`, a page that has never been published: its
+    /// title and body become version 1 of the published page, the version
+    /// Confluence requires a first publish to carry.
+    ///
+    /// A published page is refused. Its unpublished changes live in the
+    /// editor's draft (`get-draft=true`), which Confluence does not keep in
+    /// step with changes made through the API: it can hold an older title or
+    /// body, or text garbled by merging a published change into it, and
+    /// publishing it would silently replace the page with that. A trashed or
+    /// archived page is refused too.
+    pub async fn plan_publish(&self, id: &str) -> Result<PageUpdate> {
+        let draft = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
+        match draft.status.as_str() {
+            "draft" => {}
+            "current" => anyhow::bail!(
+                "Page {id} is already published, so nothing was published: only a draft that \
+                 has never been published can be. Publish a published page's unpublished \
+                 changes in the Confluence editor: the draft the API returns for it can be out \
+                 of date"
+            ),
+            other => {
+                return Err(AtlassianError::PageNotWritable {
+                    page_id: id.to_string(),
+                    status: other.to_string(),
+                }
+                .into())
+            }
+        }
+        let body = draft
+            .body
+            .and_then(|body| body.atlas_doc_format)
+            .map(|adf| adf.value)
+            .with_context(|| format!("Confluence returned no body for draft {id}"))?;
+
+        // A draft has only version 1 until it is published.
+        Ok(PageUpdate {
+            page_id: id.to_string(),
+            title: draft.title.clone(),
+            version: 1,
+            based_on: 1,
+            request: status_update(id, draft.title, body, 1),
+        })
+    }
+
+    /// Plans restoring page `id` from the trash. Any page that is not in the
+    /// trash is refused.
+    ///
+    /// The page returns as it was, at its old version: Confluence changes only
+    /// its status, and ignores the title and body that the update must carry.
+    pub async fn plan_trash_restore(&self, id: &str) -> Result<PageUpdate> {
+        let page = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
+        if page.status != "trashed" {
+            anyhow::bail!(
+                "Page {id} is {}, not in the trash: only a trashed page can be restored from it",
+                page.status
+            );
+        }
+        let current_version = page.version.as_ref().map_or(1, |v| v.number);
+        let version = current_version.saturating_add(1);
+        let body = page
+            .body
+            .and_then(|body| body.atlas_doc_format)
+            .map_or_else(|| EMPTY_ADF.to_string(), |adf| adf.value);
+
+        Ok(PageUpdate {
+            page_id: id.to_string(),
+            title: page.title.clone(),
+            version,
+            based_on: current_version,
+            request: status_update(id, page.title, body, version),
+        })
+    }
+
+    /// Sends a planned publish or restore from the trash.
+    pub async fn send_page_update(&self, update: &PageUpdate) -> Result<()> {
+        let url = self.page_url(&update.page_id)?;
+        let response = self
+            .client
+            .put_json(&url, &update.request)
+            .await
+            .context("Failed to update Confluence page")?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            debug!(status, body = %body, "Confluence page status update non-success");
+            // The page moved on between the read and this request.
+            if is_version_conflict(status, &body) {
+                return Err(AtlassianError::VersionConflict {
+                    page_id: update.page_id.clone(),
+                    based_on: update.based_on,
+                    current: None,
+                }
+                .into());
+            }
+            return Err(AtlassianError::ApiRequestFailed { status, body }.into());
+        }
+        Ok(())
+    }
+
+    /// Plans restoring `version` of page `id` on the server, which makes a new
+    /// version with that version's body (and, with `restore_title`, its
+    /// title). `message` describes the new version.
+    ///
+    /// The page must be published, and `version` earlier than its current one.
+    pub async fn plan_version_restore(
+        &self,
+        id: &str,
+        version: u32,
+        message: Option<&str>,
+        restore_title: bool,
+    ) -> Result<VersionRestore> {
+        let page = self.fetch_page(id, "").await?;
+        match page.status.as_str() {
+            "current" => {}
+            "trashed" => anyhow::bail!(
+                "Page {id} is trashed: restore it from the trash first, then restore the version"
+            ),
+            other => anyhow::bail!(
+                "Page {id} is {other}: only the versions of a published page can be restored"
+            ),
+        }
+        let current_version = page.version.as_ref().map_or(1, |v| v.number);
+        if current_version <= 1 {
+            anyhow::bail!(
+                "Page {id} has only version {current_version}, so there is no earlier version \
+                 to restore"
+            );
+        }
+        if version == 0 || version >= current_version {
+            anyhow::bail!(
+                "Cannot restore version {version} of page {id}: it is at version \
+                 {current_version}, so the version restored must be from 1 to {}",
+                current_version - 1
+            );
+        }
+
+        Ok(VersionRestore {
+            page_id: id.to_string(),
+            title: page.title,
+            current_version,
+            version,
+            request: ConfluenceVersionRestoreRequest {
+                operation_key: "restore",
+                params: ConfluenceVersionRestoreParams {
+                    version_number: version,
+                    message: message.map(str::to_string),
+                    restore_title,
+                },
+            },
+        })
+    }
+
+    /// Sends a planned version restore, returning the number of the version
+    /// it made.
+    pub async fn send_version_restore(&self, restore: &VersionRestore) -> Result<u32> {
+        let url = format!(
+            "{}{}",
+            self.client.instance_url(),
+            version_restore_path(&restore.page_id)?
+        );
+        let response = self
+            .client
+            .post_json(&url, &restore.request)
+            .await
+            .context("Failed to restore Confluence page version")?;
+        let restored: ConfluenceVersionRestoreResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence version restore response",
+        )
+        .await?;
+        Ok(restored.number)
     }
 
     /// Lists the direct children of a page: its child pages, and the folders,
@@ -8663,5 +8922,404 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let item = api.get_page_at_version("12", 1).await.unwrap();
         assert!(item.body_adf.is_none());
+    }
+
+    // ── publish, restore and discard (issue rust-works/jiraiya#91) ──
+
+    mod page_lifecycle {
+        use super::*;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// An ADF document holding one paragraph of `text`, as Confluence
+        /// returns it: a JSON string.
+        fn adf(text: &str) -> String {
+            serde_json::json!({
+                "version": 1, "type": "doc",
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+            })
+            .to_string()
+        }
+
+        /// Page 12345 as the v2 API returns it.
+        fn page(status: &str, version: u32, title: &str, body: Option<&str>) -> serde_json::Value {
+            let mut page = serde_json::json!({
+                "id": "12345", "title": title, "status": status, "spaceId": "98765",
+                "version": {"number": version}
+            });
+            if let Some(body) = body {
+                page["body"] = serde_json::json!({"atlas_doc_format": {"value": body}});
+            }
+            page
+        }
+
+        /// A server whose read of page 12345 returns `page`.
+        async fn server_with(page: serde_json::Value) -> (MockServer, ConfluenceApi) {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            (server, ConfluenceApi::new(client))
+        }
+
+        /// The requests `server` received with `verb`.
+        async fn sent(server: &MockServer, verb: &str) -> Vec<wiremock::Request> {
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == verb)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_draft_never_published_is_published_as_version_1() {
+            let (server, api) =
+                server_with(page("draft", 1, "Draft", Some(&adf("draft body")))).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let update = api.plan_publish("12345").await.unwrap();
+            assert_eq!((update.title.as_str(), update.version), ("Draft", 1));
+            api.send_page_update(&update).await.unwrap();
+
+            // The draft is read once, without `get-draft`.
+            let reads = sent(&server, "GET").await;
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].url.query(), Some("body-format=atlas_doc_format"));
+            let body: serde_json::Value = sent(&server, "PUT").await[0].body_json().unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "id": "12345",
+                    "status": "current",
+                    "title": "Draft",
+                    "body": {"representation": "atlas_doc_format", "value": adf("draft body")},
+                    "version": {"number": 1, "message": null}
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn a_published_page_is_not_published_again() {
+            let (server, api) =
+                server_with(page("current", 4, "Live", Some(&adf("published")))).await;
+            let error = api.plan_publish("12345").await.unwrap_err();
+            assert!(error.to_string().contains("already published"), "{error}");
+            // Its editor draft is not read.
+            assert_eq!(sent(&server, "GET").await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_trashed_or_archived_page_is_not_published() {
+            for status in ["trashed", "archived"] {
+                let (_server, api) = server_with(page(status, 2, "T", None)).await;
+                let error = api.plan_publish("12345").await.unwrap_err();
+                assert!(
+                    matches!(
+                        error.downcast_ref::<AtlassianError>(),
+                        Some(AtlassianError::PageNotWritable { .. })
+                    ),
+                    "{error}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_draft_without_a_body_is_not_published() {
+            let (_server, api) = server_with(page("draft", 1, "T", None)).await;
+            let error = api.plan_publish("12345").await.unwrap_err();
+            assert!(error.to_string().contains("no body"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn publishing_a_page_that_cannot_be_read_fails() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let error = ConfluenceApi::new(client)
+                .plan_publish("12345")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("404"), "{error}");
+        }
+
+        /// Sends the publish of a draft, answered with `response`.
+        async fn send_answered(response: ResponseTemplate) -> Result<()> {
+            let (server, api) = server_with(page("draft", 1, "T", Some(&adf("a")))).await;
+            Mock::given(method("PUT"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let update = api.plan_publish("12345").await.unwrap();
+            api.send_page_update(&update).await
+        }
+
+        #[tokio::test]
+        async fn a_version_conflict_on_publish_is_reported_as_one() {
+            // Someone published the draft in the meantime.
+            let error = send_answered(
+                ResponseTemplate::new(409)
+                    .set_body_string("Version must be incremented when updating a page"),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<AtlassianError>(),
+                    Some(AtlassianError::VersionConflict { based_on: 1, .. })
+                ),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn other_publish_failures_are_api_errors() {
+            let error = send_answered(ResponseTemplate::new(403).set_body_string("Forbidden"))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("HTTP 403"), "{error}");
+        }
+
+        #[test]
+        fn a_page_update_previews_its_body_as_json() {
+            let update = PageUpdate {
+                page_id: "1".to_string(),
+                title: "T".to_string(),
+                version: 2,
+                based_on: 1,
+                request: status_update("1", "T".to_string(), adf("x"), 2),
+            };
+            let json = update.request_json();
+            assert_eq!(json["body"]["value"]["type"], "doc");
+            assert_eq!(json["version"]["number"], 2);
+        }
+
+        #[tokio::test]
+        async fn a_trashed_page_is_restored_with_the_next_version() {
+            let (server, api) = server_with(page("trashed", 2, "Gone", Some(&adf("old")))).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let update = api.plan_trash_restore("12345").await.unwrap();
+            assert_eq!((update.title.as_str(), update.version), ("Gone", 3));
+            api.send_page_update(&update).await.unwrap();
+
+            let body: serde_json::Value = sent(&server, "PUT").await[0].body_json().unwrap();
+            assert_eq!(body["status"], "current");
+            assert_eq!(body["title"], "Gone");
+            assert_eq!(body["body"]["value"], adf("old"));
+            assert_eq!(body["version"]["number"], 3);
+        }
+
+        #[tokio::test]
+        async fn a_trashed_page_without_a_body_is_restored_with_an_empty_one() {
+            let (_server, api) = server_with(page("trashed", 2, "Gone", None)).await;
+            let update = api.plan_trash_restore("12345").await.unwrap();
+            assert_eq!(update.request.body.value, EMPTY_ADF);
+        }
+
+        #[tokio::test]
+        async fn only_a_trashed_page_is_restored_from_the_trash() {
+            for status in ["current", "draft", "archived"] {
+                let (_server, api) = server_with(page(status, 2, "T", None)).await;
+                let error = api.plan_trash_restore("12345").await.unwrap_err();
+                assert!(
+                    error.to_string().contains("not in the trash"),
+                    "{status}: {error}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_version_is_restored_on_the_server() {
+            let (server, api) = server_with(page("current", 5, "Now", None)).await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/rest/api/content/12345/version"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"number": 6, "message": "back"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let restore = api
+                .plan_version_restore("12345", 2, Some("back"), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    restore.title.as_str(),
+                    restore.current_version,
+                    restore.version
+                ),
+                ("Now", 5, 2)
+            );
+            assert_eq!(api.send_version_restore(&restore).await.unwrap(), 6);
+
+            let body: serde_json::Value = sent(&server, "POST").await[0].body_json().unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "operationKey": "restore",
+                    "params": {"versionNumber": 2, "message": "back", "restoreTitle": true}
+                })
+            );
+            assert_eq!(restore.request_json(), body);
+        }
+
+        #[tokio::test]
+        async fn a_version_restore_without_a_message_sends_none() {
+            let (_server, api) = server_with(page("current", 3, "T", None)).await;
+            let restore = api
+                .plan_version_restore("12345", 1, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                restore.request_json(),
+                serde_json::json!({
+                    "operationKey": "restore",
+                    "params": {"versionNumber": 1, "restoreTitle": false}
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_version_restore_is_an_api_error() {
+            let (server, api) = server_with(page("current", 3, "T", None)).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string("Bad version"))
+                .mount(&server)
+                .await;
+            let restore = api
+                .plan_version_restore("12345", 1, None, false)
+                .await
+                .unwrap();
+            let error = api.send_version_restore(&restore).await.unwrap_err();
+            assert!(error.to_string().contains("HTTP 400"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn a_version_restore_is_refused_before_sending() {
+            let cases: [(&str, u32, u32, &str); 6] = [
+                ("current", 5, 5, "from 1 to 4"),
+                ("current", 5, 9, "from 1 to 4"),
+                ("current", 5, 0, "from 1 to 4"),
+                ("current", 1, 1, "no earlier version"),
+                ("trashed", 5, 2, "restore it from the trash first"),
+                ("draft", 1, 1, "only the versions of a published page"),
+            ];
+            for (status, current, version, expected) in cases {
+                let (server, api) = server_with(page(status, current, "T", None)).await;
+                let error = api
+                    .plan_version_restore("12345", version, None, false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains(expected),
+                    "{status} {current} {version}: {error}"
+                );
+                assert!(sent(&server, "POST").await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_draft_is_discarded_with_the_draft_flag() {
+            let (server, api) = server_with(page("draft", 1, "D", None)).await;
+            Mock::given(method("DELETE"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(query_param("draft", "true"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            api.discard_draft("12345").await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_failed_discard_is_an_api_error() {
+            let (server, api) = server_with(page("draft", 1, "D", None)).await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+                .mount(&server)
+                .await;
+            let error = api.discard_draft("12345").await.unwrap_err();
+            assert!(error.to_string().contains("HTTP 403"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn only_a_draft_is_discarded() {
+            for status in ["current", "trashed"] {
+                let (server, api) = server_with(page(status, 1, "P", None)).await;
+                let error = api.discard_draft("12345").await.unwrap_err();
+                assert!(error.to_string().contains("Page 12345 is"), "{error}");
+                assert!(sent(&server, "DELETE").await.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_published_page_is_not_discardable() {
+            ensure_discardable("1", "draft").unwrap();
+            let published = ensure_discardable("1", "current").unwrap_err().to_string();
+            assert!(published.contains("unpublished changes"), "{published}");
+            let trashed = ensure_discardable("1", "trashed").unwrap_err().to_string();
+            assert!(trashed.contains("is trashed, not a draft"), "{trashed}");
+        }
+
+        #[tokio::test]
+        async fn deleting_a_draft_says_to_discard_it() {
+            let (server, api) = server_with(page("draft", 1, "D", None)).await;
+            let error = api.delete_page("12345", false).await.unwrap_err();
+            assert!(
+                error.to_string().contains("discard it with `--draft`"),
+                "{error}"
+            );
+            assert!(sent(&server, "DELETE").await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn deleting_a_missing_page_does_not_mention_drafts() {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let error = ConfluenceApi::new(client)
+                .delete_page("12345", false)
+                .await
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("not found or insufficient permissions"),
+                "{message}"
+            );
+            assert!(!message.contains("draft"), "{message}");
+        }
+
+        #[test]
+        fn the_version_restore_path_encodes_the_id() {
+            assert_eq!(
+                version_restore_path("12345").unwrap(),
+                "/wiki/rest/api/content/12345/version"
+            );
+            assert!(version_restore_path("a/b").is_err());
+        }
     }
 }

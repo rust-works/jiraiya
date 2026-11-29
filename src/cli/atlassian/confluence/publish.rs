@@ -1,0 +1,237 @@
+//! CLI command for publishing a Confluence page's draft.
+
+use std::io::{self, BufRead, Write};
+
+use anyhow::Result;
+use clap::Parser;
+
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+
+/// Publishes a Confluence draft that has never been published, as version 1.
+///
+/// A published page is refused: publish its unpublished changes in the
+/// Confluence editor, as the draft the API returns for it can be out of date.
+#[derive(Parser)]
+pub struct PublishCommand {
+    /// Confluence page ID (e.g., 12345678).
+    pub id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be published without publishing it. Reads the page.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl PublishCommand {
+    /// Executes the publish command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        self.execute_with_io(&api, &mut reader, &mut writer).await
+    }
+
+    /// Inner form taking explicit API and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        api: &ConfluenceApi,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let update = api.plan_publish(&self.id).await?;
+        let what = format!(
+            "page {} ({}) as version {}",
+            self.id, update.title, update.version
+        );
+
+        let outcome = guard_destructive_with_io(
+            &GuardOptions {
+                prompt: &format!("Publish {what}? [y/N] "),
+                dry_run_message: &format!("Would publish {what}."),
+                force: self.force,
+                dry_run: self.dry_run,
+            },
+            reader,
+            writer,
+        )?;
+        if outcome != GuardOutcome::Proceed {
+            return Ok(());
+        }
+
+        api.send_page_update(&update).await?;
+        writeln!(writer, "Published {what}.")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::client::AtlassianClient;
+    use std::io::Cursor;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn adf(text: &str) -> String {
+        serde_json::json!({
+            "version": 1, "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+        })
+        .to_string()
+    }
+
+    /// Page 12345 is `status`, titled Plan.
+    async fn setup(status: &str) -> (MockServer, ConfluenceApi) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": status, "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": adf("draft")}}
+            })))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    fn command(force: bool, dry_run: bool) -> PublishCommand {
+        PublishCommand {
+            id: "12345".to_string(),
+            force,
+            dry_run,
+        }
+    }
+
+    async fn run(api: &ConfluenceApi, cmd: PublishCommand, input: &[u8]) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = cmd.execute_with_io(api, &mut reader, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    async fn puts(server: &MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| r.body_json().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn publishes_the_draft_when_forced() {
+        let (server, api) = setup("draft").await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(&api, command(true, false), b"").await;
+        result.unwrap();
+        assert_eq!(out, "Published page 12345 (Plan) as version 1.\n");
+        let sent = puts(&server).await;
+        assert_eq!(sent[0]["status"], "current");
+        assert_eq!(sent[0]["version"]["number"], 1);
+        assert_eq!(sent[0]["body"]["value"], adf("draft"));
+    }
+
+    #[tokio::test]
+    async fn asks_before_publishing() {
+        let (server, api) = setup("draft").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(&api, command(false, false), b"y\n").await;
+        result.unwrap();
+        assert!(out.starts_with("Publish page 12345 (Plan) as version 1? [y/N] "));
+        assert!(out.ends_with("Published page 12345 (Plan) as version 1.\n"));
+    }
+
+    #[tokio::test]
+    async fn a_declined_prompt_or_a_dry_run_publishes_nothing() {
+        for (cmd, input, expected) in [
+            (command(false, false), &b"n\n"[..], "Cancelled."),
+            (
+                command(true, true),
+                &b""[..],
+                "Would publish page 12345 (Plan) as version 1.",
+            ),
+        ] {
+            let (server, api) = setup("draft").await;
+            let (result, out) = run(&api, cmd, input).await;
+            result.unwrap();
+            assert!(out.contains(expected), "{out}");
+            assert!(puts(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_published_page() {
+        let (server, api) = setup("current").await;
+        let (result, out) = run(&api, command(false, false), b"y\n").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("already published"));
+        assert!(out.is_empty());
+        assert!(puts(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_is_an_error() {
+        let (server, api) = setup("draft").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        let (result, out) = run(&api, command(true, false), b"").await;
+        assert!(result.unwrap_err().to_string().contains("403"));
+        assert!(!out.contains("Published"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_writer_is_an_error() {
+        use crate::test_support::failing_io::FailingWriter;
+        let (server, api) = setup("draft").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut reader = Cursor::new(Vec::new());
+        let err = command(true, false)
+            .execute_with_io(&api, &mut reader, &mut FailingWriter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    /// End-to-end exercise of the public `execute()` wrapper.
+    #[tokio::test]
+    async fn execute_reads_credentials_and_publishes() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let (server, _api) = setup("draft").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        command(true, false).execute().await.unwrap();
+    }
+}
