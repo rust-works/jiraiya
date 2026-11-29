@@ -497,12 +497,12 @@ mod builder_tests {
         sends!(
             s,
             c.get_field_contexts(RAW),
-            format!("GET /rest/api/3/field/{ENC}/context")
+            format!("GET /rest/api/3/field/{ENC}/context?startAt=0&maxResults=100")
         );
         sends!(
             s,
             c.get_field_options(RAW, Some(RAW)),
-            format!("GET /rest/api/3/field/{ENC}/context/{ENC}/option")
+            format!("GET /rest/api/3/field/{ENC}/context/{ENC}/option?startAt=0&maxResults=100")
         );
         sends!(
             s,

@@ -1531,18 +1531,19 @@ pub(crate) struct JiraFieldSchema {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct JiraFieldContextsResponse {
-    pub(crate) values: Vec<JiraFieldContextEntry>,
+pub(crate) struct JiraOffsetPage<T> {
+    pub(crate) values: Vec<T>,
+    #[serde(rename = "isLast", default)]
+    pub(crate) is_last: Option<bool>,
+    #[serde(default)]
+    pub(crate) total: Option<u64>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct JiraFieldContextEntry {
     pub(crate) id: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct JiraFieldOptionsResponse {
-    pub(crate) values: Vec<JiraFieldOptionEntry>,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Deserialize)]

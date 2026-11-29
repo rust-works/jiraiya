@@ -1300,7 +1300,8 @@ pub struct FieldListParams {
 pub struct FieldOptionsParams {
     /// Field ID (e.g., `customfield_10001`).
     pub field_id: String,
-    /// Optional context ID. When omitted, the first context is auto-discovered.
+    /// Optional context ID. When omitted, the field's only context is used; a
+    /// field with several contexts is an error listing them.
     #[serde(default)]
     pub context_id: Option<String>,
 }
@@ -2429,8 +2430,9 @@ impl JiraiyaServer {
     /// Tool: list options for a custom field.
     #[tool(
         description = "List allowed option values for a JIRA custom field. If `context_id` is \
-                       omitted, the first context for the field is auto-discovered. Returns \
-                       YAML. Mirrors `jiraiya jira field options`."
+                       omitted, the field's only context is used; a field with several \
+                       contexts is an error that lists them. Returns YAML. Mirrors \
+                       `jiraiya jira field options`."
     )]
     pub async fn jira_field_options(
         &self,
