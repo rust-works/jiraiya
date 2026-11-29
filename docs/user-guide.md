@@ -333,9 +333,9 @@ jiraiya jira project create-meta --project PROJ --issue-type Task
   takes.
 - `create-meta` lists the fields on the create screen of a project and issue
   type: whether each is required, its ID, type, name and allowed values. Run it
-  before `jira create` when a project requires custom fields. The issue type is
-  matched by name, without regard to case when no name matches exactly; one the
-  project does not have fails and lists the ones it has.
+  before `jira create` when a project requires custom fields. The issue type
+  name is case-sensitive; one the project does not have fails and lists the
+  ones it has.
 
 Use `-o yaml` or `-o json` for the full records.
 
