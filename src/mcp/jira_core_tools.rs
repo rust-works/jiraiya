@@ -104,6 +104,10 @@ pub struct JiraSearchParams {
     /// `jql` is not provided.
     #[serde(default)]
     pub status: Option<String>,
+    /// Runs the JQL of this saved filter (from `jira_filter_list`). Cannot be
+    /// combined with `jql`, `project`, `assignee` or `status`.
+    #[serde(default)]
+    pub filter_id: Option<String>,
     /// Maximum number of results. Defaults to 20; `0` means unlimited.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -538,6 +542,67 @@ async fn run_jira_search(
 async fn run_jira_count(client: &AtlassianClient, jql: &str) -> Result<String> {
     let count = client.count_issues(jql).await?;
     yaml_result(&count)
+}
+
+/// What `jira_search` runs.
+#[derive(Debug, PartialEq, Eq)]
+enum SearchQuery {
+    /// JQL, raw or built from the convenience filters.
+    Jql(String),
+    /// The JQL of the saved filter with this ID.
+    SavedFilter(String),
+}
+
+/// Reads the query from `jira_search`'s parameters, before any request.
+fn jira_search_query(params: &JiraSearchParams) -> Result<SearchQuery> {
+    if let Some(filter_id) = &params.filter_id {
+        if params.jql.is_some()
+            || params.project.is_some()
+            || params.assignee.is_some()
+            || params.status.is_some()
+        {
+            anyhow::bail!(
+                "`filter_id` cannot be combined with `jql`, `project`, `assignee` or `status`"
+            );
+        }
+        return Ok(SearchQuery::SavedFilter(filter_id.clone()));
+    }
+    // Reuse the CLI's JQL builder so both surfaces assemble identical
+    // queries from a raw `jql` or the project/assignee/status filters.
+    crate::cli::atlassian::jira::search::build_jql_from_filters(
+        params.jql.as_deref(),
+        params.project.as_deref(),
+        params.assignee.as_deref(),
+        params.status.as_deref(),
+    )?
+    .map(SearchQuery::Jql)
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "Provide a raw `jql` query, a saved `filter_id`, or at least one filter (`project`, `assignee`, `status`)"
+        )
+    })
+}
+
+/// Runs `query`, reading a saved filter's JQL first: lists the matching
+/// issues with `fields`, or with `count` only estimates how many match.
+async fn run_jira_search_query(
+    client: &AtlassianClient,
+    query: SearchQuery,
+    limit: u32,
+    fields: &[String],
+    count: bool,
+) -> Result<String> {
+    let jql = match query {
+        SearchQuery::Jql(jql) => jql,
+        SearchQuery::SavedFilter(filter_id) => {
+            crate::cli::atlassian::jira::search::saved_filter_jql(client, &filter_id).await?
+        }
+    };
+    if count {
+        run_jira_count(client, &jql).await
+    } else {
+        run_jira_search(client, &jql, limit, fields).await
+    }
 }
 
 /// Creates a JIRA issue and returns the new issue key as YAML.
@@ -1226,42 +1291,28 @@ impl JiraiyaServer {
     /// Tool: search JIRA issues by JQL.
     #[tool(description = "Search JIRA issues using a JQL query (e.g. \
                        `project = PROJ AND status = Open ORDER BY created DESC`; dates are \
-                       `YYYY-MM-DD`). Returns matching issues as YAML. Provide either a raw `jql` \
-                       string, or the convenience filters `project` / `assignee` / `status` (ANDed \
-                       together, and not combinable with `jql`) — one of the two is required. \
-                       `limit` defaults to 20; pass `0` for unlimited. `fields` adds fields to \
-                       each issue by ID or name (e.g. `[\"duedate\", \"parent\", \"Story \
-                       Points\"]`), returned under its `custom_fields`. `count: true` returns only \
-                       Jira's estimate of the number of matches (`count:`), which needs a \
-                       restricted query. To list issues on a board or sprint instead, use \
+                       `YYYY-MM-DD`). Returns matching issues as YAML. Provide a raw `jql` \
+                       string, the convenience filters `project` / `assignee` / `status` (ANDed \
+                       together, and not combinable with `jql`), or on its own the `filter_id` of \
+                       a saved filter (from `jira_filter_list`) to run its JQL — one of them is \
+                       required. `limit` defaults to 20; pass `0` for unlimited. `fields` adds \
+                       fields to each issue by ID or name (e.g. `[\"duedate\", \"parent\", \
+                       \"Story Points\"]`), returned under its `custom_fields`. `count: true` \
+                       returns only Jira's estimate of the number of matches (`count:`), which \
+                       needs a restricted query. To list issues on a board or sprint instead, use \
                        `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.")]
     pub async fn jira_search(
         &self,
         Parameters(params): Parameters<JiraSearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let limit = params.limit.unwrap_or(20);
-        // Reuse the CLI's JQL builder so both surfaces assemble identical
-        // queries from a raw `jql` or the project/assignee/status filters.
-        let jql = crate::cli::atlassian::jira::search::build_jql_from_filters(
-            params.jql.as_deref(),
-            params.project.as_deref(),
-            params.assignee.as_deref(),
-            params.status.as_deref(),
-        )
-        .map_err(tool_error)?
-        .ok_or_else(|| {
-            tool_error(anyhow::anyhow!(
-                "Provide a raw `jql` query, or at least one filter (`project`, `assignee`, `status`)"
-            ))
-        })?;
+        let query = jira_search_query(&params).map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let text = if params.count.unwrap_or(false) {
-            run_jira_count(&client, &jql).await
-        } else {
-            let fields = params.fields.unwrap_or_default();
-            run_jira_search(&client, &jql, limit, &fields).await
-        }
-        .map_err(tool_error)?;
+        let fields = params.fields.unwrap_or_default();
+        let count = params.count.unwrap_or(false);
+        let text = run_jira_search_query(&client, query, limit, &fields, count)
+            .await
+            .map_err(tool_error)?;
         ok_text(text)
     }
 
@@ -2313,6 +2364,79 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["description"]["type"], "doc");
         assert_eq!(value["duedate"], "2027-01-31");
+    }
+
+    // ── jira_search_query / filter_id ──────────────────────────────────────
+
+    fn search_params(json: serde_json::Value) -> JiraSearchParams {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn jira_search_query_takes_a_filter_id_alone() {
+        assert_eq!(
+            jira_search_query(&search_params(serde_json::json!({"filter_id": "10000"}))).unwrap(),
+            SearchQuery::SavedFilter("10000".to_string())
+        );
+        assert_eq!(
+            jira_search_query(&search_params(serde_json::json!({"project": "PROJ"}))).unwrap(),
+            SearchQuery::Jql("project = \"PROJ\"".to_string())
+        );
+    }
+
+    #[test]
+    fn jira_search_query_rejects_a_filter_id_with_other_criteria() {
+        for other in ["jql", "project", "assignee", "status"] {
+            let mut json = serde_json::json!({"filter_id": "10000"});
+            json[other] = serde_json::Value::String("x".to_string());
+            let err = jira_search_query(&search_params(json)).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot be combined"),
+                "{other}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn jira_search_query_requires_some_criterion() {
+        let err = jira_search_query(&search_params(serde_json::json!({}))).unwrap_err();
+        assert!(err.to_string().contains("a saved `filter_id`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_search_query_runs_the_saved_filter_jql() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000", "name": "Bugs", "jql": "type = Bug ORDER BY key"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"jql": "type = Bug ORDER BY key"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"key": "PROJ-7", "fields": {"summary": "A bug"}}],
+                "total": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = run_jira_search_query(
+            &client,
+            SearchQuery::SavedFilter("10000".into()),
+            20,
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("PROJ-7"), "{yaml}");
     }
 
     // ── run_jira_create ────────────────────────────────────────────────────

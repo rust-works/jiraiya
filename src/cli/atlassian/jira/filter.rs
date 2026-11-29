@@ -1,0 +1,872 @@
+//! CLI commands for saved JIRA filters.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate, JiraFilter, JiraFilterList};
+use crate::atlassian::request_url::path_segment;
+use crate::cli::atlassian::format::{
+    output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
+};
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+
+/// Manages saved JIRA filters.
+#[derive(Parser)]
+pub struct FilterCommand {
+    /// The filter subcommand to execute.
+    #[command(subcommand)]
+    pub command: FilterSubcommands,
+}
+
+/// Filter subcommands.
+#[derive(Subcommand)]
+pub enum FilterSubcommands {
+    /// Lists saved filters: all visible ones, yours, or your favourites (mirrors the `jira_filter_list` MCP tool).
+    List(ListCommand),
+    /// Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool).
+    Show(ShowCommand),
+    /// Creates a filter (mirrors the `jira_filter_create` MCP tool).
+    Create(CreateCommand),
+    /// Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool).
+    Update(UpdateCommand),
+    /// Deletes a filter (mirrors the `jira_filter_delete` MCP tool).
+    Delete(DeleteCommand),
+    /// Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool).
+    Favourite(FavouriteCommand),
+    /// Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool).
+    Unfavourite(UnfavouriteCommand),
+}
+
+impl FilterCommand {
+    /// Executes the filter command.
+    pub async fn execute(self) -> Result<()> {
+        match self.command {
+            FilterSubcommands::List(cmd) => cmd.execute().await,
+            FilterSubcommands::Show(cmd) => cmd.execute().await,
+            FilterSubcommands::Create(cmd) => cmd.execute().await,
+            FilterSubcommands::Update(cmd) => cmd.execute().await,
+            FilterSubcommands::Delete(cmd) => cmd.execute().await,
+            FilterSubcommands::Favourite(cmd) => cmd.execute().await,
+            FilterSubcommands::Unfavourite(cmd) => cmd.execute().await,
+        }
+    }
+
+    /// Dispatches against an injected client result (issue #950 DI seam), so
+    /// tests drive the dispatch without mutating process-global env.
+    #[cfg(test)]
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        match self.command {
+            FilterSubcommands::List(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Show(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Create(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Update(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Delete(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Favourite(cmd) => cmd.execute_with(client).await,
+            FilterSubcommands::Unfavourite(cmd) => cmd.execute_with(client).await,
+        }
+    }
+}
+
+/// Lists saved filters.
+#[derive(Parser)]
+pub struct ListCommand {
+    /// Lists only the filters you own.
+    #[arg(long, conflicts_with_all = ["favourite", "name", "owner"])]
+    pub mine: bool,
+
+    /// Lists only your favourite filters.
+    #[arg(long, conflicts_with_all = ["name", "owner"])]
+    pub favourite: bool,
+
+    /// Lists filters whose name contains this text.
+    #[arg(long, value_name = "TEXT")]
+    pub name: Option<String>,
+
+    /// Lists filters owned by this account ID (from `jira user search`).
+    #[arg(long, value_name = "ACCOUNT_ID")]
+    pub owner: Option<String>,
+
+    /// Maximum number of filters, 0 for unlimited.
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ListCommand {
+    /// Fetches and displays filters.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let scope = list_scope(self.mine, self.favourite, self.name, self.owner);
+        let filters = client.get_filters(&scope, self.limit).await?;
+        if output_as(&filters, &self.output)? {
+            return Ok(());
+        }
+        print_filters(&filters);
+        Ok(())
+    }
+}
+
+/// The listing the `list` flags ask for. Clap keeps `--mine`, `--favourite`
+/// and `--name`/`--owner` apart.
+fn list_scope(
+    mine: bool,
+    favourite: bool,
+    name: Option<String>,
+    owner_account_id: Option<String>,
+) -> FilterListScope {
+    if mine {
+        FilterListScope::Mine
+    } else if favourite {
+        FilterListScope::Favourite
+    } else {
+        FilterListScope::Search {
+            name,
+            owner_account_id,
+        }
+    }
+}
+
+/// Shows one saved filter.
+#[derive(Parser)]
+pub struct ShowCommand {
+    /// Filter ID (from `filter list`).
+    pub filter_id: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ShowCommand {
+    /// Fetches and displays the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let filter = client.get_filter(&self.filter_id).await?;
+        if output_as(&filter, &self.output)? {
+            return Ok(());
+        }
+        print_filter(&filter, &mut std::io::stdout())?;
+        Ok(())
+    }
+}
+
+/// Creates a saved filter. It gets your account's default share scope.
+#[derive(Parser)]
+pub struct CreateCommand {
+    /// Filter name; it must be unique among your filters.
+    #[arg(long)]
+    pub name: String,
+
+    /// The filter's JQL query.
+    #[arg(long)]
+    pub jql: String,
+
+    /// Filter description.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Also adds the filter to your favourites.
+    #[arg(long)]
+    pub favourite: bool,
+}
+
+impl CreateCommand {
+    /// Creates the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let filter = client
+            .create_filter(
+                &self.name,
+                &self.jql,
+                self.description.as_deref(),
+                self.favourite,
+            )
+            .await?;
+        println!("Created filter {} (id: {}).", filter.name, filter.id);
+        Ok(())
+    }
+}
+
+/// Changes a saved filter. Only its owner can.
+#[derive(Parser)]
+pub struct UpdateCommand {
+    /// Filter ID (from `filter list`).
+    pub filter_id: String,
+
+    /// New filter name.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New JQL query.
+    #[arg(long)]
+    pub jql: Option<String>,
+
+    /// New description; an empty string clears it.
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+impl UpdateCommand {
+    /// Updates the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam). Checks
+    /// that something would change before using the client.
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let update = FilterUpdate {
+            name: self.name,
+            jql: self.jql,
+            description: self.description,
+        };
+        if update.is_empty() {
+            anyhow::bail!("Nothing to update: pass --name, --jql and/or --description.");
+        }
+        let (client, _instance_url) = client?;
+        let filter = client.update_filter(&self.filter_id, &update).await?;
+        println!("Updated filter {} ({}).", filter.id, filter.name);
+        Ok(())
+    }
+}
+
+/// Deletes a saved filter. Only its owner or a Jira administrator can.
+#[derive(Parser)]
+pub struct DeleteCommand {
+    /// Filter ID (from `filter list`).
+    pub filter_id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be deleted without making any API calls.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl DeleteCommand {
+    /// Deletes the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam), with the
+    /// default stdin/stdout for the confirmation prompt.
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let mut reader = std::io::BufReader::new(std::io::stdin());
+        let mut writer = std::io::stdout();
+        self.execute_with_io(&client, &mut reader, &mut writer)
+            .await
+    }
+
+    /// Inner form taking explicit client and IO handles, for unit tests.
+    async fn execute_with_io(
+        self,
+        client: &AtlassianClient,
+        reader: &mut (dyn std::io::BufRead + Send),
+        writer: &mut (dyn std::io::Write + Send),
+    ) -> Result<()> {
+        path_segment("filter ID", &self.filter_id)?;
+        if !self.force || self.dry_run {
+            let prompt = format!("Delete filter {}? [y/N] ", self.filter_id);
+            let dry_run_message = format!("Would delete filter {}.", self.filter_id);
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &prompt,
+                    dry_run_message: &dry_run_message,
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            match outcome {
+                GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
+                GuardOutcome::Proceed => {}
+            }
+        }
+
+        client.delete_filter(&self.filter_id).await?;
+        writeln!(writer, "Deleted filter {}.", self.filter_id)?;
+        Ok(())
+    }
+}
+
+/// Adds a saved filter to your favourites.
+#[derive(Parser)]
+pub struct FavouriteCommand {
+    /// Filter ID (from `filter list`).
+    pub filter_id: String,
+}
+
+impl FavouriteCommand {
+    /// Favourites the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let filter = client.set_filter_favourite(&self.filter_id, true).await?;
+        println!(
+            "Added filter {} ({}) to your favourites.",
+            filter.id, filter.name
+        );
+        Ok(())
+    }
+}
+
+/// Removes a saved filter from your favourites.
+#[derive(Parser)]
+pub struct UnfavouriteCommand {
+    /// Filter ID (from `filter list`).
+    pub filter_id: String,
+}
+
+impl UnfavouriteCommand {
+    /// Unfavourites the filter.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        let filter = client.set_filter_favourite(&self.filter_id, false).await?;
+        println!(
+            "Removed filter {} ({}) from your favourites.",
+            filter.id, filter.name
+        );
+        Ok(())
+    }
+}
+
+impl JsonlSerialize for JiraFilterList {
+    fn write_jsonl(&self, out: &mut dyn std::io::Write) -> Result<()> {
+        write_items_jsonl(self.filters.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraFilter {
+    fn write_jsonl(&self, out: &mut dyn std::io::Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+/// Prints filters as a table: ID, name, owner, a `*` for favourites, and JQL.
+fn print_filters(list: &JiraFilterList) {
+    if list.filters.is_empty() {
+        println!("No filters found.");
+        return;
+    }
+    let id_width = column_width(list.filters.iter().map(|f| f.id.len()), "ID");
+    let name_width = column_width(list.filters.iter().map(|f| f.name.len()), "NAME");
+    let owner_width = column_width(
+        list.filters
+            .iter()
+            .map(|f| f.owner.as_deref().unwrap_or("-").len()),
+        "OWNER",
+    );
+    println!(
+        "{:<id_width$}  {:<name_width$}  {:<owner_width$}  FAV  JQL",
+        "ID", "NAME", "OWNER"
+    );
+    for f in &list.filters {
+        println!(
+            "{:<id_width$}  {:<name_width$}  {:<owner_width$}  {:<3}  {}",
+            f.id,
+            f.name,
+            f.owner.as_deref().unwrap_or("-"),
+            if f.favourite { "*" } else { "" },
+            f.jql.as_deref().unwrap_or("-"),
+        );
+    }
+}
+
+/// The width of a column holding `lengths` under `header`.
+fn column_width(lengths: impl Iterator<Item = usize>, header: &str) -> usize {
+    lengths.max().unwrap_or(0).max(header.len())
+}
+
+/// Prints one filter as labelled lines.
+fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
+    writeln!(out, "ID:          {}", filter.id)?;
+    writeln!(out, "Name:        {}", filter.name)?;
+    if let Some(owner) = &filter.owner {
+        writeln!(out, "Owner:       {owner}")?;
+    }
+    writeln!(
+        out,
+        "Favourite:   {}",
+        if filter.favourite { "yes" } else { "no" }
+    )?;
+    if let Some(description) = filter.description.as_deref().filter(|d| !d.is_empty()) {
+        writeln!(out, "Description: {description}")?;
+    }
+    if let Some(jql) = &filter.jql {
+        writeln!(out, "JQL:         {jql}")?;
+    }
+    if let Some(url) = &filter.view_url {
+        writeln!(out, "URL:         {url}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::auth::AtlassianCredentials;
+    use crate::cli::atlassian::helpers::create_client_from;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "user@test.com", "token").unwrap()
+    }
+
+    fn client_for(server: &MockServer) -> Result<(AtlassianClient, String)> {
+        create_client_from(AtlassianCredentials {
+            instance_url: server.uri(),
+            auth: crate::atlassian::auth::AtlassianAuth::Basic {
+                email: "test@example.com".to_string(),
+                api_token: "test-token".into(),
+            },
+        })
+    }
+
+    fn filter_json(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "jql": "type = Bug",
+            "owner": {"displayName": "Alice", "accountId": "acc-1"},
+            "favourite": true
+        })
+    }
+
+    fn sample_filter() -> JiraFilter {
+        JiraFilter {
+            id: "10000".to_string(),
+            name: "Bugs".to_string(),
+            description: Some("Open bugs".to_string()),
+            jql: Some("type = Bug".to_string()),
+            owner: Some("Alice".to_string()),
+            owner_account_id: Some("acc-1".to_string()),
+            favourite: true,
+            view_url: Some("https://example.atlassian.net/issues/?filter=10000".to_string()),
+        }
+    }
+
+    fn parse(args: &[&str]) -> Result<FilterCommand, clap::Error> {
+        FilterCommand::try_parse_from(std::iter::once("filter").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn list_scope_flags_conflict() {
+        for args in [
+            ["list", "--mine", "--favourite"],
+            ["list", "--mine", "--name=x"],
+            ["list", "--mine", "--owner=a"],
+            ["list", "--favourite", "--name=x"],
+            ["list", "--favourite", "--owner=a"],
+        ] {
+            let err = parse(&args).err().expect("conflicting flags");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(parse(&["list", "--name", "x", "--owner", "a"]).is_ok());
+    }
+
+    #[test]
+    fn list_scope_maps_the_flags() {
+        assert_eq!(list_scope(true, false, None, None), FilterListScope::Mine);
+        assert_eq!(
+            list_scope(false, true, None, None),
+            FilterListScope::Favourite
+        );
+        assert_eq!(
+            list_scope(false, false, Some("x".into()), Some("a".into())),
+            FilterListScope::Search {
+                name: Some("x".into()),
+                owner_account_id: Some("a".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn list_defaults_to_fifty() {
+        let FilterSubcommands::List(cmd) = parse(&["list"]).unwrap().command else {
+            panic!("expected list");
+        };
+        assert_eq!(cmd.limit, 50);
+    }
+
+    #[test]
+    fn print_filters_empty_and_populated() {
+        print_filters(&JiraFilterList {
+            filters: vec![],
+            total: 0,
+        });
+        let mut bare = sample_filter();
+        bare.owner = None;
+        bare.jql = None;
+        bare.favourite = false;
+        print_filters(&JiraFilterList {
+            filters: vec![sample_filter(), bare],
+            total: 2,
+        });
+    }
+
+    #[test]
+    fn print_filter_shows_every_field() {
+        let mut out = Vec::new();
+        print_filter(&sample_filter(), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            "ID:          10000\n\
+             Name:        Bugs\n\
+             Owner:       Alice\n\
+             Favourite:   yes\n\
+             Description: Open bugs\n\
+             JQL:         type = Bug\n\
+             URL:         https://example.atlassian.net/issues/?filter=10000\n"
+        );
+    }
+
+    #[test]
+    fn print_filter_skips_absent_fields() {
+        let filter = JiraFilter {
+            id: "1".to_string(),
+            name: "x".to_string(),
+            description: Some(String::new()),
+            jql: None,
+            owner: None,
+            owner_account_id: None,
+            favourite: false,
+            view_url: None,
+        };
+        let mut out = Vec::new();
+        print_filter(&filter, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "ID:          1\nName:        x\nFavourite:   no\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_searches_by_name_and_owner() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("filterName", "bugs"))
+            .and(query_param("accountId", "acc-1"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("10000", "Bugs")],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let FilterSubcommands::List(cmd) = parse(&["list", "--name", "bugs", "--owner", "acc-1"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected list");
+        };
+        cmd.execute_with(client_for(&server)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_mine_reads_my_filters_as_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([filter_json("1", "A")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["list", "--mine", "-o", "json"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn jsonl_writes_one_line_per_filter() {
+        let list = JiraFilterList {
+            filters: vec![sample_filter(), sample_filter()],
+            total: 2,
+        };
+        let mut out = Vec::new();
+        list.write_jsonl(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 2);
+        let mut out = Vec::new();
+        sample_filter().write_jsonl(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("\"id\":\"10000\""));
+    }
+
+    #[tokio::test]
+    async fn list_favourite_reads_favourites() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["list", "--favourite"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_propagates_a_client_error() {
+        let err = parse(&["list"])
+            .unwrap()
+            .execute_with(Err(anyhow::anyhow!("no credentials")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "no credentials");
+    }
+
+    #[tokio::test]
+    async fn show_reads_the_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(2)
+            .mount(&server)
+            .await;
+        parse(&["show", "10000"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+        parse(&["show", "10000", "-o", "yaml"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_posts_the_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(serde_json::json!({
+                "name": "Bugs",
+                "jql": "type = Bug",
+                "description": "Open bugs",
+                "favourite": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&[
+            "create",
+            "--name",
+            "Bugs",
+            "--jql",
+            "type = Bug",
+            "--description",
+            "Open bugs",
+            "--favourite",
+        ])
+        .unwrap()
+        .execute_with(client_for(&server))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_puts_only_the_given_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(
+                serde_json::json!({"name": "Renamed", "description": ""}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Renamed")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["update", "10000", "--name", "Renamed", "--description", ""])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_with_nothing_to_change_errors_before_the_client() {
+        let err = parse(&["update", "10000"])
+            .unwrap()
+            .execute_with(Err(anyhow::anyhow!("client must not be used")))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing to update"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn favourite_and_unfavourite_put_and_delete() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["favourite", "10000"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+        parse(&["unfavourite", "10000"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_with_force_deletes() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["delete", "10000", "--force"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    fn delete_command(force: bool, dry_run: bool) -> DeleteCommand {
+        DeleteCommand {
+            filter_id: "10000".to_string(),
+            force,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_prompt_yes_deletes() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        delete_command(false, false)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.contains("Delete filter 10000? [y/N]"));
+        assert!(out.contains("Deleted filter 10000."));
+    }
+
+    #[tokio::test]
+    async fn delete_prompt_no_cancels_without_a_request() {
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        delete_command(false, false)
+            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.contains("Cancelled."));
+        assert!(!out.contains("Deleted filter"));
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_makes_no_request_even_with_force() {
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        delete_command(true, true)
+            .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.contains("Would delete filter 10000."));
+        assert!(!out.contains("Deleted filter"));
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_an_id_that_is_not_one_segment() {
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = DeleteCommand {
+            filter_id: "../1".to_string(),
+            force: true,
+            dry_run: false,
+        }
+        .execute_with_io(&mock_client("http://127.0.0.1:1"), &mut input, &mut output)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("Invalid filter ID"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_propagates_a_write_error() {
+        use crate::test_support::failing_io::FailingWriter;
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let err = delete_command(false, true)
+            .execute_with_io(
+                &mock_client("http://127.0.0.1:1"),
+                &mut input,
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+}

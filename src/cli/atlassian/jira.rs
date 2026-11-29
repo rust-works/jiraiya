@@ -12,6 +12,7 @@ pub(crate) mod delete;
 pub(crate) mod dev;
 pub(crate) mod edit;
 pub(crate) mod field;
+pub(crate) mod filter;
 pub(crate) mod label;
 pub(crate) mod link;
 pub(crate) mod move_issue;
@@ -110,6 +111,8 @@ pub enum JiraSubcommands {
     Version(version::VersionCommand),
     /// Manages JIRA project components.
     Component(component::ComponentCommand),
+    /// Manages saved JIRA filters.
+    Filter(filter::FilterCommand),
 }
 
 impl JiraCommand {
@@ -145,6 +148,7 @@ impl JiraCommand {
             JiraSubcommands::User(cmd) => cmd.execute().await,
             JiraSubcommands::Version(cmd) => cmd.execute().await,
             JiraSubcommands::Component(cmd) => cmd.execute().await,
+            JiraSubcommands::Filter(cmd) => cmd.execute().await,
         }
     }
 }
@@ -225,6 +229,7 @@ mod tests {
                 project: None,
                 assignee: None,
                 status: None,
+                filter: None,
                 limit: 50,
                 fields: vec![],
                 count: false,

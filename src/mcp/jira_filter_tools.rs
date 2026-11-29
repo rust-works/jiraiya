@@ -1,0 +1,678 @@
+//! MCP tool handlers for saved JIRA filters.
+//!
+//! As in [`super::jira_tools`], each tool is a thin handler that builds a
+//! client with `create_client` and delegates to a `*_yaml` helper, which
+//! takes the client directly so tests can point it at a `wiremock` server.
+
+use anyhow::{anyhow, Context, Result};
+use rmcp::{
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock as Content},
+    schemars, tool, tool_router, ErrorData as McpError,
+};
+use serde::Deserialize;
+
+use super::error::tool_error;
+use super::server::JiraiyaServer;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
+use crate::cli::atlassian::helpers::create_client;
+
+/// Default `limit` of `jira_filter_list`, matching `jira filter list`.
+const fn default_limit_50() -> u32 {
+    50
+}
+
+/// Default `favourite` of `jira_filter_favourite`: add.
+const fn default_true() -> bool {
+    true
+}
+
+/// Parameters for the `jira_filter_list` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterListParams {
+    /// Lists only the filters you own. Cannot be combined with the other
+    /// selectors.
+    #[serde(default)]
+    pub mine: bool,
+    /// Lists only your favourite filters. Cannot be combined with the other
+    /// selectors.
+    #[serde(default)]
+    pub favourite: bool,
+    /// Lists filters whose name contains this text.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Lists filters owned by this account ID (from `jira_user_search`).
+    #[serde(default)]
+    pub owner_account_id: Option<String>,
+    /// Maximum number of filters to return. `0` means unlimited (default 50).
+    #[serde(default = "default_limit_50")]
+    pub limit: u32,
+}
+
+/// Parameters for the `jira_filter_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterGetParams {
+    /// Filter ID (from `jira_filter_list`).
+    pub filter_id: String,
+}
+
+/// Parameters for the `jira_filter_create` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterCreateParams {
+    /// Filter name; it must be unique among your filters.
+    pub name: String,
+    /// The filter's JQL query.
+    pub jql: String,
+    /// Filter description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Also adds the filter to your favourites. Defaults to false.
+    #[serde(default)]
+    pub favourite: bool,
+}
+
+/// Parameters for the `jira_filter_update` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterUpdateParams {
+    /// Filter ID (from `jira_filter_list`).
+    pub filter_id: String,
+    /// New name. Omit to leave unchanged.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New JQL. Omit to leave unchanged.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// New description; an empty string clears it. Omit to leave unchanged.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Parameters for the `jira_filter_delete` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterDeleteParams {
+    /// Filter ID (from `jira_filter_list`).
+    pub filter_id: String,
+    /// Must be `true` to authorise the irreversible delete; the tool refuses
+    /// (without calling the API) when `false`.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// Parameters for the `jira_filter_favourite` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FilterFavouriteParams {
+    /// Filter ID (from `jira_filter_list`).
+    pub filter_id: String,
+    /// `true` (the default) adds the filter to your favourites; `false`
+    /// removes it.
+    #[serde(default = "default_true")]
+    pub favourite: bool,
+}
+
+/// The listing `params` asks for, or an error when it names more than one.
+fn filter_list_scope(params: &FilterListParams) -> Result<FilterListScope> {
+    let narrowed = params.name.is_some() || params.owner_account_id.is_some();
+    match (params.mine, params.favourite, narrowed) {
+        (true, false, false) => Ok(FilterListScope::Mine),
+        (false, true, false) => Ok(FilterListScope::Favourite),
+        (false, false, _) => Ok(FilterListScope::Search {
+            name: params.name.clone(),
+            owner_account_id: params.owner_account_id.clone(),
+        }),
+        _ => Err(anyhow!(
+            "Choose one of `mine`, `favourite`, or `name`/`owner_account_id`."
+        )),
+    }
+}
+
+pub(crate) async fn filter_list_yaml(
+    client: &AtlassianClient,
+    params: &FilterListParams,
+) -> Result<String> {
+    let scope = filter_list_scope(params)?;
+    let filters = client.get_filters(&scope, params.limit).await?;
+    serde_norway::to_string(&filters).context("Failed to serialize filters as YAML")
+}
+
+pub(crate) async fn filter_get_yaml(client: &AtlassianClient, filter_id: &str) -> Result<String> {
+    let filter = client.get_filter(filter_id).await?;
+    serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
+}
+
+pub(crate) async fn filter_create_yaml(
+    client: &AtlassianClient,
+    params: &FilterCreateParams,
+) -> Result<String> {
+    let filter = client
+        .create_filter(
+            &params.name,
+            &params.jql,
+            params.description.as_deref(),
+            params.favourite,
+        )
+        .await?;
+    serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
+}
+
+pub(crate) async fn filter_update_yaml(
+    client: &AtlassianClient,
+    params: FilterUpdateParams,
+) -> Result<String> {
+    let update = FilterUpdate {
+        name: params.name,
+        jql: params.jql,
+        description: params.description,
+    };
+    if update.is_empty() {
+        return Err(anyhow!(
+            "Nothing to update: supply at least one of `name`, `jql` or `description`."
+        ));
+    }
+    let filter = client.update_filter(&params.filter_id, &update).await?;
+    serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
+}
+
+pub(crate) async fn filter_delete_yaml(
+    client: &AtlassianClient,
+    filter_id: &str,
+    confirm: bool,
+) -> Result<String> {
+    if !confirm {
+        return Err(anyhow!(
+            "Refusing to delete filter {filter_id}: pass `confirm: true` to authorise this irreversible operation."
+        ));
+    }
+    client.delete_filter(filter_id).await?;
+    serde_norway::to_string(&serde_json::json!({"status": "ok"}))
+        .context("Failed to serialize status as YAML")
+}
+
+pub(crate) async fn filter_favourite_yaml(
+    client: &AtlassianClient,
+    filter_id: &str,
+    favourite: bool,
+) -> Result<String> {
+    let filter = client.set_filter_favourite(filter_id, favourite).await?;
+    serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
+}
+
+#[allow(missing_docs)] // #[tool_router] generates a pub `jira_filter_tool_router` fn.
+#[tool_router(router = jira_filter_tool_router, vis = "pub")]
+impl JiraiyaServer {
+    /// Tool: list saved filters.
+    #[tool(
+        description = "List saved JIRA filters with their JQL. By default every filter visible \
+                       to you, narrowed by `name` (text the name contains) and/or \
+                       `owner_account_id`; or `mine: true` for the filters you own, or \
+                       `favourite: true` for your favourites (one of the three). `limit` \
+                       defaults to 50; `0` means unlimited. Returns YAML. Run one with \
+                       `jira_search` `filter_id`. Mirrors `jiraiya jira filter list`."
+    )]
+    pub async fn jira_filter_list(
+        &self,
+        Parameters(params): Parameters<FilterListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_list_yaml(&client, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: get one saved filter.
+    #[tool(
+        description = "Get one saved JIRA filter by `filter_id`: name, description, JQL, owner, \
+                       whether it is a favourite, and its URL. Returns YAML. Mirrors \
+                       `jiraiya jira filter show`."
+    )]
+    pub async fn jira_filter_get(
+        &self,
+        Parameters(params): Parameters<FilterGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_get_yaml(&client, &params.filter_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: create a saved filter.
+    #[tool(
+        description = "Create a saved JIRA filter from `name` (unique among your filters) and \
+                       `jql`, with optional `description` and `favourite: true`. It gets your \
+                       account's default share scope. Returns YAML for the new filter. Mirrors \
+                       `jiraiya jira filter create`."
+    )]
+    pub async fn jira_filter_create(
+        &self,
+        Parameters(params): Parameters<FilterCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_create_yaml(&client, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: update a saved filter.
+    #[tool(
+        description = "Change a saved JIRA filter's `name`, `jql` and/or `description` (by \
+                       `filter_id`; supply at least one; the others are kept). Only the owner \
+                       can. Returns YAML for the updated filter. Mirrors \
+                       `jiraiya jira filter update`."
+    )]
+    pub async fn jira_filter_update(
+        &self,
+        Parameters(params): Parameters<FilterUpdateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_update_yaml(&client, params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: delete a saved filter.
+    #[tool(
+        description = "Delete a saved JIRA filter (by `filter_id`). Only the owner or a Jira \
+                       administrator can. Irreversible: pass `confirm: true` to authorise — \
+                       without it the tool refuses and makes no API call. Returns YAML \
+                       `{status: ok}`. Mirrors `jiraiya jira filter delete`."
+    )]
+    pub async fn jira_filter_delete(
+        &self,
+        Parameters(params): Parameters<FilterDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_delete_yaml(&client, &params.filter_id, params.confirm).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+
+    /// Tool: add or remove a favourite filter.
+    #[tool(
+        description = "Add a saved JIRA filter (by `filter_id`) to your favourites, or remove \
+                       it with `favourite: false`. Returns YAML for the filter. Mirrors \
+                       `jiraiya jira filter favourite` / `unfavourite`."
+    )]
+    pub async fn jira_filter_favourite(
+        &self,
+        Parameters(params): Parameters<FilterFavouriteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            filter_favourite_yaml(&client, &params.filter_id, params.favourite).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(yaml)]))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap()
+    }
+
+    fn filter_json(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "jql": "type = Bug",
+            "owner": {"displayName": "Alice", "accountId": "acc-1"},
+            "favourite": true
+        })
+    }
+
+    fn list_params(json: serde_json::Value) -> FilterListParams {
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// Points credentials at `server`; bind both values for the call.
+    fn handler_env(
+        server: &MockServer,
+    ) -> (
+        crate::atlassian::auth::test_util::EnvGuard,
+        tempfile::TempDir,
+    ) {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.set_credentials(&server.uri());
+        (guard, home)
+    }
+
+    #[test]
+    fn list_params_default_to_a_search_of_fifty() {
+        let params = list_params(serde_json::json!({}));
+        assert_eq!(params.limit, 50);
+        assert_eq!(
+            filter_list_scope(&params).unwrap(),
+            FilterListScope::Search {
+                name: None,
+                owner_account_id: None
+            }
+        );
+    }
+
+    #[test]
+    fn list_scope_follows_the_selector() {
+        assert_eq!(
+            filter_list_scope(&list_params(serde_json::json!({"mine": true}))).unwrap(),
+            FilterListScope::Mine
+        );
+        assert_eq!(
+            filter_list_scope(&list_params(serde_json::json!({"favourite": true}))).unwrap(),
+            FilterListScope::Favourite
+        );
+        assert_eq!(
+            filter_list_scope(&list_params(
+                serde_json::json!({"name": "bugs", "owner_account_id": "acc-1"})
+            ))
+            .unwrap(),
+            FilterListScope::Search {
+                name: Some("bugs".to_string()),
+                owner_account_id: Some("acc-1".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn list_scope_rejects_two_selectors() {
+        for json in [
+            serde_json::json!({"mine": true, "favourite": true}),
+            serde_json::json!({"mine": true, "name": "x"}),
+            serde_json::json!({"favourite": true, "owner_account_id": "a"}),
+        ] {
+            let err = filter_list_scope(&list_params(json)).unwrap_err();
+            assert!(err.to_string().contains("Choose one of"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_list_yaml_searches_by_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/search"))
+            .and(query_param("filterName", "bugs"))
+            .and(query_param("maxResults", "10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [filter_json("10000", "Bugs")],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = filter_list_yaml(
+            &mock_client(&server),
+            &list_params(serde_json::json!({"name": "bugs", "limit": 10})),
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("name: Bugs"), "{yaml}");
+        assert!(yaml.contains("jql: type = Bug"), "{yaml}");
+        assert!(yaml.contains("total: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn filter_list_yaml_rejects_two_selectors_without_a_request() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
+        let err = filter_list_yaml(
+            &client,
+            &list_params(serde_json::json!({"mine": true, "favourite": true})),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Choose one of"));
+    }
+
+    #[tokio::test]
+    async fn filter_get_yaml_returns_the_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = filter_get_yaml(&mock_client(&server), "10000")
+            .await
+            .unwrap();
+        assert!(yaml.contains("id: '10000'"), "{yaml}");
+        assert!(yaml.contains("owner: Alice"), "{yaml}");
+        assert!(yaml.contains("owner_account_id: acc-1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn filter_create_yaml_posts_the_filter() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(
+                serde_json::json!({"name": "Bugs", "jql": "type = Bug"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let params: FilterCreateParams =
+            serde_json::from_value(serde_json::json!({"name": "Bugs", "jql": "type = Bug"}))
+                .unwrap();
+        let yaml = filter_create_yaml(&mock_client(&server), &params)
+            .await
+            .unwrap();
+        assert!(yaml.contains("id: '10000'"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn filter_update_yaml_puts_only_the_given_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({"jql": "type = Story"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let params: FilterUpdateParams = serde_json::from_value(
+            serde_json::json!({"filter_id": "10000", "jql": "type = Story"}),
+        )
+        .unwrap();
+        filter_update_yaml(&mock_client(&server), params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn filter_update_yaml_without_fields_errors() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
+        let params: FilterUpdateParams =
+            serde_json::from_value(serde_json::json!({"filter_id": "10000"})).unwrap();
+        let err = filter_update_yaml(&client, params).await.unwrap_err();
+        assert!(err.to_string().contains("Nothing to update"));
+    }
+
+    #[tokio::test]
+    async fn filter_delete_yaml_refuses_without_confirm() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
+        let err = filter_delete_yaml(&client, "10000", false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Refusing to delete filter 10000: pass `confirm: true` to authorise this irreversible operation."
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_delete_yaml_deletes_with_confirm() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = filter_delete_yaml(&mock_client(&server), "10000", true)
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\n");
+    }
+
+    #[tokio::test]
+    async fn filter_favourite_yaml_adds_and_removes() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server);
+        filter_favourite_yaml(&client, "10000", true).await.unwrap();
+        filter_favourite_yaml(&client, "10000", false)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn favourite_params_default_to_adding() {
+        let params: FilterFavouriteParams =
+            serde_json::from_value(serde_json::json!({"filter_id": "1"})).unwrap();
+        assert!(params.favourite);
+    }
+
+    #[test]
+    fn router_registers_every_filter_tool() {
+        let router = JiraiyaServer::jira_filter_tool_router();
+        for name in [
+            "jira_filter_list",
+            "jira_filter_get",
+            "jira_filter_create",
+            "jira_filter_update",
+            "jira_filter_delete",
+            "jira_filter_favourite",
+        ] {
+            assert!(router.has_route(name), "missing route: {name}");
+        }
+    }
+
+    // ── handlers, end to end through create_client ─────────────────
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handlers_reach_the_api() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/my"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([filter_json("10000", "Bugs")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let s = JiraiyaServer::new();
+        let results = [
+            s.jira_filter_list(Parameters(list_params(serde_json::json!({"mine": true}))))
+                .await,
+            s.jira_filter_get(Parameters(FilterGetParams {
+                filter_id: "10000".to_string(),
+            }))
+            .await,
+            s.jira_filter_create(Parameters(FilterCreateParams {
+                name: "Bugs".to_string(),
+                jql: "type = Bug".to_string(),
+                description: None,
+                favourite: false,
+            }))
+            .await,
+            s.jira_filter_update(Parameters(FilterUpdateParams {
+                filter_id: "10000".to_string(),
+                name: Some("Renamed".to_string()),
+                jql: None,
+                description: None,
+            }))
+            .await,
+            s.jira_filter_delete(Parameters(FilterDeleteParams {
+                filter_id: "10000".to_string(),
+                confirm: true,
+            }))
+            .await,
+            s.jira_filter_favourite(Parameters(FilterFavouriteParams {
+                filter_id: "10000".to_string(),
+                favourite: true,
+            }))
+            .await,
+        ];
+        for r in results {
+            assert!(!r.unwrap().is_error.unwrap_or(false));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handler_errors_become_tool_errors() {
+        let server = MockServer::start().await;
+        let (_g, _home) = handler_env(&server);
+        let s = JiraiyaServer::new();
+        assert!(s
+            .jira_filter_delete(Parameters(FilterDeleteParams {
+                filter_id: "10000".to_string(),
+                confirm: false,
+            }))
+            .await
+            .is_err());
+    }
+}

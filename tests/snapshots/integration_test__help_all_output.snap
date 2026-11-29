@@ -1440,6 +1440,7 @@ Commands:
   user        JIRA user operations (search by name or email)
   version     Manages JIRA project versions (release versions)
   component   Manages JIRA project components
+  filter      Manages saved JIRA filters
   help        Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2169,6 +2170,143 @@ Options:
 
 ================================================================================
 
+jiraiya jira filter - Manages saved JIRA filters
+
+Manages saved JIRA filters
+
+Usage: filter <COMMAND>
+
+Commands:
+  list         Lists saved filters: all visible ones, yours, or your favourites (mirrors the `jira_filter_list` MCP tool)
+  show         Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool)
+  create       Creates a filter (mirrors the `jira_filter_create` MCP tool)
+  update       Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+  delete       Deletes a filter (mirrors the `jira_filter_delete` MCP tool)
+  favourite    Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool)
+  unfavourite  Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira filter create - Creates a filter (mirrors the `jira_filter_create` MCP tool)
+
+Creates a filter (mirrors the `jira_filter_create` MCP tool)
+
+Usage: create [OPTIONS] --name <NAME> --jql <JQL>
+
+Options:
+      --name <NAME>                Filter name; it must be unique among your filters
+      --jql <JQL>                  The filter's JQL query
+      --description <DESCRIPTION>  Filter description
+      --favourite                  Also adds the filter to your favourites
+  -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira filter delete - Deletes a filter (mirrors the `jira_filter_delete` MCP tool)
+
+Deletes a filter (mirrors the `jira_filter_delete` MCP tool)
+
+Usage: delete [OPTIONS] <FILTER_ID>
+
+Arguments:
+  <FILTER_ID>  Filter ID (from `filter list`)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be deleted without making any API calls
+  -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira filter favourite - Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool)
+
+Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool)
+
+Usage: favourite <FILTER_ID>
+
+Arguments:
+  <FILTER_ID>  Filter ID (from `filter list`)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira filter list - Lists saved filters: all visible ones, yours, or your favourites (mirrors the `jira_filter_list` MCP tool)
+
+Lists saved filters: all visible ones, yours, or your favourites (mirrors the `jira_filter_list` MCP tool)
+
+Usage: list [OPTIONS]
+
+Options:
+      --mine                Lists only the filters you own
+      --favourite           Lists only your favourite filters
+      --name <TEXT>         Lists filters whose name contains this text
+      --owner <ACCOUNT_ID>  Lists filters owned by this account ID (from `jira user search`)
+      --limit <LIMIT>       Maximum number of filters, 0 for unlimited [default: 50]
+  -o, --output <OUTPUT>     Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira filter show - Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool)
+
+Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool)
+
+Usage: show [OPTIONS] <FILTER_ID>
+
+Arguments:
+  <FILTER_ID>  Filter ID (from `filter list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira filter unfavourite - Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool)
+
+Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool)
+
+Usage: unfavourite <FILTER_ID>
+
+Arguments:
+  <FILTER_ID>  Filter ID (from `filter list`)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira filter update - Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+
+Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+
+Usage: update [OPTIONS] <FILTER_ID>
+
+Arguments:
+  <FILTER_ID>  Filter ID (from `filter list`)
+
+Options:
+      --name <NAME>                New filter name
+      --jql <JQL>                  New JQL query
+      --description <DESCRIPTION>  New description; an empty string clears it
+  -h, --help                       Print help
+
+
+================================================================================
+
 jiraiya jira label - Adds or removes labels on a JIRA issue incrementally
 
 Adds or removes labels on a JIRA issue incrementally
@@ -2611,6 +2749,7 @@ Options:
       --project <PROJECT>    Filter by project key
       --assignee <ASSIGNEE>  Filter by assignee (display name or email)
       --status <STATUS>      Filter by status name
+      --filter <ID>          Runs the JQL of this saved filter (from `jira filter list`)
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
       --count                Prints an estimate of how many issues match instead of listing them. Jira refuses a query with no restriction here

@@ -31,6 +31,10 @@ pub struct SearchCommand {
     #[arg(long)]
     pub status: Option<String>,
 
+    /// Runs the JQL of this saved filter (from `jira filter list`).
+    #[arg(long, value_name = "ID", conflicts_with_all = ["jql", "project", "assignee", "status"])]
+    pub filter: Option<String>,
+
     /// Maximum number of results, 0 for unlimited (default: 50).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
@@ -55,8 +59,24 @@ pub struct SearchCommand {
 impl SearchCommand {
     /// Executes the search and prints results as a table.
     pub async fn execute(self) -> Result<()> {
-        let jql = self.build_jql()?;
-        let (client, _instance_url) = create_client()?;
+        self.execute_with(create_client).await
+    }
+
+    /// Runs with an injected client factory (issue #950 DI seam), which is
+    /// called only once the flags are known to be valid.
+    async fn execute_with(
+        self,
+        client: impl FnOnce() -> Result<(AtlassianClient, String)>,
+    ) -> Result<()> {
+        let (client, jql) = if let Some(filter_id) = self.filter.as_deref() {
+            let (client, _instance_url) = client()?;
+            let jql = saved_filter_jql(&client, filter_id).await?;
+            (client, jql)
+        } else {
+            let jql = self.build_jql()?;
+            let (client, _instance_url) = client()?;
+            (client, jql)
+        };
         if self.count {
             return run_count(&client, &jql, &self.output).await;
         }
@@ -73,7 +93,7 @@ impl SearchCommand {
         )?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Provide --jql for a raw query, or at least one filter flag (--project, --assignee, --status)"
+                "Provide --jql for a raw query, --filter for a saved filter, or at least one filter flag (--project, --assignee, --status)"
             )
         })
     }
@@ -118,6 +138,20 @@ pub(crate) fn build_jql_from_filters(
     }
 
     Ok((!clauses.is_empty()).then(|| clauses.join(" AND ")))
+}
+
+/// The JQL of saved filter `filter_id`, which `jira search --filter` and the
+/// MCP `jira_search` tool's `filter_id` run verbatim.
+///
+/// Reading the filter, rather than searching for `filter = <ID>`, makes a
+/// wrong or unshared ID fail with Jira's "not available to you" error; the
+/// JQL form returns no issues for it instead.
+pub(crate) async fn saved_filter_jql(client: &AtlassianClient, filter_id: &str) -> Result<String> {
+    let filter = client.get_filter(filter_id).await?;
+    match filter.jql {
+        Some(jql) if !jql.trim().is_empty() => Ok(jql),
+        _ => anyhow::bail!("Filter {filter_id} ({}) has no JQL to run", filter.name),
+    }
 }
 
 /// Searches issues by JQL and displays results.
@@ -391,6 +425,7 @@ mod tests {
             project: None,
             assignee: None,
             status: None,
+            filter: None,
             limit: 50,
             fields: vec![],
             count: false,
@@ -406,6 +441,7 @@ mod tests {
             project: Some("PROJ".to_string()),
             assignee: None,
             status: None,
+            filter: None,
             limit: 50,
             fields: vec![],
             count: false,
@@ -421,6 +457,7 @@ mod tests {
             project: Some("PROJ".to_string()),
             assignee: Some("alice".to_string()),
             status: Some("Open".to_string()),
+            filter: None,
             limit: 25,
             fields: vec![],
             count: false,
@@ -468,6 +505,7 @@ mod tests {
             project: None,
             assignee: None,
             status: None,
+            filter: None,
             limit: 50,
             fields: vec![],
             count: false,
@@ -483,6 +521,7 @@ mod tests {
             project: Some("PROJ".to_string()),
             assignee: Some("alice".to_string()),
             status: None,
+            filter: None,
             limit: 50,
             fields: vec![],
             count: false,
@@ -856,5 +895,147 @@ mod tests {
         assert!(parsed.is_err());
         let parsed = Cli::try_parse_from(["x", "--project", "P", "--count"]).unwrap();
         assert!(parsed.search.count);
+    }
+
+    // ── --filter ───────────────────────────────────────────────────
+
+    #[test]
+    fn filter_conflicts_with_the_other_query_flags() {
+        for other in [
+            ["--jql", "project = PROJ"],
+            ["--project", "PROJ"],
+            ["--assignee", "alice"],
+            ["--status", "Open"],
+        ] {
+            let result = SearchCommand::try_parse_from(
+                ["search", "--filter", "10000"].into_iter().chain(other),
+            );
+            let err = result.err().expect("--filter with another query flag");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let cmd = SearchCommand::try_parse_from(["search", "--filter", "10000"]).unwrap();
+        assert_eq!(cmd.filter.as_deref(), Some("10000"));
+    }
+
+    #[tokio::test]
+    async fn saved_filter_jql_returns_the_filter_jql() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/filter/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10000", "name": "Bugs", "jql": "type = Bug ORDER BY key"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        assert_eq!(
+            saved_filter_jql(&client, "10000").await.unwrap(),
+            "type = Bug ORDER BY key"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_filter_jql_rejects_a_filter_without_jql() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/filter/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10000", "name": "Empty", "jql": " "
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = saved_filter_jql(&client, "10000").await.unwrap_err();
+        assert_eq!(err.to_string(), "Filter 10000 (Empty) has no JQL to run");
+    }
+
+    #[tokio::test]
+    async fn execute_with_filter_reads_the_filter_then_searches_its_jql() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/filter/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10000", "name": "Bugs", "jql": "type = Bug ORDER BY key"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"jql": "type = Bug ORDER BY key"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": [], "total": 0})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        SearchCommand {
+            jql: None,
+            project: None,
+            assignee: None,
+            status: None,
+            filter: Some("10000".to_string()),
+            limit: 50,
+            fields: vec![],
+            count: false,
+            output: OutputFormat::Json,
+        }
+        .execute_with(|| Ok((mock_client(&uri), uri.clone())))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_with_a_missing_filter_fails_without_searching() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/filter/99999"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(
+                serde_json::json!({"errorMessages": ["The selected filter is not available to you"]}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let err = SearchCommand {
+            jql: None,
+            project: None,
+            assignee: None,
+            status: None,
+            filter: Some("99999".to_string()),
+            limit: 50,
+            fields: vec![],
+            count: false,
+            output: OutputFormat::Table,
+        }
+        .execute_with(|| Ok((mock_client(&uri), uri.clone())))
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not available to you"));
+    }
+
+    #[tokio::test]
+    async fn execute_checks_the_flags_before_the_client() {
+        let cmd = SearchCommand::try_parse_from(["search"]).unwrap();
+        let err = cmd
+            .execute_with(|| panic!("the client is not needed"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--filter for a saved filter"));
     }
 }
