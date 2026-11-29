@@ -31,16 +31,19 @@ use crate::atlassian::jira_types::{
     EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraApproximateCount,
     JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry,
     JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse,
-    JiraComponent, JiraComponentEntry, JiraCreateMetaFullResponse, JiraCreateMetaResponse,
-    JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraDevBranch, JiraDevCommit,
-    JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus, JiraDevStatusCount,
-    JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
-    JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue,
-    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
-    JiraIssueResponse, JiraLinkType, JiraLinkTypesResponse, JiraOffsetPage, JiraProject,
-    JiraProjectList, JiraProjectSearchResponse, JiraProjectVersion, JiraProjectVersionEntry,
-    JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
-    JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraSearchResponse, JiraSearchResult,
+    JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
+    JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
+    JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository,
+    JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
+    JiraEditMetaResponse, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
+    JiraFieldOptionEntry, JiraIssue, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink,
+    JiraIssueLinksResponse, JiraIssueResponse, JiraIssueType, JiraIssueTypeEntry,
+    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
+    JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject, JiraProjectDetails,
+    JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
+    JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
+    JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
+    JiraRemoteLinkCreateResponse, JiraResolution, JiraSearchResponse, JiraSearchResult, JiraStatus,
     JiraTransition, JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
     JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry, JiraUserSearchResult,
     JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
@@ -304,6 +307,17 @@ fn map_schema_type(raw_type: Option<String>, raw_custom: Option<&str>) -> Option
         return Some("richtext".to_string());
     }
     raw_type
+}
+
+/// Whether a page of an endpoint paged by `startAt` and `total`, with no
+/// `isLast`, is the last one: it is empty, the total is reached, or, when no
+/// total is reported, it is short.
+fn is_last_counted_page(page_count: usize, fetched: usize, total: Option<u32>) -> bool {
+    page_count == 0
+        || match total {
+            Some(total) => fetched >= total as usize,
+            None => page_count < PAGE_SIZE as usize,
+        }
 }
 
 /// Builds an [`EditMeta`] from a raw JIRA field-metadata map.
@@ -1821,38 +1835,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_createmeta_parses_nested_fields() {
+    async fn get_createmeta_reads_the_issue_types_then_the_fields() {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .and(wiremock::matchers::query_param("projectKeys", "PROJ"))
-            .and(wiremock::matchers::query_param("issuetypeNames", "Task"))
-            .and(wiremock::matchers::query_param(
-                "expand",
-                "projects.issuetypes.fields",
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
             ))
+            .and(wiremock::matchers::query_param("startAt", "0"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{
-                        "key": "PROJ",
-                        "issuetypes": [{
-                            "name": "Task",
-                            "fields": {
-                                "customfield_10001": {
-                                    "name": "Planned / Unplanned Work",
-                                    "schema": {
-                                        "type": "option",
-                                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select",
-                                        "customId": 10001
-                                    },
-                                    "allowedValues": [
-                                        {"value": "Planned", "id": "10100"},
-                                        {"value": "Unplanned", "id": "10101"}
-                                    ]
-                                }
-                            }
-                        }]
+                    "startAt": 0,
+                    "total": 2,
+                    "issueTypes": [
+                        {"id": "10000", "name": "Bug"},
+                        {"id": "10004", "name": "Task"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes/10004",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0,
+                    "total": 1,
+                    "fields": [{
+                        "fieldId": "customfield_10001",
+                        "key": "customfield_10001",
+                        "name": "Planned / Unplanned Work",
+                        "required": false,
+                        "schema": {
+                            "type": "option",
+                            "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select",
+                            "customId": 10001
+                        },
+                        "allowedValues": [
+                            {"value": "Planned", "id": "10100"},
+                            {"value": "Unplanned", "id": "10101"}
+                        ]
                     }]
                 })),
             )
@@ -1871,22 +1897,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_createmeta_empty_projects_returns_empty_meta() {
+    async fn get_createmeta_pages_the_fields_to_the_total() {
         let server = wiremock::MockServer::start().await;
-
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
+            .await;
+        let field =
+            |id: &str| serde_json::json!({"fieldId": id, "name": id, "schema": {"type": "string"}});
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": []
-                })),
-            )
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes/10001",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"startAt": 0, "total": 3, "fields": [field("a"), field("b")]}),
+            ))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes/10001",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "2"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"startAt": 2, "total": 3, "fields": [field("c")]}),
+            ))
+            .with_priority(1)
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let meta = client.get_createmeta("PROJ", "Task").await.unwrap();
-        assert!(meta.fields.is_empty());
+        let ids: Vec<&str> = meta.fields.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn get_createmeta_matches_the_issue_type_without_regard_to_case() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({"summary": {"name": "Summary", "schema": {"type": "string"}}}),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let meta = client.get_createmeta("PROJ", "task").await.unwrap();
+        assert!(meta.fields.contains_key("summary"));
+    }
+
+    #[tokio::test]
+    async fn get_createmeta_prefers_the_exact_issue_type_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 2,
+                    "issueTypes": [{"id": "1", "name": "TASK"}, {"id": "2", "name": "Task"}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes/2",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total": 0, "fields": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.get_createmeta("PROJ", "Task").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_createmeta_unknown_issue_type_names_the_project_types() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_createmeta("PROJ", "Story").await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("\"Story\" not found in project PROJ"),
+            "{message}"
+        );
+        assert!(message.contains("Task"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn get_createmeta_project_without_creatable_types_says_so() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total": 0, "issueTypes": []})),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_createmeta("PROJ", "Task").await.unwrap_err();
+        assert!(err.to_string().contains("no issue types you may create"));
     }
 
     #[tokio::test]
@@ -1894,7 +2021,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/NOPE/issuetypes",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
             .mount(&server)
             .await;
@@ -1905,64 +2034,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_createmeta_rejects_a_project_key_with_a_slash() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "user@test.com", "token").unwrap();
+        let err = client.get_createmeta("A/B", "Task").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid project key"));
+    }
+
+    #[tokio::test]
     async fn get_project_create_meta_parses_required_allowed_and_default() {
         let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{
-                        "issuetypes": [{
-                            "fields": {
-                                "summary": {
-                                    "name": "Summary",
-                                    "required": true,
-                                    "schema": { "type": "string" }
-                                },
-                                "customfield_10001": {
-                                    "name": "Work Type",
-                                    "required": true,
-                                    "schema": {
-                                        "type": "option",
-                                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
-                                    },
-                                    "defaultValue": { "id": "10100", "value": "Planned" },
-                                    "allowedValues": [
-                                        { "id": "10100", "value": "Planned" },
-                                        { "id": "10101", "value": "Unplanned" }
-                                    ]
-                                },
-                                "customfield_10002": {
-                                    "name": "Region",
-                                    "required": false,
-                                    "schema": {
-                                        "type": "option-with-child",
-                                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
-                                    },
-                                    "allowedValues": [
-                                        {
-                                            "id": "20000",
-                                            "value": "APAC",
-                                            "children": [
-                                                { "id": "20001", "value": "AU" },
-                                                { "id": "20002", "value": "NZ" }
-                                            ]
-                                        }
-                                    ]
-                                },
-                                "labels": {
-                                    "name": "Labels",
-                                    "required": false,
-                                    "schema": { "type": "array", "items": "string" }
-                                }
-                            }
-                        }]
-                    }]
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {
+                    "name": "Summary",
+                    "required": true,
+                    "schema": { "type": "string" }
+                },
+                "customfield_10001": {
+                    "name": "Work Type",
+                    "required": true,
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                    },
+                    "defaultValue": { "id": "10100", "value": "Planned" },
+                    "allowedValues": [
+                        { "id": "10100", "value": "Planned" },
+                        { "id": "10101", "value": "Unplanned" }
+                    ]
+                },
+                "customfield_10002": {
+                    "name": "Region",
+                    "required": false,
+                    "schema": {
+                        "type": "option-with-child",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"
+                    },
+                    "allowedValues": [
+                        {
+                            "id": "20000",
+                            "value": "APAC",
+                            "children": [
+                                { "id": "20001", "value": "AU" },
+                                { "id": "20002", "value": "NZ" }
+                            ]
+                        }
+                    ]
+                },
+                "labels": {
+                    "name": "Labels",
+                    "required": false,
+                    "schema": { "type": "array", "items": "string" }
+                }
+            }),
+        )
+        .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let meta = client
@@ -2015,16 +2144,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_project_create_meta_empty_projects_returns_empty_fields() {
+    async fn get_project_create_meta_no_fields_returns_empty_fields() {
         let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "projects": [] })),
-            )
-            .mount(&server)
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
@@ -2039,10 +2161,14 @@ mod tests {
     #[tokio::test]
     async fn get_project_create_meta_api_error_surfaces_status() {
         let server = wiremock::MockServer::start().await;
-
+        crate::test_support::mount_create_screen(&server, "NOPE", "Task", serde_json::json!({}))
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/NOPE/issuetypes/10001",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .with_priority(1)
             .mount(&server)
             .await;
 
@@ -2052,6 +2178,421 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn get_project_issue_types_pages_to_the_total() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .and(wiremock::matchers::query_param("maxResults", "100"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0,
+                    "total": 2,
+                    "issueTypes": [{
+                        "id": "10000",
+                        "name": "Epic",
+                        "subtask": false,
+                        "hierarchyLevel": 1,
+                        "description": "A big piece of work."
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 1,
+                    "total": 2,
+                    "issueTypes": [{
+                        "id": "10001",
+                        "name": "Subtask",
+                        "subtask": true,
+                        "hierarchyLevel": -1,
+                        "description": ""
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let types = client.get_project_issue_types("PROJ").await.unwrap();
+        assert_eq!(types.len(), 2);
+        assert_eq!(types[0].name, "Epic");
+        assert_eq!(types[0].hierarchy_level, Some(1));
+        assert_eq!(
+            types[0].description.as_deref(),
+            Some("A big piece of work.")
+        );
+        assert!(types[1].subtask);
+        // An empty description is dropped.
+        assert!(types[1].description.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_project_issue_types_without_a_total_stops_on_a_short_page() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"issueTypes": [{"id": "1", "name": "Task"}]}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let types = client.get_project_issue_types("PROJ").await.unwrap();
+        assert_eq!(types.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_project_issue_types_encodes_the_project_key() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/createmeta/A%20B/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total": 0, "issueTypes": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert!(client
+            .get_project_issue_types("A B")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_project_reads_details_and_issue_types() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ"))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "description,lead,issueTypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10002",
+                    "key": "PROJ",
+                    "name": "Project",
+                    "description": "What we build.",
+                    "projectTypeKey": "software",
+                    "style": "next-gen",
+                    "lead": {"displayName": "Alice", "accountId": "a-1"},
+                    "issueTypes": [
+                        {"id": "10112", "name": "Epic", "subtask": false, "hierarchyLevel": 1},
+                        {"id": "10113", "name": "Subtask", "subtask": true, "hierarchyLevel": -1}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let project = client.get_project("PROJ").await.unwrap();
+        assert_eq!(project.id, "10002");
+        assert_eq!(project.description.as_deref(), Some("What we build."));
+        assert_eq!(project.project_type.as_deref(), Some("software"));
+        assert_eq!(project.style.as_deref(), Some("next-gen"));
+        assert_eq!(project.lead.as_deref(), Some("Alice"));
+        let names: Vec<&str> = project
+            .issue_types
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(names, ["Epic", "Subtask"]);
+    }
+
+    #[tokio::test]
+    async fn get_project_minimal_and_blank_description() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "1", "key": "PROJ", "name": "P", "description": "  "
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let project = client.get_project("PROJ").await.unwrap();
+        assert!(project.description.is_none());
+        assert!(project.lead.is_none());
+        assert!(project.issue_types.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_project_not_found_surfaces_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/NOPE"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No project"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_project("NOPE").await.unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn get_project_statuses_groups_by_issue_type() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/statuses",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "id": "10114",
+                        "name": "Task",
+                        "subtask": false,
+                        "statuses": [
+                            {"id": "1", "name": "To Do", "statusCategory": {"key": "new"}},
+                            {"id": "3", "name": "Done", "statusCategory": {"key": "done"}}
+                        ]
+                    },
+                    {"id": "10113", "name": "Subtask", "subtask": true, "statuses": [
+                        {"id": "2", "name": "Blocked"}
+                    ]}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let by_type = client.get_project_statuses("PROJ").await.unwrap();
+        assert_eq!(by_type.len(), 2);
+        assert_eq!(by_type[0].issue_type, "Task");
+        assert_eq!(by_type[0].issue_type_id, "10114");
+        assert_eq!(by_type[0].statuses[1].name, "Done");
+        assert_eq!(by_type[0].statuses[1].category.as_deref(), Some("done"));
+        assert!(by_type[1].subtask);
+        assert!(by_type[1].statuses[0].category.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_project_statuses_error_surfaces_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/project/PROJ/statuses",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_project_statuses("PROJ").await.unwrap_err();
+        assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn get_priorities_pages_until_is_last() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/priority/search"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .and(wiremock::matchers::query_param("maxResults", "100"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": false,
+                    "values": [{
+                        "id": "1",
+                        "name": "Highest",
+                        "description": "Drop everything.",
+                        "isDefault": false
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/priority/search"))
+            .and(wiremock::matchers::query_param("startAt", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [{"id": "3", "name": "Medium", "description": "", "isDefault": true}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let priorities = client.get_priorities(None).await.unwrap();
+        assert_eq!(priorities.len(), 2);
+        assert_eq!(priorities[0].name, "Highest");
+        assert_eq!(
+            priorities[0].description.as_deref(),
+            Some("Drop everything.")
+        );
+        assert!(!priorities[0].is_default);
+        assert!(priorities[1].is_default);
+        assert!(priorities[1].description.is_none());
+        // No project was named, so no project was read and no filter sent.
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.url.query_pairs().all(|(k, _)| k != "projectId")));
+    }
+
+    #[tokio::test]
+    async fn get_priorities_of_a_project_filters_by_its_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/PROJ"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10002", "key": "PROJ", "name": "P"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/priority/search"))
+            .and(wiremock::matchers::query_param("projectId", "10002"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [{"id": "2", "name": "High"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let priorities = client.get_priorities(Some("PROJ")).await.unwrap();
+        assert_eq!(priorities.len(), 1);
+        assert_eq!(priorities[0].name, "High");
+    }
+
+    #[tokio::test]
+    async fn get_priorities_of_an_unknown_project_fails_before_the_search() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/project/NOPE"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No project"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/priority/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_priorities(Some("NOPE")).await.unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn get_resolutions_reads_the_search() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/resolution/search"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [
+                        {"id": "1", "name": "Fixed", "description": "Fixed in a build.", "isDefault": true},
+                        {"id": "2", "name": "Won't Fix"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let resolutions = client.get_resolutions().await.unwrap();
+        assert_eq!(resolutions.len(), 2);
+        assert!(resolutions[0].is_default);
+        assert_eq!(resolutions[1].name, "Won't Fix");
+        assert!(!resolutions[1].is_default);
+    }
+
+    #[tokio::test]
+    async fn get_resolutions_without_is_last_pages_to_the_total() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/resolution/search"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"total": 2, "values": [{"id": "1", "name": "Fixed"}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/resolution/search"))
+            .and(wiremock::matchers::query_param("startAt", "1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"total": 2, "values": [{"id": "2", "name": "Done"}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert_eq!(client.get_resolutions().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn get_resolutions_error_surfaces_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/resolution/search"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_resolutions().await.unwrap_err();
+        assert!(err.to_string().contains("500"));
+    }
+
+    #[test]
+    fn is_last_counted_page_cases() {
+        assert!(is_last_counted_page(0, 10, Some(20)));
+        assert!(is_last_counted_page(5, 20, Some(20)));
+        assert!(!is_last_counted_page(5, 10, Some(20)));
+        assert!(is_last_counted_page(5, 5, None));
+        assert!(!is_last_counted_page(PAGE_SIZE as usize, 100, None));
     }
 
     #[tokio::test]
@@ -7890,107 +8431,56 @@ impl AtlassianClient {
     /// Fetches field metadata for creating a JIRA issue of a given project
     /// and issue type.
     ///
-    /// `GET /rest/api/3/issue/createmeta?projectKeys={p}&issuetypeNames={t}&expand=projects.issuetypes.fields`
-    /// returns fields on the create screen, which is the write-time source
-    /// of truth for custom-field resolution prior to issue creation.
+    /// Reads the create screen through
+    /// [`get_create_screen_fields`](Self::get_create_screen_fields), the
+    /// write-time source of truth for custom-field resolution prior to issue
+    /// creation.
     pub async fn get_createmeta(&self, project_key: &str, issue_type: &str) -> Result<EditMeta> {
-        let base = format!("{}/rest/api/3/issue/createmeta", self.instance_url);
-        let url = reqwest::Url::parse_with_params(
-            &base,
-            &[
-                ("projectKeys", project_key),
-                ("issuetypeNames", issue_type),
-                ("expand", "projects.issuetypes.fields"),
-            ],
-        )
-        .context("Failed to build JIRA createmeta URL")?;
-
-        let response = self
-            .get_json(url.as_str())
-            .await
-            .context("Failed to send createmeta request to JIRA API")?;
-
-        let raw: JiraCreateMetaResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse JIRA createmeta response",
-        )
-        .await?;
-
-        let Some(project) = raw.projects.into_iter().next() else {
-            return Ok(EditMeta::default());
-        };
-        let Some(issuetype) = project.issuetypes.into_iter().next() else {
-            return Ok(EditMeta::default());
-        };
-
-        Ok(edit_meta_from_raw_fields(issuetype.fields))
+        let fields: Vec<(String, JiraEditMetaField)> = self
+            .get_create_screen_fields(project_key, issue_type)
+            .await?;
+        Ok(edit_meta_from_raw_fields(fields.into_iter().collect()))
     }
 
     /// Introspects the create screen for a project + issue type, returning each
     /// field with its `required` flag, schema type, allowed values, and default.
     ///
-    /// `GET /rest/api/3/issue/createmeta?projectKeys={p}&issuetypeNames={t}&expand=projects.issuetypes.fields`
-    /// — the same endpoint as [`get_createmeta`](Self::get_createmeta), parsed
-    /// for the full field metadata an agent needs to prompt before creating.
+    /// Reads the same create screen as [`get_createmeta`](Self::get_createmeta),
+    /// parsed for the full field metadata an agent needs to prompt before
+    /// creating.
     pub async fn get_project_create_meta(
         &self,
         project_key: &str,
         issue_type: &str,
     ) -> Result<CreateMeta> {
-        let base = format!("{}/rest/api/3/issue/createmeta", self.instance_url);
-        let url = reqwest::Url::parse_with_params(
-            &base,
-            &[
-                ("projectKeys", project_key),
-                ("issuetypeNames", issue_type),
-                ("expand", "projects.issuetypes.fields"),
-            ],
-        )
-        .context("Failed to build JIRA createmeta URL")?;
-
-        let response = self
-            .get_json(url.as_str())
-            .await
-            .context("Failed to send createmeta request to JIRA API")?;
-
-        let raw: JiraCreateMetaFullResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse JIRA createmeta response",
-        )
-        .await?;
+        let raw: Vec<(String, JiraCreateMetaFieldRaw)> = self
+            .get_create_screen_fields(project_key, issue_type)
+            .await?;
 
         let mut fields: Vec<CreateMetaField> = raw
-            .projects
             .into_iter()
-            .next()
-            .and_then(|p| p.issuetypes.into_iter().next())
-            .map(|it| {
-                it.fields
-                    .into_iter()
-                    .map(|(field_id, field)| {
-                        let schema = field.schema.unwrap_or(JiraCreateMetaSchemaRaw {
-                            kind: None,
-                            items: None,
-                            custom: None,
-                        });
-                        CreateMetaField {
-                            field_id,
-                            name: field.name.unwrap_or_default(),
-                            required: field.required,
-                            schema_type: schema.kind.unwrap_or_default(),
-                            items: schema.items,
-                            custom: schema.custom,
-                            allowed_values: field
-                                .allowed_values
-                                .into_iter()
-                                .map(JiraAllowedValueRaw::into_allowed_value)
-                                .collect(),
-                            default_value: field.default_value,
-                        }
-                    })
-                    .collect()
+            .map(|(field_id, field)| {
+                let schema = field.schema.unwrap_or(JiraCreateMetaSchemaRaw {
+                    kind: None,
+                    items: None,
+                    custom: None,
+                });
+                CreateMetaField {
+                    field_id,
+                    name: field.name.unwrap_or_default(),
+                    required: field.required,
+                    schema_type: schema.kind.unwrap_or_default(),
+                    items: schema.items,
+                    custom: schema.custom,
+                    allowed_values: field
+                        .allowed_values
+                        .into_iter()
+                        .map(JiraAllowedValueRaw::into_allowed_value)
+                        .collect(),
+                    default_value: field.default_value,
+                }
             })
-            .unwrap_or_default();
+            .collect();
 
         // Required fields first, then alphabetically by name for stable output.
         fields.sort_by(|a, b| {
@@ -8004,6 +8494,256 @@ impl AtlassianClient {
             issue_type: issue_type.to_string(),
             fields,
         })
+    }
+
+    /// Reads the create screen of a project and issue type: every field with
+    /// its ID, parsed as `T`.
+    ///
+    /// Resolves the issue type name to its ID with
+    /// [`find_create_issue_type`](Self::find_create_issue_type), then pages
+    /// `GET /rest/api/3/issue/createmeta/{project}/issuetypes/{issueTypeId}`.
+    /// These replace the deprecated `GET /rest/api/3/issue/createmeta`.
+    async fn get_create_screen_fields<T: serde::de::DeserializeOwned>(
+        &self,
+        project_key: &str,
+        issue_type: &str,
+    ) -> Result<Vec<(String, T)>> {
+        let issue_type = self.find_create_issue_type(project_key, issue_type).await?;
+        let base = format!(
+            "{}/rest/api/3/issue/createmeta/{}/issuetypes/{}",
+            self.instance_url,
+            path_segment("project key", project_key)?,
+            path_segment("issue type ID", &issue_type.id)?
+        );
+
+        let mut fields = Vec::new();
+        loop {
+            let url = format!("{base}?startAt={}&maxResults={PAGE_SIZE}", fields.len());
+            let response = self
+                .get_json(&url)
+                .await
+                .context("Failed to send createmeta request to JIRA API")?;
+            let page: JiraCreateMetaFieldsPage<T> = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA createmeta response",
+            )
+            .await?;
+            let page_count = page.fields.len();
+            fields.extend(page.fields.into_iter().map(|e| (e.field_id, e.field)));
+            if is_last_counted_page(page_count, fields.len(), page.total) {
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    /// The issue type of a project that a create names: the one whose name is
+    /// `issue_type`, else the one whose name differs from it only in case.
+    ///
+    /// # Errors
+    ///
+    /// When the project has no such issue type that the caller may create,
+    /// naming the ones it has.
+    async fn find_create_issue_type(
+        &self,
+        project_key: &str,
+        issue_type: &str,
+    ) -> Result<JiraIssueType> {
+        let mut types = self.get_project_issue_types(project_key).await?;
+        let wanted = issue_type.to_lowercase();
+        let found = types
+            .iter()
+            .position(|t| t.name == issue_type)
+            .or_else(|| types.iter().position(|t| t.name.to_lowercase() == wanted));
+        if let Some(index) = found {
+            return Ok(types.swap_remove(index));
+        }
+        if types.is_empty() {
+            anyhow::bail!(
+                "Issue type {issue_type:?} not found: project {project_key} has no issue types \
+                 you may create"
+            );
+        }
+        let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
+        anyhow::bail!(
+            "Issue type {issue_type:?} not found in project {project_key}; the issue types you \
+             may create there are: {}",
+            names.join(", ")
+        )
+    }
+
+    /// Lists the issue types that can be created in a project.
+    ///
+    /// Pages `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes`,
+    /// which needs the create issues permission: the result is the types the
+    /// caller may create.
+    pub async fn get_project_issue_types(&self, project_key: &str) -> Result<Vec<JiraIssueType>> {
+        let base = format!(
+            "{}/rest/api/3/issue/createmeta/{}/issuetypes",
+            self.instance_url,
+            path_segment("project key", project_key)?
+        );
+
+        let mut types = Vec::new();
+        loop {
+            let url = format!("{base}?startAt={}&maxResults={PAGE_SIZE}", types.len());
+            let response = self.get_json(&url).await?;
+            let page: JiraCreateMetaIssueTypesPage = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA issue types response",
+            )
+            .await?;
+            let page_count = page.issue_types.len();
+            types.extend(
+                page.issue_types
+                    .into_iter()
+                    .map(JiraIssueTypeEntry::into_issue_type),
+            );
+            if is_last_counted_page(page_count, types.len(), page.total) {
+                break;
+            }
+        }
+        Ok(types)
+    }
+
+    /// Fetches one project's details: description, type, lead and issue types.
+    ///
+    /// `GET /rest/api/3/project/{projectIdOrKey}?expand=description,lead,issueTypes`.
+    pub async fn get_project(&self, project_key: &str) -> Result<JiraProjectDetails> {
+        let url = format!(
+            "{}/rest/api/3/project/{}?expand=description,lead,issueTypes",
+            self.instance_url,
+            path_segment("project key", project_key)?
+        );
+        let response = self.get_json(&url).await?;
+        let entry: JiraProjectDetailsEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA project response",
+        )
+        .await?;
+        Ok(JiraProjectDetails {
+            id: entry.id,
+            key: entry.key,
+            name: entry.name,
+            description: entry.description.filter(|d| !d.trim().is_empty()),
+            project_type: entry.project_type_key,
+            style: entry.style,
+            lead: entry.lead.and_then(|l| l.display_name),
+            issue_types: entry
+                .issue_types
+                .into_iter()
+                .map(JiraIssueTypeEntry::into_issue_type)
+                .collect(),
+        })
+    }
+
+    /// Lists a project's statuses, grouped by issue type.
+    ///
+    /// `GET /rest/api/3/project/{projectIdOrKey}/statuses`.
+    pub async fn get_project_statuses(
+        &self,
+        project_key: &str,
+    ) -> Result<Vec<JiraIssueTypeStatuses>> {
+        let url = format!(
+            "{}/rest/api/3/project/{}/statuses",
+            self.instance_url,
+            path_segment("project key", project_key)?
+        );
+        let response = self.get_json(&url).await?;
+        let entries: Vec<JiraProjectStatusesEntry> = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA project statuses response",
+        )
+        .await?;
+        Ok(entries
+            .into_iter()
+            .map(|e| JiraIssueTypeStatuses {
+                issue_type_id: e.id,
+                issue_type: e.name,
+                subtask: e.subtask,
+                statuses: e
+                    .statuses
+                    .into_iter()
+                    .map(|s| JiraStatus {
+                        id: s.id,
+                        name: s.name,
+                        category: s.status_category.and_then(|c| c.key),
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// Lists issue priorities: all of them, or those of one project.
+    ///
+    /// Pages `GET /rest/api/3/priority/search`. That endpoint filters by
+    /// project ID, so a project is first resolved with
+    /// [`get_project`](Self::get_project).
+    pub async fn get_priorities(&self, project_key: Option<&str>) -> Result<Vec<JiraPriority>> {
+        let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
+        if let Some(key) = project_key {
+            let project = self.get_project(key).await?;
+            base.push_str(&format!("?projectId={}", query_value(&project.id)));
+        }
+        Ok(self
+            .get_list_values(&base, "Failed to parse JIRA priorities response")
+            .await?
+            .into_iter()
+            .map(|v| JiraPriority {
+                id: v.id,
+                name: v.name,
+                description: v.description.filter(|d| !d.trim().is_empty()),
+                is_default: v.is_default,
+            })
+            .collect())
+    }
+
+    /// Lists issue resolutions.
+    ///
+    /// Pages `GET /rest/api/3/resolution/search`.
+    pub async fn get_resolutions(&self) -> Result<Vec<JiraResolution>> {
+        let base = format!("{}/rest/api/3/resolution/search", self.instance_url);
+        Ok(self
+            .get_list_values(&base, "Failed to parse JIRA resolutions response")
+            .await?
+            .into_iter()
+            .map(|v| JiraResolution {
+                id: v.id,
+                name: v.name,
+                description: v.description.filter(|d| !d.trim().is_empty()),
+                is_default: v.is_default,
+            })
+            .collect())
+    }
+
+    /// Pages a `priority/search` or `resolution/search` URL to the end.
+    /// `context` is the error message for a response that does not parse.
+    async fn get_list_values(
+        &self,
+        base: &str,
+        context: &'static str,
+    ) -> Result<Vec<JiraListValueEntry>> {
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let mut values = Vec::new();
+        loop {
+            let url = format!(
+                "{base}{separator}startAt={}&maxResults={PAGE_SIZE}",
+                values.len()
+            );
+            let response = self.get_json(&url).await?;
+            let page: JiraListValuesPage =
+                Self::parse_json(Self::ensure_success(response).await?, context).await?;
+            let page_count = page.values.len();
+            values.extend(page.values);
+            let last = match page.is_last {
+                Some(is_last) => is_last || page_count == 0,
+                None => is_last_counted_page(page_count, values.len(), page.total),
+            };
+            if last {
+                break;
+            }
+        }
+        Ok(values)
     }
 
     /// Lists comments on a JIRA issue with auto-pagination.
@@ -10878,11 +11618,29 @@ mod transport_tests {
         .await;
         client(&server).get_editmeta("P-1").await.unwrap();
 
-        let screen = json(serde_json::json!({"projects": []}));
-        let server = rate_limited_once("GET", "/rest/api/3/issue/createmeta", screen.clone()).await;
+        let types =
+            json(serde_json::json!({"total": 1, "issueTypes": [{"id": "1", "name": "Task"}]}));
+        let screen = json(serde_json::json!({"total": 0, "fields": []}));
+        let server = rate_limited_once(
+            "GET",
+            "/rest/api/3/issue/createmeta/P/issuetypes",
+            types.clone(),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/P/issuetypes/1"))
+            .respond_with(screen.clone())
+            .mount(&server)
+            .await;
         client(&server).get_createmeta("P", "Task").await.unwrap();
 
-        let server = rate_limited_once("GET", "/rest/api/3/issue/createmeta", screen).await;
+        let server =
+            rate_limited_once("GET", "/rest/api/3/issue/createmeta/P/issuetypes/1", screen).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/P/issuetypes"))
+            .respond_with(types)
+            .mount(&server)
+            .await;
         client(&server)
             .get_project_create_meta("P", "Task")
             .await

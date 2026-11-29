@@ -4369,24 +4369,20 @@ mod tests {
     #[tokio::test]
     async fn project_create_meta_yaml_returns_yaml() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "customfield_1": {
-                                "name": "Work Type",
-                                "required": true,
-                                "schema": {"type": "option"},
-                                "allowedValues": [{"id": "1", "value": "Planned"}]
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_1": {
+                    "name": "Work Type",
+                    "required": true,
+                    "schema": {"type": "option"},
+                    "allowedValues": [{"id": "1", "value": "Planned"}]
+                }
+            }),
+        )
+        .await;
         let client = mock_client(&server.uri());
         let yaml = project_create_meta_yaml(&client, "PROJ", "Task")
             .await
@@ -4400,7 +4396,7 @@ mod tests {
     async fn project_create_meta_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
+            .and(path("/rest/api/3/issue/createmeta/PROJ/issuetypes"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
             .mount(&server)
             .await;
@@ -4423,23 +4419,19 @@ mod tests {
         use rmcp::handler::server::wrapper::Parameters;
 
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/createmeta"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "summary": {
-                                "name": "Summary",
-                                "required": true,
-                                "schema": {"type": "string"}
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {
+                    "name": "Summary",
+                    "required": true,
+                    "schema": {"type": "string"}
+                }
+            }),
+        )
+        .await;
 
         let guard = EnvGuard::take();
         let _home = guard.set_credentials(&server.uri());

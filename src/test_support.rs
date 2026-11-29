@@ -68,6 +68,65 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
+/// The issue type ID that [`mount_create_screen`] gives its issue type.
+pub(crate) const CREATE_SCREEN_ISSUE_TYPE_ID: &str = "10001";
+
+/// Mocks the two reads a Jira create screen comes from: project `project`
+/// can create one issue type, `issue_type`, with ID
+/// [`CREATE_SCREEN_ISSUE_TYPE_ID`], and its create screen has `fields`.
+///
+/// `fields` maps each field ID to the field's metadata; each field is sent
+/// with its `fieldId`, as `GET /rest/api/3/issue/createmeta/{project}/issuetypes/{id}`
+/// sends it.
+pub(crate) async fn mount_create_screen(
+    server: &wiremock::MockServer,
+    project: &str,
+    issue_type: &str,
+    fields: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/3/issue/createmeta/{project}/issuetypes"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 100,
+                "total": 1,
+                "issueTypes": [
+                    {"id": CREATE_SCREEN_ISSUE_TYPE_ID, "name": issue_type, "subtask": false}
+                ]
+            })),
+        )
+        .mount(server)
+        .await;
+
+    let fields: Vec<serde_json::Value> = fields
+        .as_object()
+        .expect("fields must be an object keyed by field ID")
+        .iter()
+        .map(|(id, field)| {
+            let mut field = field.clone();
+            field["fieldId"] = serde_json::Value::String(id.clone());
+            field
+        })
+        .collect();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/3/issue/createmeta/{project}/issuetypes/{CREATE_SCREEN_ISSUE_TYPE_ID}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 100,
+                "total": fields.len(),
+                "fields": fields
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Process-wide mutex serialising every test in the crate that mutates the
 /// global `HOME` environment variable, or any credential env var whose
 /// resolution depends on it (`dirs::home_dir()` /

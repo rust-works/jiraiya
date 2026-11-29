@@ -523,23 +523,19 @@ mod tests {
     /// with one option field, and returns its result with the requests made.
     async fn dry_run_with_field(field: &str) -> (Result<()>, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .and(wiremock::matchers::query_param("projectKeys", "PROJ"))
-            .and(wiremock::matchers::query_param("issuetypeNames", "Task"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "projects": [{"issuetypes": [{"fields": {
-                        "customfield_10001": {
-                            "name": "Flagged",
-                            "schema": {"type": "array", "items": "option"},
-                            "allowedValues": [{"value": "Impediment"}]
-                        }
-                    }}]}]
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_10001": {
+                    "name": "Flagged",
+                    "schema": {"type": "array", "items": "option"},
+                    "allowedValues": [{"value": "Impediment"}]
+                }
+            }),
+        )
+        .await;
 
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
@@ -562,8 +558,9 @@ mod tests {
     async fn dry_run_checks_set_fields_against_the_create_screen() {
         let (result, requests) = dry_run_with_field("Flagged=Impediment").await;
         result.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method.as_str(), "GET");
+        // The create screen's two reads (issue types, then fields), no POST.
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     #[tokio::test]
@@ -575,7 +572,7 @@ mod tests {
             let (result, requests) = dry_run_with_field(field).await;
             let err = format!("{:#}", result.unwrap_err());
             assert!(err.contains(wanted), "{field}: {err}");
-            assert_eq!(requests.len(), 1);
+            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
         }
     }
 
@@ -940,28 +937,21 @@ mod tests {
     async fn run_create_with_custom_scalar_fetches_createmeta_and_merges_payload() {
         let server = wiremock::MockServer::start().await;
 
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
-            .and(wiremock::matchers::query_param("projectKeys", "PROJ"))
-            .and(wiremock::matchers::query_param("issuetypeNames", "Task"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "projects": [{
-                    "issuetypes": [{
-                        "fields": {
-                            "customfield_10001": {
-                                "name": "Planned / Unplanned Work",
-                                "schema": {
-                                    "type": "option",
-                                    "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
-                                }
-                            }
-                        }
-                    }]
-                }]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "customfield_10001": {
+                    "name": "Planned / Unplanned Work",
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"
+                    }
+                }
+            }),
+        )
+        .await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue"))
