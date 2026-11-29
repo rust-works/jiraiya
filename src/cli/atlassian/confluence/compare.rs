@@ -42,7 +42,7 @@ pub struct CompareCommand {
     pub detail: DetailArg,
 
     /// Top-level fields to include. Comma-separated. Accepted values:
-    /// `body`, `title`, `labels`, `metadata`. Defaults to `body,title,metadata`.
+    /// `body`, `title`, `metadata`. Defaults to `body,title,metadata`.
     #[arg(long, default_value = "body,title,metadata")]
     pub include: String,
 
@@ -196,11 +196,14 @@ pub async fn run_compare(
     instance_url: &str,
     cmd: &CompareCommand,
 ) -> Result<CompareOutput> {
+    // An unknown or refused include fails before any request.
+    let includes = parse_includes(&cmd.include)?;
+
     // 1. List versions (single fetch — feeds both `from` and `to` resolvers).
-    //    Cap at 200 versions; pages with deeper history must use explicit
-    //    numeric refs.
+    //    The whole history is listed, so every selector reaches every
+    //    version, however old.
     let (versions, _truncated) = api
-        .list_page_versions(&cmd.id, None, 200)
+        .list_page_versions(&cmd.id, None, 0)
         .await
         .context("Failed to list page versions")?;
     if versions.is_empty() {
@@ -254,7 +257,6 @@ pub async fn run_compare(
     };
 
     // 7. Build filter and renderer arguments.
-    let includes = parse_includes(&cmd.include)?;
     let filter = Filter {
         sections: cmd.filter_sections.clone(),
         min_change_chars: cmd.min_change_chars,
@@ -314,7 +316,13 @@ fn parse_includes(spec: &str) -> Result<Includes> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "body" => inc.body = true,
             "title" => inc.title = true,
-            "labels" => inc.labels = true,
+            // Confluence keeps no history of a page's labels, so there is
+            // nothing to compare.
+            "labels" => {
+                return Err(anyhow!(
+                    "Labels cannot be compared: Confluence keeps no history of a page's labels"
+                ))
+            }
             "metadata" => inc.metadata = true,
             "" => {}
             other => return Err(anyhow!("Unknown include flag \"{other}\"")),
@@ -487,6 +495,51 @@ mod tests {
         }
     }
 
+    /// Issue #88: only the newest 200 versions were listed, so older ones
+    /// could not be selected.
+    #[tokio::test]
+    async fn selectors_reach_versions_older_than_the_newest_200() {
+        let (server, api) = setup_api().await;
+        let versions = |numbers: std::ops::RangeInclusive<u32>| {
+            json!(numbers
+                .rev()
+                .map(|n| json!({"number": n}))
+                .collect::<Vec<_>>())
+        };
+        for (cursor, numbers, next) in [
+            (None, 106..=205, Some("c1")),
+            (Some("c1"), 6..=105, Some("c2")),
+            (Some("c2"), 1..=5, None),
+        ] {
+            let mut body = json!({ "results": versions(numbers) });
+            if let Some(next) = next {
+                body["_links"] = json!({
+                    "next": format!("/wiki/api/v2/pages/12/versions?cursor={next}&limit=100")
+                });
+            }
+            let mut mock = wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12/versions"));
+            mock = match cursor {
+                Some(cursor) => mock.and(wiremock::matchers::query_param("cursor", cursor)),
+                None => mock.and(wiremock::matchers::query_param_is_missing("cursor")),
+            };
+            mock.respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mount_page(&server, "12", 1, "T", "old").await;
+        mount_page(&server, "12", 205, "T", "new").await;
+        mount_space(&server).await;
+
+        let mut command = cmd("12");
+        command.from = "1".to_string();
+        let out = run_compare(&api, &server.uri(), &command).await.unwrap();
+        let versions = out.versions.unwrap();
+        assert_eq!(versions.from.number, 1);
+        assert_eq!(versions.to.number, 205);
+    }
+
     #[test]
     fn parse_includes_default_set() {
         let inc = parse_includes("body,title,metadata").unwrap();
@@ -495,10 +548,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_includes_with_labels() {
-        let inc = parse_includes("body,labels").unwrap();
-        assert!(inc.body && inc.labels);
-        assert!(!inc.title && !inc.metadata);
+    fn parse_includes_refuses_labels() {
+        // Issue #88: the label lists were always empty.
+        let err = parse_includes("body,labels").unwrap_err();
+        assert!(err.to_string().contains("no history"), "{err}");
     }
 
     #[test]
@@ -677,9 +730,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_includes_all_four_flags() {
-        let inc = parse_includes("body,title,labels,metadata").unwrap();
-        assert!(inc.body && inc.title && inc.labels && inc.metadata);
+    fn parse_includes_all_three_flags() {
+        let inc = parse_includes("body,title,metadata").unwrap();
+        assert!(inc.body && inc.title && inc.metadata && !inc.labels);
     }
 
     // ── version_info_for: hit and miss ────────────────────────────

@@ -705,8 +705,8 @@ pub struct ConfluenceCompareParams {
     #[serde(default)]
     pub detail: Option<String>,
     /// Top-level fields to include. Comma-separated. Accepted values:
-    /// `"body"`, `"title"`, `"labels"`, `"metadata"`. Defaults to
-    /// `"body,title,metadata"`.
+    /// `"body"`, `"title"`, `"metadata"`. Defaults to
+    /// `"body,title,metadata"`. Labels have no history to compare.
     #[serde(default)]
     pub include: Option<String>,
     /// Collapse runs of whitespace before diffing. Defaults to `true`.
