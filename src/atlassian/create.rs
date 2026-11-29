@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_types::PageStatus;
+use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::custom_fields::{merge_set_field_overrides, resolve_custom_fields};
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
@@ -243,8 +243,8 @@ pub struct ResolvedConfluenceCreate {
 ///
 /// Expects the strict form `confluence_read` emits. Precedence is
 /// override → frontmatter. The frontmatter `status` decides between a
-/// published page (`current`, or none) and a `draft`; any other status is
-/// rejected.
+/// published page (`current`, none, or the `historical` of a document read at
+/// an older version) and a `draft`; any other status is rejected.
 pub fn resolve_confluence_create(
     document: &str,
     override_space: Option<&str>,
@@ -262,6 +262,7 @@ pub fn resolve_confluence_create(
 
     let status = match fm.status.as_deref().map(str::trim) {
         None | Some("") => PageStatus::Current,
+        Some(wanted) if wanted.eq_ignore_ascii_case(HISTORICAL_STATUS) => PageStatus::Current,
         Some(wanted) => PageStatus::parse(wanted).ok_or_else(|| {
             anyhow::anyhow!(
                 "A page cannot be created with `status: {wanted}`: use `current` or `draft`, or \
@@ -399,6 +400,7 @@ mod tests {
             ("status: current\n", PageStatus::Current),
             ("status: draft\n", PageStatus::Draft),
             ("status: Draft\n", PageStatus::Draft),
+            ("status: historical\n", PageStatus::Current),
         ] {
             let doc = CONF_DOC.replace("space_key: ENG\n", &format!("space_key: ENG\n{line}"));
             let r = resolve_confluence_create(&doc, None, None, None).unwrap();

@@ -130,6 +130,13 @@ A trashed or archived page is not written, and the command fails. Confluence
 would answer an update of a trashed page by restoring it and discarding the new
 title and body. Restore the page in Confluence first, then read it again.
 
+#### Older Versions
+
+A document read with `confluence read --version` says `status: historical`.
+That describes the version it was read from, so a write ignores it and leaves
+the version check to refuse the document. Add `--ignore-version` to restore the
+older body and title.
+
 #### Version Conflicts
 
 `version` is an optimistic lock. A document read at version 3 is written only
@@ -218,7 +225,8 @@ body and/or frontmatter, and send the whole document back as a create.
   both `document` and `description`/`content` is an error.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
-which creates a draft. Any other status, such as `trashed`, is an error.
+which creates a draft. The `historical` status of an older version publishes
+too. Any other status, such as `trashed`, is an error.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an
