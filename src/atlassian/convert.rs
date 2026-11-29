@@ -15,12 +15,13 @@ use crate::atlassian::directive::{
 };
 use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
 
+mod cards;
 mod escape;
 
 use escape::{
     append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
-    shield_quoted_values, unescape_destination, unescape_directive_text,
-    url_safe_in_bracket_content, InlineBuf, Place, BRACKET_CHARS, EMPHASIS_CHARS,
+    shield_quoted_values, unescape_destination, unescape_directive_text, InlineBuf, Place,
+    BRACKET_CHARS, EMPHASIS_CHARS,
 };
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
@@ -489,7 +490,7 @@ impl<'a> MarkdownParser<'a> {
                 node
             } else if let Some(node) = self.try_list()? {
                 node
-            } else if let Some(node) = self.try_leaf_directive() {
+            } else if let Some(node) = self.try_leaf_directive()? {
                 node
             } else if let Some(node) = self.try_image() {
                 node
@@ -1360,57 +1361,15 @@ impl<'a> MarkdownParser<'a> {
         Ok((cell, i))
     }
 
-    fn try_leaf_directive(&mut self) -> Option<AdfNode> {
+    fn try_leaf_directive(&mut self) -> Result<Option<AdfNode>> {
         let line = self.current_line();
-        let d = try_parse_leaf_directive(line)?;
+        let Some(d) = try_parse_leaf_directive(line) else {
+            return Ok(None);
+        };
 
         let node = match d.name.as_str() {
-            "card" => {
-                let content = d.content.as_deref().unwrap_or("");
-                // Prefer the `url` attribute when present; fall back to the
-                // bracketed content.  The attribute form is used when the URL
-                // contains characters that would otherwise break
-                // `::card[URL]` parsing.
-                let url = match d.attrs.as_ref().and_then(|a| a.get("url")) {
-                    Some(u) => u,
-                    None => content,
-                };
-                let mut node = AdfNode::block_card(url);
-                // Pass through layout/width attrs
-                if let Some(ref attrs) = d.attrs {
-                    if let Some(ref mut node_attrs) = node.attrs {
-                        if let Some(layout) = attrs.get("layout") {
-                            node_attrs["layout"] = serde_json::Value::String(layout.to_string());
-                        }
-                        if let Some(width) = attrs.get("width") {
-                            if let Ok(w) = width.parse::<u64>() {
-                                node_attrs["width"] = serde_json::json!(w);
-                            }
-                        }
-                    }
-                }
-                node
-            }
-            "embed" => {
-                // As for cards, a `url` attribute takes the place of a URL the
-                // brackets cannot hold.
-                let url = match d.attrs.as_ref().and_then(|a| a.get("url")) {
-                    Some(u) => u,
-                    None => d.content.as_deref().unwrap_or(""),
-                };
-                let layout = d.attrs.as_ref().and_then(|a| a.get("layout"));
-                let original_height = d
-                    .attrs
-                    .as_ref()
-                    .and_then(|a| a.get("originalHeight"))
-                    .and_then(|v| v.parse::<f64>().ok());
-                let width = d
-                    .attrs
-                    .as_ref()
-                    .and_then(|a| a.get("width"))
-                    .and_then(|w| w.parse::<f64>().ok());
-                AdfNode::embed_card(url, layout, original_height, width)
-            }
+            "card" => cards::parse_card("blockCard", &d)?,
+            "embed" => cards::parse_card("embedCard", &d)?,
             "extension" => {
                 let ext_type = d.attrs.as_ref().and_then(|a| a.get("type")).unwrap_or("");
                 let ext_key = d.attrs.as_ref().and_then(|a| a.get("key")).unwrap_or("");
@@ -1440,11 +1399,11 @@ impl<'a> MarkdownParser<'a> {
                 pass_through_local_id(&d.attrs, &mut node);
                 node
             }
-            _ => return None,
+            _ => return Ok(None),
         };
 
         self.advance();
-        Some(node)
+        Ok(Some(node))
     }
 
     fn try_image(&mut self) -> Option<AdfNode> {
@@ -3070,20 +3029,8 @@ fn try_dispatch_inline_directive(
     let plain = || unescape_directive_text(content);
 
     let node = match d.name.as_str() {
-        "card" => {
-            // Prefer the `url` attribute when present; fall back to the
-            // bracketed content.  The attribute form is used when the URL
-            // contains characters (such as `]` or `\n`) that would otherwise
-            // break `:card[URL]` parsing.
-            let url = d
-                .attrs
-                .as_ref()
-                .and_then(|a| a.get("url"))
-                .unwrap_or(content);
-            let mut node = AdfNode::inline_card(url);
-            pass_through_local_id(&d.attrs, &mut node);
-            node
-        }
+        // A card that cannot be read is left as the text it is.
+        "card" => cards::parse_card("inlineCard", &d).ok()?,
         "status" => {
             let color = d
                 .attrs
@@ -3633,16 +3580,6 @@ fn render_block_children(children: &[AdfNode], output: &mut String, opts: &Rende
     }
 }
 
-/// Formats a float as an integer string when it has no fractional part,
-/// otherwise as a regular float string.
-fn fmt_f64_attr(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{}", v as i64)
-    } else {
-        v.to_string()
-    }
-}
-
 /// Parses a numeric attribute value string into a JSON number value that
 /// preserves the original integer/float distinction. Returns `None` if the
 /// string cannot be parsed as a number.
@@ -3902,61 +3839,10 @@ fn render_block_node_separated(
                 }
             }
         }
-        "blockCard" => {
-            if let Some(ref attrs) = node.attrs {
-                let url = attrs
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let mut attr_parts = Vec::new();
-                if url_safe_in_bracket_content(url) {
-                    output.push_str(&format!("::card[{url}]"));
-                } else {
-                    // URL would break `::card[URL]` parsing; use quoted attr form.
-                    output.push_str("::card[]");
-                    attr_parts.push(format_quoted("url", url));
-                }
-                if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("layout", layout));
-                }
-                if let Some(width) = attrs.get("width").and_then(serde_json::Value::as_u64) {
-                    attr_parts.push(format!("width={width}"));
-                }
-                if !attr_parts.is_empty() {
-                    output.push_str(&format!("{{{}}}", attr_parts.join(" ")));
-                }
-                output.push('\n');
-            }
-        }
-        "embedCard" => {
-            if let Some(ref attrs) = node.attrs {
-                let url = attrs
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let mut attr_parts = Vec::new();
-                if url_safe_in_bracket_content(url) {
-                    output.push_str(&format!("::embed[{url}]"));
-                } else {
-                    output.push_str("::embed[]");
-                    attr_parts.push(format_quoted("url", url));
-                }
-                if let Some(layout) = attrs.get("layout").and_then(serde_json::Value::as_str) {
-                    attr_parts.push(format_kv("layout", layout));
-                }
-                if let Some(h) = attrs
-                    .get("originalHeight")
-                    .and_then(serde_json::Value::as_f64)
-                {
-                    attr_parts.push(format!("originalHeight={}", fmt_f64_attr(h)));
-                }
-                if let Some(w) = attrs.get("width").and_then(serde_json::Value::as_f64) {
-                    attr_parts.push(format!("width={}", fmt_f64_attr(w)));
-                }
-                if !attr_parts.is_empty() {
-                    output.push_str(&format!("{{{}}}", attr_parts.join(" ")));
-                }
-                output.push('\n');
+        "blockCard" | "embedCard" => {
+            if !cards::render_block_card(node, output) {
+                render_unsupported_block(node, output);
+                return;
             }
         }
         "extension" => {
@@ -5060,6 +4946,9 @@ fn render_caption_content(content: &[AdfNode], output: &mut String, opts: &Rende
     output.push('\n');
 }
 
+/// The start of the directive that preserves an inline node as JSON.
+const UNSUPPORTED_INLINE: &str = ":adf-unsupported[]";
+
 /// Preserves an inline node that has no JFM form as JSON in an
 /// `:adf-unsupported[]{json="…"}` directive — the inline mirror of the
 /// block-level ```adf-unsupported``` fence (ADR-0029).  Read back by
@@ -5068,7 +4957,8 @@ fn render_caption_content(content: &[AdfNode], output: &mut String, opts: &Rende
 /// (issue #1117).
 fn render_unsupported_inline(node: &AdfNode, output: &mut String) {
     if let Ok(json) = serde_json::to_string(node) {
-        output.push_str(":adf-unsupported[]{");
+        output.push_str(UNSUPPORTED_INLINE);
+        output.push('{');
         output.push_str(&format_kv("json", &json));
         output.push('}');
     }
@@ -5144,12 +5034,14 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
             let mut body = String::new();
             render_non_text_inline_body(other, node, &mut body, opts);
 
+            // A node preserved as JSON carries its marks with it.
+            let preserved = body.starts_with(UNSUPPORTED_INLINE);
             let annotations: Vec<&AdfMark> = node
                 .marks
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .filter(|m| m.mark_type == "annotation")
+                .filter(|m| !preserved && m.mark_type == "annotation")
                 .collect();
 
             // Inside brackets, an attribute value's own must not be counted.
@@ -5203,27 +5095,8 @@ fn render_non_text_inline_body(
 ) {
     match node_type {
         "inlineCard" => {
-            if let Some(ref attrs) = node.attrs {
-                if let Some(url) = attrs.get("url").and_then(serde_json::Value::as_str) {
-                    let mut attr_parts = Vec::new();
-                    if url_safe_in_bracket_content(url) {
-                        output.push_str(":card[");
-                        output.push_str(url);
-                        output.push(']');
-                    } else {
-                        // URL would break `:card[URL]` parsing (e.g. contains an
-                        // unbalanced `]` or a newline).  Fall back to quoted
-                        // attribute form so the URL round-trips losslessly.
-                        output.push_str(":card[]");
-                        attr_parts.push(format_quoted("url", url));
-                    }
-                    maybe_push_local_id(attrs, &mut attr_parts, opts);
-                    if !attr_parts.is_empty() {
-                        output.push('{');
-                        output.push_str(&attr_parts.join(" "));
-                        output.push('}');
-                    }
-                }
+            if !cards::render_inline_card(node, output, opts) {
+                render_unsupported_inline(node, output);
             }
         }
         "emoji" => {
@@ -5747,6 +5620,7 @@ fn link_href(mark: &AdfMark) -> &str {
     duplicate_macro_attributes
 )]
 mod tests {
+    use super::escape::url_safe_in_bracket_content;
     use super::*;
 
     // ── adf_to_plain_text tests ─────────────────────────────────────
@@ -12536,7 +12410,7 @@ mod tests {
             )],
         };
         let md = adf_to_markdown(&doc).unwrap();
-        assert!(md.contains("::embed[https://figma.com/file/abc]{layout=wide width=80}"));
+        assert!(md.contains("::embed[https://figma.com/file/abc]{layout=wide width=80.0}"));
     }
 
     #[test]
@@ -12553,7 +12427,9 @@ mod tests {
         };
         let md = adf_to_markdown(&doc).unwrap();
         assert!(
-            md.contains("::embed[https://example.com]{layout=center originalHeight=732 width=100}"),
+            md.contains(
+                "::embed[https://example.com]{layout=center originalHeight=732.0 width=100.0}"
+            ),
             "expected originalHeight and width in md: {md}"
         );
     }
@@ -12638,6 +12514,79 @@ mod tests {
         let attrs = rt.content[0].attrs.as_ref().unwrap();
         assert_eq!(attrs["originalHeight"], 500.0);
         assert!(attrs.get("width").is_none());
+    }
+
+    #[test]
+    fn datasource_block_card_keeps_every_attribute() {
+        let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"blockCard","attrs":{
+            "url":"https://example.atlassian.net/issues/?jql=project%20%3D%20A",
+            "datasource":{"id":"ds-1","parameters":{"jql":"summary ~ \"it's\""},
+                "views":[{"type":"table","properties":{"columns":[{"key":"key","width":120}]}}]},
+            "layout":"center","width":100.0,"localId":"c-1"}},
+          {"type":"blockCard","attrs":{"datasource":{"id":"ds-1","parameters":{},
+                "views":[{"type":"table"}]}}}]}"#;
+        let doc: AdfDocument = serde_json::from_str(adf_json).unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert!(
+            md.contains("layout=center width=100.0 datasource='"),
+            "{md}"
+        );
+        assert!(md.contains("::card[]{datasource='"), "{md}");
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
+    }
+
+    #[test]
+    fn embed_card_without_a_layout_gets_the_default() {
+        for md in [
+            "::embed[https://example.com]",
+            "::embed[https://example.com]{width=50}",
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            assert_eq!(doc.content[0].attrs.as_ref().unwrap()["layout"], "center");
+        }
+    }
+
+    #[test]
+    fn embed_card_keeps_original_width_and_local_id() {
+        let md = "::embed[https://example.com]{layout=wrap-left originalHeight=360 \
+                  originalWidth=640.0 width=66.67 localId=e-1}";
+        let doc = markdown_to_adf(md).unwrap();
+        assert_eq!(
+            *doc.content[0].attrs.as_ref().unwrap(),
+            serde_json::json!({"url": "https://example.com", "layout": "wrap-left",
+                "originalHeight": 360, "originalWidth": 640.0, "width": 66.67, "localId": "e-1"})
+        );
+    }
+
+    #[test]
+    fn card_with_unreadable_json_is_an_error() {
+        let error = markdown_to_adf("::card[]{datasource='{broken'}").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`datasource` attribute of a card is not valid JSON"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn card_with_nothing_to_show_has_no_empty_url() {
+        let doc = markdown_to_adf("::card[]").unwrap();
+        assert_eq!(
+            *doc.content[0].attrs.as_ref().unwrap(),
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn card_with_an_unknown_attribute_is_preserved_as_json() {
+        let adf_json = r#"{"version":1,"type":"doc","content":[
+            {"type":"blockCard","attrs":{"url":"https://example.com","future":true}},
+            {"type":"paragraph","content":[
+                {"type":"inlineCard","attrs":{"url":"https://example.com","future":1}}]}]}"#;
+        let doc: AdfDocument = serde_json::from_str(adf_json).unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert!(md.contains("```adf-unsupported"), "{md}");
+        assert!(md.contains(":adf-unsupported[]"), "{md}");
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
     }
 
     #[test]

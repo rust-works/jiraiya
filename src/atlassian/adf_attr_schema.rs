@@ -217,21 +217,43 @@ const ENUM_MENTION_USER_TYPE: &[&str] = &["DEFAULT", "SPECIAL", "APP", "TEAM"];
 
 const ENUM_EXTENSION_LAYOUT: &[&str] = &["default", "wide", "full-width"];
 
+/// The layouts of `blockCard` and `embedCard`.
+const ENUM_CARD_LAYOUT: &[&str] = &[
+    "align-end",
+    "align-start",
+    "center",
+    "full-width",
+    "wide",
+    "wrap-left",
+    "wrap-right",
+];
+
 // Per-node entries. Each entry cites the upstream source file. Sorted
 // alphabetically by node type for diffability.
 type AttrEntry = (&'static str, AttrSchema);
 
 const ATTR_ENTRIES: &[AttrEntry] = &[
     // blockCard — definitions/blockCard_node
-    // upstream: { url?: string, data?: object }
-    // We accept either; both optional in our snapshot to keep round-trip
-    // tolerant of API responses that vary the shape.
+    // upstream: { url } | { data } | { datasource, url?, layout?, width? }
+    // Each is optional here; [`validate_card_source`] requires one of `url`,
+    // `data` and `datasource`.
     (
         "blockCard",
         AttrSchema {
             fields: &[
                 ("url", AttrType::Url, AttrPresence::Optional),
                 ("data", AttrType::Object, AttrPresence::Optional),
+                ("datasource", AttrType::Object, AttrPresence::Optional),
+                (
+                    "layout",
+                    AttrType::Enum(ENUM_CARD_LAYOUT),
+                    AttrPresence::Optional,
+                ),
+                (
+                    "width",
+                    AttrType::NumRange(0.0, f64::MAX),
+                    AttrPresence::Optional,
+                ),
             ],
         },
     ),
@@ -297,8 +319,8 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
                 ("url", AttrType::Url, AttrPresence::Required),
                 (
                     "layout",
-                    AttrType::Enum(ENUM_EXTENSION_LAYOUT),
-                    AttrPresence::Optional,
+                    AttrType::Enum(ENUM_CARD_LAYOUT),
+                    AttrPresence::Required,
                 ),
                 (
                     "width",
@@ -558,6 +580,7 @@ pub fn validate_attrs(
     let Some(schema) = attr_schema(node_type) else {
         return;
     };
+    validate_card_source(node_type, attrs, path, out);
 
     // Treat `Some(Null)` and missing object both as "absent".
     let attr_obj = match attrs {
@@ -614,6 +637,47 @@ pub fn validate_attrs(
                         path: path.to_vec(),
                     });
                 }
+            }
+        }
+    }
+}
+
+/// Reports a smart link card with nothing to show: `blockCard` needs one of
+/// `url`, `data` and `datasource`, `inlineCard` one of `url` and `data`, and a
+/// `datasource` needs its `id`, `parameters` and `views`.
+fn validate_card_source(
+    node_type: &str,
+    attrs: Option<&Value>,
+    path: &[usize],
+    out: &mut Vec<AdfSchemaViolation>,
+) {
+    let sources: &[&str] = match node_type {
+        "blockCard" => &["url", "data", "datasource"],
+        "inlineCard" => &["url", "data"],
+        _ => return,
+    };
+    let present = |value: Option<&Value>| value.is_some_and(|v| !v.is_null());
+    let mut missing = |attr_name: &str| {
+        out.push(AdfSchemaViolation::MissingAttr {
+            node_type: node_type.to_string(),
+            attr_name: attr_name.to_string(),
+            path: path.to_vec(),
+        });
+    };
+    if !sources
+        .iter()
+        .any(|key| present(attrs.and_then(|a| a.get(key))))
+    {
+        missing("url");
+    }
+    if let Some(datasource @ Value::Object(_)) = attrs.and_then(|a| a.get("datasource")) {
+        for (key, name) in [
+            ("id", "datasource.id"),
+            ("parameters", "datasource.parameters"),
+            ("views", "datasource.views"),
+        ] {
+            if !present(datasource.get(key)) {
+                missing(name);
             }
         }
     }
@@ -1006,8 +1070,9 @@ mod tests {
 
     #[test]
     fn embed_card_url_format() {
-        assert!(run("embedCard", json!({ "url": "https://example.com" })).is_empty());
-        let v = run("embedCard", json!({ "url": "not a url" }));
+        let card = |url: &str| json!({ "url": url, "layout": "center" });
+        assert!(run("embedCard", card("https://example.com")).is_empty());
+        let v = run("embedCard", card("not a url"));
         assert_eq!(v.len(), 1);
         match &v[0] {
             AdfSchemaViolation::InvalidAttr { problem, .. } => {
@@ -1015,6 +1080,51 @@ mod tests {
             }
             other => panic!("expected InvalidAttr, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn embed_card_requires_a_layout_the_schema_lists() {
+        for layout in ENUM_CARD_LAYOUT {
+            let attrs = json!({ "url": "https://example.com", "layout": layout });
+            assert!(run("embedCard", attrs).is_empty(), "{layout}");
+        }
+        let v = run("embedCard", json!({ "url": "https://example.com" }));
+        assert!(matches!(
+            &v[..],
+            [AdfSchemaViolation::MissingAttr { attr_name, .. }] if attr_name == "layout"
+        ));
+        let attrs = json!({ "url": "https://example.com", "layout": "default" });
+        assert!(matches!(
+            &run("embedCard", attrs)[..],
+            [AdfSchemaViolation::InvalidAttr {
+                problem: AttrProblem::NotInEnum { .. },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn cards_need_something_to_show() {
+        let missing = |node_type: &str, attrs: Value| -> Vec<String> {
+            run(node_type, attrs)
+                .into_iter()
+                .map(|v| match v {
+                    AdfSchemaViolation::MissingAttr { attr_name, .. } => attr_name,
+                    other => panic!("expected MissingAttr, got {other:?}"),
+                })
+                .collect()
+        };
+        for node_type in ["blockCard", "inlineCard"] {
+            assert_eq!(missing(node_type, json!({})), ["url"]);
+            assert_eq!(missing(node_type, json!({ "url": null })), ["url"]);
+            assert!(missing(node_type, json!({ "data": {} })).is_empty());
+        }
+        let datasource = json!({"id": "i", "parameters": {}, "views": [{"type": "table"}]});
+        assert!(missing("blockCard", json!({ "datasource": datasource })).is_empty());
+        assert_eq!(
+            missing("blockCard", json!({ "datasource": {"id": "i"} })),
+            ["datasource.parameters", "datasource.views"]
+        );
     }
 
     #[test]
