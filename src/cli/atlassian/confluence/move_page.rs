@@ -121,9 +121,10 @@ mod tests {
     fn print_moved_page_emits_valid_yaml() {
         let moved = MovedPage {
             id: "12345".to_string(),
-            title: "Moved".to_string(),
+            title: Some("Moved".to_string()),
             parent_id: Some("456".to_string()),
-            ancestors: vec!["10".to_string(), "456".to_string()],
+            ancestors: Some(vec!["10".to_string(), "456".to_string()]),
+            warning: None,
         };
         // Only checks that no error is returned; output goes to stdout.
         assert!(print_moved_page(&moved).is_ok());

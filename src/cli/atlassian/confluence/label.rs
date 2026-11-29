@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
+use crate::atlassian::confluence_api::{label_names, ConfluenceApi};
 use crate::atlassian::confluence_types::ConfluenceLabel;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
@@ -99,14 +99,18 @@ impl AddCommand {
 
 /// Adds labels to a page and prints confirmation.
 async fn run_add(api: &ConfluenceApi, id: &str, labels: &[String]) -> Result<()> {
-    api.add_labels(id, labels).await?;
-    print_add_confirmation(labels.len(), id);
+    let added = api.add_labels(id, labels).await?;
+    print_add_confirmation(&added, id);
     Ok(())
 }
 
 /// Prints confirmation after adding labels.
-fn print_add_confirmation(count: usize, id: &str) {
-    println!("Added {count} label(s) to page {id}.");
+fn print_add_confirmation(added: &[String], id: &str) {
+    println!(
+        "Added {} label(s) to page {id}: {}.",
+        added.len(),
+        added.join(", ")
+    );
 }
 
 /// Removes labels from a Confluence page.
@@ -146,11 +150,9 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("content ID", &self.id)?;
-        for label in &self.labels {
-            check_label_name(label)?;
-        }
-        let joined = self.labels.join(", ");
-        let count = self.labels.len();
+        let names = label_names(&self.labels)?;
+        let joined = names.join(", ");
+        let count = names.len();
         let prompt = format!(
             "Remove {count} label(s) [{joined}] from page {}? [y/N] ",
             self.id
@@ -173,10 +175,14 @@ impl RemoveCommand {
 
         match outcome {
             GuardOutcome::Proceed => {
-                for label in &self.labels {
-                    api.remove_label(&self.id, label).await?;
-                }
-                writeln!(writer, "Removed {} label(s) from page {}.", count, self.id)?;
+                let removed = api.remove_labels(&self.id, &names).await?;
+                writeln!(
+                    writer,
+                    "Removed {} label(s) from page {}: {}.",
+                    removed.len(),
+                    self.id,
+                    removed.join(", ")
+                )?;
                 Ok(())
             }
             GuardOutcome::Cancelled | GuardOutcome::DryRun => Ok(()),
@@ -317,12 +323,12 @@ mod tests {
 
     #[test]
     fn print_add_confirmation_single() {
-        print_add_confirmation(1, "12345");
+        print_add_confirmation(&["draft".to_string()], "12345");
     }
 
     #[test]
     fn print_add_confirmation_multiple() {
-        print_add_confirmation(3, "12345");
+        print_add_confirmation(&["a".to_string(), "b".to_string()], "12345");
     }
 
     // ── run_list (wiremock) ──────────────────────────────────
@@ -437,7 +443,7 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Removed 1 label(s) from page 12345."));
+        assert!(out.contains("Removed 1 label(s) from page 12345: draft."));
     }
 
     #[tokio::test]
@@ -468,7 +474,7 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Removed 2 label(s) from page 12345."));
+        assert!(out.contains("Removed 2 label(s) from page 12345: draft, old."));
     }
 
     #[tokio::test]
@@ -520,7 +526,7 @@ mod tests {
             .unwrap();
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Remove 1 label(s) [draft] from page 12345?"));
-        assert!(out.contains("Removed 1 label(s) from page 12345."));
+        assert!(out.contains("Removed 1 label(s) from page 12345: draft."));
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceAddCommentRequest,
     ConfluenceAddInlineCommentRequest,
     ConfluenceAddLabelEntry,
+    ConfluenceAddLabelResponse,
     ConfluenceAncestorsResponse,
     ConfluenceAttachment,
     ConfluenceAttachmentEntry,
@@ -59,6 +60,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceV1AttachmentResponse,
     ConfluenceVersionsResponse,
     ConfluenceWatchStatus,
+    CopiedPage,
     InlineAnchor,
     InlineCommentProperties,
     MovePosition,
@@ -581,7 +583,8 @@ impl ConfluenceApi {
     /// Same-space only — cross-space moves are not supported by the v2 API.
     /// Uses the v1 move endpoint (`PUT /wiki/rest/api/content/{id}/move/{position}/{target}`),
     /// then re-fetches the page and its ancestors to populate the returned
-    /// [`MovedPage`].
+    /// [`MovedPage`]. Once the move has succeeded this does not fail: what
+    /// cannot be read back is named in [`MovedPage::warning`].
     pub async fn move_page(
         &self,
         page_id: &str,
@@ -621,13 +624,28 @@ impl ConfluenceApi {
             return Err(AtlassianError::ApiRequestFailed { status, body }.into());
         }
 
-        let page = self.fetch_moved_page(page_id).await?;
-        let ancestors = self.get_ancestor_ids(page_id).await?;
+        // The page has moved, so a failure to read it back is not a failure
+        // of the move.
+        let page = self.fetch_moved_page(page_id).await;
+        let ancestors = self.get_ancestor_ids(page_id).await;
+        let unread: Vec<String> = [page.as_ref().err(), ancestors.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .map(|error| format!("{error:#}"))
+            .collect();
+        let warning = (!unread.is_empty()).then(|| {
+            format!(
+                "Page {page_id} was moved, but its new position could not be read back: {}",
+                unread.join("; ")
+            )
+        });
+        let page = page.ok();
         Ok(MovedPage {
-            id: page.id,
-            title: page.title,
-            parent_id: page.parent_id,
-            ancestors,
+            id: page_id.to_string(),
+            title: page.as_ref().map(|page| page.title.clone()),
+            parent_id: page.and_then(|page| page.parent_id),
+            ancestors: ancestors.ok(),
+            warning,
         })
     }
 
@@ -635,15 +653,20 @@ impl ConfluenceApi {
     ///
     /// Uses the v1 copy endpoint (`POST /wiki/rest/api/content/{id}/copy`),
     /// carrying the page's attachments, labels, and properties (but not its
-    /// restrictions). Returns the new page's id. Single-page copy only — the
+    /// restrictions). Returns the new page's id and the title it got:
+    /// Confluence appends a number to one that is taken. A blank title is
+    /// refused, as Confluence would make one up. Single-page copy only — the
     /// hierarchy-copy endpoint is a separate async task not handled here.
     pub async fn copy_page(
         &self,
         page_id: &str,
         dest_parent_id: &str,
         new_title: &str,
-    ) -> Result<String> {
+    ) -> Result<CopiedPage> {
         let url = format!("{}/copy", self.content_url(page_id)?);
+        if new_title.trim().is_empty() {
+            anyhow::bail!("Invalid title {new_title:?}: it must not be empty. Nothing was copied.");
+        }
 
         let body = serde_json::json!({
             "destination": { "type": "parent_page", "value": dest_parent_id },
@@ -667,7 +690,10 @@ impl ConfluenceApi {
         )
         .await?;
 
-        Ok(created.id)
+        Ok(CopiedPage {
+            id: created.id,
+            title: created.title,
+        })
     }
 
     /// Builds the content-watch URL, optionally scoped to a specific user's
@@ -1504,10 +1530,18 @@ impl ConfluenceApi {
     }
 
     /// Adds one or more labels to a Confluence page.
-    pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<()> {
+    ///
+    /// A name Confluence would store as something else, one with a space or a
+    /// comma, is refused before anything is sent. Returns the names added, as
+    /// Confluence stores them.
+    pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/label", self.content_url(page_id)?);
+        let names = label_names(labels)?;
+        for name in &names {
+            check_label_can_be_added(name)?;
+        }
 
-        let body: Vec<ConfluenceAddLabelEntry> = labels
+        let body: Vec<ConfluenceAddLabelEntry> = names
             .iter()
             .map(|name| ConfluenceAddLabelEntry {
                 prefix: "global".to_string(),
@@ -1521,9 +1555,23 @@ impl ConfluenceApi {
             .await
             .context("Failed to add labels")?;
 
-        AtlassianClient::ensure_success(response).await?;
-
-        Ok(())
+        // The response lists the content's labels, but only the first of many.
+        let listed: ConfluenceAddLabelResponse = AtlassianClient::ensure_success(response)
+            .await?
+            .json()
+            .await
+            .unwrap_or_default();
+        Ok(names
+            .iter()
+            .map(|name| {
+                let wanted = name.to_lowercase();
+                listed
+                    .results
+                    .iter()
+                    .find(|label| label.name.to_lowercase() == wanted)
+                    .map_or(wanted, |label| label.name.clone())
+            })
+            .collect())
     }
 
     /// Removes a label from a Confluence page.
@@ -1544,6 +1592,48 @@ impl ConfluenceApi {
         AtlassianClient::ensure_success(response).await?;
 
         Ok(())
+    }
+
+    /// Removes labels from a Confluence page, one request each, and returns the
+    /// names removed.
+    ///
+    /// Every name is checked before the first request, and every one is tried.
+    /// If any fail, the error says which were removed and which were not.
+    pub async fn remove_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
+        let names = label_names(labels)?;
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for name in &names {
+            match self.remove_label(page_id, name).await {
+                Ok(()) => removed.push(name.clone()),
+                Err(error) => failed.push((name, error)),
+            }
+        }
+        if failed.is_empty() {
+            return Ok(removed);
+        }
+        // With one label there is nothing to tell apart.
+        if names.len() == 1 {
+            if let Some((_, error)) = failed.pop() {
+                return Err(error);
+            }
+        }
+        let removed_list = if removed.is_empty() {
+            "none".to_string()
+        } else {
+            removed.join(", ")
+        };
+        let failures: Vec<String> = failed
+            .iter()
+            .map(|(name, error)| format!("{name}: {error:#}"))
+            .collect();
+        anyhow::bail!(
+            "Removed {} of {} label(s) from page {page_id}. Removed: {removed_list}. Not \
+             removed: {}",
+            removed.len(),
+            names.len(),
+            failures.join("; ")
+        )
     }
 
     /// Fetches lightweight metadata (id, title, current version) for a page.
@@ -1714,7 +1804,9 @@ impl ConfluenceApi {
     /// Uploads a **new binary version** of an existing attachment, bumping its
     /// version rather than creating a second attachment.
     ///
-    /// The attachment keeps its name unless `filename` renames it.
+    /// The attachment keeps its name unless `filename` renames it, and its
+    /// comment, which Confluence shows as the description, unless `comment`
+    /// replaces it (an empty one clears it).
     ///
     /// Targets the per-attachment `.../child/attachment/{attachmentId}/data`
     /// endpoint (v1 only, like attachment creation — the v2 API has no
@@ -1754,6 +1846,8 @@ impl ConfluenceApi {
             ),
         };
         let name = new_name.unwrap_or_else(|| current.title.clone());
+        // Confluence would clear the description of a version sent without one.
+        let comment = comment.or_else(|| current.comment.as_deref().filter(|c| !c.is_empty()));
         self.ensure_attachment_names_free(
             collection,
             page_id,
@@ -2079,12 +2173,40 @@ impl ConfluenceApi {
 }
 
 /// Rejects a label name that names no label.
-///
-/// Callers removing several labels check them all first, so one bad name stops
-/// the whole request before anything is removed.
-pub(crate) fn check_label_name(name: &str) -> Result<()> {
+fn check_label_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("Invalid label name: it must not be empty");
+    }
+    Ok(())
+}
+
+/// The label names a request is about: each without surrounding spaces, and
+/// once however its case is written, as Confluence ignores it.
+///
+/// Fails on the first blank name, so one bad name stops the whole request
+/// before anything is sent.
+pub(crate) fn label_names(labels: &[String]) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for label in labels {
+        let name = label.trim_matches(|c: char| c.is_ascii_whitespace());
+        check_label_name(name)?;
+        if seen.insert(name.to_lowercase()) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// Rejects a name Confluence would not store as one label: it splits on spaces
+/// and commas.
+fn check_label_can_be_added(name: &str) -> Result<()> {
+    if name.contains(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        anyhow::bail!(
+            "Invalid label name {name:?}: Confluence splits a label at spaces and commas, so it \
+             would add several. Join the words with \"-\" or \"_\", or list the labels \
+             separately. Nothing was added."
+        );
     }
     Ok(())
 }
@@ -4134,9 +4256,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(moved.id, "12345");
-        assert_eq!(moved.title, "Moved Page");
+        assert_eq!(moved.title.as_deref(), Some("Moved Page"));
         assert_eq!(moved.parent_id.as_deref(), Some("456"));
-        assert_eq!(moved.ancestors, vec!["10".to_string(), "456".to_string()]);
+        assert_eq!(
+            moved.ancestors,
+            Some(vec!["10".to_string(), "456".to_string()])
+        );
+        assert_eq!(moved.warning, None);
     }
 
     #[tokio::test]
@@ -4266,34 +4392,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn move_page_ancestor_fetch_failure_is_propagated() {
-        let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/move/append/456",
+    async fn a_move_that_cannot_be_read_back_still_reports_the_move() {
+        // Only the move succeeds; then the page, the ancestors, or both fail.
+        for (page_status, ancestors_status) in [(500, 200), (200, 503), (500, 503)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/wiki/rest/api/content/12345/move/append/456",
+                ))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"pageId": "12345"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .respond_with(wiremock::ResponseTemplate::new(page_status).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "title": "Moved Page", "status": "current",
+                        "spaceId": "1", "parentId": "456"
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::path(
+                "/wiki/api/v2/pages/12345/ancestors",
             ))
             .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"pageId": "12345"})),
+                wiremock::ResponseTemplate::new(ancestors_status)
+                    .set_body_json(serde_json::json!({"results": [{"id": "456"}]})),
             )
-            .expect(1)
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("ancestor boom"))
-            .expect(1)
             .mount(&server)
             .await;
 
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let moved = ConfluenceApi::new(client)
+                .move_page("12345", "456", MovePosition::Append)
+                .await
+                .unwrap();
+
+            let warning = moved.warning.unwrap();
+            assert!(warning.starts_with("Page 12345 was moved"), "{warning}");
+            assert_eq!(moved.id, "12345");
+            assert_eq!(moved.title.is_some(), page_status == 200);
+            assert_eq!(moved.ancestors.is_some(), ancestors_status == 200);
+            for status in [page_status, ancestors_status] {
+                assert!(
+                    status == 200 || warning.contains(&status.to_string()),
+                    "{warning}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_page_reports_the_title_confluence_stored() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "99999", "title": "Report (2)"})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        let copy = ConfluenceApi::new(client)
+            .copy_page("12345", "456", "Report")
+            .await
+            .unwrap();
+
+        assert_eq!(copy.title.as_deref(), Some("Report (2)"));
+    }
+
+    #[tokio::test]
+    async fn copy_page_refuses_a_blank_title_without_a_request() {
+        let server = wiremock::MockServer::start().await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = api
-            .move_page("12345", "456", MovePosition::Append)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("500"));
+
+        for title in ["", "   ", "\t"] {
+            let error = api.copy_page("12345", "456", title).await.unwrap_err();
+            assert!(error.to_string().contains("Nothing was copied"), "{error}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4323,7 +4506,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let new_id = api.copy_page("12345", "456", "Copy of Page").await.unwrap();
-        assert_eq!(new_id, "99999");
+        assert_eq!(new_id.id, "99999");
     }
 
     #[tokio::test]
@@ -5922,6 +6105,105 @@ mod tests {
         assert!(err.to_string().contains("404"));
     }
 
+    #[tokio::test]
+    async fn add_labels_refuses_a_name_that_would_become_several() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        for bad in ["two words", "a,b", "tab\there", "", "  "] {
+            let labels = ["fine".to_string(), bad.to_string()];
+            let error = api.add_labels("12345", &labels).await.unwrap_err();
+            assert!(
+                error.to_string().starts_with("Invalid label name"),
+                "{bad:?}: {error}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_labels_returns_the_names_as_stored() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            // Surrounding spaces and repeats are not sent.
+            .and(wiremock::matchers::body_json(serde_json::json!([
+                {"prefix": "global", "name": "Draft"},
+                {"prefix": "global", "name": "Unlisted"}
+            ])))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"prefix": "global", "name": "earlier", "id": "1"},
+                        {"prefix": "global", "name": "draft", "id": "2"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels = [" Draft", "draft ", "Unlisted"].map(String::from);
+
+        let added = ConfluenceApi::new(client)
+            .add_labels("12345", &labels)
+            .await
+            .unwrap();
+
+        // A name past the end of the response is lowercased, as stored ones are.
+        assert_eq!(added, ["draft", "unlisted"]);
+    }
+
+    #[tokio::test]
+    async fn remove_labels_tries_every_name_and_says_what_happened() {
+        let server = wiremock::MockServer::start().await;
+        for (name, status) in [("a", 204), ("missing", 404), ("c", 204)] {
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::query_param("name", name))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels = ["a", " missing", "c", "A"].map(String::from);
+
+        let error = ConfluenceApi::new(client)
+            .remove_labels("12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.starts_with(
+                "Removed 2 of 3 label(s) from page 12345. Removed: a, c. Not removed: missing: "
+            ),
+            "{error}"
+        );
+        assert!(error.contains("404"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn remove_labels_says_when_none_was_removed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels = ["a", "b"].map(String::from);
+
+        let error = ConfluenceApi::new(client)
+            .remove_labels("12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Removed: none. Not removed: a: "), "{error}");
+        assert!(error.contains("; b: "), "{error}");
+    }
+
     // ── remove_label ──────────────────────────────────────────────
 
     #[tokio::test]
@@ -6776,6 +7058,59 @@ mod tests {
             uploads[0]
         );
         assert!(!uploads[0].contains("b.txt"));
+    }
+
+    #[tokio::test]
+    async fn update_attachment_keeps_the_comment_unless_one_is_given() {
+        let mut existing = a_txt();
+        existing["comment"] = serde_json::json!("the description");
+        for (given, sent) in [
+            (None, Some("the description")),
+            (Some("replaced"), Some("replaced")),
+            // An empty comment clears the description.
+            (Some(""), Some("")),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_update(
+                &server,
+                existing.clone(),
+                serde_json::json!([existing]),
+                serde_json::json!({"id": "att-1", "title": "a.txt"}),
+            )
+            .await;
+            let (_dir, path) = local_file("a.txt");
+
+            api_for(&server)
+                .update_attachment("12345", "att-1", &path, None, given, false)
+                .await
+                .unwrap();
+
+            let body = &uploads(&server).await[0];
+            let field = sent.map(|c| format!("name=\"comment\"\r\n\r\n{c}\r\n"));
+            assert!(body.contains(&field.unwrap()), "{given:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn update_attachment_sends_no_comment_where_there_is_none() {
+        let mut existing = a_txt();
+        existing["comment"] = serde_json::json!("");
+        let server = wiremock::MockServer::start().await;
+        mount_update(
+            &server,
+            existing.clone(),
+            serde_json::json!([existing]),
+            serde_json::json!({"id": "att-1", "title": "a.txt"}),
+        )
+        .await;
+        let (_dir, path) = local_file("a.txt");
+
+        api_for(&server)
+            .update_attachment("12345", "att-1", &path, None, None, false)
+            .await
+            .unwrap();
+
+        assert!(!uploads(&server).await[0].contains("name=\"comment\""));
     }
 
     #[tokio::test]

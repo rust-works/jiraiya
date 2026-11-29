@@ -827,6 +827,10 @@ pub(crate) struct ConfluenceAttachmentLinks {
 pub(crate) struct ConfluenceAttachmentEntry {
     pub(crate) id: String,
     pub(crate) title: String,
+    /// The current version's comment, which Confluence shows as the
+    /// attachment's description.
+    #[serde(default)]
+    pub(crate) comment: Option<String>,
     #[serde(rename = "mediaType", default)]
     pub(crate) media_type: Option<String>,
     #[serde(rename = "fileSize", default)]
@@ -1001,9 +1005,18 @@ pub(crate) struct ConfluenceCreateRequest {
     pub(crate) status: String,
 }
 
+/// The part of the response to adding labels that is read.
+#[derive(Default, Deserialize)]
+pub(crate) struct ConfluenceAddLabelResponse {
+    #[serde(default)]
+    pub(crate) results: Vec<ConfluenceLabelEntry>,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceCreateResponse {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
 }
 
 // ── Update request ──────────────────────────────────────────────────
@@ -1116,11 +1129,29 @@ impl MovePosition {
 pub struct MovedPage {
     /// Page ID.
     pub id: String,
-    /// Page title.
-    pub title: String,
-    /// New parent page ID, if the page now has a parent.
+    /// Page title, when it could be read back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// New parent page ID, if the page now has a parent and it could be read
+    /// back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// Ancestor page IDs from root toward the immediate parent.
-    pub ancestors: Vec<String>,
+    /// Ancestor page IDs from root toward the immediate parent, when they could
+    /// be read back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ancestors: Option<Vec<String>>,
+    /// What could not be read back after the move, which itself succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// The page [`ConfluenceApi::copy_page`](crate::atlassian::confluence_api::ConfluenceApi::copy_page) created.
+#[derive(Debug, Clone, Serialize)]
+pub struct CopiedPage {
+    /// The new page's ID.
+    pub id: String,
+    /// The title Confluence stored, which is not the requested one if that was
+    /// taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }

@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::CopiedPage;
 use crate::cli::atlassian::helpers::create_client;
 
 /// Copies a single Confluence page under a destination parent page.
@@ -29,19 +30,47 @@ impl CopyCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let new_id = api.copy_page(&self.id, &self.parent, &self.title).await?;
-        println!(
-            "Copied page {} to new page {} ({:?}).",
-            self.id, new_id, self.title
-        );
+        let copy = api.copy_page(&self.id, &self.parent, &self.title).await?;
+        println!("{}", describe_copy(&self.id, &self.title, &copy));
         Ok(())
     }
+}
+
+/// The confirmation of a copy, under the title the new page actually has.
+fn describe_copy(source: &str, requested: &str, copy: &CopiedPage) -> String {
+    let title = copy.title.as_deref().unwrap_or(requested);
+    let mut message = format!("Copied page {source} to new page {} ({title:?}).", copy.id);
+    if title != requested {
+        message.push_str(&format!(
+            " Confluence changed the requested title {requested:?}."
+        ));
+    }
+    message
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describe_copy_uses_the_stored_title() {
+        let copy = |title: Option<&str>| CopiedPage {
+            id: "2".to_string(),
+            title: title.map(str::to_string),
+        };
+        for title in [Some("Report"), None] {
+            assert_eq!(
+                describe_copy("1", "Report", &copy(title)),
+                "Copied page 1 to new page 2 (\"Report\")."
+            );
+        }
+        assert_eq!(
+            describe_copy("1", "Report", &copy(Some("Report (2)"))),
+            "Copied page 1 to new page 2 (\"Report (2)\"). Confluence changed the requested \
+             title \"Report\"."
+        );
+    }
 
     #[test]
     fn copy_command_struct_fields() {
