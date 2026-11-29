@@ -1,15 +1,19 @@
 //! CLI commands for JIRA agile boards.
 
+use std::io::Write;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::AgileBoardList;
+use crate::atlassian::jira_types::{AgileBoardConfig, AgileBoardList, RankPosition};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results, RankArgs};
 use crate::cli::atlassian::jira::search::{
     print_issue_table, resolve_selected_fields, selected_ids,
 };
+use crate::cli::format::write_output;
 
 /// Manages JIRA agile boards.
 #[derive(Parser)]
@@ -26,6 +30,12 @@ pub enum BoardSubcommands {
     List(ListCommand),
     /// Lists issues on a board (mirrors the `jira_board_issues` MCP tool).
     Issues(IssuesCommand),
+    /// Lists a board's backlog in rank order (mirrors the `jira_board_backlog` MCP tool).
+    Backlog(BacklogCommand),
+    /// Shows a board's columns, filter, estimation and rank field (mirrors the `jira_board_config` MCP tool).
+    Config(ConfigCommand),
+    /// Moves issues from a board's backlog onto the board (mirrors the `jira_board_add` MCP tool).
+    Add(AddCommand),
 }
 
 impl BoardCommand {
@@ -34,6 +44,9 @@ impl BoardCommand {
         match self.command {
             BoardSubcommands::List(cmd) => cmd.execute().await,
             BoardSubcommands::Issues(cmd) => cmd.execute().await,
+            BoardSubcommands::Backlog(cmd) => cmd.execute().await,
+            BoardSubcommands::Config(cmd) => cmd.execute().await,
+            BoardSubcommands::Add(cmd) => cmd.execute().await,
         }
     }
 }
@@ -116,6 +129,100 @@ impl IssuesCommand {
     }
 }
 
+/// Lists a board's backlog.
+#[derive(Parser)]
+pub struct BacklogCommand {
+    /// Board ID.
+    #[arg(long)]
+    pub board_id: u64,
+
+    /// JQL filter for issues. An ORDER BY replaces the rank order.
+    #[arg(long)]
+    pub jql: Option<String>,
+
+    /// Maximum number of results, 0 for unlimited (default: 50).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl BacklogCommand {
+    /// Fetches and displays the backlog.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_board_backlog(
+            &client,
+            self.board_id,
+            self.jql.as_deref(),
+            self.limit,
+            &self.output,
+        )
+        .await
+    }
+}
+
+/// Shows a board's configuration.
+#[derive(Parser)]
+pub struct ConfigCommand {
+    /// Board ID.
+    #[arg(long)]
+    pub board_id: u64,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ConfigCommand {
+    /// Fetches and displays the configuration.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_board_config(&client, self.board_id, &self.output, &mut std::io::stdout()).await
+    }
+}
+
+/// Moves issues from a board's backlog onto the board: into the board's issue
+/// list, or for a kanban board with a backlog, into its first column.
+#[derive(Parser)]
+pub struct AddCommand {
+    /// Board ID.
+    #[arg(long)]
+    pub board_id: u64,
+
+    /// Comma-separated issue keys or IDs (e.g., "PROJ-1,PROJ-2").
+    #[arg(long)]
+    pub issues: String,
+
+    /// Where to rank the moved issues.
+    #[command(flatten)]
+    pub rank: RankArgs,
+
+    /// Output format for the per-issue results.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl AddCommand {
+    /// Moves the issues.
+    pub async fn execute(self) -> Result<()> {
+        let issues = parse_issue_list(&self.issues)?;
+        let position = self.rank.position();
+        let (client, _instance_url) = create_client()?;
+        run_board_add(
+            &client,
+            self.board_id,
+            &issues,
+            position.as_ref(),
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
+    }
+}
+
 /// Fetches and displays boards.
 async fn run_list_boards(
     client: &AtlassianClient,
@@ -149,6 +256,128 @@ async fn run_board_issues(
         return Ok(());
     }
     print_issue_table(&result, &fields);
+    Ok(())
+}
+
+/// Fetches and displays a board's backlog, in rank order.
+async fn run_board_backlog(
+    client: &AtlassianClient,
+    board_id: u64,
+    jql: Option<&str>,
+    limit: u32,
+    output: &OutputFormat,
+) -> Result<()> {
+    let result = client.get_board_backlog(board_id, jql, limit).await?;
+    if output_as(&result, output)? {
+        return Ok(());
+    }
+    print_issue_table(&result, &[]);
+    Ok(())
+}
+
+/// Fetches and displays a board's configuration.
+async fn run_board_config(
+    client: &AtlassianClient,
+    board_id: u64,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let config = client.get_board_configuration(board_id).await?;
+    if write_output(&config, output, out)? {
+        return Ok(());
+    }
+    write_board_config(&config, out)
+}
+
+/// Moves issues from a board's backlog onto the board and reports the result.
+async fn run_board_add(
+    client: &AtlassianClient,
+    board_id: u64,
+    issues: &[String],
+    position: Option<&RankPosition>,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let refs: Vec<&str> = issues.iter().map(String::as_str).collect();
+    let results = client
+        .move_issues_to_board(board_id, &refs, position)
+        .await?;
+    report_issue_results(
+        &results,
+        output,
+        &format!("moved onto board {board_id}"),
+        out,
+    )
+}
+
+/// Writes a board's configuration as labelled lines and a column table.
+fn write_board_config(config: &AgileBoardConfig, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "Board {}: {}{}",
+        config.id,
+        config.name,
+        config
+            .board_type
+            .as_deref()
+            .map(|t| format!(" ({t})"))
+            .unwrap_or_default()
+    )?;
+    if let Some(location) = &config.location {
+        let kind = location.location_type.as_deref().unwrap_or("location");
+        let name = location
+            .key
+            .as_deref()
+            .or(location.name.as_deref())
+            .or(location.id.as_deref())
+            .unwrap_or("-");
+        writeln!(out, "Location:   {kind} {name}")?;
+    }
+    if let Some(filter) = &config.filter_id {
+        writeln!(out, "Filter:     {filter}")?;
+    }
+    if let Some(query) = &config.sub_query {
+        writeln!(out, "Sub-query:  {query}")?;
+    }
+    if let Some(estimation) = &config.estimation {
+        let field = match (&estimation.field_id, &estimation.field_name) {
+            (Some(id), Some(name)) => format!(" {id} ({name})"),
+            (Some(id), None) => format!(" {id}"),
+            _ => String::new(),
+        };
+        writeln!(out, "Estimation: {}{field}", estimation.estimation_type)?;
+    }
+    if let Some(rank) = config.rank_field_id {
+        writeln!(out, "Rank field: customfield_{rank}")?;
+    }
+    if let Some(constraint) = &config.constraint_type {
+        writeln!(out, "Limits:     {constraint}")?;
+    }
+    if config.columns.is_empty() {
+        return Ok(());
+    }
+
+    let limit = |value: Option<u64>| value.map_or_else(|| "-".to_string(), |v| v.to_string());
+    let name_width = config
+        .columns
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    writeln!(out)?;
+    writeln!(out, "{:<name_width$}  MIN  MAX  STATUSES", "COLUMN")?;
+    writeln!(out, "{}  ---  ---  --------", "-".repeat(name_width))?;
+    for column in &config.columns {
+        writeln!(
+            out,
+            "{:<name_width$}  {:<3}  {:<3}  {}",
+            column.name,
+            limit(column.min),
+            limit(column.max),
+            column.status_ids.join(",")
+        )?;
+    }
     Ok(())
 }
 
@@ -504,6 +733,183 @@ mod tests {
             run_board_issues(&client, 1, None, 50, &[], &OutputFormat::Table)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_board_backlog_lists_the_backlog() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/board/1/backlog",
+            ))
+            .and(wiremock::matchers::query_param("jql", "type = Bug"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{"key": "PROJ-1", "fields": {"summary": "One"}}],
+                    "isLast": true
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        for output in [OutputFormat::Table, OutputFormat::Json] {
+            run_board_backlog(&client, 1, Some("type = Bug"), 50, &output)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_board_backlog_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/board/9/backlog",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let err = run_board_backlog(
+            &mock_client(&server.uri()),
+            9,
+            None,
+            50,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+
+    async fn mount_config(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/configuration"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 3,
+                    "name": "Team board",
+                    "type": "scrum",
+                    "location": {"type": "project", "key": "PROJ"},
+                    "filter": {"id": "10002"},
+                    "columnConfig": {
+                        "columns": [
+                            {"name": "To Do", "statuses": [{"id": "10010"}]},
+                            {"name": "In Progress", "max": 3, "statuses": [{"id": "10011"}, {"id": "10012"}]}
+                        ],
+                        "constraintType": "issueCount"
+                    },
+                    "estimation": {"type": "field",
+                                   "field": {"fieldId": "customfield_10016", "displayName": "Story Points"}},
+                    "ranking": {"rankCustomFieldId": 10019}
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_board_config_prints_the_configuration() {
+        let server = wiremock::MockServer::start().await;
+        mount_config(&server).await;
+
+        let mut out = Vec::new();
+        run_board_config(
+            &mock_client(&server.uri()),
+            3,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Board 3: Team board (scrum)\n\
+             Location:   project PROJ\n\
+             Filter:     10002\n\
+             Estimation: field customfield_10016 (Story Points)\n\
+             Rank field: customfield_10019\n\
+             Limits:     issueCount\n\
+             \n\
+             COLUMN       MIN  MAX  STATUSES\n\
+             -----------  ---  ---  --------\n\
+             To Do        -    -    10010\n\
+             In Progress  -    3    10011,10012\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_board_config_writes_yaml() {
+        let server = wiremock::MockServer::start().await;
+        mount_config(&server).await;
+
+        let mut out = Vec::new();
+        run_board_config(
+            &mock_client(&server.uri()),
+            3,
+            &OutputFormat::Yaml,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let yaml = String::from_utf8(out).unwrap();
+        assert!(yaml.contains("rank_field_id: 10019"), "{yaml}");
+        assert!(yaml.contains("status_ids:"), "{yaml}");
+    }
+
+    #[test]
+    fn write_board_config_prints_only_what_jira_returned() {
+        let config = AgileBoardConfig {
+            id: 5,
+            name: "Bare".into(),
+            board_type: None,
+            location: None,
+            filter_id: None,
+            sub_query: Some("resolution = EMPTY".into()),
+            columns: vec![],
+            constraint_type: None,
+            estimation: None,
+            rank_field_id: None,
+        };
+        let mut out = Vec::new();
+        write_board_config(&config, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Board 5: Bare\nSub-query:  resolution = EMPTY\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_board_add_moves_issues_onto_the_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/issue"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issues": ["PROJ-1", "PROJ-2"],
+                "rankBeforeIssue": "PROJ-5"
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut out = Vec::new();
+        run_board_add(
+            &mock_client(&server.uri()),
+            3,
+            &["PROJ-1".into(), "PROJ-2".into()],
+            Some(&RankPosition::Before("PROJ-5".into())),
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "2 issue(s) moved onto board 3.\n"
         );
     }
 

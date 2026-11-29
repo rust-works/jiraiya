@@ -24,9 +24,10 @@ use crate::atlassian::confluence_types::{
     ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
 };
 use crate::atlassian::jira_types::{
-    AgileBoardList, AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary,
-    JiraIssueCount, JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
-    JiraUserGetResults, JiraUserSearchResults, JiraWatcherList, JiraWorklogList,
+    AgileBoardConfig, AgileBoardList, AgileIssueResults, AgileSprint, AgileSprintList, CreateMeta,
+    JiraDevStatus, JiraDevStatusSummary, JiraIssueCount, JiraProjectDetails, JiraProjectList,
+    JiraProjectVersionList, JiraSearchResult, JiraUserGetResults, JiraUserSearchResults,
+    JiraWatcherList, JiraWorklogList,
 };
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -87,6 +88,24 @@ impl JsonlSerialize for AgileBoardList {
 impl JsonlSerialize for AgileSprintList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.sprints.iter(), out)
+    }
+}
+
+impl JsonlSerialize for AgileBoardConfig {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for AgileSprint {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
+}
+
+impl JsonlSerialize for AgileIssueResults {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.issues.iter(), out)
     }
 }
 
