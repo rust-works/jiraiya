@@ -252,7 +252,7 @@ where that call would fail before writing. These read from the site:
 
 | Tool                          | What a dry run reads                                                                                 |
 |-------------------------------|------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the create screen, when custom fields are given                                                      |
+| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document            |
 | `jira_edit`                   | the edit screen, to resolve field names and values                                                   |
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                               |
 | `confluence_create`           | the space                                                                                            |

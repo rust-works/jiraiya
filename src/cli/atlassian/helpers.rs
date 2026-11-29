@@ -1711,7 +1711,7 @@ mod tests {
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let issue = edit_issue();
-        let original = issue_to_jfm_document(&issue, "https://example.atlassian.net")
+        let original = issue_to_jfm_document(&issue, &server.uri())
             .unwrap()
             .render()
             .unwrap();

@@ -1469,7 +1469,7 @@ Options:
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
-      --dry-run                 Shows what would be sent without creating. With custom fields, reads the project's create screen to check them; otherwise no API calls are made
+      --dry-run                 Shows what would be sent without creating. Reads the site to check an assignee or custom fields; otherwise no API calls are made
   -h, --help                    Print help (see more with '--help')
 
 JFM FRONTMATTER (--format jfm):
@@ -1478,11 +1478,18 @@ JFM FRONTMATTER (--format jfm):
     project        project key (or derived from `key:` for an existing issue)
     summary        issue title
     issue_type     issue type (overridden by --type)
+    assignee       display name or email of one active user
+    priority       priority name
     labels         list of labels
     custom_fields  map of custom field name -> value (overridden by --set-field)
+    type           OPTIONAL, must be `jira`
     instance       OPTIONAL, informational only; NOT used for routing. The
                    target instance comes from --instance, else
                    ATLASSIAN_INSTANCE_URL / settings.json.
+  `key` and `status` cannot be set on a new issue, and are noted in a warning, as
+  are `custom_fields` the create cannot set, such as those of a `jira read
+  --all-fields` document. Any other key, or a custom field name the site does not
+  have, is rejected.
 
 ADF INPUT (--format adf):
   The body is a raw ADF payload; supply --project and --summary as flags.

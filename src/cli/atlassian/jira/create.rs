@@ -9,10 +9,10 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
-    create_resolved_jira_issue, resolve_create_custom_fields, resolve_jira_create,
+    create_planned_jira_issue, offline_create_fields, plan_create_fields, resolve_jira_create,
+    ResolvedJiraCreate,
 };
 use crate::atlassian::custom_fields::parse_set_field;
-use crate::atlassian::document::CustomFieldSection;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
@@ -27,11 +27,18 @@ JFM FRONTMATTER (--format jfm):
     project        project key (or derived from `key:` for an existing issue)
     summary        issue title
     issue_type     issue type (overridden by --type)
+    assignee       display name or email of one active user
+    priority       priority name
     labels         list of labels
     custom_fields  map of custom field name -> value (overridden by --set-field)
+    type           OPTIONAL, must be `jira`
     instance       OPTIONAL, informational only; NOT used for routing. The
                    target instance comes from --instance, else
                    ATLASSIAN_INSTANCE_URL / settings.json.
+  `key` and `status` cannot be set on a new issue, and are noted in a warning, as
+  are `custom_fields` the create cannot set, such as those of a `jira read
+  --all-fields` document. Any other key, or a custom field name the site does not
+  have, is rejected.
 
 ADF INPUT (--format adf):
   The body is a raw ADF payload; supply --project and --summary as flags.";
@@ -92,23 +99,10 @@ pub struct CreateCommand {
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
-    /// Shows what would be sent without creating. With custom fields, reads
-    /// the project's create screen to check them; otherwise no API calls are
-    /// made.
+    /// Shows what would be sent without creating. Reads the site to check an
+    /// assignee or custom fields; otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
-}
-
-/// Parameters extracted for issue creation.
-#[derive(Debug)]
-struct CreateParams {
-    project: String,
-    issue_type: String,
-    summary: String,
-    labels: Vec<String>,
-    adf: ValidatedAdfDocument,
-    custom_scalars: BTreeMap<String, serde_norway::Value>,
-    custom_sections: Vec<CustomFieldSection>,
 }
 
 impl CreateCommand {
@@ -138,7 +132,7 @@ impl CreateCommand {
     }
 
     /// Resolves creation parameters from input file and CLI flags.
-    fn resolve_params(&self) -> Result<CreateParams> {
+    fn resolve_params(&self) -> Result<ResolvedJiraCreate> {
         let overrides = self
             .set_fields
             .iter()
@@ -166,7 +160,7 @@ impl CreateCommand {
     fn resolve_from_jfm(
         &self,
         overrides: Vec<(String, serde_norway::Value)>,
-    ) -> Result<CreateParams> {
+    ) -> Result<ResolvedJiraCreate> {
         let input = read_input(self.file.as_deref())?;
         let resolved = resolve_jira_create(
             &input,
@@ -175,23 +169,12 @@ impl CreateCommand {
             self.r#type.as_deref(),
             overrides,
         )?;
-        for shadowed in &resolved.shadowed {
-            eprintln!("{}", shadowed.warning_line());
-        }
-
-        Ok(CreateParams {
-            project: resolved.project,
-            issue_type: resolved.issue_type,
-            summary: resolved.summary,
-            labels: resolved.labels,
-            adf: resolved.adf,
-            custom_scalars: resolved.custom_scalars,
-            custom_sections: resolved.custom_sections,
-        })
+        print_warnings(&resolved.warning_lines());
+        Ok(resolved)
     }
 
     /// Resolves parameters from ADF input — all metadata must come from CLI flags.
-    fn resolve_from_adf(&self) -> Result<CreateParams> {
+    fn resolve_from_adf(&self) -> Result<ResolvedJiraCreate> {
         let input = read_input(self.file.as_deref())?;
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
@@ -209,54 +192,70 @@ impl CreateCommand {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("--summary is required when using ADF format"))?;
 
-        Ok(CreateParams {
+        Ok(ResolvedJiraCreate {
             project,
             issue_type,
             summary,
             labels: vec![],
             adf,
+            priority: None,
+            assignee: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
+            set_fields: BTreeMap::new(),
+            shadowed: Vec::new(),
+            notices: Vec::new(),
         })
     }
 }
 
-/// Shows the issue that would be created. Custom fields are resolved against
-/// the create screen, as the create would resolve them; without them nothing is
-/// read.
-async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
+/// Prints warning lines to standard error.
+fn print_warnings(lines: &[String]) {
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
+/// Shows the issue that would be created. What depends on the site is resolved
+/// against it, as the create would resolve it; otherwise nothing is read.
+async fn dry_run<F>(params: &ResolvedJiraCreate, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
 {
-    let has_fields = !params.custom_scalars.is_empty() || !params.custom_sections.is_empty();
-    let resolved = if has_fields {
+    let resolved = if params.needs_lookup() {
         match make_client() {
-            Ok(client) => Some(
-                resolve_create_custom_fields(
-                    &client,
-                    &params.project,
-                    &params.issue_type,
-                    &params.custom_scalars,
-                    &params.custom_sections,
-                )
-                .await?,
-            ),
+            Ok(client) => {
+                let plan = plan_create_fields(&client, params).await?;
+                print_warnings(&plan.warnings);
+                Some(plan.fields)
+            }
             // The rest of the input can still be checked offline.
             Err(err) => {
                 eprintln!(
-                    "warning: the create screen was not read ({err:#}); custom fields were not \
-                     validated"
+                    "warning: the site was not read ({err:#}); the assignee and custom fields \
+                     were not validated"
                 );
                 None
             }
         }
     } else {
-        Some(BTreeMap::new())
+        Some(offline_create_fields(params))
     };
+    // The values as given, for when they could not be checked.
+    let mut unchecked = params.custom_scalars.clone();
+    unchecked.extend(params.set_fields.clone());
+    for (name, value) in [
+        ("priority", &params.priority),
+        ("assignee", &params.assignee),
+    ] {
+        if let Some(value) = value {
+            unchecked.insert(name.to_string(), value.clone().into());
+        }
+    }
     let fields = match &resolved {
         Some(fields) => FieldPreview::Resolved(fields),
         None => FieldPreview::Unchecked {
-            scalars: &params.custom_scalars,
+            scalars: &unchecked,
             sections: &params.custom_sections,
         },
     };
@@ -270,21 +269,11 @@ where
     )
 }
 
-/// Creates a JIRA issue from resolved parameters via the shared
-/// [`create_resolved_jira_issue`] helper (which handles the `createmeta`
-/// custom-field resolution path).
-async fn run_create(client: &AtlassianClient, params: &CreateParams) -> Result<()> {
-    let result = create_resolved_jira_issue(
-        client,
-        &params.project,
-        &params.issue_type,
-        &params.summary,
-        &params.adf,
-        &params.labels,
-        &params.custom_scalars,
-        &params.custom_sections,
-    )
-    .await?;
+/// Resolves the fields that depend on the site, then creates the issue.
+async fn run_create(client: &AtlassianClient, params: &ResolvedJiraCreate) -> Result<()> {
+    let plan = plan_create_fields(client, params).await?;
+    print_warnings(&plan.warnings);
+    let result = create_planned_jira_issue(client, params, &plan.fields).await?;
 
     println!("{}", result.key);
     Ok(())
@@ -411,7 +400,7 @@ mod tests {
         // must be rejected at resolve time, before the API call.
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
-        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Bad\nproject: PROJ\nissuetype: Task\n---\n\n:::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::\n";
+        let content = "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-1\nsummary: Bad\nproject: PROJ\nissue_type: Task\n---\n\n:::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::\n";
         fs::write(&file_path, content).unwrap();
 
         let cmd = CreateCommand {
@@ -852,15 +841,20 @@ mod tests {
         AtlassianClient::new(base_url, "user@test.com", "token").unwrap()
     }
 
-    fn sample_params() -> CreateParams {
-        CreateParams {
+    fn sample_params() -> ResolvedJiraCreate {
+        ResolvedJiraCreate {
             project: "PROJ".to_string(),
             issue_type: "Task".to_string(),
             summary: "Test issue".to_string(),
             labels: vec![],
             adf: ValidatedAdfDocument::empty(),
+            priority: None,
+            assignee: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
+            set_fields: BTreeMap::new(),
+            shadowed: Vec::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -1043,8 +1037,9 @@ mod tests {
         };
 
         let params = cmd.resolve_params().unwrap();
+        // Kept apart, as the explicit value must apply.
         assert_eq!(
-            params.custom_scalars.get("Priority"),
+            params.set_fields.get("Priority"),
             Some(&serde_norway::Value::String("High".to_string()))
         );
     }
@@ -1089,5 +1084,70 @@ mod tests {
 
         let err = cmd.resolve_params().unwrap_err();
         assert!(err.to_string().contains("--set-field is only supported"));
+    }
+
+    #[tokio::test]
+    async fn run_create_sends_the_documents_priority_and_assignee() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"accountId": "abc", "displayName": "Alice", "active": true}
+                ])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {
+                    "priority": {"name": "Major"},
+                    "assignee": {"accountId": "abc"},
+                    "labels": ["a"]
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = sample_params();
+        params.priority = Some("Major".to_string());
+        params.assignee = Some("Alice".to_string());
+        params.labels = vec!["a".to_string()];
+
+        run_create(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_checks_the_assignee() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = sample_params();
+        params.assignee = Some("Nobody".to_string());
+        let client = mock_client(&server.uri());
+
+        let error = dry_run(&params, || Ok(client)).await.unwrap_err();
+
+        assert!(error.to_string().contains("Nobody"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_without_a_site_shows_the_values_unchecked() {
+        let mut params = sample_params();
+        params.assignee = Some("Alice".to_string());
+        params.priority = Some("Major".to_string());
+
+        dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
+            .await
+            .unwrap();
     }
 }
