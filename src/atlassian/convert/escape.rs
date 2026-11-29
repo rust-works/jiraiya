@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
-    is_table_separator, split_leading_item_ids, starts_nested_list, trailing_local_id_attrs,
+    is_table_separator, split_leading_item_ids, starts_nested_list, trailing_attrs,
     try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji_shortcode,
     try_parse_link, MAX_NESTING_DEPTH,
 };
@@ -157,6 +157,8 @@ pub(super) enum Place {
     TableCell,
     /// Between the fences of a `:::caption`.
     Caption,
+    /// After the `- <>` of a decision item.
+    Decision,
 }
 
 /// Escapes whatever at the start of a line of `content` would make the parser
@@ -202,6 +204,8 @@ pub(super) fn guard_lines(content: &str, place: Place) -> String {
             }
             Place::TableCell => body.starts_with('{') && parse_attrs(body, 0).is_some(),
             Place::Caption => is_directive_fence(line),
+            // The marker line is only text.
+            Place::Decision => !first && is_directive_fence(line),
         };
         guarded.push(if at_body {
             insert_escape(line, indent)
@@ -281,13 +285,13 @@ fn is_block_attrs(body: &str) -> bool {
             .is_some_and(|(_, attrs)| BLOCK_ATTR_KEYS.iter().any(|key| attrs.get(key).is_some()))
 }
 
-/// Appends a list item's `ids` to its content, escaping any braces of the
-/// content that the parser would take for the start of them, or for ids when
-/// the item has none.
-pub(super) fn append_list_item_ids(mut content: String, ids: &str) -> String {
+/// Appends an item's `attrs`, whose keys are among `keys`, to its content,
+/// escaping any braces of the content that the parser would take for the start
+/// of them, or for attributes when the item has none.
+pub(super) fn append_item_attrs(mut content: String, attrs: &str, keys: &[&str]) -> String {
     loop {
-        let line = format!("{content}{ids}");
-        match trailing_local_id_attrs(line.trim_end()) {
+        let line = format!("{content}{attrs}");
+        match trailing_attrs(line.trim_end(), keys) {
             Some((brace, _)) if brace < content.len() => content.insert(brace, '\\'),
             _ => return line,
         }

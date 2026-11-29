@@ -1342,6 +1342,89 @@ fn block_shaped_text_on_a_marker_line_stays_text() {
     report.assert_clean();
 }
 
+// ── Decision lists ──────────────────────────────────────────────────
+
+fn decision(state: &str, local_id: &str, content: Vec<AdfNode>) -> AdfNode {
+    let mut item = AdfNode::decision_item(state, content);
+    item.attrs.as_mut().unwrap()["localId"] = json!(local_id);
+    if item.content.as_ref().is_some_and(Vec::is_empty) {
+        item.content = None;
+    }
+    item
+}
+
+/// Every awkward text in a decision item, with and without attributes of its
+/// own, and after a hardBreak (issue #10).
+#[test]
+fn decision_items_survive() {
+    let awkward = [
+        "{localId=x}",
+        " {state=UNDECIDED}",
+        "x {localId=x}",
+        "x {state=x}",
+        "x{localId=x}",
+        "{}",
+        "{",
+        "}",
+        ":::",
+        "::card[https://example.com]",
+        "- <> x",
+        "![a](b)",
+        "```",
+        "~~~",
+        "trailing\\",
+        "trailing  ",
+        " leading",
+        "[a](b)",
+        "two\nlines",
+    ];
+    let mut report = Report::default();
+    for first in awkward {
+        for second in awkward {
+            for (state, local_id) in [("DECIDED", ""), ("UNDECIDED", "d-1"), ("", "a b")] {
+                let items = vec![
+                    decision(state, local_id, vec![AdfNode::text(first)]),
+                    decision(
+                        state,
+                        local_id,
+                        vec![
+                            AdfNode::text(first),
+                            AdfNode::hard_break(),
+                            AdfNode::text(second),
+                        ],
+                    ),
+                    decision(
+                        state,
+                        local_id,
+                        vec![AdfNode::text(second), AdfNode::hard_break()],
+                    ),
+                    decision(state, local_id, Vec::new()),
+                ];
+                let mut list = AdfNode::decision_list(items);
+                list.attrs.as_mut().unwrap()["localId"] = json!(local_id);
+                let doc = document(vec![list, text_paragraph("after")]);
+                report.check(&format!("{state} {first:?} {second:?}"), &doc);
+            }
+        }
+    }
+    for (name, place) in block_contexts() {
+        let list = AdfNode::decision_list(vec![decision(
+            "UNDECIDED",
+            "d-1",
+            vec![
+                AdfNode::text("a"),
+                AdfNode::hard_break(),
+                AdfNode::status("s", "green"),
+            ],
+        )]);
+        let doc = document(place(list));
+        if validate_nesting(&doc) {
+            report.check(name, &doc);
+        }
+    }
+    report.assert_clean();
+}
+
 // ── Attribute values ────────────────────────────────────────────────
 
 /// Values with every character an attribute value, or the syntax around it,

@@ -18,8 +18,8 @@ use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner
 mod escape;
 
 use escape::{
-    append_list_item_ids, brackets_need_escape, escape_directive_text, guard_lines,
-    link_destination, shield_quoted_values, unescape_destination, unescape_directive_text,
+    append_item_attrs, brackets_need_escape, escape_directive_text, guard_lines, link_destination,
+    shield_quoted_values, unescape_destination, unescape_directive_text,
     url_safe_in_bracket_content, InlineBuf, Place, BRACKET_CHARS, EMPHASIS_CHARS,
 };
 
@@ -36,6 +36,15 @@ use escape::{
 /// parsing must still fit within a 2 MiB thread stack.  Realistic documents
 /// nest well under 20 levels.
 const MAX_NESTING_DEPTH: usize = 64;
+
+/// The keys of the `{…}` block that ends a list or task item's text.
+const ITEM_ID_KEYS: [&str; 2] = ["localId", "paraLocalId"];
+
+/// The keys of the `{…}` block that ends a decision item's text.
+const DECISION_ITEM_KEYS: [&str; 2] = ["localId", "state"];
+
+/// The state of a decision item that names none.
+const DECIDED: &str = "DECIDED";
 
 /// The JFM block-attr key that keeps two adjacent lists from being read as
 /// one CommonMark loose list (`{list=separate}`); see
@@ -1036,10 +1045,7 @@ impl<'a> MarkdownParser<'a> {
                 let columns = self.parse_layout_columns(&inner_text)?;
                 AdfNode::layout_section(columns)
             }
-            "decisions" => {
-                let items = parse_decision_items(&inner_text);
-                AdfNode::decision_list(items)
-            }
+            "decisions" => AdfNode::decision_list(parse_decision_items(&inner_text)?),
             "table" => {
                 let rows = self.parse_directive_table_rows(&inner_text)?;
                 let mut table_attrs = serde_json::json!({});
@@ -1753,17 +1759,53 @@ fn is_block_attrs_line(line: &str) -> bool {
 }
 
 /// Parses decision items from the inner content of a `:::decisions` container.
-/// Each item starts with `- <> ` prefix.
-fn parse_decision_items(text: &str) -> Vec<AdfNode> {
+///
+/// Each item starts with `- <>`.  The lines indented two spaces after a
+/// hardBreak are more of its text, and a `{localId=… state=…}` block that the
+/// text ends with holds its attributes.
+fn parse_decision_items(text: &str) -> Result<Vec<AdfNode>> {
+    let mut parser = MarkdownParser::new(text);
     let mut items = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("- <> ") {
-            let inline_nodes = parse_inline(rest);
-            items.push(AdfNode::decision_item("DECIDED", inline_nodes));
+    while !parser.at_end() {
+        let line = parser.current_line();
+        parser.advance();
+        if line.trim().is_empty() {
+            continue;
         }
+        let first =
+            line.trim_start()
+                .strip_prefix("- <>")
+                .and_then(|rest| match rest.strip_prefix(' ') {
+                    Some(text) => Some(text),
+                    None => rest.is_empty().then_some(rest),
+                });
+        let Some(first) = first else {
+            bail!(
+                "`:::decisions` holds only decision items, written `- <> text`, but has the \
+                 line `{line}`; indent the lines after a hard break by two spaces"
+            );
+        };
+        let mut full_text = first.to_string();
+        while has_trailing_hard_break(&full_text) && !parser.at_end() {
+            let Some(more) = parser.current_line().strip_prefix("  ") else {
+                break;
+            };
+            full_text.push('\n');
+            full_text.push_str(more);
+            parser.advance();
+        }
+        let (text, attrs) = split_trailing_attrs(&full_text, &DECISION_ITEM_KEYS);
+        let get = |key| attrs.as_ref().and_then(|a| a.get(key));
+        let mut item = AdfNode::decision_item(get("state").unwrap_or(DECIDED), parse_inline(text));
+        if let (Some(id), Some(item_attrs)) = (get("localId"), item.attrs.as_mut()) {
+            item_attrs["localId"] = serde_json::Value::String(id.to_string());
+        }
+        if item.content.as_ref().is_some_and(Vec::is_empty) {
+            item.content = None;
+        }
+        items.push(item);
     }
-    items
+    Ok(items)
 }
 
 /// Tries to parse a task list marker `[ ]`, `[x]`, or `[X]` at the start of text.
@@ -3422,30 +3464,32 @@ fn pass_through_expand_params(
 /// Returns the text without the trailing attrs, the listItem localId, and
 /// the paragraph localId if found.
 fn extract_trailing_local_id(text: &str) -> (&str, Option<String>, Option<String>) {
+    let (before, attrs) = split_trailing_attrs(text, &ITEM_ID_KEYS);
+    let get = |key| attrs.as_ref().and_then(|a| a.get(key)).map(str::to_string);
+    (before, get("localId"), get("paraLocalId"))
+}
+
+/// Splits an item's text from the `{…}` block with one of `keys` that ends it.
+fn split_trailing_attrs<'a>(text: &'a str, keys: &[&str]) -> (&'a str, Option<Attrs>) {
     let trimmed = text.trim_end();
-    if !trimmed.ends_with('}') {
-        return (text, None, None);
-    }
-    let Some((brace_pos, attrs)) = trailing_local_id_attrs(trimmed) else {
-        return (text, None, None);
+    let Some((brace_pos, attrs)) = trailing_attrs(trimmed, keys) else {
+        return (text, None);
     };
-    let local_id = attrs.get("localId").map(str::to_string);
-    let para_local_id = attrs.get("paraLocalId").map(str::to_string);
     let before = trimmed[..brace_pos]
         .strip_suffix(' ')
         .unwrap_or(&trimmed[..brace_pos]);
-    (before, local_id, para_local_id)
+    (before, Some(attrs))
 }
 
-/// Finds the `{…}` block holding a list item's ids at the end of `text`,
-/// returning where it starts.
+/// Finds the `{…}` block holding an item's attributes, one of them among
+/// `keys`, at the end of `text`, returning where it starts.
 ///
 /// Only a standalone block counts, one preceded by whitespace or at the start
 /// of the string: a `{` that immediately follows `]` is part of an inline
 /// directive (e.g. `:mention[text]{id=… localId=…}`).  The block has to be what
 /// the text ends with, not braces further back, such as in a code span (issue
 /// #8), and its quoted values may hold braces of their own (issue #9).
-fn trailing_local_id_attrs(text: &str) -> Option<(usize, Attrs)> {
+fn trailing_attrs(text: &str, keys: &[&str]) -> Option<(usize, Attrs)> {
     if !text.ends_with('}') {
         return None;
     }
@@ -3456,8 +3500,8 @@ fn trailing_local_id_attrs(text: &str) -> Option<(usize, Attrs)> {
         .find_map(|(pos, _)| {
             let block = &text[pos..];
             let (end, attrs) = parse_attrs(block, 0)?;
-            let has_id = attrs.get("localId").is_some() || attrs.get("paraLocalId").is_some();
-            (end == block.len() && has_id).then_some((pos, attrs))
+            let has_key = keys.iter().any(|key| attrs.get(key).is_some());
+            (end == block.len() && has_key).then_some((pos, attrs))
         })
 }
 
@@ -4029,11 +4073,8 @@ fn render_block_node_separated(
         }
         "decisionList" => {
             output.push_str(":::decisions\n");
-            if let Some(ref content) = node.content {
-                for item in content {
-                    output.push_str("- <> ");
-                    render_list_item_content(item, output, opts);
-                }
+            for item in node.content.iter().flatten() {
+                render_decision_item(item, output, opts);
             }
             output.push_str(":::\n");
         }
@@ -4253,7 +4294,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         // within the list item when re-parsed (issue #402).
         // The listItem and paragraph localIds trail the text as inline attrs.
         let ids = list_item_local_ids(item, first, opts);
-        let line = append_list_item_ids(guard_lines(buf, Place::ListItem), &ids);
+        let line = append_item_attrs(guard_lines(buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
         push_with_continuations(&line, output);
         output.push('\n');
         // A list marker under a line that ends in a hardBreak is more of that
@@ -4278,7 +4319,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         // No paragraph wrapper — pass a bare node so paraLocalId is omitted.
         let bare = AdfNode::text("");
         let ids = list_item_local_ids(item, &bare, opts);
-        let line = append_list_item_ids(guard_lines(buf, Place::ListItem), &ids);
+        let line = append_item_attrs(guard_lines(buf, Place::ListItem), &ids, &ITEM_ID_KEYS);
         push_with_continuations(&line, output);
         output.push('\n');
         // Any remaining children are block nodes — fall through to the
@@ -4372,6 +4413,42 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
             output.push('\n');
         }
     }
+}
+
+/// Renders one item of a `:::decisions` container.  Its content is all
+/// inline; see [`parse_decision_items`].  Paragraphs, which ADF does not allow
+/// there, are unwrapped, with a hardBreak between one and the next.
+fn render_decision_item(item: &AdfNode, output: &mut String, opts: &RenderOptions) {
+    let hard_break = AdfNode::hard_break();
+    let mut content = Vec::new();
+    for (i, child) in item.content.iter().flatten().enumerate() {
+        if child.node_type == "paragraph" {
+            if i > 0 {
+                content.push(&hard_break);
+            }
+            content.extend(child.content.iter().flatten());
+        } else {
+            content.push(child);
+        }
+    }
+    let buf = inline_buf(content, opts).finish();
+    let buf = guard_lines(buf.trim_end_matches('\n'), Place::Decision);
+    let mut parts = Vec::new();
+    if let Some(ref attrs) = item.attrs {
+        maybe_push_local_id(attrs, &mut parts, opts);
+        let state = attrs.get("state").and_then(serde_json::Value::as_str);
+        if let Some(state) = state.filter(|state| *state != DECIDED) {
+            parts.push(format_kv("state", state));
+        }
+    }
+    let attrs = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {{{}}}", parts.join(" "))
+    };
+    output.push_str("- <> ");
+    push_with_continuations(&append_item_attrs(buf, &attrs, &DECISION_ITEM_KEYS), output);
+    output.push('\n');
 }
 
 /// Returns `true` if the given ADF node type is an inline node.
@@ -12284,6 +12361,68 @@ mod tests {
             "decisionItem must contain inline nodes directly, not a paragraph wrapper"
         );
         assert_eq!(first_child.text.as_deref(), Some("Use Rust"));
+    }
+
+    #[test]
+    fn decision_items_keep_ids_states_and_hard_breaks() {
+        let md = ":::decisions\n- <> first\\\n  second {localId=d-1}\n- <> open {localId=d-2 state=UNDECIDED}\n- <> {localId=d-3}\n- <>\n:::\n{localId=list-1}\n";
+        let doc = markdown_to_adf(md).unwrap();
+        assert_eq!(
+            serde_json::to_value(&doc.content[0]).unwrap(),
+            serde_json::json!({"type": "decisionList", "attrs": {"localId": "list-1"}, "content": [
+                {"type": "decisionItem", "attrs": {"localId": "d-1", "state": "DECIDED"}, "content": [
+                    {"type": "text", "text": "first"}, {"type": "hardBreak"},
+                    {"type": "text", "text": "second"}]},
+                {"type": "decisionItem", "attrs": {"localId": "d-2", "state": "UNDECIDED"},
+                    "content": [{"type": "text", "text": "open"}]},
+                {"type": "decisionItem", "attrs": {"localId": "d-3", "state": "DECIDED"}},
+                {"type": "decisionItem", "attrs": {"localId": "", "state": "DECIDED"}}
+            ]})
+        );
+    }
+
+    #[test]
+    fn decision_list_rejects_lines_that_are_not_items() {
+        for line in ["- a plain bullet", "some text", "  second", "- <>no space"] {
+            let md = format!(":::decisions\n- <> first\n{line}\n:::\n");
+            let error = markdown_to_adf(&md).unwrap_err().to_string();
+            assert!(
+                error.contains("holds only decision items"),
+                "{line}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_item_paragraphs_are_unwrapped() {
+        let doc = AdfDocument {
+            version: 1,
+            doc_type: "doc".to_string(),
+            content: vec![AdfNode::decision_list(vec![AdfNode::decision_item(
+                "DECIDED",
+                vec![
+                    AdfNode::paragraph(vec![AdfNode::text("one")]),
+                    AdfNode::paragraph(vec![AdfNode::text("two")]),
+                ],
+            )])],
+        };
+        assert_eq!(
+            adf_to_markdown(&doc).unwrap(),
+            ":::decisions\n- <> one\\\n  two\n:::\n"
+        );
+    }
+
+    #[test]
+    fn decision_state_is_written_without_local_ids() {
+        let doc =
+            markdown_to_adf(":::decisions\n- <> q {localId=d state=UNDECIDED}\n:::\n").unwrap();
+        let opts = RenderOptions {
+            strip_local_ids: true,
+        };
+        assert_eq!(
+            adf_to_markdown_with_options(&doc, &opts).unwrap(),
+            ":::decisions\n- <> q {state=UNDECIDED}\n:::\n"
+        );
     }
 
     #[test]
