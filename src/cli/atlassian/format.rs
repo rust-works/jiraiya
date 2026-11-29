@@ -24,8 +24,8 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::jira_types::{
     AgileBoardList, AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary,
-    JiraProjectList, JiraProjectVersionList, JiraSearchResult, JiraUserGetResults,
-    JiraUserSearchResults, JiraWatcherList, JiraWorklogList,
+    JiraProjectDetails, JiraProjectList, JiraProjectVersionList, JiraSearchResult,
+    JiraUserGetResults, JiraUserSearchResults, JiraWatcherList, JiraWorklogList,
 };
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -36,6 +36,45 @@ pub enum ContentFormat {
     Jfm,
     /// Raw Atlassian Document Format JSON.
     Adf,
+}
+
+/// Lays `rows` out in columns under `headers`, with a dashed rule beneath
+/// the headers and two spaces between columns. The last column is not
+/// padded. Every row has one cell per header.
+pub fn format_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let widths: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, header)| {
+            rows.iter()
+                .map(|row| row[i].chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(header.chars().count())
+        })
+        .collect();
+    let line = |cells: Vec<&str>| {
+        let last = cells.len() - 1;
+        let mut text = String::new();
+        for (i, cell) in cells.into_iter().enumerate() {
+            if i == last {
+                text.push_str(cell);
+            } else {
+                let pad = widths[i] - cell.chars().count();
+                text.push_str(cell);
+                text.push_str(&" ".repeat(pad + 2));
+            }
+        }
+        text.push('\n');
+        text
+    };
+    let mut table = line(headers.to_vec());
+    let rules: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    table.push_str(&line(rules.iter().map(String::as_str).collect()));
+    for row in rows {
+        table.push_str(&line(row.iter().map(String::as_str).collect()));
+    }
+    table
 }
 
 impl JsonlSerialize for AgileBoardList {
@@ -59,6 +98,12 @@ impl JsonlSerialize for JiraSearchResult {
 impl JsonlSerialize for JiraProjectList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.projects.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraProjectDetails {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 
@@ -150,6 +195,26 @@ impl JsonlSerialize for JiraDevStatusSummary {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_columns_pads_all_but_the_last_column() {
+        let rows = vec![
+            vec!["1".to_string(), "Täsk".to_string(), "x".to_string()],
+            vec!["100".to_string(), "B".to_string(), "longer".to_string()],
+        ];
+        assert_eq!(
+            format_columns(&["ID", "NAME", "NOTE"], &rows),
+            "ID   NAME  NOTE\n\
+             ---  ----  ------\n\
+             1    Täsk  x\n\
+             100  B     longer\n"
+        );
+    }
+
+    #[test]
+    fn format_columns_with_no_rows_is_the_header() {
+        assert_eq!(format_columns(&["A", "BB"], &[]), "A  BB\n-  --\n");
+    }
     use crate::atlassian::confluence_types::{ConfluenceSearchResult, ConfluenceUserSearchResult};
     use crate::atlassian::jira_types::{
         AgileBoard, AgileSprint, JiraComment, JiraDevStatusCount, JiraIssue, JiraProject,
