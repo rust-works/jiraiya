@@ -539,10 +539,12 @@ the page first:
   `--allow-mismatch` applies only its title and body.
 - A changed space, parent or status, or an unknown frontmatter key, is an error.
   Use `confluence move` to move a page.
-- Drafts stay drafts. Trashed and archived pages are not written.
+- Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
+  pages are not written.
 
-To restore an old version, read it with `--version` and write it with
-`--ignore-version`. The full rules are in
+To go back to an old version, restore it with `confluence restore --version`
+(see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
+The full rules are in
 [writing a Confluence document back](specs/jfm.md#writing-a-confluence-document-back).
 
 ### Creating, moving and copying pages
@@ -559,7 +561,8 @@ jiraiya confluence move 12345678 --target 87654321 --position before   # or afte
 jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 ```
 
-A document with `status: draft` creates a draft. `move` works within one space.
+A document with `status: draft` creates a draft, which `confluence publish`
+publishes. `move` works within one space.
 `copy` copies one page with its attachments, labels and properties, but not its
 restrictions, and prints the title of the new page, which Confluence changes if
 the one asked for is taken.
@@ -570,14 +573,51 @@ the one asked for is taken.
 jiraiya confluence delete 12345678 --dry-run
 jiraiya confluence delete 12345678               # to the trash; asks first
 jiraiya confluence delete 12345678 --purge       # delete permanently
+jiraiya confluence delete 12345678 --draft       # discard a draft; asks first
 ```
 
-Deleting moves a page to the space trash, from which it can be restored.
-`--purge` deletes permanently, cannot be undone and needs space administrator
-permission. Confluence purges only a page that is already in the trash, so a page
-that is not is moved there first. A page already in the trash can only be
-purged. A draft that has never been published is refused: Confluence would
-delete it permanently rather than move it to the trash.
+Deleting moves a page to the space trash, from which `confluence restore`
+restores it. `--purge` deletes permanently, cannot be undone and needs space
+administrator permission. Confluence purges only a page that is already in the
+trash, so a page that is not is moved there first. A page already in the trash
+can only be purged.
+
+A draft that has never been published is not deleted but discarded, with
+`--draft`. A discarded draft does not go to the trash: it is gone for good.
+`delete` without `--draft` refuses a draft, and `--draft` refuses any other page.
+Confluence cannot discard the unpublished changes of a published page.
+
+### Drafts, the trash and old versions
+
+```bash
+jiraiya confluence publish 12345678 --dry-run
+jiraiya confluence publish 12345678                           # asks first
+
+jiraiya confluence restore 12345678                           # from the trash; asks first
+jiraiya confluence restore 12345678 --version 3 --dry-run
+jiraiya confluence restore 12345678 --version 3 --message "Undo the rewrite"
+jiraiya confluence restore 12345678 --version 3 --restore-title
+```
+
+`publish` publishes a draft that has never been published, such as one created
+from a document with `status: draft`: its title and body become version 1 of
+the page. A published page is refused. Publish its unpublished changes in the
+Confluence editor: the draft that the API returns for a published page can be
+out of date, and publishing it could replace newer content. A trashed or
+archived page is refused too.
+
+`restore` without `--version` restores a trashed page. It returns as it was,
+with its old title, body and version number. A page that is not in the trash is
+refused.
+
+`restore --version` restores an earlier version of a published page on the
+server. Confluence makes a new version holding that version's body exactly,
+with `--message` as its version message. The current title is kept unless
+`--restore-title` is given. `confluence history` lists the versions. Restore a
+trashed page from the trash before restoring one of its versions.
+
+Each command reads the page first. `--dry-run` says what it would do, and
+`--force` skips the question.
 
 ### Searching
 

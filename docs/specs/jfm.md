@@ -123,20 +123,24 @@ the `title` when copying a page within one.
 
 #### Drafts and Trashed Pages
 
-A draft is updated as a draft: a write never publishes it. A draft has only
+A draft is updated as a draft: a write never publishes it. Publish it with
+`confluence publish` (`confluence_publish` over MCP). A draft has only
 version 1 until it is published, so a change someone else made to a draft
 cannot be detected, and the write replaces it.
 
 A trashed or archived page is not written, and the command fails. Confluence
 would answer an update of a trashed page by restoring it and discarding the new
-title and body. Restore the page in Confluence first, then read it again.
+title and body. Restore a trashed page with `confluence restore`
+(`confluence_restore` over MCP) first, then read it again.
 
 #### Older Versions
 
 A document read with `confluence read --version` says `status: historical`.
 That describes the version it was read from, so a write ignores it and leaves
-the version check to refuse the document. Add `--ignore-version` to restore the
-older body and title.
+the version check to refuse the document. Add `--ignore-version` to write the
+older body and title back. `confluence restore --version` restores an older
+version on the server instead, keeping its body exactly rather than converting
+it to JFM and back.
 
 #### Version Conflicts
 
@@ -256,7 +260,7 @@ parameter without a document) are explicit: they must apply, and take precedence
 over the document.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
-which creates a draft. The `historical` status of an older version publishes
+which creates a draft (`confluence publish` publishes it later). The `historical` status of an older version publishes
 too. Any other status, such as `trashed`, is an error.
 
 A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would

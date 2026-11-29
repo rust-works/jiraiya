@@ -153,11 +153,11 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                        |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                |
 
-### Confluence (40 tools)
+### Confluence (42 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                           |
 |--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Pages        | `confluence_read`, `confluence_search` (CQL), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_move`, `confluence_copy`, `confluence_children`, `confluence_download` (recursive, to disk)                                                                                             |
+| Pages        | `confluence_read`, `confluence_search` (CQL), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_children`, `confluence_download` (recursive, to disk)                                                 |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                             |
 | Comments     | `confluence_comment_list`, `confluence_comment_replies`, `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor` |
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                      |
@@ -270,8 +270,8 @@ These behave as the CLI does:
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_write`, `jira_edit`, `jira_link_create`,
 `jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
-`jira_link_remote_delete`, `confluence_create`, `confluence_write` and
-`confluence_comment_reanchor`.
+`jira_link_remote_delete`, `confluence_create`, `confluence_write`,
+`confluence_publish`, `confluence_restore` and `confluence_comment_reanchor`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -288,6 +288,8 @@ where that call would fail before writing. These read from the site:
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                               |
 | `confluence_create`           | the space                                                                                            |
 | `confluence_write`            | the page (see [Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)) |
+| `confluence_publish`          | the page                                                                                             |
+| `confluence_restore`          | the page                                                                                             |
 | `confluence_comment_reanchor` | the page and its inline comments                                                                     |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`

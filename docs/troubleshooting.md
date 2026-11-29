@@ -136,7 +136,7 @@ Most commands call Cloud endpoints and send Cloud payloads. See
 | `Version conflict: page ...`                    | The page changed after it was read. Read it again, or overwrite with `--ignore-version`.                            |
 | `Refusing to write page ...`                    | The document describes another page, site or content type. Fix those lines, or use `--allow-mismatch`.              |
 | `The document is for issue ... on ...`          | A Jira document read from another site. Write it there, or change its `instance:` line to apply it here.            |
-| `Page ... is trashed` (or `archived`)           | Restore the page in Confluence, then read it again.                                                                 |
+| `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
