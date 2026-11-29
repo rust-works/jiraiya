@@ -169,7 +169,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 
 | Tool                    | Purpose                                                                                                | CLI equivalent        |
 |-------------------------|--------------------------------------------------------------------------------------------------------|-----------------------|
-| `atlassian_auth_status` | Credential presence, auth mode and configuration state. Never resolves secrets or contacts the server. | `jiraiya auth status` |
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source. Contacts no server.           | `jiraiya auth status` |
 | `atlassian_convert`     | JFM ↔ ADF conversion, offline.                                                                         | `jiraiya convert`     |
 | `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).             | `jiraiya log`         |
 
@@ -323,7 +323,10 @@ The cap defaults to 100 KB and is set by `mcp.max_response_bytes` in
   the directory it was installed to (usually `~/.cargo/bin`) is on the `PATH`
   your MCP client uses, or give the client an absolute path.
 - **Authentication errors.** Call `atlassian_auth_status` to see which
-  credentials the server process can see. Variables exported in your shell
+  credentials the server process can see, without resolving secrets. Its
+  `instance_url` is the site requests go to and `instance_source` names the
+  variable that set it (`JIRAIYA_INSTANCE` overrides
+  `ATLASSIAN_INSTANCE_URL`). Variables exported in your shell
   are not visible unless the client launched the server from that shell; use
   `settings.json` or the client's `env` block instead.
 - **Every call is logged.** Each tool call writes an invocation record (and

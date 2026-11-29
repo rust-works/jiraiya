@@ -11,7 +11,7 @@ use crate::atlassian::error::AtlassianError;
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set};
-use crate::utils::settings::{active_profile_from, Settings};
+use crate::utils::settings::{active_profile_from, EnvValueSource, Settings};
 
 /// Environment variable / settings key for the Atlassian instance URL.
 pub const ATLASSIAN_INSTANCE_URL: &str = "ATLASSIAN_INSTANCE_URL";
@@ -109,10 +109,14 @@ pub struct AtlassianCredentials {
 /// ignored. Callers that carry their own explicit override should call
 /// [`load_credentials_with_instance`] directly.
 pub fn load_credentials() -> Result<AtlassianCredentials> {
-    let env_override = std::env::var(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
+    load_credentials_with_instance(instance_override().as_deref())
+}
+
+/// The [`ATLASSIAN_INSTANCE_OVERRIDE_ENV`] value; a blank one is ignored.
+fn instance_override() -> Option<String> {
+    std::env::var(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
         .ok()
-        .filter(|s| !s.trim().is_empty());
-    load_credentials_with_instance(env_override.as_deref())
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Loads Atlassian credentials, optionally overriding the instance URL.
@@ -202,11 +206,15 @@ pub struct AtlassianScopeStatus {
     pub auth_mode: Option<AuthMode>,
     /// Presence classification; never a claim of authentication success.
     pub configuration_state: ConfigurationState,
-    /// Value of [`ATLASSIAN_INSTANCE_URL`] when set. The URL is considered
+    /// The instance requests go to: [`ATLASSIAN_INSTANCE_OVERRIDE_ENV`] when
+    /// set, else [`ATLASSIAN_INSTANCE_URL`]. The URL is considered
     /// non-secret; returning it helps the assistant surface which instance
     /// a scope targets without exposing credentials.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_url: Option<String>,
+    /// The variable `instance_url` was taken from, and where that was set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_source: Option<String>,
 }
 
 /// Aggregate credential status across every known Atlassian scope.
@@ -226,8 +234,60 @@ pub struct AuthStatus {
 /// every flag `false`).
 pub fn status() -> AuthStatus {
     let settings = Settings::load_or_warn_default();
+    let configured_source = settings
+        .resolve_with_source(
+            &SystemEnv,
+            active_profile_from(&SystemEnv).as_deref(),
+            ATLASSIAN_INSTANCE_URL,
+        )
+        .map(|(_, source)| source);
 
-    status_from(&settings.env_source())
+    let mut status = status_from(&settings.env_source());
+    for scope in &mut status.scopes {
+        apply_effective_instance(
+            scope,
+            instance_override().as_deref(),
+            configured_source.as_ref(),
+        );
+    }
+    status
+}
+
+/// Replaces a scope's configured instance with the one requests go to, as
+/// [`load_credentials`] chooses it, and says where it comes from.
+fn apply_effective_instance(
+    scope: &mut AtlassianScopeStatus,
+    instance_override: Option<&str>,
+    configured_source: Option<&EnvValueSource>,
+) {
+    if let Some(url) = instance_override {
+        scope.instance_url = Some(url.trim_end_matches('/').to_string());
+        scope.instance_source = Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV.to_string());
+        scope.configuration_state = configuration_state(scope);
+    } else if scope.instance_url.is_some() {
+        scope.instance_source =
+            configured_source.map(|source| format!("{ATLASSIAN_INSTANCE_URL} from {source}"));
+    }
+}
+
+/// Classifies which of a scope's credential keys are present.
+fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
+    let AtlassianScopeStatus {
+        has_email,
+        has_token,
+        has_pat,
+        ..
+    } = *scope;
+    let has_instance = scope.instance_url.is_some();
+    if has_token && has_pat {
+        ConfigurationState::Conflict
+    } else if (has_pat || (has_token && has_email)) && has_instance {
+        ConfigurationState::Configured
+    } else if !has_email && !has_token && !has_pat && !has_instance {
+        ConfigurationState::Missing
+    } else {
+        ConfigurationState::Incomplete
+    }
 }
 
 /// Reports presence through an injected source, without resolving secrets.
@@ -253,24 +313,18 @@ fn scope_status_from(env: &impl EnvSource) -> AtlassianScopeStatus {
         (false, true) => Some(AuthMode::Bearer),
         _ => None,
     };
-    let configuration_state = if has_token && has_pat {
-        ConfigurationState::Conflict
-    } else if (has_pat || (has_token && has_email)) && instance_url.is_some() {
-        ConfigurationState::Configured
-    } else if !has_email && !has_token && !has_pat && instance_url.is_none() {
-        ConfigurationState::Missing
-    } else {
-        ConfigurationState::Incomplete
-    };
-    AtlassianScopeStatus {
+    let mut scope = AtlassianScopeStatus {
         name: "default".to_string(),
         has_email,
         has_token,
         has_pat,
         auth_mode,
-        configuration_state,
+        configuration_state: ConfigurationState::Missing,
         instance_url,
-    }
+        instance_source: None,
+    };
+    scope.configuration_state = configuration_state(&scope);
+    scope
 }
 
 /// Saves Atlassian credentials to `~/.jiraiya/settings.json`.
@@ -816,6 +870,73 @@ mod tests {
         std::env::set_var(ATLASSIAN_API_TOKEN, "token");
 
         assert!(load_credentials_with_instance(None).is_err());
+    }
+
+    #[test]
+    fn status_reports_the_instance_requests_go_to_and_its_source() {
+        let guard = EnvGuard::take();
+        let dir = with_empty_home(&guard);
+        let settings = dir.path().join(".jiraiya");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(
+            settings.join("settings.json"),
+            r#"{"env":{"ATLASSIAN_INSTANCE_URL":"https://saved.atlassian.net/",
+                       "ATLASSIAN_EMAIL":"person@example.com",
+                       "ATLASSIAN_API_TOKEN":"token"}}"#,
+        )
+        .unwrap();
+        let reported = || {
+            let scope = status().scopes.remove(0);
+            (
+                scope.instance_url.unwrap(),
+                scope.instance_source.unwrap(),
+                scope.configuration_state,
+            )
+        };
+
+        let (url, source, _) = reported();
+        assert_eq!(url, "https://saved.atlassian.net");
+        assert_eq!(
+            source,
+            "ATLASSIAN_INSTANCE_URL from the env map in $HOME/.jiraiya/settings.json"
+        );
+
+        std::env::set_var(ATLASSIAN_INSTANCE_URL, "https://shell.atlassian.net");
+        let (url, source, _) = reported();
+        assert_eq!(url, "https://shell.atlassian.net");
+        assert!(
+            source.starts_with("ATLASSIAN_INSTANCE_URL from process environment"),
+            "{source}"
+        );
+
+        // A blank override is ignored, as it is when credentials are loaded.
+        std::env::set_var(ATLASSIAN_INSTANCE_OVERRIDE_ENV, " ");
+        assert_eq!(reported().0, "https://shell.atlassian.net");
+
+        std::env::set_var(
+            ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+            "https://flag.atlassian.net/",
+        );
+        let (url, source, state) = reported();
+        assert_eq!(url, "https://flag.atlassian.net");
+        assert_eq!(url, load_credentials().unwrap().instance_url);
+        assert_eq!(source, "JIRAIYA_INSTANCE");
+        assert_eq!(state, ConfigurationState::Configured);
+    }
+
+    #[test]
+    fn an_instance_override_completes_a_configuration_that_has_no_instance() {
+        let env = MapEnv::new().with(ATLASSIAN_PAT, "pat");
+        let mut scope = scope_status_from(&env);
+        assert_eq!(scope.configuration_state, ConfigurationState::Incomplete);
+        assert_eq!(scope.instance_source, None);
+
+        apply_effective_instance(&mut scope, None, None);
+        assert_eq!(scope.instance_url, None);
+        assert_eq!(scope.instance_source, None);
+
+        apply_effective_instance(&mut scope, Some("https://flag.example"), None);
+        assert_eq!(scope.configuration_state, ConfigurationState::Configured);
     }
 
     #[test]
