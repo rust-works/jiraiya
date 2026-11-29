@@ -68,6 +68,7 @@ use crate::atlassian::confluence_types::{
     PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 
 /// Page size for the ancestors endpoint.
@@ -959,8 +960,10 @@ impl ConfluenceApi {
     /// v2 API lists only root *pages*, so this searches by type and keeps what
     /// has no ancestors.
     async fn get_space_root_containers(&self, space_key: &str) -> Result<Vec<ChildPage>> {
-        let literal = space_key.replace('\\', "\\\\").replace('"', "\\\"");
-        let cql = format!("space=\"{literal}\" and type in (folder,whiteboard,database,embed)");
+        let cql = format!(
+            "space={} and type in (folder,whiteboard,database,embed)",
+            cql_literal(space_key)
+        );
         let url = format!(
             "{}/wiki/rest/api/content/search?cql={}&expand=ancestors&limit=100",
             self.client.instance_url(),

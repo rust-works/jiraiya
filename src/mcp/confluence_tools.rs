@@ -517,7 +517,8 @@ pub struct ConfluenceLabelRemoveParams {
 /// Parameters for the `confluence_user_search` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceUserSearchParams {
-    /// Search text; matches display name or email.
+    /// Search text; matches display names, not email addresses. Must not be
+    /// empty.
     pub query: String,
     /// Maximum number of results (0 = unlimited). Defaults to 25.
     #[serde(default)]
@@ -2266,9 +2267,10 @@ impl JiraiyaServer {
         Ok(CallToolResult::success(vec![Content::text(yaml)]))
     }
 
-    /// Searches Confluence users by display name or email.
+    /// Searches Confluence users by display name.
     #[tool(
-        description = "Search Confluence users by display name or email. `limit` of 0 \
+        description = "Search Confluence users by display name. Confluence cannot search \
+                       by email: use `jira_user_search` for that. `limit` of 0 \
                        returns every match; defaults to 25. Mirrors \
                        `jiraiya confluence user search`."
     )]

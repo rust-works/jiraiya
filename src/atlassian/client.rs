@@ -45,6 +45,7 @@ use crate::atlassian::jira_types::{
     JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
     JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
 };
+use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
 use crate::utils::http::{connect_timeout, read_timeout, retry_429};
@@ -2961,6 +2962,41 @@ mod tests {
     }
 
     // ── search_confluence_users ─────────────────────────────────
+
+    #[tokio::test]
+    async fn search_confluence_users_sends_the_text_as_one_literal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search/user"))
+            .and(wiremock::matchers::query_param(
+                "cql",
+                r#"user.fullname~"x\" OR user.fullname~\"y\\ ""#,
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .search_confluence_users("x\" OR user.fullname~\"y\\", 25)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_confluence_users_refuses_empty_text_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        for query in ["", "  "] {
+            let err = client.search_confluence_users(query, 25).await.unwrap_err();
+            assert!(err.to_string().contains("must not be empty"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn search_confluence_users_success() {
@@ -8285,7 +8321,8 @@ impl AtlassianClient {
         })
     }
 
-    /// Searches Confluence users by display name or email.
+    /// Searches Confluence users by display name. Confluence offers no search
+    /// by email; [`Self::search_jira_users`] matches it.
     ///
     /// `limit` controls total results: 0 means unlimited. A `_links.next` link
     /// is followed when the response has one; without it, a full page is
@@ -8301,7 +8338,11 @@ impl AtlassianClient {
         let mut start: u32 = 0;
         let mut next: Option<String> = None;
 
-        let cql = format!("user.fullname~\"{query}\"");
+        // Confluence answers an empty search with a server error.
+        if query.trim().is_empty() {
+            anyhow::bail!("The user search text must not be empty");
+        }
+        let cql = format!("user.fullname~{}", cql_literal(query));
 
         loop {
             let remaining = effective_limit.saturating_sub(all_results.len());

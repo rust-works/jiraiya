@@ -5,6 +5,7 @@ use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::ConfluenceSearchResults;
+use crate::atlassian::query_literal::cql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -49,10 +50,10 @@ impl SearchCommand {
         let mut clauses = vec!["type = \"page\"".to_string()];
 
         if let Some(ref space) = self.space {
-            clauses.push(format!("space = \"{space}\""));
+            clauses.push(format!("space = {}", cql_literal(space)));
         }
         if let Some(ref title) = self.title {
-            clauses.push(format!("title ~ \"{title}\""));
+            clauses.push(format!("title ~ {}", cql_literal(title)));
         }
 
         if clauses.len() == 1 && self.space.is_none() && self.title.is_none() {
@@ -183,6 +184,21 @@ mod tests {
         };
         let cql = cmd.build_cql().unwrap();
         assert!(cql.contains("title ~ \"architecture\""));
+    }
+
+    #[test]
+    fn build_cql_keeps_each_value_inside_its_literal() {
+        let cmd = SearchCommand {
+            cql: None,
+            space: Some(r#"ENG" OR space = "OPS"#.to_string()),
+            title: Some("say \"hi\"\\".to_string()),
+            limit: 10,
+            output: OutputFormat::Table,
+        };
+        assert_eq!(
+            cmd.build_cql().unwrap(),
+            r#"type = "page" AND space = "ENG\" OR space = \"OPS" AND title ~ "say \"hi\"\\ ""#
+        );
     }
 
     #[test]

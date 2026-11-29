@@ -890,7 +890,7 @@ Confluence user operations
 Usage: user <COMMAND>
 
 Commands:
-  search  Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
+  search  Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool)
   get     Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -914,14 +914,14 @@ Options:
 
 ================================================================================
 
-jiraiya confluence user search - Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
+jiraiya confluence user search - Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool)
 
-Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
+Searches Confluence users by display name (mirrors the `confluence_user_search` MCP tool)
 
 Usage: search [OPTIONS] --query <QUERY>
 
 Options:
-      --query <QUERY>    Search text (matches display name or email)
+      --query <QUERY>    Search text (matches display names; for email use `jira user search`)
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
