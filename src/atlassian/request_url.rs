@@ -594,12 +594,8 @@ mod builder_tests {
             format!("GET {page}?body-format=atlas_doc_format&version=2")
         );
         sends!(s, api.get_page_metadata(RAW), format!("GET {page}"));
-        sends!(s, api.delete_page(RAW, false), format!("DELETE {page}"));
-        sends!(
-            s,
-            api.delete_page(RAW, true),
-            format!("DELETE {page}?purge=true")
-        );
+        // A delete reads the page's status first.
+        sends!(s, api.delete_page(RAW, false), format!("GET {page}"));
         sends!(
             s,
             api.get_page_comments(RAW),

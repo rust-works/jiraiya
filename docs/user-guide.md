@@ -521,13 +521,15 @@ the one asked for is taken.
 ```bash
 jiraiya confluence delete 12345678 --dry-run
 jiraiya confluence delete 12345678               # to the trash; asks first
-jiraiya confluence delete 12345678 --purge       # permanently remove a trashed page
+jiraiya confluence delete 12345678 --purge       # delete permanently
 ```
 
 Deleting moves a page to the space trash, from which it can be restored.
 `--purge` deletes permanently, cannot be undone and needs space administrator
-permission. Confluence purges only a page that is already in the trash, so delete
-it first.
+permission. Confluence purges only a page that is already in the trash, so a page
+that is not is moved there first. A page already in the trash can only be
+purged. A draft that has never been published is refused: Confluence would
+delete it permanently rather than move it to the trash.
 
 ### Searching
 

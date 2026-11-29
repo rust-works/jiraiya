@@ -25,7 +25,9 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Permanently purges the page instead of moving to trash (requires space admin).
+    /// Deletes the page permanently instead of moving it to the trash
+    /// (requires space admin). A page not yet in the trash is moved there
+    /// first; a page already there can only be purged.
     #[arg(long)]
     pub purge: bool,
 }
@@ -301,6 +303,14 @@ mod tests {
     #[tokio::test]
     async fn execute_with_force_and_purge_appends_query_param() {
         let (server, api) = setup_mock().await;
+        // The page is current, so it is trashed before it is purged.
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param_is_missing("purge"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("DELETE"))
             .and(path("/wiki/api/v2/pages/12345"))
             .and(query_param("purge", "true"))
@@ -447,6 +457,7 @@ mod tests {
     async fn execute_with_force_drives_create_client_and_calls_delete() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = MockServer::start().await;
+        crate::test_support::mount_page_status(&server, "12345", "current").await;
         Mock::given(method("DELETE"))
             .and(path("/wiki/api/v2/pages/12345"))
             .respond_with(ResponseTemplate::new(204))

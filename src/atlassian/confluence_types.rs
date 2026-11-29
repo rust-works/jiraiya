@@ -1162,3 +1162,10 @@ pub struct CopiedPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
+
+/// The status of a page, from `GET /wiki/api/v2/pages/{id}`.
+#[derive(Deserialize)]
+pub(crate) struct ConfluencePageStatus {
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+}
