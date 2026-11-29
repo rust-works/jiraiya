@@ -22,7 +22,9 @@ pub struct JiraIssue {
     /// Issue summary (title).
     pub summary: String,
 
-    /// Issue description as raw ADF JSON (may be null).
+    /// Issue description as raw ADF JSON. Absent from serialized output when
+    /// the issue has none or it was not fetched, as in listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description_adf: Option<serde_json::Value>,
 
     /// Issue status name.

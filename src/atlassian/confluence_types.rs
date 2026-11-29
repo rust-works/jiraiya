@@ -113,8 +113,15 @@ pub(crate) struct ConfluenceSearchLinks {
 pub(crate) struct ConfluenceContentSearchEntry {
     pub(crate) id: String,
     pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) space: Option<ConfluenceSearchSpace>,
     #[serde(rename = "_expandable")]
     pub(crate) expandable: Option<ConfluenceExpandable>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSearchSpace {
+    pub(crate) key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -181,8 +188,12 @@ pub(crate) struct ConfluencePageResponse {
     pub(crate) body: Option<ConfluenceBody>,
     #[serde(rename = "parentId")]
     pub(crate) parent_id: Option<String>,
-    #[serde(default)]
-    pub(crate) ancestors: Vec<ConfluenceAncestorEntry>,
+}
+
+/// `GET /wiki/api/v2/pages/{id}/ancestors`, ordered from the root down.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceAncestorsResponse {
+    pub(crate) results: Vec<ConfluenceAncestorEntry>,
 }
 
 #[derive(Deserialize)]

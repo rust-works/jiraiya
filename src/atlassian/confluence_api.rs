@@ -24,6 +24,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceAddCommentRequest,
     ConfluenceAddInlineCommentRequest,
     ConfluenceAddLabelEntry,
+    ConfluenceAncestorsResponse,
     ConfluenceAttachment,
     ConfluenceAttachmentEntry,
     ConfluenceAttachmentPage,
@@ -63,6 +64,9 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
+
+/// Page size for the ancestors endpoint.
+const ANCESTOR_LIMIT: usize = 250;
 
 /// Builds an `anyhow::Error` for a non-success Confluence write/update/create
 /// response.
@@ -477,8 +481,8 @@ impl ConfluenceApi {
     ///
     /// Same-space only — cross-space moves are not supported by the v2 API.
     /// Uses the v1 move endpoint (`PUT /wiki/rest/api/content/{id}/move/{position}/{target}`),
-    /// then re-fetches the page with `?include-ancestors=true` to populate
-    /// the returned [`MovedPage`].
+    /// then re-fetches the page and its ancestors to populate the returned
+    /// [`MovedPage`].
     pub async fn move_page(
         &self,
         page_id: &str,
@@ -516,12 +520,13 @@ impl ConfluenceApi {
             return Err(AtlassianError::ApiRequestFailed { status, body }.into());
         }
 
-        let page = self.fetch_page_with_ancestors(page_id).await?;
+        let page = self.fetch_moved_page(page_id).await?;
+        let ancestors = self.get_ancestor_ids(page_id).await?;
         Ok(MovedPage {
             id: page.id,
             title: page.title,
             parent_id: page.parent_id,
-            ancestors: page.ancestors.into_iter().map(|a| a.id).collect(),
+            ancestors,
         })
     }
 
@@ -713,15 +718,13 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// Fetches a Confluence page with its ancestors populated.
-    async fn fetch_page_with_ancestors(&self, id: &str) -> Result<ConfluencePageResponse> {
-        let url = format!("{}?include-ancestors=true", self.page_url(id)?);
-
+    /// Fetches a page's metadata after a move.
+    async fn fetch_moved_page(&self, id: &str) -> Result<ConfluencePageResponse> {
         let response = self
             .client
-            .get_json(&url)
+            .get_json(&self.page_url(id)?)
             .await
-            .context("Failed to fetch Confluence page with ancestors")?;
+            .context("Failed to fetch the moved Confluence page")?;
 
         let response = AtlassianClient::ensure_success(response).await?;
 
@@ -729,6 +732,39 @@ impl ConfluenceApi {
             .json()
             .await
             .context("Failed to parse Confluence page response")
+    }
+
+    /// Returns a page's ancestor IDs, from the root down to its parent.
+    ///
+    /// The v2 page endpoint has no way to include them. The ancestors endpoint
+    /// returns the nearest [`ANCESTOR_LIMIT`]; higher ones are read by asking
+    /// again from the topmost one returned.
+    async fn get_ancestor_ids(&self, page_id: &str) -> Result<Vec<String>> {
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut from = page_id.to_string();
+        loop {
+            let url = format!("{}/ancestors?limit={ANCESTOR_LIMIT}", self.page_url(&from)?);
+            let response = self
+                .client
+                .get_json(&url)
+                .await
+                .context("Failed to fetch Confluence page ancestors")?;
+            let batch: ConfluenceAncestorsResponse = AtlassianClient::parse_json(
+                AtlassianClient::ensure_success(response).await?,
+                "Failed to parse Confluence ancestors response",
+            )
+            .await?;
+
+            let full = batch.results.len() >= ANCESTOR_LIMIT;
+            let mut higher: Vec<String> = batch.results.into_iter().map(|a| a.id).collect();
+            let top = higher.first().cloned();
+            higher.append(&mut ancestors);
+            ancestors = higher;
+            match top {
+                Some(top) if full && top != from => from = top,
+                _ => return Ok(ancestors),
+            }
+        }
     }
 
     /// Deletes a Confluence page.
@@ -3499,26 +3535,61 @@ mod tests {
         assert_eq!(MovePosition::After.as_str(), "after");
     }
 
-    /// Mounts the post-move ancestor fetch (`GET /wiki/api/v2/pages/{id}?include-ancestors=true`).
+    /// Mounts the post-move page and ancestor fetches.
     async fn mount_ancestor_fetch(server: &wiremock::MockServer, id: &str, parent_id: &str) {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!("/wiki/api/v2/pages/{id}")))
-            .and(wiremock::matchers::query_param("include-ancestors", "true"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": id,
                     "title": "Moved Page",
                     "status": "current",
                     "spaceId": "98765",
-                    "parentId": parent_id,
-                    "ancestors": [
-                        {"id": "10"},
-                        {"id": parent_id}
-                    ]
+                    "parentId": parent_id
                 })),
             )
             .mount(server)
             .await;
+        mount_ancestors(server, id, &["10", parent_id]).await;
+    }
+
+    /// Mounts one page of `GET /wiki/api/v2/pages/{id}/ancestors`.
+    async fn mount_ancestors(server: &wiremock::MockServer, id: &str, ancestors: &[&str]) {
+        let results: Vec<_> = ancestors
+            .iter()
+            .map(|a| serde_json::json!({"id": a, "type": "page"}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/pages/{id}/ancestors"
+            )))
+            .and(wiremock::matchers::query_param("limit", "250"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": results })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn ancestors_beyond_one_page_are_read_from_the_topmost() {
+        let server = wiremock::MockServer::start().await;
+        // The nearest 250 ancestors of page 1000, then the two above them.
+        let nearest: Vec<String> = (100..350).map(|n| n.to_string()).collect();
+        let nearest: Vec<&str> = nearest.iter().map(String::as_str).collect();
+        mount_ancestors(&server, "1000", &nearest).await;
+        mount_ancestors(&server, "100", &["1", "2"]).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let ancestors = ConfluenceApi::new(client)
+            .get_ancestor_ids("1000")
+            .await
+            .unwrap();
+        assert_eq!(ancestors.len(), 252);
+        assert_eq!(ancestors[..3], ["1", "2", "100"]);
+        assert_eq!(ancestors.last().map(String::as_str), Some("349"));
     }
 
     #[tokio::test]
@@ -3693,7 +3764,6 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
-            .and(wiremock::matchers::query_param("include-ancestors", "true"))
             .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("ancestor boom"))
             .expect(1)
             .mount(&server)
