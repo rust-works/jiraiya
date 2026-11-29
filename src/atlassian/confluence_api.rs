@@ -1675,11 +1675,25 @@ impl ConfluenceApi {
             .get_comment_detail(parent_id, kind)
             .await?
             .ok_or_else(|| {
+                let other = match kind {
+                    CommentKind::Footer => "an inline",
+                    CommentKind::Inline => "a footer",
+                };
                 anyhow::anyhow!(
-                    "No {kind} comment {parent_id} was found. Check the comment ID, and that \
-                     `--kind` (MCP: `kind`) names its kind"
+                    "No {kind} comment {parent_id} was found, or you are not allowed to see it. \
+                     Check the comment ID, and whether it is {other} comment instead"
                 )
             })?;
+        // Only the comment that starts an inline thread carries its
+        // resolution status, and an inline reply to a reply joins that thread.
+        let thread = match (kind, &parent.parent_comment_id) {
+            (CommentKind::Inline, Some(root)) => self.get_comment_detail(root, kind).await?,
+            _ => None,
+        };
+        let thread_resolution_status = match thread {
+            Some(root) => root.resolution_status,
+            None => parent.resolution_status,
+        };
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -1719,7 +1733,7 @@ impl ConfluenceApi {
             kind,
             requested_parent_id: parent_id.to_string(),
             parent_id: attached_to.unwrap_or_else(|| parent_id.to_string()),
-            parent_resolution_status: parent.resolution_status,
+            thread_resolution_status,
         })
     }
 
@@ -3587,7 +3601,7 @@ mod tests {
                     kind,
                     requested_parent_id: "555".to_string(),
                     parent_id: "555".to_string(),
-                    parent_resolution_status: None,
+                    thread_resolution_status: None,
                 }
             );
 
@@ -3636,6 +3650,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_comment_reply_reads_the_status_of_the_thread_an_inline_reply_joins() {
+        // A reply carries no resolution status of its own; the thread's first
+        // comment has it.
+        let server = wiremock::MockServer::start().await;
+        mount_reply_parent(
+            &server,
+            CommentKind::Inline,
+            "r1",
+            serde_json::json!({"id": "r1", "parentCommentId": "c1"}),
+        )
+        .await;
+        mount_reply_parent(
+            &server,
+            CommentKind::Inline,
+            "c1",
+            serde_json::json!({"id": "c1", "resolutionStatus": "resolved"}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "n1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reply = mock_confluence_api(&server)
+            .add_comment_reply("r1", CommentKind::Inline, &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        assert_eq!(reply.parent_id, "c1");
+        assert_eq!(reply.thread_resolution_status.as_deref(), Some("resolved"));
+    }
+
+    #[tokio::test]
     async fn add_comment_reply_nests_a_footer_reply_to_a_reply() {
         // Confluence's response names the thread's first comment as the
         // parent of a footer reply to a reply, although it nests the reply
@@ -3665,7 +3715,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_comment_reply_carries_the_parent_resolution_status() {
+    async fn add_comment_reply_carries_the_thread_resolution_status() {
         let server = wiremock::MockServer::start().await;
         mount_reply_parent(
             &server,
@@ -3687,7 +3737,7 @@ mod tests {
             .add_comment_reply("c1", CommentKind::Inline, &ValidatedAdfDocument::empty())
             .await
             .unwrap();
-        assert_eq!(reply.parent_resolution_status.as_deref(), Some("resolved"));
+        assert_eq!(reply.thread_resolution_status.as_deref(), Some("resolved"));
     }
 
     #[tokio::test]
@@ -3710,8 +3760,14 @@ mod tests {
             .await
             .unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("No footer comment 555 was found"), "{msg}");
-        assert!(msg.contains("`--kind`"), "{msg}");
+        assert!(
+            msg.contains("No footer comment 555 was found, or you are not allowed to see it"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("whether it is an inline comment instead"),
+            "{msg}"
+        );
     }
 
     #[tokio::test]
