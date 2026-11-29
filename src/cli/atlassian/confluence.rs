@@ -163,6 +163,7 @@ mod tests {
                 file: None,
                 format: ContentFormat::Adf,
                 allow_mismatch: false,
+                ignore_version: false,
                 force: false,
                 dry_run: false,
             }),

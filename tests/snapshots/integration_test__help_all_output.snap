@@ -1008,6 +1008,7 @@ Arguments:
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --allow-mismatch   Writes a document that describes another page, site or content type, applying only its title and body
+      --ignore-version   Overwrites the page even when it has changed since the version the document was read at
       --force            Skips the confirmation prompt
       --dry-run          Shows what would change without writing. Reads the page to compare it with the document
   -h, --help             Print help (see more with '--help')

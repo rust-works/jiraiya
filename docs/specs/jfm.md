@@ -69,16 +69,16 @@ Page body content here.
 
 ### Confluence Frontmatter Fields
 
-| Field        | Required | Description                                          |
-|--------------|----------|------------------------------------------------------|
-| `type`       | Yes      | Always `"confluence"`                                |
-| `instance`   | Yes      | Atlassian instance URL (informational; see note)     |
-| `page_id`    | No       | Confluence page ID. Absent when creating a new page. |
-| `title`      | Yes      | Page title                                           |
-| `space_key`  | Yes      | Space key (e.g., `ENG`)                              |
-| `status`     | No       | Page status (`"current"` or `"draft"`)               |
-| `version`    | No       | Page version number (for optimistic locking)         |
-| `parent_id`  | No       | Parent page ID                                       |
+| Field       | Required | Description                                           |
+|-------------|----------|-------------------------------------------------------|
+| `type`      | Yes      | Always `"confluence"`                                 |
+| `instance`  | Yes      | Atlassian instance URL (informational; see note)      |
+| `page_id`   | No       | Confluence page ID. Absent when creating a new page.  |
+| `title`     | Yes      | Page title                                            |
+| `space_key` | Yes      | Space key (e.g., `ENG`)                               |
+| `status`    | No       | Page status (`"current"` or `"draft"`)                |
+| `version`   | No       | Version the page was read at (for optimistic locking) |
+| `parent_id` | No       | Parent page ID                                        |
 
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
@@ -106,6 +106,7 @@ silently.
 | `space_key` | Must be the page's space: a write cannot move a page to another space             |
 | `parent_id` | Must be the page's parent. Move a page with `confluence move`                     |
 | `status`    | Must be the page's status                                                         |
+| `version`   | Must be the page's current version (see below)                                    |
 | any other   | Rejected                                                                          |
 
 A key that is **omitted** is not checked. `instance` is compared by host and
@@ -118,6 +119,25 @@ target anyway, pass `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
 the title and body are then applied, with a warning; `confluence edit` has no
 such override. Confluence requires titles to be unique within a space, so change
 the `title` when copying a page within one.
+
+#### Version Conflicts
+
+`version` is an optimistic lock. A document read at version 3 is written only
+while the page is still at version 3; once someone else has changed the page,
+the write fails with a version conflict and nothing is sent. Read the page
+again and reapply the change, or overwrite the newer version with
+`--ignore-version` (`ignore_version: true` over MCP). `--force` only skips the
+confirmation prompt and does not override a conflict.
+
+A successful write creates a new version, so a document has to be read again
+before it can be written a second time.
+
+The update is also conditional on the version the write was planned against, so
+a change made between the check and the update (while a confirmation prompt or
+the `edit` editor is open, for instance) is rejected too. `confluence comment
+reanchor` applies the same condition to the page it read. Without a `version`
+line, and for markdown or ADF input, only this last condition applies: the
+write replaces whatever version is current.
 
 Markdown without frontmatter (MCP only) and ADF input carry no metadata: only
 the body is written. A dry run reads the page and reports the same errors as the

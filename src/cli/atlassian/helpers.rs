@@ -10,7 +10,9 @@ use crate::atlassian::adf_validated::{validate_with_source, ValidatedAdfDocument
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_write::{plan_page_write, OnMismatch, PageContent};
+use crate::atlassian::confluence_write::{
+    plan_page_write, OnMismatch, OnStaleVersion, PageContent,
+};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, JfmDocument, JfmFrontmatter,
@@ -240,7 +242,7 @@ pub async fn run_write(
 
     let title_ref = if title.is_empty() { None } else { Some(title) };
 
-    api.update_content(id, adf, title_ref).await?;
+    api.update_content(id, adf, title_ref, None).await?;
     println!("Updated {id} successfully.");
 
     Ok(())
@@ -495,12 +497,13 @@ async fn apply_page_edit(
         original,
         instance_url,
         OnMismatch::Refuse(None),
+        OnStaleVersion::Refuse(None),
     )?;
     let validated =
         ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?;
 
     print_write_warnings(&plan.warnings);
-    api.update_content(id, &validated, plan.title.as_deref())
+    api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
         .await?;
     println!("Updated {id} successfully.");
     Ok(())
@@ -738,6 +741,7 @@ mod tests {
     struct MockApi {
         content: ContentItem,
         update_called: std::sync::Mutex<bool>,
+        update_base_version: std::sync::Mutex<Option<u32>>,
     }
 
     impl MockApi {
@@ -756,6 +760,7 @@ mod tests {
                     },
                 },
                 update_called: std::sync::Mutex::new(false),
+                update_base_version: std::sync::Mutex::new(None),
             }
         }
 
@@ -773,6 +778,7 @@ mod tests {
                     },
                 },
                 update_called: std::sync::Mutex::new(false),
+                update_base_version: std::sync::Mutex::new(None),
             }
         }
 
@@ -795,8 +801,10 @@ mod tests {
             _id: &'a str,
             _body_adf: &'a ValidatedAdfDocument,
             _title: Option<&'a str>,
+            base_version: Option<u32>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
             *self.update_called.lock().unwrap() = true;
+            *self.update_base_version.lock().unwrap() = base_version;
             Box::pin(async { Ok(()) })
         }
 
@@ -1734,11 +1742,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confluence_edit_is_based_on_the_version_the_editor_was_given() {
+        const SITE: &str = "https://example.atlassian.net";
+        let api = MockApi::confluence_page(None);
+        let original = content_item_to_document(&api.content, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        let changed = original.replace("title: Test Page", "title: Renamed");
+        apply_page_edit("12345", &api, SITE, &api.content, &changed)
+            .await
+            .unwrap();
+        assert_eq!(*api.update_base_version.lock().unwrap(), Some(1));
+    }
+
+    #[tokio::test]
     async fn confluence_edit_rejects_frontmatter_it_cannot_apply() {
         for (from, to) in [
             ("page_id: '12345'", "page_id: '999'"),
             ("space_key: ENG", "space_key: OPS"),
             ("status: current", "status: draft"),
+            ("version: 1", "version: 9"),
         ] {
             let (result, sent) = page_edit(from, to).await;
             assert!(result.is_err(), "{to}");

@@ -71,11 +71,18 @@ pub trait AtlassianApi: Send + Sync {
     ///
     /// `body_adf` is a [`ValidatedAdfDocument`] so the type system enforces
     /// that callers ran nesting validation before reaching the wire.
+    ///
+    /// `base_version` is the version the new content was derived from. A
+    /// backend that versions content (Confluence) fails with
+    /// [`AtlassianError::VersionConflict`](crate::atlassian::error::AtlassianError::VersionConflict),
+    /// changing nothing, when the item has moved on since; `None` accepts
+    /// whatever is current. JIRA does not version issues and ignores it.
     fn update_content<'a>(
         &'a self,
         id: &'a str,
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
+        base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
     /// Verifies authentication and returns a display name.

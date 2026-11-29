@@ -53,6 +53,7 @@ impl AtlassianApi for JiraApi {
         id: &'a str,
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
+        _base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             self.client
@@ -167,7 +168,9 @@ mod tests {
             .await;
 
         let adf = crate::atlassian::adf_validated::ValidatedAdfDocument::empty();
-        let result = api.update_content("PROJ-42", &adf, Some("New Title")).await;
+        let result = api
+            .update_content("PROJ-42", &adf, Some("New Title"), None)
+            .await;
         assert!(result.is_ok());
     }
 

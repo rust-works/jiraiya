@@ -4,7 +4,8 @@
 //! all go through [`plan_page_write`], so a document means the same thing on
 //! each of them: its body and title are written, and frontmatter that a write
 //! cannot apply is rejected rather than dropped. A document that describes
-//! another page, site or content type is refused unless the caller allows it.
+//! another page, site or content type is refused unless the caller allows it,
+//! and so is one read at a version the page has since moved on from.
 //!
 //! Nothing here sends a request. Callers read the page, plan the write against
 //! it and send the result themselves.
@@ -134,11 +135,24 @@ pub enum OnMismatch {
     Allow,
 }
 
+/// What to do with a document read at a version the page has moved on from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStaleVersion {
+    /// Fail. The string, if any, tells the user how to write it regardless.
+    Refuse(Option<&'static str>),
+    /// Overwrite the newer version.
+    Overwrite,
+}
+
 /// A write to an existing page, checked against that page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageWritePlan {
     /// Title to set; `None` keeps the current one.
     pub title: Option<String>,
+
+    /// The version of the page the write was planned against. The update is to
+    /// be sent on that condition, so that a later change is not overwritten.
+    pub base_version: Option<u32>,
 
     /// The page's title before the write.
     pub current_title: String,
@@ -196,20 +210,27 @@ pub fn check_target(
 
 /// Plans writing `content` to `current`, the page `page_id` as it stands.
 ///
-/// Fails when the document describes something else (see [`check_target`]) or
+/// Fails when the document describes something else (see [`check_target`]),
 /// asks for a change to `space_key`, `parent_id` or `status`, none of which a
-/// write can make.
+/// write can make, or carries a `version` other than the page's (unless
+/// `on_stale` allows it).
 pub fn plan_page_write(
     content: &PageContent,
     page_id: &str,
     current: &ContentItem,
     instance_url: &str,
     on_mismatch: OnMismatch,
+    on_stale: OnStaleVersion,
 ) -> Result<PageWritePlan> {
     let mismatches = check_target(content, page_id, Some(instance_url), on_mismatch)?;
 
+    let base_version = match &current.metadata {
+        ContentMetadata::Confluence { version, .. } => *version,
+        ContentMetadata::Jira { .. } => None,
+    };
     let mut plan = PageWritePlan {
         title: None,
+        base_version,
         current_title: current.title.clone(),
         warnings: Vec::new(),
     };
@@ -225,6 +246,9 @@ pub fn plan_page_write(
         ));
     } else if let JfmFrontmatter::Confluence(frontmatter) = frontmatter {
         check_metadata(frontmatter, &content.present, page_id, current)?;
+        if let Some(warning) = check_version(frontmatter, page_id, base_version, on_stale)? {
+            plan.warnings.push(warning);
+        }
         // Without a `page_id` the document is not tied to a page, so another
         // site is only worth mentioning.
         if !frontmatter.instance.trim().is_empty()
@@ -343,6 +367,39 @@ fn check_metadata(
     Ok(())
 }
 
+/// Compares the version the document was read at with the page's. Returns a
+/// warning when a stale document is to overwrite the page anyway.
+fn check_version(
+    frontmatter: &ConfluenceFrontmatter,
+    page_id: &str,
+    current: Option<u32>,
+    on_stale: OnStaleVersion,
+) -> Result<Option<String>> {
+    let (Some(read_at), Some(current)) = (frontmatter.version, current) else {
+        return Ok(None);
+    };
+    if read_at == current {
+        return Ok(None);
+    }
+    match on_stale {
+        OnStaleVersion::Overwrite => Ok(Some(format!(
+            "overwriting version {current} of page {page_id} with a document based on version \
+             {read_at}"
+        ))),
+        OnStaleVersion::Refuse(hint) => {
+            let hint = hint.map(|hint| {
+                format!(". To overwrite version {current} with this document anyway, {hint}")
+            });
+            bail!(
+                "Version conflict: the document is based on version {read_at}, but page \
+                 {page_id} is at version {current}. Nothing was written: read the page again \
+                 and reapply your change{}",
+                hint.unwrap_or_default()
+            )
+        }
+    }
+}
+
 /// Whether two instance URLs name the same site. The scheme, the host's case,
 /// a default port, a trailing slash and a trailing `/wiki` are ignored.
 fn same_site(a: &str, b: &str) -> bool {
@@ -390,7 +447,14 @@ mod tests {
     }
 
     fn plan(content: &PageContent, on_mismatch: OnMismatch) -> Result<PageWritePlan> {
-        plan_page_write(content, "12345", &page(), SITE, on_mismatch)
+        plan_page_write(
+            content,
+            "12345",
+            &page(),
+            SITE,
+            on_mismatch,
+            OnStaleVersion::Refuse(Some("pass --y")),
+        )
     }
 
     fn refusal(from: &str, to: &str) -> String {
@@ -576,6 +640,55 @@ mod tests {
             assert_eq!(plan.title, None);
             assert!(plan.warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn the_write_is_based_on_the_version_read() {
+        for document in [
+            content("Body", "Body"),
+            content("version: 3\n", ""),
+            PageContent::from_markdown("Body").unwrap(),
+        ] {
+            let plan = plan(&document, OnMismatch::Refuse(None)).unwrap();
+            assert_eq!(plan.base_version, Some(3));
+        }
+    }
+
+    #[test]
+    fn a_document_at_another_version_is_refused() {
+        for version in ["version: 1", "version: 4"] {
+            let message = plan(&content("version: 3", version), OnMismatch::Refuse(None))
+                .unwrap_err()
+                .to_string();
+            assert!(message.starts_with("Version conflict"), "{message}");
+            assert!(message.contains("is at version 3"), "{message}");
+            assert!(message.contains("pass --y"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_stale_document_may_overwrite_with_a_warning() {
+        let plan = plan_page_write(
+            &content("version: 3", "version: 1"),
+            "12345",
+            &page(),
+            SITE,
+            OnMismatch::Refuse(None),
+            OnStaleVersion::Overwrite,
+        )
+        .unwrap();
+        assert_eq!(plan.base_version, Some(3));
+        assert!(plan.warnings[0].contains("overwriting version 3"));
+    }
+
+    #[test]
+    fn another_pages_version_is_not_compared() {
+        let foreign = content(
+            "page_id: '12345'\ntitle: Old Title\nspace_key: ENG\nstatus: current\nversion: 3",
+            "page_id: '999'\ntitle: Old Title\nspace_key: ENG\nstatus: current\nversion: 40",
+        );
+        let plan = plan(&foreign, OnMismatch::Allow).unwrap();
+        assert_eq!(plan.base_version, Some(3));
     }
 
     #[test]

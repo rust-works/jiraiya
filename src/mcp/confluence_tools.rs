@@ -26,7 +26,9 @@ use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
     PageSummaryPage, PAGE_CONTENT_TYPE,
 };
-use crate::atlassian::confluence_write::{check_target, plan_page_write, OnMismatch, PageContent};
+use crate::atlassian::confluence_write::{
+    check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
+};
 use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::content_item_to_document;
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
@@ -167,6 +169,11 @@ pub struct ConfluenceWriteParams {
     /// document is refused. Defaults to `false`.
     #[serde(default)]
     pub allow_mismatch: bool,
+    /// Overwrites the page even when it has changed since the `version` in the
+    /// document's frontmatter. Without it such a stale document fails with a
+    /// version conflict. Defaults to `false`.
+    #[serde(default)]
+    pub ignore_version: bool,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -1631,6 +1638,9 @@ impl JiraiyaServer {
                        refused (`allow_mismatch: true` writes its title and body anyway), and \
                        a changed `space_key`, `parent_id` or `status` is an error (move pages \
                        with `confluence_move`). \
+                       The frontmatter `version` is an optimistic lock: if the page has changed \
+                       since, the write fails with a version conflict — read the page again and \
+                       reapply the change (`ignore_version: true` overwrites the newer version). \
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input, reads the page, and returns the \
                        request that would be sent (method, path, body) without updating it. \
@@ -1652,6 +1662,7 @@ impl JiraiyaServer {
             &content,
             format,
             params.allow_mismatch,
+            params.ignore_version,
             params.dry_run,
         )
         .await
@@ -2721,6 +2732,7 @@ async fn run_confluence_write(
     content: &str,
     format: ContentFormat,
     allow_mismatch: bool,
+    ignore_version: bool,
     dry_run: bool,
 ) -> Result<String> {
     let content = parse_page_content(content, format)?;
@@ -2731,6 +2743,11 @@ async fn run_confluence_write(
     } else {
         OnMismatch::Refuse(Some("set `allow_mismatch: true`"))
     };
+    let on_stale = if ignore_version {
+        OnStaleVersion::Overwrite
+    } else {
+        OnStaleVersion::Refuse(Some("set `ignore_version: true`"))
+    };
     // Refuse what can be refused without a request.
     check_target(&content, id, None, on_mismatch)?;
 
@@ -2739,7 +2756,7 @@ async fn run_confluence_write(
         // A dry run stays usable as an offline check of the input; it just
         // cannot say how the page would change.
         Err(err) if dry_run => {
-            let preview = confluence_write_dry_run_preview(id, content.title(), &adf)?;
+            let preview = confluence_write_dry_run_preview(id, content.title(), None, &adf)?;
             return Ok(format!(
                 "warning: the page was not read ({err:#}); only the input was checked\n{preview}"
             ));
@@ -2748,7 +2765,7 @@ async fn run_confluence_write(
     };
     let api = ConfluenceApi::new(client);
     let current = api.get_content(id).await?;
-    let plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch)?;
+    let plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
     let mut report = String::new();
     for warning in &plan.warnings {
         report.push_str("warning: ");
@@ -2760,12 +2777,14 @@ async fn run_confluence_write(
         report.push_str(&confluence_write_dry_run_preview(
             id,
             Some(plan.resulting_title()),
+            plan.base_version,
             &adf,
         )?);
         return Ok(report);
     }
 
-    api.update_content(id, &adf, plan.title.as_deref()).await?;
+    api.update_content(id, &adf, plan.title.as_deref(), plan.base_version)
+        .await?;
     report.push_str(&format!("Updated {id}"));
     if plan.title.is_some() {
         report.push_str(&format!("\nTitle: {}", plan.describe_title()));
@@ -2774,17 +2793,17 @@ async fn run_confluence_write(
 }
 
 /// Builds the would-be `PUT /wiki/api/v2/pages/{id}` request for a write
-/// dry-run, mirroring the `ConfluenceUpdateRequest` wire body. The version
-/// number is chosen at send time, so it is omitted here, as is a title that is
-/// unknown because the page was not read. On the wire the ADF is embedded as a
-/// JSON string under `body.value`; it is shown here as a nested value for
-/// readability.
+/// dry-run, mirroring the `ConfluenceUpdateRequest` wire body. When the page
+/// was not read, the version number is omitted and the title may be unknown.
+/// On the wire the ADF is embedded as a JSON string under `body.value`; it is
+/// shown here as a nested value for readability.
 fn confluence_write_dry_run_preview(
     id: &str,
     title: Option<&str>,
+    base_version: Option<u32>,
     adf: &ValidatedAdfDocument,
 ) -> Result<String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "id": id,
         "status": "current",
         "title": title.unwrap_or("<current title kept at send time>"),
@@ -2793,6 +2812,9 @@ fn confluence_write_dry_run_preview(
             "value": serde_json::to_value(adf).context("Failed to serialize ADF document")?,
         },
     });
+    if let Some(version) = base_version {
+        body["version"] = serde_json::json!({ "number": version.saturating_add(1) });
+    }
     dry_run_request_yaml(
         "PUT",
         format!("/wiki/api/v2/pages/{}", path_segment("page ID", id)?),
@@ -3510,7 +3532,7 @@ mod tests {
     async fn run_confluence_write_rejects_invalid_adf_nesting() {
         // Issue #714: validation runs before any HTTP call.
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, false)
+        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, false, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -3821,7 +3843,8 @@ mod tests {
         let _env = EnvGuard::set(&server.uri());
 
         let result =
-            run_confluence_write("12345", "New body", ContentFormat::Jfm, false, false).await;
+            run_confluence_write("12345", "New body", ContentFormat::Jfm, false, false, false)
+                .await;
         assert!(result.is_ok(), "got: {result:?}");
     }
 
@@ -3850,7 +3873,7 @@ mod tests {
 
         let adf_json = r#"{"version":1,"type":"doc","content":[]}"#;
         let result =
-            run_confluence_write("12345", adf_json, ContentFormat::Adf, false, false).await;
+            run_confluence_write("12345", adf_json, ContentFormat::Adf, false, false, false).await;
         assert!(result.is_ok(), "got: {result:?}");
     }
 
@@ -4007,6 +4030,7 @@ mod tests {
             &content,
             ContentFormat::Jfm,
             allow_mismatch,
+            false,
             dry_run,
         )
         .await;
@@ -4878,6 +4902,7 @@ mod tests {
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -4922,6 +4947,7 @@ mod tests {
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -4940,6 +4966,7 @@ mod tests {
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -4960,6 +4987,7 @@ mod tests {
         let err = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -4979,6 +5007,7 @@ mod tests {
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -4998,6 +5027,7 @@ mod tests {
         let result = server
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
+                ignore_version: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -6781,7 +6811,7 @@ mod tests {
         mock_page(&server, "12345").await;
         let _env = EnvGuard::set(&server.uri());
 
-        let yaml = run_confluence_write("12345", "# Hello", ContentFormat::Jfm, false, true)
+        let yaml = run_confluence_write("12345", "# Hello", ContentFormat::Jfm, false, false, true)
             .await
             .unwrap();
         assert!(yaml.contains("dry_run: true"));
@@ -6794,7 +6824,7 @@ mod tests {
     #[tokio::test]
     async fn run_confluence_write_dry_run_still_validates_adf() {
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, true)
+        let err = run_confluence_write("12345", bad_jfm, ContentFormat::Jfm, false, false, true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid ADF nesting"));
@@ -6802,8 +6832,9 @@ mod tests {
 
     #[test]
     fn confluence_write_dry_run_preview_without_a_page_marks_the_title_unknown() {
-        let yaml = confluence_write_dry_run_preview("12345", None, &ValidatedAdfDocument::empty())
-            .unwrap();
+        let yaml =
+            confluence_write_dry_run_preview("12345", None, None, &ValidatedAdfDocument::empty())
+                .unwrap();
         assert!(yaml.contains("<current title kept at send time>"));
     }
 
