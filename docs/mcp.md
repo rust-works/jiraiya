@@ -153,7 +153,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                        |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                |
 
-### Confluence (42 tools)
+### Confluence (45 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                           |
 |--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -164,6 +164,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                  |
 | Spaces       | `confluence_space_list`, `confluence_space_pages`                                                                                                                                                                                                                                                               |
 | Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                 |
+| Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                    |
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status`                                                                                                                                                                                                                              |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                   |
 
