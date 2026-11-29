@@ -1,0 +1,170 @@
+# Troubleshooting
+
+## Start here
+
+```bash
+jiraiya auth status                         # which site, and does Jira accept the credentials?
+jiraiya auth status --service confluence
+RUST_LOG=jiraiya=debug jiraiya jira read PROJ-123
+jiraiya log -n 20                           # recent commands and their requests
+jiraiya log --status 4xx,5xx --since 1h -o full
+```
+
+`auth status` prints the site it used. See [the request log](log.md) for what
+`jiraiya log` records.
+
+## Missing credentials
+
+```text
+Error: Atlassian credentials not configured. Run `jiraiya auth login`
+```
+
+A complete set is a site URL with either an email and an API token (Cloud) or a
+personal access token (Server and Data Center). To fix it, run
+`jiraiya auth login`, or set the variables:
+
+```bash
+export ATLASSIAN_INSTANCE_URL=https://example.atlassian.net
+export ATLASSIAN_EMAIL=you@example.com
+export ATLASSIAN_API_TOKEN=...
+```
+
+If you believe they are already set:
+
+- **A profile is active.** With `--profile` or `JIRAIYA_PROFILE`, the base `env`
+  map in `settings.json` is not read. The profile needs every value. A profile
+  that does not exist is reported as `unknown profile`, with the ones that do.
+- **`settings.json` does not parse.** A warning says
+  `Failed to parse settings file`, and the whole file is ignored.
+- **Something else started the program.** An MCP client or a scheduled job may
+  not have the variables your shell exports. See [MCP](#mcp-server).
+
+`jiraiya auth login` refuses to save while `ATLASSIAN_API_TOKEN` or
+`ATLASSIAN_PAT` (or a `_FILE` or `_COMMAND` form) is exported in the
+environment: unset it first.
+
+## Conflicting settings
+
+```text
+Error: ATLASSIAN_PAT and ATLASSIAN_API_TOKEN conflict; configure only one token source
+```
+
+An API token and a personal access token select different authentication modes.
+Both count wherever they come from, so a token exported in the shell conflicts
+with a PAT saved in `settings.json`. Remove the one you do not want, including
+its `_FILE` and `_COMMAND` forms.
+
+```text
+Error: both ATLASSIAN_API_TOKEN and ATLASSIAN_API_TOKEN_FILE are set; set only one of them
+```
+
+In one place (the environment, or one `env` map), set only one of `NAME`,
+`NAME_FILE` and `NAME_COMMAND`. For errors about a secret file or helper command,
+see [secret sources](secret-commands.md).
+
+## `404` on an issue or page that exists
+
+```text
+Error: Atlassian API request failed: HTTP 404: {"errorMessages":["Issue does not exist or you do not have permission to see it."],"errors":{}}
+```
+
+```text
+Error: Atlassian API request failed: HTTP 404: {"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find a page with id [12345678]","detail":null}]}
+```
+
+Atlassian gives the same answer for "does not exist" and "you may not see it".
+Check, in this order:
+
+1. **The site.** `jiraiya auth status` prints it. `--instance` and
+   `JIRAIYA_INSTANCE` override `ATLASSIAN_INSTANCE_URL`, and a profile may point
+   somewhere else. A document's `instance:` field does not choose the site.
+2. **The account.** `auth status` shows who you are signed in as. Open the same
+   issue or page in the browser with that account.
+3. **Permissions.** The account needs to see the project or space, and the issue
+   or page. Deleting a page without permission to delete is also reported as not
+   found.
+4. **The identifier.** Confluence commands take the numeric page ID from the
+   page's address, not its title.
+
+## `404` for everything
+
+```text
+Error: Atlassian API request failed: HTTP 404: {"errorMessage": "Site temporarily unavailable", "errorCode": "OTHER"}
+The site was not found or is not available: check the instance URL
+```
+
+```text
+Error: Atlassian API request failed: HTTP 404: an HTML page titled "Page Not Found - Confluence" (28863 bytes)
+No Atlassian API answered at this address: check the instance URL, and that the site has this product
+```
+
+The instance URL is wrong, or the site does not have that product. For Cloud use
+the site alone, `https://example.atlassian.net`, without `/wiki` or a page path;
+a trailing slash does no harm. For Server and Data Center include the context
+path, such as `https://jira.example.com/jira`.
+
+## Credentials rejected
+
+```text
+Error: Atlassian authentication failed: the credentials were rejected (HTTP 404, AUTHENTICATED_FAILED). Check ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN, or ATLASSIAN_PAT
+```
+
+Jira reports rejected credentials this way. Confluence answers with an HTTP error
+such as `401`, `403` or `404`; run `jiraiya auth status --service confluence`.
+
+- The API token may have expired or been revoked. Create a new one and run
+  `jiraiya auth login`.
+- A Cloud API token works only with the email address of the account that made
+  it.
+- Check for stray spaces in values you set by hand.
+- An exported variable wins over `settings.json`, so an old export hides a new
+  login.
+
+## A Server or Data Center command fails although `auth status` works
+
+Personal access token support covers authentication and the current-user check.
+Most commands call Cloud endpoints and send Cloud payloads. See
+[Server and Data Center](configuration.md#server-and-data-center-personal-access-tokens).
+
+## A write or delete is refused
+
+| Message                                         | Meaning and remedy                                                                                                  |
+|-------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
+| `Not confirmed: standard input ended ...`       | Nobody could answer the question, as in a script or when the document came from standard input. Pass `--force`.     |
+| `Version conflict: page ...`                    | The page changed after it was read. Read it again, or overwrite with `--ignore-version`.                            |
+| `Refusing to write page ...`                    | The document describes another page, site or content type. Fix those lines, or use `--allow-mismatch`.              |
+| `Page ... is trashed` (or `archived`)           | Restore the page in Confluence, then read it again.                                                                 |
+| `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
+| `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
+| `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
+
+The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-document-back).
+
+## Rate limits and timeouts
+
+A request answered `429 Too Many Requests` is retried up to three times, waiting
+as the server asks; attachment uploads are not retried. If requests time out on a
+slow connection, raise `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` or
+`JIRAIYA_HTTP_READ_TIMEOUT_SECS` (see
+[HTTP timeouts](configuration.md#http-timeouts)).
+
+## Installation
+
+- **`jiraiya-mcp: command not found`.** It is built only with the `mcp` feature:
+  `cargo install --git https://github.com/rust-works/jiraiya --features mcp`.
+  Check that `~/.cargo/bin` is on the `PATH`.
+- **`version 'GLIBC_2.xx' not found` on Linux.** The release binaries support
+  glibc 2.35 or newer. On an older host, build from source.
+
+## MCP server
+
+- **Authentication errors.** Call the `atlassian_auth_status` tool. It shows
+  which credentials the server can see and which site it would use, without
+  reading secret files or running helpers. The server has the environment of
+  the client that launched it, not of your current shell: save the credentials
+  with `jiraiya auth login`, or use the `env` block of the client
+  configuration. Restart the client after changing its environment.
+- **A secret command does not run.** A client may start the server with a short
+  `PATH`; give the helper's absolute path.
+
+See [MCP troubleshooting](mcp.md#troubleshooting) for logging and tracing.

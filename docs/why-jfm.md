@@ -87,6 +87,28 @@ opaquely (see [ADR-0023](adrs/adr-0023.md) and
 `atlassian_convert` MCP tool) convert in either direction with no network
 and no Atlassian credentials — useful for authoring, testing, and CI.
 
+## How jiraiya compares
+
+Other MCP servers also work with Jira and Confluence.
+
+|                | jiraiya                                    | [sooperset/mcp-atlassian](https://github.com/sooperset/mcp-atlassian) | [Atlassian MCP Server](https://github.com/atlassian/atlassian-mcp-server) |
+|----------------|--------------------------------------------|-----------------------------------------------------------------------|---------------------------------------------------------------------------|
+| Runs           | On your machine: CLI, and MCP over stdio   | Self-run MCP server: local or HTTP transport                          | Hosted by Atlassian                                                       |
+| Products       | Jira, Confluence                           | Jira, Confluence                                                      | Jira, Confluence and other Atlassian products                             |
+| Sites          | Cloud; Server and Data Center sign-in only | Cloud, Server and Data Center                                         | Cloud                                                                     |
+| Authentication | API token, personal access token           | API token, personal access token, OAuth 2.0                           | OAuth 2.1, API token                                                      |
+| MCP tools      | 102                                        | 98                                                                    | A primary set, with the rest found on demand                              |
+
+What jiraiya adds is the layer described above: a deterministic JFM ↔ ADF
+converter that keeps comment anchors, validation before a write, and offline
+conversion. Most jiraiya commands need Cloud endpoints, so a Server or Data
+Center user should look at the limits of its
+[personal access token support](configuration.md#server-and-data-center-personal-access-tokens).
+
+The other two columns summarise what each project's README said on 2026-11-30.
+They were not tested here, and may have changed since: check the projects
+themselves.
+
 ## What JFM is *not* claiming
 
 JFM's value is **not** that language models cannot write ADF. Current
@@ -110,6 +132,4 @@ cheaper and clearer while it is at it.
 - [ADR-0020](adrs/adr-0020.md) — JFM as a Markdown dialect for bidirectional
   ADF interchange.
 - [ADR-0029](adrs/adr-0029.md) — the JFM ↔ ADF converter strategy.
-- The "How omni-dev Compares" tables in the
-  [omni-dev README](https://github.com/rust-works/omni-dev#-how-omni-dev-compares),
-  written before the Jira and Confluence code moved here.
+- [User guide](user-guide.md) — the commands that read and write JFM.

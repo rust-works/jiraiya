@@ -1,0 +1,753 @@
+# User Guide
+
+How to use `jiraiya` with Jira and Confluence. `jiraiya help-all` prints every
+command and flag.
+
+Related documents: [configuration](configuration.md) (credentials, profiles,
+environment variables), the [JFM specification](specs/jfm.md) (the Markdown
+format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
+[shell completion](shell-completion.md).
+
+- [Common behaviour](#common-behaviour)
+- [Authentication](#authentication)
+- [Jira](#jira)
+- [Confluence](#confluence)
+- [Offline conversion](#offline-conversion)
+
+## Common behaviour
+
+### Input, output and the target site
+
+- A command that takes a `[FILE]` reads standard input when the file is omitted
+  or is `-`. `jira write` is the exception described under
+  [updating fields alone](#updating-fields-alone).
+- Listing commands accept `-o table|json|yaml|yamls|jsonl`. The default is
+  `table`, except `confluence compare run`, which prints YAML.
+- `--instance <URL>` on `jira`, `confluence` and `auth status` (or
+  `JIRAIYA_INSTANCE`) changes the site for one command. It can go after
+  `jira`/`confluence` or after the last subcommand. The credentials stay the
+  same.
+- `--profile <NAME>` selects a [credential profile](configuration.md#profiles).
+
+### Limits
+
+Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
+everything. Searches do not say when more results exist than the limit.
+
+| Command                                                                             | Default `--limit` |
+|-------------------------------------------------------------------------------------|-------------------|
+| `jira search`, `jira board list`, `jira board issues`                               | 50                |
+| `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
+| `jira changelog` (entries per issue)                                                | 50                |
+| `jira comment list`                                                                 | 0 (everything)    |
+| `jira user search`                                                                  | 25                |
+| `confluence search`, `confluence user search`                                       | 25                |
+| `confluence comment list`, `confluence comment replies`                             | 25                |
+| `confluence history`                                                                | 20                |
+| `confluence space list`, `confluence space pages`, `confluence attachment list`     | 25 per page       |
+
+The last three return one page of 1 to 250 results and a `next_cursor`; pass it
+back with `--cursor` for the next page, or use `--limit 0` for all of them.
+
+### Commands that ask first
+
+These commands ask for confirmation:
+
+| Jira                      | Confluence                      |
+|---------------------------|---------------------------------|
+| `jira write`              | `confluence write`              |
+| `jira delete`             | `confluence delete`             |
+| `jira comment delete`     | `confluence comment delete`     |
+| `jira worklog delete`     | `confluence comment reanchor`   |
+| `jira version delete`     | `confluence label remove`       |
+| `jira component delete`   | `confluence attachment delete`  |
+| `jira sprint delete`      | `confluence watcher remove`     |
+| `jira link remove`        | `confluence restriction revoke` |
+| `jira link remote delete` |                                 |
+| `jira label remove`       |                                 |
+| `jira watcher remove`     |                                 |
+| `jira attachment delete`  |                                 |
+
+```text
+Delete PROJ-123 (Fix login)? [y/N]
+```
+
+- Only `y` (in either case) goes ahead. Any other answer prints `Cancelled.`,
+  changes nothing and exits successfully.
+- Input that ends without an answer is an error, so a script, or a command that
+  read its document from standard input, must pass `--force`.
+- `--force` skips the question.
+- `--dry-run` shows what would happen and changes nothing. It wins over
+  `--force`. A dry run of `jira delete` or `confluence delete` reads the item to
+  name it, and dry runs of `jira write`, `confluence write` and
+  `confluence comment reanchor` read from the site where there is something to
+  check. The other commands in the table preview without calling the API.
+
+`jira edit` and `confluence edit` ask through their
+[editor menu](configuration.md#editor) instead. Other commands that change data,
+such as transitions, sprint updates, page moves and uploads, do not ask. The MCP
+tools that delete, remove or revoke require
+[`confirm: true`](mcp.md#confirm-true).
+
+### Exit status
+
+`0` means success. A failed command exits with a non-zero status and prints the
+reason to standard error; an invalid command line exits with `2`. A command
+whose output is closed before it finishes, as in
+`jiraiya jira search --project PROJ | head -1`, exits with `141`.
+
+## Authentication
+
+```bash
+jiraiya auth login                        # instance URL, email, API token
+jiraiya auth login --auth-mode bearer     # instance URL, personal access token
+jiraiya auth status                       # sign in to Jira and show who you are
+jiraiya auth status --service confluence
+jiraiya auth logout
+```
+
+- **`login`** prompts for the values and saves them in
+  `~/.jiraiya/settings.json`, in the active profile's `env` map or in the base
+  one. It does not contact the site; run `auth status` afterwards. Create a
+  Cloud API token at
+  <https://id.atlassian.com/manage-profile/security/api-tokens>. For what login
+  replaces and when it refuses, see
+  [what login and logout change](configuration.md#what-login-and-logout-change).
+- **`status`** calls the current-user endpoint of the chosen service with the
+  credentials in effect, and fails if they are not accepted.
+- **`logout`** removes `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
+  `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT`, with the `_FILE` and `_COMMAND`
+  companions of the two secrets, from the active profile's `env` map (the base
+  map when no profile is active). Other settings and other profiles are left
+  alone. Variables exported in your shell stay set, and the token is not revoked
+  at Atlassian.
+
+Environment variables take precedence over the settings file. For Server and
+Data Center, and the limits of personal access token support, see
+[configuration](configuration.md#server-and-data-center-personal-access-tokens).
+
+## Jira
+
+### Reading issues
+
+```bash
+jiraiya jira read PROJ-123                          # JFM to standard output
+jiraiya jira read PROJ-123 --out-file issue.md
+jiraiya jira read PROJ-123 --format adf             # the description as ADF JSON
+jiraiya jira read PROJ-123 --fields "Due date,customfield_10016"
+jiraiya jira read PROJ-123 --all-fields             # every field with a value
+```
+
+`--fields` takes field IDs or names. See
+[reading custom fields](specs/jfm.md#reading-custom-fields).
+
+### Writing issues
+
+```bash
+jiraiya jira write PROJ-123 issue.md --dry-run   # list what would change
+jiraiya jira write PROJ-123 issue.md             # asks first
+jiraiya jira write PROJ-123 issue.md --force
+```
+
+The body becomes the description, and every writable frontmatter field that
+differs from the issue is sent too. A key you remove is left alone. Read-only
+values such as `status` produce a warning, and unknown keys are rejected. The
+document is compared with the issue as it is now, so writing an old document
+restores its old values. The full rules are in
+[writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
+
+`--format adf` writes a raw ADF document as the description.
+
+#### Updating fields alone
+
+With `--assignee`, `--reporter` or `--set-field` and no file, the description is
+not touched and standard input is not read. Pass `-` as the file to read a
+document from standard input as well, with `--force`, because the confirmation
+cannot be asked then. `--no-content` says explicitly that no description is
+wanted.
+
+```bash
+jiraiya jira write PROJ-123 --assignee ACCOUNT_ID
+jiraiya jira write PROJ-123 --reporter ""
+jiraiya jira write PROJ-123 --set-field "Story Points=5" --set-field "Due date=2027-01-31"
+jiraiya jira write PROJ-123 --set-field "Labels=triage,backend" --dry-run
+```
+
+`--assignee` and `--reporter` take an Atlassian account ID, which
+[`jira user search`](#users) finds. `""` clears the field; `--assignee -1`
+assigns automatically.
+
+#### `--set-field`
+
+`--set-field "NAME=VALUE"` sets one field and may be repeated. It works with
+`jira write`, `jira create` and `jira transition execute`.
+
+- **Name.** Everything before the first `=`, with surrounding spaces removed. It
+  is a field ID (`customfield_10016`, `labels`) or the exact, case-sensitive
+  field name. The field must be on the relevant screen: edit, create or
+  transition. An unknown name fails and lists the fields that are; an ambiguous
+  name lists the matching IDs.
+- **Value.** Everything after the first `=`, read as **YAML**. `5` is a number
+  and `[a, b]` is a list. Text that YAML would read as something else needs
+  quotes inside the shell quotes: `#123 fix` is a YAML comment, so it reads as
+  empty and **clears the field**; `Fix: the bug` is a mapping, `- item` is a
+  list and `2026` is a number. Write `--set-field 'Summary="Fix: the bug"'`.
+  The same holds for Markdown: `'Description=# Heading'` clears the
+  description. Check with `--dry-run`, and use a document for longer text.
+- **Shape.** The value is sent in the form the field's type takes: option fields
+  as `{"value": …}`, components and versions as `{"name": …}`, a parent or
+  issue link as `{"key": …}`, number and date fields as they are. A value outside
+  a field's listed options is rejected before the request.
+- **Lists.** Array fields (labels, components, versions, multi-selects) take a
+  YAML list or a comma-separated string: `Labels=a,b,c` and `Labels=[a, b, c]`
+  are the same. `Labels=["a,b"]` keeps a comma inside one value. The value
+  **replaces** the field; `Labels=[]` empties it. To add or remove single
+  labels, use [`jira label`](#labels-components-and-versions).
+- **Rich text.** Rich-text fields, including `Description`, take JFM Markdown.
+  An empty value clears them, as it does a number field.
+- **Other types.** Users, sprints and other structured fields cannot be set this
+  way; use `--assignee`, `--reporter` or [`jira sprint add`](#boards-and-sprints).
+
+`--set-field` overrides a `custom_fields:` entry of the same name in a document,
+and needs `--format jfm`.
+
+### Editing in your editor
+
+```bash
+jiraiya jira edit PROJ-123
+```
+
+Fetches the issue, opens it in your editor and offers to accept, show, edit or
+quit. Only what you changed is sent. See [editor](configuration.md#editor) for
+the editor variables and what happens to the file when a change fails.
+
+### Searching
+
+```bash
+jiraiya jira search --jql 'project = PROJ AND status = "In Progress" ORDER BY created DESC'
+jiraiya jira search --project PROJ --status "In Progress"
+jiraiya jira search --assignee "Alice Smith" --limit 0 -o json
+```
+
+`--project`, `--assignee` and `--status` are combined with `AND` and sent as
+literal values. `--jql` is sent as written, and when it is given the other
+filters are ignored. At least one of the four is required. The table shows key,
+status, assignee and summary. A search that reaches its limit does not say so,
+and the `total` in YAML or JSON output counts the issues returned.
+
+### Creating issues
+
+```bash
+# Everything from flags; the file is the description
+jiraiya jira create body.md --project PROJ --type Story --summary "Fix login"
+
+# From a JFM document; flags override its frontmatter
+jiraiya jira create issue.md
+jiraiya jira create issue.md --summary "Fix login" --set-field "Story Points=3"
+
+# From raw ADF
+jiraiya jira create body.json --format adf --project PROJ --summary "Fix login"
+
+# Preview
+jiraiya jira create issue.md --dry-run
+```
+
+Prints the new issue key. Frontmatter is optional. The project and summary are
+required, from flags or frontmatter (the project can also come from the prefix
+of `key:`); the issue type defaults to `Task`. The frontmatter `instance` never
+chooses the site. See
+[creating from frontmatter](specs/jfm.md#creating-from-frontmatter), and
+[projects](#projects) to find out which fields a project requires.
+
+### Transitions
+
+```bash
+jiraiya jira transition list PROJ-123
+jiraiya jira transition execute PROJ-123 "In Progress"   # name, any case
+jiraiya jira transition execute PROJ-123 21              # or ID
+jiraiya jira transition execute PROJ-123 Done \
+  --resolution Done --set-field "Severity=High" --comment "Released in 1.4"
+```
+
+`--resolution` and `--set-field` are resolved against the transition's screen.
+`--comment` takes JFM Markdown. It travels with the transition when the screen
+accepts a comment, which satisfies a screen that requires one; otherwise it is
+added as a separate comment after the transition.
+
+### Comments
+
+```bash
+jiraiya jira comment list PROJ-123
+jiraiya jira comment add PROJ-123 comment.md
+echo "Looks good" | jiraiya jira comment add PROJ-123
+jiraiya jira comment add PROJ-123 body.json --format adf
+jiraiya jira comment edit PROJ-123 10010 revised.md
+jiraiya jira comment edit PROJ-123 10010 revised.md \
+  --visibility-type role --visibility-value Administrators
+jiraiya jira comment delete PROJ-123 10010
+```
+
+`comment list` shows the IDs that `edit` and `delete` take.
+
+### Deleting issues
+
+```bash
+jiraiya jira delete PROJ-123 --dry-run
+jiraiya jira delete PROJ-123             # asks first
+```
+
+### Projects
+
+```bash
+jiraiya jira project list
+jiraiya jira project create-meta --project PROJ --issue-type Task
+```
+
+`create-meta` lists the fields on the create screen of a project and issue type:
+whether each is required, its ID, type, name and allowed values. Use
+`-o yaml` or `-o json` for the full records. Run it before `jira create` when a
+project requires custom fields.
+
+### Fields
+
+Custom fields have IDs such as `customfield_10016`; the names in the web UI are
+labels.
+
+```bash
+jiraiya jira field list
+jiraiya jira field list --search "story"                       # part of a name, any case
+jiraiya jira field options --field-id customfield_10042
+jiraiya jira field options --field-id customfield_10042 --context-id 10100
+```
+
+A field can have different options in different contexts. Without
+`--context-id`, the options of the first context Jira returns are shown. Only
+the first page of contexts and of options is read.
+
+To set a field on an issue:
+
+```bash
+jiraiya jira field list --search "severity"                    # 1. find the field
+jiraiya jira field options --field-id customfield_10042        # 2. see its values
+jiraiya jira write PROJ-123 --set-field "Severity=High"        # 3. set it
+```
+
+### Boards and sprints
+
+```bash
+jiraiya jira board list --project PROJ --type scrum
+jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
+
+jiraiya jira sprint list --board-id 1 --state active
+jiraiya jira sprint issues --sprint-id 10
+jiraiya jira sprint add --sprint-id 10 --issues PROJ-1,PROJ-2
+jiraiya jira sprint create --board-id 1 --name "Sprint 42" \
+  --start-date 2027-01-04 --end-date 2027-01-18 --goal "Ship checkout"
+jiraiya jira sprint update --sprint-id 10 --state active
+jiraiya jira sprint delete --sprint-id 10
+```
+
+`sprint update` changes only the fields you give.
+
+### Links
+
+```bash
+jiraiya jira link list PROJ-123                  # shows link IDs
+jiraiya jira link types
+jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2   # PROJ-1 blocks PROJ-2
+jiraiya jira link remove --link-id 12345
+jiraiya jira link parent --parent PROJ-1 --child PROJ-2   # epic to story, story to sub-task
+```
+
+`--epic` and `--issue` are accepted for `--parent` and `--child`.
+
+Remote links point at pages outside Jira:
+
+```bash
+jiraiya jira link remote list PROJ-123
+jiraiya jira link remote create PROJ-123 --url https://example.com/design \
+  --title "Design document" --relationship "relates to"
+jiraiya jira link remote delete PROJ-123 --link-id 10010
+```
+
+`remote create` also takes `--summary` and `--global-id`; reusing a global ID
+updates that link instead of adding another.
+
+### Labels, components and versions
+
+`jira label` adds and removes single labels and leaves the others alone:
+
+```bash
+jiraiya jira label add PROJ-123 --labels backend,urgent
+jiraiya jira label remove PROJ-123 --labels stale
+```
+
+Components and versions belong to a project:
+
+```bash
+jiraiya jira component list --project PROJ
+jiraiya jira component create --project PROJ --name Backend --description "Server side"
+jiraiya jira component update 10000 --name "Backend services"
+jiraiya jira component delete 10000 --move-issues-to 10001
+
+jiraiya jira version list --project PROJ --unreleased      # also --released, --archived, --unarchived
+jiraiya jira version create --project PROJ --name 1.0.0 --release-date 2027-02-01
+jiraiya jira version release 10000 --release-date 2027-02-01
+jiraiya jira version archive 10000
+jiraiya jira version rename 10000 1.0.1 --description "Patch release"
+jiraiya jira version delete 10000 --move-fix-issues-to 10001
+```
+
+`version create` also takes `--description`, `--start-date`, `--released` and
+`--archived`; `version delete` also takes `--move-affected-issues-to`.
+
+### Watchers and worklogs
+
+```bash
+jiraiya jira watcher list PROJ-123
+jiraiya jira watcher add PROJ-123 --user ACCOUNT_ID
+jiraiya jira watcher remove PROJ-123 --user ACCOUNT_ID
+
+jiraiya jira worklog list PROJ-123                       # shows worklog IDs
+jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated"
+jiraiya jira worklog add PROJ-123 --time-spent 1d --started "2027-01-04T09:00:00.000+0000"
+jiraiya jira worklog edit PROJ-123 10010 --time-spent 3h
+jiraiya jira worklog delete PROJ-123 10010
+```
+
+`worklog edit` changes only the values you give.
+
+### Attachments
+
+```bash
+jiraiya jira attachment upload PROJ-123 build.log screenshot.png
+jiraiya jira attachment download PROJ-123 --output-dir ./files
+jiraiya jira attachment download PROJ-123 --filter screenshot    # part of a file name
+jiraiya jira attachment images PROJ-123 --output-dir ./images    # PNG, JPEG, GIF, SVG, WebP
+jiraiya jira attachment delete 10042
+```
+
+`download` and `images` write to the current directory unless `--output-dir` is
+given. They never replace a file: if any destination exists, nothing is
+downloaded, unless `--overwrite` is passed. Attachments that share a name are
+each saved, with the attachment ID in the file name.
+
+### Users
+
+```bash
+jiraiya jira user search --query "alice"                # display name or email
+jiraiya jira user get --account-id ACCOUNT_ID           # repeat for several
+```
+
+### History and development information
+
+```bash
+jiraiya jira changelog PROJ-1,PROJ-2
+
+jiraiya jira dev PROJ-123                               # pull requests, branches, repositories
+jiraiya jira dev PROJ-123 --type pullrequest --app GitHub
+jiraiya jira dev PROJ-123 --summary                     # counts only
+```
+
+`jira dev` shows what Jira has from its development integrations, such as GitHub
+or Bitbucket.
+
+## Confluence
+
+### Reading and writing pages
+
+```bash
+jiraiya confluence read 12345678
+jiraiya confluence read 12345678 --out-file page.md
+jiraiya confluence read 12345678 --format adf
+jiraiya confluence read 12345678 --version 3          # an older version
+
+jiraiya confluence write 12345678 page.md --dry-run
+jiraiya confluence write 12345678 page.md             # asks first
+jiraiya confluence edit 12345678
+```
+
+A write applies the body and title, and checks the rest of the document against
+the page first:
+
+- A document whose `version` is no longer current is refused.
+  `--ignore-version` overwrites the newer version. `--force` only skips the
+  question.
+- A document that describes another page, site or content type is refused.
+  `--allow-mismatch` applies only its title and body.
+- A changed space, parent or status, or an unknown frontmatter key, is an error.
+  Use `confluence move` to move a page.
+- Drafts stay drafts. Trashed and archived pages are not written.
+
+To restore an old version, read it with `--version` and write it with
+`--ignore-version`. The full rules are in
+[writing a Confluence document back](specs/jfm.md#writing-a-confluence-document-back).
+
+### Creating, moving and copying pages
+
+```bash
+jiraiya confluence create page.md                    # space and title from frontmatter
+jiraiya confluence create page.md --space ENG --title "New page"
+jiraiya confluence create page.md --space ENG --title "Child" --parent 12345678
+jiraiya confluence create page.md --dry-run
+
+jiraiya confluence move 12345678 --target 87654321                     # make it a child
+jiraiya confluence move 12345678 --target 87654321 --position before   # or after, as a sibling
+
+jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
+```
+
+A document with `status: draft` creates a draft. `move` works within one space.
+`copy` copies one page with its attachments, labels and properties, but not its
+restrictions.
+
+### Deleting pages
+
+```bash
+jiraiya confluence delete 12345678 --dry-run
+jiraiya confluence delete 12345678               # to the trash; asks first
+jiraiya confluence delete 12345678 --purge       # permanently remove a trashed page
+```
+
+Deleting moves a page to the space trash, from which it can be restored.
+`--purge` deletes permanently, cannot be undone and needs space administrator
+permission. Confluence purges only a page that is already in the trash, so delete
+it first.
+
+### Searching
+
+```bash
+jiraiya confluence search --space ENG
+jiraiya confluence search --space ENG --title auth
+jiraiya confluence search --cql 'type = page AND text ~ "rollout"' --limit 100
+```
+
+`--space` and `--title` find pages and send their values literally. `--cql` is
+sent as written and replaces those filters; without `type = page` it can also
+return other content, such as attachments.
+
+### Children and spaces
+
+```bash
+jiraiya confluence children 12345678                       # direct children of a page or folder
+jiraiya confluence children 12345678 --recursive
+jiraiya confluence children --space ENG                    # top level of a space
+jiraiya confluence children --space ENG --recursive --max-depth 3
+
+jiraiya confluence space list --type global --status current
+jiraiya confluence space pages ENG --sort -modified-date
+```
+
+`children` includes folders, whiteboards, databases and embeds, each with a
+`type`. `--max-depth 0`, the default, is unlimited. `space pages` cannot list
+drafts.
+
+### Version history and comparison
+
+```bash
+jiraiya confluence history 12345678
+jiraiya confluence history 12345678 --since 5                      # version 5 onwards
+jiraiya confluence history 12345678 --since 2027-01-01T00:00:00Z
+```
+
+`confluence compare` compares two versions section by section (headings divide
+the page), so it reports which sections changed and how.
+
+```bash
+jiraiya confluence compare run 12345678                          # previous against latest
+jiraiya confluence compare run 12345678 --from v-5 --to latest
+jiraiya confluence compare run 12345678 --from 2027-01-01 --to 2027-02-01
+jiraiya confluence compare run 12345678 --detail summary
+jiraiya confluence compare run 12345678 --detail full --budget 65536
+jiraiya confluence compare run 12345678 --filter-section '/h2#design'
+
+# Drill into one section with a cursor printed by `run`
+jiraiya confluence compare section --cursor CURSOR --format side-by-side
+```
+
+**Version selectors** for `--from` (default `previous`) and `--to` (default
+`latest`):
+
+| Selector       | Version                                                                                                     |
+|----------------|-------------------------------------------------------------------------------------------------------------|
+| `latest`       | The newest                                                                                                  |
+| `previous`     | The one before `--to`                                                                                       |
+| `v-N`          | `N` versions before `--to`, for example `v-3`                                                               |
+| a number       | That version                                                                                                |
+| a date or time | The newest created at or before it (ISO 8601; UTC unless it has an offset; a date alone means its midnight) |
+
+For `--to`, `previous` and `v-N` count back from the newest version. Only the
+newest 200 versions of a page can be selected.
+
+**Detail levels** (`--detail`):
+
+| Level     | Output                                                                    |
+|-----------|---------------------------------------------------------------------------|
+| `summary` | Counts of what changed                                                    |
+| `outline` | The default: each changed section with a one-line summary and a cursor    |
+| `full`    | The changes in each section                                               |
+
+**Other options:**
+
+- `--include` chooses from `body`, `title`, `labels` and `metadata` (default
+  `body,title,metadata`). Label history is not compared: the label lists are
+  empty.
+- `--filter-section PATH` keeps only the given sections, such as `/h2#design`.
+  Repeat it for more.
+- `--min-change-chars N` drops sections with fewer than `N` changed characters.
+- Runs of whitespace are ignored; `--ignore-whitespace=false` reports them. A
+  cursor keeps the setting it was made with.
+- `--budget BYTES` limits the output (default 16384). Output cut short says
+  `truncated: true`.
+- `compare section --format` is `unified` (default), `side-by-side` or
+  `markdown-inline`.
+
+### Comments
+
+Pages have footer comments and inline comments, which are anchored to text.
+
+```bash
+jiraiya confluence comment list 12345678                   # --kind footer|inline|all
+jiraiya confluence comment add 12345678 note.md
+echo "Looks good" | jiraiya confluence comment add 12345678
+jiraiya confluence comment add-inline 12345678 note.md --anchor-text "rollout plan"
+jiraiya confluence comment replies 555 --kind inline
+jiraiya confluence comment edit 555 revised.md --kind footer
+jiraiya confluence comment delete 555 --kind footer
+jiraiya confluence comment resolve 555                     # inline comments
+jiraiya confluence comment reopen 555
+```
+
+- `list` shows each comment's ID, kind and resolution status. `edit`, `delete`
+  and `replies` need the `--kind`.
+- `add-inline` anchors to exact text on the page. If the text appears more than
+  once, choose with `--match-index` (counting from 1). Text in code blocks does
+  not count.
+- `resolve` and `reopen` work on the comment that starts a thread, not on a
+  reply.
+- `edit --expected-version N` fails if the comment changed since you read that
+  version (shown by `comment list -o yaml`).
+
+Edits to a page can leave an inline comment's anchor behind. `audit` reports
+anchors that drifted, and `reanchor` moves one:
+
+```bash
+jiraiya confluence comment audit 12345678
+jiraiya confluence comment reanchor 12345678 --comment 555 \
+  --anchor-text "rollout schedule" --dry-run
+```
+
+When you edit a page as JFM, keep the `annotation-id` spans around commented
+text, so that the comments stay attached.
+
+### Labels, watchers and restrictions
+
+```bash
+jiraiya confluence label list 12345678
+jiraiya confluence label add 12345678 --labels architecture,reviewed
+jiraiya confluence label remove 12345678 --labels draft
+
+jiraiya confluence watcher status 12345678                 # you, or --account-id ID
+jiraiya confluence watcher add 12345678
+jiraiya confluence watcher remove 12345678 --account-id ACCOUNT_ID
+
+jiraiya confluence restriction get 12345678
+jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
+jiraiya confluence restriction revoke 12345678 --operation read --group developers
+```
+
+A restriction names an operation, `read` or `update`, and either a user
+(`--account-id`) or a group (`--group`). There is no command that lists all of a
+page's watchers; `watcher status` answers for one user.
+
+### Users
+
+```bash
+jiraiya confluence user search --query "alice"            # display names only
+jiraiya confluence user get --account-id ACCOUNT_ID
+```
+
+To search by email, use `jira user search`.
+
+### Bulk download
+
+`confluence download` saves a page or folder and everything under it, or a whole
+space.
+
+```bash
+jiraiya confluence download 12345678 --output-dir ./pages
+jiraiya confluence download --space ENG --output-dir ./eng
+jiraiya confluence download --space ENG --format adf --max-depth 3
+jiraiya confluence download --space ENG --title-filter auth
+jiraiya confluence download --space ENG --include-attachments
+jiraiya confluence download --space ENG --output-dir ./eng --resume
+jiraiya confluence download --space ENG --output-dir ./eng --on-conflict skip
+```
+
+Each item has its own directory, `<id>-<title>`, inside its parent's:
+
+```text
+eng/
+├── manifest.json            # pages downloaded here, by ID
+├── download.log             # what each run did
+└── 12345678-architecture/
+    ├── index.md             # index.json with --format adf
+    ├── meta.json
+    ├── attachments/         # with --include-attachments
+    └── 23456789-storage/
+        ├── index.md
+        └── meta.json
+```
+
+- `--title-filter` downloads pages whose title contains the text, in any case;
+  the pages under the others are still searched.
+- `--on-conflict` says what to do with a page or attachment file that exists:
+  `backup` (default) copies it under `.backups/<time>/` and replaces it, `skip`
+  leaves it, `overwrite` replaces it.
+- `--resume` skips pages whose files are already there and restores deleted
+  pages and attachments. It does not fetch a skipped page again because the page
+  changed on the site.
+- `--concurrency` (default 8) limits parallel requests. `--max-depth 0`, the
+  default, is unlimited.
+- The command downloads all it can, then fails if any page or requested
+  attachment could not be fetched, or any children could not be listed.
+  `download.log` names each failure.
+
+### Attachments
+
+```bash
+jiraiya confluence attachment list 12345678                    # shows attachment IDs
+jiraiya confluence attachment upload 12345678 diagram.png --comment "First draft"
+jiraiya confluence attachment update 12345678 att98765 diagram-v2.png
+jiraiya confluence attachment download att98765 --out-file ./downloads/
+jiraiya confluence attachment delete att98765                  # to the trash
+```
+
+- `upload` adds a new attachment. A name the page already has, in any case, is
+  refused; use `update` to add a version.
+- `update` adds a version and keeps the attachment's name unless `--filename`
+  renames it. It also takes `--comment` and `--minor-edit`.
+- `download` writes to the attachment's name in the current directory, or to
+  `--out-file` (a directory keeps the name). It replaces a file only with
+  `--overwrite`.
+- `delete --purge` permanently removes an attachment that is already in the
+  trash.
+
+## Offline conversion
+
+`convert` translates between JFM and ADF without credentials or network access.
+
+```bash
+jiraiya convert to-adf page.md > page.json
+jiraiya convert to-adf page.md --compact
+cat issue.md | jiraiya convert to-adf
+jiraiya convert from-adf page.json > page.md
+```
+
+- `to-adf` drops the frontmatter of a whole document and checks the result
+  against the Confluence content model; `--no-validate` skips the check.
+- `from-adf --strip-local-ids` omits `localId` attributes, for easier reading.
+  Do not write such output back: Confluence uses the IDs to keep inline comments
+  in place.
+
+`jiraiya resources show specs/jfm` prints the JFM specification.
