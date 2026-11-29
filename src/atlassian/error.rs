@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::atlassian::adf_schema::AdfSchemaViolation;
 use crate::atlassian::adf_validated::AdfValidationError;
+use crate::atlassian::confluence_types::ConfluenceContentType;
 
 /// Errors that can occur during Atlassian operations.
 #[derive(Error, Debug)]
@@ -44,15 +45,18 @@ pub enum AtlassianError {
         reason: String,
     },
 
-    /// A Confluence page changed after the version an update was based on, so
-    /// nothing was written.
+    /// A Confluence page or blog post changed after the version an update was
+    /// based on, so nothing was written.
     #[error(
-        "Version conflict: page {page_id} changed after version {based_on}, which this write is \
-         based on{}. Nothing was written: read the page again and reapply your change",
+        "Version conflict: {content_type} {page_id} changed after version {based_on}, which this \
+         write is based on{}. Nothing was written: read the {content_type} again and reapply your \
+         change",
         current.map(|v| format!(" (it is now at version {v})")).unwrap_or_default()
     )]
     VersionConflict {
-        /// Page ID.
+        /// Whether it is a page or a blog post.
+        content_type: ConfluenceContentType,
+        /// Page or blog post ID.
         page_id: String,
         /// Version the rejected update was based on.
         based_on: u32,
@@ -60,16 +64,19 @@ pub enum AtlassianError {
         current: Option<u32>,
     },
 
-    /// A write was addressed to a page that is neither current nor a draft.
-    /// Confluence answers an update of a trashed page by restoring it and
-    /// discarding the new content, so none is sent.
+    /// A write was addressed to a page or blog post that is neither current
+    /// nor a draft. Confluence answers an update of a trashed page by restoring
+    /// it and discarding the new content, so none is sent.
     #[error(
-        "Page {page_id} is {status}, so nothing was written: only current and draft pages can be \
-         written. Restore the page (`jiraiya confluence restore {page_id}` restores a trashed \
-         page), then read it again and reapply your change"
+        "{} {page_id} is {status}, so nothing was written: only current and draft {content_type}s \
+         can be written. {}, then read it again and reapply your change",
+        content_type.capitalized(),
+        restore_advice(*content_type, page_id)
     )]
     PageNotWritable {
-        /// Page ID.
+        /// Whether it is a page or a blog post.
+        content_type: ConfluenceContentType,
+        /// Page or blog post ID.
         page_id: String,
         /// The page's status.
         status: String,
@@ -154,6 +161,17 @@ pub(crate) fn summarize_body(body: &str) -> Cow<'_, str> {
             body.len()
         )),
         None => Cow::Borrowed(text),
+    }
+}
+
+/// How to restore a trashed or archived page or blog post before writing
+/// to it again: a page with `confluence restore`, a blog post in Confluence.
+fn restore_advice(content_type: ConfluenceContentType, id: &str) -> String {
+    match content_type {
+        ConfluenceContentType::Page => {
+            format!("Restore the page (`jiraiya confluence restore {id}` restores a trashed page)")
+        }
+        ConfluenceContentType::BlogPost => "Restore the blog post in Confluence".to_string(),
     }
 }
 

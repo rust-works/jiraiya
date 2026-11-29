@@ -1319,6 +1319,14 @@ impl ConfluenceContentType {
         }
     }
 
+    /// The name of this type at the start of a sentence.
+    pub fn capitalized(self) -> &'static str {
+        match self {
+            Self::Page => "Page",
+            Self::BlogPost => "Blog post",
+        }
+    }
+
     /// Whether this is a page, the type a document is taken to describe when
     /// it does not say.
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
@@ -1362,11 +1370,21 @@ impl PageStatus {
     /// The status of page `page_id`, as reported by Confluence, if a write may
     /// be sent to it. A page that reports no status is current.
     pub fn of_page(page_id: &str, status: Option<&str>) -> Result<Self> {
+        Self::of_content(ConfluenceContentType::Page, page_id, status)
+    }
+
+    /// [`Self::of_page`] for a page or blog post.
+    pub fn of_content(
+        content_type: ConfluenceContentType,
+        id: &str,
+        status: Option<&str>,
+    ) -> Result<Self> {
         let Some(status) = status else {
             return Ok(Self::Current);
         };
         let writable = Self::parse(status).ok_or_else(|| AtlassianError::PageNotWritable {
-            page_id: page_id.to_string(),
+            content_type,
+            page_id: id.to_string(),
             status: status.to_string(),
         })?;
         Ok(writable)

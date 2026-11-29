@@ -493,11 +493,12 @@ impl ConfluenceApi {
             } => (version.unwrap_or(1), status.as_deref()),
             ContentMetadata::Jira { .. } => (1, None),
         };
-        let status = PageStatus::of_page(id, current_status)?;
+        let status = PageStatus::of_content(content_type, id, current_status)?;
         let current_title = current.title;
 
         if let Some(based_on) = base_version.filter(|v| *v != current_version) {
             return Err(AtlassianError::VersionConflict {
+                content_type,
                 page_id: id.to_string(),
                 based_on,
                 current: Some(current_version),
@@ -552,6 +553,7 @@ impl ConfluenceApi {
             // The content moved on between the read above and this request.
             if is_version_conflict(status, &body) {
                 return Err(AtlassianError::VersionConflict {
+                    content_type,
                     page_id: id.to_string(),
                     based_on: current_version,
                     current: None,
@@ -1658,10 +1660,7 @@ impl ConfluenceApi {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             if status == 404 {
-                let what = match content_type {
-                    ConfluenceContentType::Page => "Page",
-                    ConfluenceContentType::BlogPost => "Blog post",
-                };
+                let what = content_type.capitalized();
                 anyhow::bail!(
                     "{what} {id} not found or insufficient permissions. \
                      Confluence returns 404 when the API user lacks space-level delete permission. \
@@ -1727,6 +1726,7 @@ impl ConfluenceApi {
             ),
             other => {
                 return Err(AtlassianError::PageNotWritable {
+                    content_type: ConfluenceContentType::Page,
                     page_id: id.to_string(),
                     status: other.to_string(),
                 }
@@ -1794,6 +1794,7 @@ impl ConfluenceApi {
             // The page moved on between the read and this request.
             if is_version_conflict(status, &body) {
                 return Err(AtlassianError::VersionConflict {
+                    content_type: ConfluenceContentType::Page,
                     page_id: update.page_id.clone(),
                     based_on: update.based_on,
                     current: None,
@@ -12610,5 +12611,23 @@ mod tests {
             "{err}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_blog_post_update_names_the_blog_post() {
+        use crate::atlassian::api::AtlassianApi;
+
+        let (server, api) = setup_blog_mock().await;
+        let err = api
+            .content(ConfluenceContentType::BlogPost)
+            .update_content("777", &ValidatedAdfDocument::empty(), None, Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Version conflict: blog post 777 changed after version 1"),
+            "{err}"
+        );
+        assert!(sent_writes(&server).await.is_empty());
     }
 }
