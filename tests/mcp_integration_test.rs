@@ -1350,7 +1350,8 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         .await;
 
     Mock::given(method("DELETE"))
-        .and(path("/wiki/rest/api/content/12345/label/arch"))
+        .and(path("/wiki/rest/api/content/12345/label"))
+        .and(wiremock::matchers::query_param("name", "arch"))
         .respond_with(ResponseTemplate::new(204))
         .mount(&server)
         .await;

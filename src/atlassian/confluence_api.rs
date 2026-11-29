@@ -62,6 +62,7 @@ use crate::atlassian::confluence_types::{
     SinceFilter,
 };
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::request_url::{path_segment, query_list, query_value};
 
 /// Builds an `anyhow::Error` for a non-success Confluence write/update/create
 /// response.
@@ -105,11 +106,7 @@ impl AtlassianApi for ConfluenceApi {
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<ContentItem>> + Send + 'a>> {
         Box::pin(async move {
-            let url = format!(
-                "{}/wiki/api/v2/pages/{}?body-format=atlas_doc_format",
-                self.client.instance_url(),
-                id
-            );
+            let url = format!("{}?body-format=atlas_doc_format", self.page_url(id)?);
 
             let response = self
                 .client
@@ -212,7 +209,7 @@ impl AtlassianApi for ConfluenceApi {
                 },
             };
 
-            let url = format!("{}/wiki/api/v2/pages/{}", self.client.instance_url(), id);
+            let url = self.page_url(id)?;
 
             let response = self
                 .client
@@ -245,6 +242,45 @@ impl AtlassianApi for ConfluenceApi {
 }
 
 impl ConfluenceApi {
+    /// `{instance}/wiki/api/v2/pages/{id}`, with the ID encoded as one path
+    /// segment.
+    fn page_url(&self, page_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/wiki/api/v2/pages/{}",
+            self.client.instance_url(),
+            path_segment("page ID", page_id)?
+        ))
+    }
+
+    /// `{instance}/wiki/rest/api/content/{id}` (the v1 content resource), with
+    /// the ID encoded as one path segment.
+    fn content_url(&self, content_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/wiki/rest/api/content/{}",
+            self.client.instance_url(),
+            path_segment("content ID", content_id)?
+        ))
+    }
+
+    /// The v2 URL of a footer or inline comment.
+    fn comment_url(&self, comment_id: &str, kind: CommentKind) -> Result<String> {
+        Ok(format!(
+            "{}/wiki/api/v2/{}/{}",
+            self.client.instance_url(),
+            kind.endpoint_segment(),
+            path_segment("comment ID", comment_id)?
+        ))
+    }
+
+    /// The v2 URL of an attachment.
+    fn attachment_url(&self, attachment_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/wiki/api/v2/attachments/{}",
+            self.client.instance_url(),
+            path_segment("attachment ID", attachment_id)?
+        ))
+    }
+
     /// Resolves a space key to a space ID via the Confluence API.
     pub async fn resolve_space_id(&self, space_key: &str) -> Result<String> {
         let page = self.list_spaces(&[space_key], None, None, None, 1).await?;
@@ -278,21 +314,20 @@ impl ConfluenceApi {
             limit
         );
         if !keys.is_empty() {
-            let joined = keys.join(",");
             url.push_str("&keys=");
-            url.push_str(&urlencoding(&joined));
+            url.push_str(&query_list(keys.iter().copied()));
         }
         if let Some(t) = type_ {
             url.push_str("&type=");
-            url.push_str(&urlencoding(t));
+            url.push_str(&query_value(t));
         }
         if let Some(s) = status {
             url.push_str("&status=");
-            url.push_str(&urlencoding(s));
+            url.push_str(&query_value(s));
         }
         if let Some(c) = cursor {
             url.push_str("&cursor=");
-            url.push_str(&urlencoding(c));
+            url.push_str(&query_value(c));
         }
 
         let response = self
@@ -339,20 +374,20 @@ impl ConfluenceApi {
         let mut url = format!(
             "{}/wiki/api/v2/spaces/{}/pages?limit={}",
             self.client.instance_url(),
-            space_id,
+            path_segment("space ID", space_id)?,
             limit
         );
         if let Some(s) = status {
             url.push_str("&status=");
-            url.push_str(&urlencoding(s));
+            url.push_str(&query_value(s));
         }
         if let Some(s) = sort {
             url.push_str("&sort=");
-            url.push_str(&urlencoding(s));
+            url.push_str(&query_value(s));
         }
         if let Some(c) = cursor {
             url.push_str("&cursor=");
-            url.push_str(&urlencoding(c));
+            url.push_str(&query_value(c));
         }
 
         let response = self
@@ -451,11 +486,10 @@ impl ConfluenceApi {
         position: MovePosition,
     ) -> Result<MovedPage> {
         let url = format!(
-            "{}/wiki/rest/api/content/{}/move/{}/{}",
-            self.client.instance_url(),
-            page_id,
+            "{}/move/{}/{}",
+            self.content_url(page_id)?,
             position.as_str(),
-            target_id
+            path_segment("target page ID", target_id)?
         );
 
         let response = self
@@ -503,11 +537,7 @@ impl ConfluenceApi {
         dest_parent_id: &str,
         new_title: &str,
     ) -> Result<String> {
-        let url = format!(
-            "{}/wiki/rest/api/content/{}/copy",
-            self.client.instance_url(),
-            page_id
-        );
+        let url = format!("{}/copy", self.content_url(page_id)?);
 
         let body = serde_json::json!({
             "destination": { "type": "parent_page", "value": dest_parent_id },
@@ -536,17 +566,17 @@ impl ConfluenceApi {
 
     /// Builds the content-watch URL, optionally scoped to a specific user's
     /// `accountId` (defaults to the authenticated user when `None`).
-    fn content_watch_url(&self, content_id: &str, account_id: Option<&str>) -> String {
+    fn content_watch_url(&self, content_id: &str, account_id: Option<&str>) -> Result<String> {
         let mut url = format!(
             "{}/wiki/rest/api/user/watch/content/{}",
             self.client.instance_url(),
-            content_id
+            path_segment("content ID", content_id)?
         );
         if let Some(id) = account_id {
             url.push_str("?accountId=");
-            url.push_str(&urlencoding(id));
+            url.push_str(&query_value(id));
         }
-        url
+        Ok(url)
     }
 
     /// Reports whether a user is watching a Confluence page (the authenticated
@@ -558,7 +588,7 @@ impl ConfluenceApi {
         content_id: &str,
         account_id: Option<&str>,
     ) -> Result<ConfluenceWatchStatus> {
-        let url = self.content_watch_url(content_id, account_id);
+        let url = self.content_watch_url(content_id, account_id)?;
         let response = self
             .client
             .get_json(&url)
@@ -580,7 +610,7 @@ impl ConfluenceApi {
         content_id: &str,
         account_id: Option<&str>,
     ) -> Result<()> {
-        let url = self.content_watch_url(content_id, account_id);
+        let url = self.content_watch_url(content_id, account_id)?;
         let response = self.client.post_json(&url, &serde_json::json!({})).await?;
         AtlassianClient::ensure_success(response).await?;
         Ok(())
@@ -595,7 +625,7 @@ impl ConfluenceApi {
         content_id: &str,
         account_id: Option<&str>,
     ) -> Result<()> {
-        let url = self.content_watch_url(content_id, account_id);
+        let url = self.content_watch_url(content_id, account_id)?;
         let response = self.client.delete(&url).await?;
         AtlassianClient::ensure_success(response).await?;
         Ok(())
@@ -607,11 +637,7 @@ impl ConfluenceApi {
     /// JSON (the restriction model is deeply nested — user/group arrays per
     /// operation — so it is surfaced verbatim rather than reshaped).
     pub async fn get_content_restrictions(&self, content_id: &str) -> Result<serde_json::Value> {
-        let url = format!(
-            "{}/wiki/rest/api/content/{}/restriction",
-            self.client.instance_url(),
-            content_id
-        );
+        let url = format!("{}/restriction", self.content_url(content_id)?);
         let response = self
             .client
             .get_json(&url)
@@ -626,7 +652,8 @@ impl ConfluenceApi {
 
     /// Builds the `byOperation` restriction URL for a user or group subject.
     ///
-    /// Exactly one of `account_id` / `group` must be `Some`.
+    /// `operation` must be `read` or `update`, and exactly one of `account_id`
+    /// / `group` must be `Some`.
     fn restriction_subject_url(
         &self,
         content_id: &str,
@@ -634,15 +661,16 @@ impl ConfluenceApi {
         account_id: Option<&str>,
         group: Option<&str>,
     ) -> Result<String> {
+        if !matches!(operation, "read" | "update") {
+            anyhow::bail!("Invalid operation {operation:?}: must be \"read\" or \"update\"");
+        }
         let base = format!(
-            "{}/wiki/rest/api/content/{}/restriction/byOperation/{}",
-            self.client.instance_url(),
-            content_id,
-            operation
+            "{}/restriction/byOperation/{operation}",
+            self.content_url(content_id)?
         );
         match (account_id, group) {
-            (Some(acc), None) => Ok(format!("{base}/user?accountId={}", urlencoding(acc))),
-            (None, Some(g)) => Ok(format!("{base}/group/{}", urlencoding(g))),
+            (Some(acc), None) => Ok(format!("{base}/user?accountId={}", query_value(acc))),
+            (None, Some(g)) => Ok(format!("{base}/group/{}", path_segment("group name", g)?)),
             (Some(_), Some(_)) => {
                 anyhow::bail!("Specify a user (--account-id) or a group (--group), not both")
             }
@@ -687,11 +715,7 @@ impl ConfluenceApi {
 
     /// Fetches a Confluence page with its ancestors populated.
     async fn fetch_page_with_ancestors(&self, id: &str) -> Result<ConfluencePageResponse> {
-        let url = format!(
-            "{}/wiki/api/v2/pages/{}?include-ancestors=true",
-            self.client.instance_url(),
-            id
-        );
+        let url = format!("{}?include-ancestors=true", self.page_url(id)?);
 
         let response = self
             .client
@@ -709,7 +733,7 @@ impl ConfluenceApi {
 
     /// Deletes a Confluence page.
     pub async fn delete_page(&self, id: &str, purge: bool) -> Result<()> {
-        let mut url = format!("{}/wiki/api/v2/pages/{}", self.client.instance_url(), id);
+        let mut url = self.page_url(id)?;
         if purge {
             url.push_str("?purge=true");
         }
@@ -738,11 +762,7 @@ impl ConfluenceApi {
     /// which is more widely supported than the v2 children endpoint.
     pub async fn get_children(&self, page_id: &str) -> Result<Vec<ChildPage>> {
         let mut all_children = Vec::new();
-        let mut url = format!(
-            "{}/wiki/rest/api/content/{}/child/page?limit=50",
-            self.client.instance_url(),
-            page_id
-        );
+        let mut url = format!("{}/child/page?limit=50", self.content_url(page_id)?);
 
         loop {
             let response = self
@@ -787,7 +807,7 @@ impl ConfluenceApi {
         let mut url = format!(
             "{}/wiki/api/v2/spaces/{}/pages?depth=root&limit=50",
             self.client.instance_url(),
-            space_id
+            path_segment("space ID", space_id)?
         );
 
         loop {
@@ -828,9 +848,8 @@ impl ConfluenceApi {
     /// Lists footer comments on a Confluence page, handling pagination.
     pub async fn get_page_comments(&self, page_id: &str) -> Result<Vec<ConfluenceComment>> {
         let url = format!(
-            "{}/wiki/api/v2/pages/{}/footer-comments?body-format=atlas_doc_format",
-            self.client.instance_url(),
-            page_id
+            "{}/footer-comments?body-format=atlas_doc_format",
+            self.page_url(page_id)?
         );
         self.fetch_comments_paginated(url, CommentKind::Footer)
             .await
@@ -839,9 +858,8 @@ impl ConfluenceApi {
     /// Lists inline comments on a Confluence page, handling pagination.
     pub async fn get_page_inline_comments(&self, page_id: &str) -> Result<Vec<ConfluenceComment>> {
         let url = format!(
-            "{}/wiki/api/v2/pages/{}/inline-comments?body-format=atlas_doc_format",
-            self.client.instance_url(),
-            page_id
+            "{}/inline-comments?body-format=atlas_doc_format",
+            self.page_url(page_id)?
         );
         self.fetch_comments_paginated(url, CommentKind::Inline)
             .await
@@ -859,10 +877,8 @@ impl ConfluenceApi {
         kind: CommentKind,
     ) -> Result<Vec<ConfluenceComment>> {
         let url = format!(
-            "{}/wiki/api/v2/{}/{}/children?body-format=atlas_doc_format",
-            self.client.instance_url(),
-            kind.endpoint_segment(),
-            comment_id
+            "{}/children?body-format=atlas_doc_format",
+            self.comment_url(comment_id, kind)?
         );
         self.fetch_comments_paginated(url, kind).await
     }
@@ -1018,10 +1034,8 @@ impl ConfluenceApi {
         kind: CommentKind,
     ) -> Result<(u32, String)> {
         let url = format!(
-            "{}/wiki/api/v2/{}/{}?body-format=atlas_doc_format",
-            self.client.instance_url(),
-            kind.endpoint_segment(),
-            comment_id
+            "{}?body-format=atlas_doc_format",
+            self.comment_url(comment_id, kind)?
         );
 
         let response = self
@@ -1077,12 +1091,7 @@ impl ConfluenceApi {
             resolved: None,
         };
 
-        let url = format!(
-            "{}/wiki/api/v2/{}/{}",
-            self.client.instance_url(),
-            kind.endpoint_segment(),
-            comment_id
-        );
+        let url = self.comment_url(comment_id, kind)?;
 
         let response = self
             .client
@@ -1104,12 +1113,7 @@ impl ConfluenceApi {
     ///
     /// `DELETE /wiki/api/v2/{segment}/{id}`.
     pub async fn delete_page_comment(&self, comment_id: &str, kind: CommentKind) -> Result<()> {
-        let url = format!(
-            "{}/wiki/api/v2/{}/{}",
-            self.client.instance_url(),
-            kind.endpoint_segment(),
-            comment_id
-        );
+        let url = self.comment_url(comment_id, kind)?;
 
         let response = self.client.delete(&url).await?;
 
@@ -1146,11 +1150,7 @@ impl ConfluenceApi {
             resolved: Some(resolved),
         };
 
-        let url = format!(
-            "{}/wiki/api/v2/inline-comments/{}",
-            self.client.instance_url(),
-            comment_id
-        );
+        let url = self.comment_url(comment_id, CommentKind::Inline)?;
 
         let response = self
             .client
@@ -1201,7 +1201,7 @@ impl ConfluenceApi {
         let url = format!(
             "{}/wiki/api/v2/spaces/{}",
             self.client.instance_url(),
-            space_id
+            path_segment("space ID", space_id)?
         );
 
         let response = self
@@ -1226,11 +1226,7 @@ impl ConfluenceApi {
     /// Fetches all labels on a Confluence page, handling pagination.
     pub async fn get_labels(&self, page_id: &str) -> Result<Vec<ConfluenceLabel>> {
         let mut all_labels = Vec::new();
-        let mut url = format!(
-            "{}/wiki/api/v2/pages/{}/labels",
-            self.client.instance_url(),
-            page_id
-        );
+        let mut url = format!("{}/labels", self.page_url(page_id)?);
 
         loop {
             let response = self
@@ -1267,11 +1263,7 @@ impl ConfluenceApi {
 
     /// Adds one or more labels to a Confluence page.
     pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<()> {
-        let url = format!(
-            "{}/wiki/rest/api/content/{}/label",
-            self.client.instance_url(),
-            page_id
-        );
+        let url = format!("{}/label", self.content_url(page_id)?);
 
         let body: Vec<ConfluenceAddLabelEntry> = labels
             .iter()
@@ -1293,12 +1285,16 @@ impl ConfluenceApi {
     }
 
     /// Removes a label from a Confluence page.
+    ///
+    /// `DELETE /wiki/rest/api/content/{id}/label?name={label}`. The label is
+    /// named in the query string because the path form of this endpoint cannot
+    /// carry every label name.
     pub async fn remove_label(&self, page_id: &str, label_name: &str) -> Result<()> {
+        check_label_name(label_name)?;
         let url = format!(
-            "{}/wiki/rest/api/content/{}/label/{}",
-            self.client.instance_url(),
-            page_id,
-            label_name
+            "{}/label?name={}",
+            self.content_url(page_id)?,
+            query_value(label_name)
         );
 
         let response = self.client.delete(&url).await?;
@@ -1313,11 +1309,7 @@ impl ConfluenceApi {
     /// Cheaper than [`AtlassianApi::get_content`] because it skips the body
     /// and the space-key lookup.
     pub async fn get_page_metadata(&self, page_id: &str) -> Result<PageMetadata> {
-        let url = format!(
-            "{}/wiki/api/v2/pages/{}",
-            self.client.instance_url(),
-            page_id
-        );
+        let url = self.page_url(page_id)?;
 
         let response = self
             .client
@@ -1356,12 +1348,7 @@ impl ConfluenceApi {
     ) -> Result<(Vec<PageVersion>, bool)> {
         // Page size: cap at 100 per the v2 API; otherwise size to `limit`.
         let page_size = if limit == 0 { 100 } else { limit.min(100) };
-        let mut url = format!(
-            "{}/wiki/api/v2/pages/{}/versions?limit={}",
-            self.client.instance_url(),
-            page_id,
-            page_size
-        );
+        let mut url = format!("{}/versions?limit={}", self.page_url(page_id)?, page_size);
 
         let mut collected: Vec<PageVersion> = Vec::new();
 
@@ -1467,11 +1454,7 @@ impl ConfluenceApi {
         // Attachment creation is v1-only: the v2 API has no
         // attachment-creation endpoint, and POSTing to
         // `/wiki/api/v2/pages/{id}/attachments` returns HTTP 405.
-        let url = format!(
-            "{}/wiki/rest/api/content/{}/child/attachment",
-            self.client.instance_url(),
-            page_id
-        );
+        let url = format!("{}/child/attachment", self.content_url(page_id)?);
 
         let response = self
             .client
@@ -1542,10 +1525,9 @@ impl ConfluenceApi {
         form = form.text("minorEdit", if minor_edit { "true" } else { "false" });
 
         let url = format!(
-            "{}/wiki/rest/api/content/{}/child/attachment/{}/data",
-            self.client.instance_url(),
-            page_id,
-            attachment_id
+            "{}/child/attachment/{}/data",
+            self.content_url(page_id)?,
+            path_segment("attachment ID", attachment_id)?
         );
 
         let response = self
@@ -1575,15 +1557,10 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
-        let mut url = format!(
-            "{}/wiki/api/v2/pages/{}/attachments?limit={}",
-            self.client.instance_url(),
-            page_id,
-            limit,
-        );
+        let mut url = format!("{}/attachments?limit={limit}", self.page_url(page_id)?);
         if let Some(c) = cursor {
             url.push_str("&cursor=");
-            url.push_str(&urlencoding(c));
+            url.push_str(&query_value(c));
         }
 
         let response = self
@@ -1616,11 +1593,7 @@ impl ConfluenceApi {
     /// When `purge` is true, permanently purges (requires space admin);
     /// otherwise the attachment is moved to trash.
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
-        let mut url = format!(
-            "{}/wiki/api/v2/attachments/{}",
-            self.client.instance_url(),
-            attachment_id
-        );
+        let mut url = self.attachment_url(attachment_id)?;
         if purge {
             url.push_str("?purge=true");
         }
@@ -1638,11 +1611,7 @@ impl ConfluenceApi {
     /// [`ConfluenceApi::list_attachments`], including the `download_url`
     /// needed by [`ConfluenceApi::download_attachment_bytes`].
     pub async fn get_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
-        let url = format!(
-            "{}/wiki/api/v2/attachments/{}",
-            self.client.instance_url(),
-            attachment_id
-        );
+        let url = self.attachment_url(attachment_id)?;
 
         let response = self
             .client
@@ -1702,9 +1671,8 @@ impl ConfluenceApi {
     /// independently — Confluence stores versions as immutable snapshots.
     pub async fn get_page_at_version(&self, id: &str, version: u32) -> Result<ContentItem> {
         let url = format!(
-            "{}/wiki/api/v2/pages/{}?body-format=atlas_doc_format&version={}",
-            self.client.instance_url(),
-            id,
+            "{}?body-format=atlas_doc_format&version={}",
+            self.page_url(id)?,
             version
         );
 
@@ -1756,25 +1724,15 @@ impl ConfluenceApi {
     }
 }
 
-/// Minimal application/x-www-form-urlencoded encoder for query-param values.
+/// Rejects a label name that names no label.
 ///
-/// Only escapes the small set of characters that would otherwise corrupt the
-/// query string (`& = + % # space`). Cursor values returned by Confluence are
-/// opaque base64-ish blobs so this is sufficient.
-fn urlencoding(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("%26"),
-            '=' => out.push_str("%3D"),
-            '+' => out.push_str("%2B"),
-            '%' => out.push_str("%25"),
-            '#' => out.push_str("%23"),
-            ' ' => out.push_str("%20"),
-            _ => out.push(c),
-        }
+/// Callers removing several labels check them all first, so one bad name stops
+/// the whole request before anything is removed.
+pub(crate) fn check_label_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("Invalid label name: it must not be empty");
     }
-    out
+    Ok(())
 }
 
 /// Resolves a Confluence attachment download link to an absolute URL.
@@ -4726,8 +4684,9 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/architecture",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "architecture"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -4745,8 +4704,9 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/99999/label/missing",
+                "/wiki/rest/api/content/99999/label",
             ))
+            .and(wiremock::matchers::query_param("name", "missing"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .expect(1)
             .mount(&server)
@@ -5312,11 +5272,6 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let (versions, _) = api.list_page_versions("12", None, 5).await.unwrap();
         assert_eq!(versions.len(), 1);
-    }
-
-    #[test]
-    fn urlencoding_escapes_reserved_chars() {
-        assert_eq!(urlencoding("a=b&c+d %e#"), "a%3Db%26c%2Bd%20%25e%23");
     }
 
     #[tokio::test]

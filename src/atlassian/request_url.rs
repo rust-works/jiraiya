@@ -1,0 +1,845 @@
+//! Encoding of caller-supplied values placed in request URLs.
+//!
+//! Every value that a caller can influence goes through one of these two
+//! functions before it is spliced into a URL: [`path_segment`] for a value
+//! that fills one path segment, [`query_value`] for the value of one query
+//! parameter. Neither result can add a path segment, start a query string or
+//! fragment, or add a second parameter.
+
+use std::fmt::Write as _;
+
+use anyhow::{bail, Result};
+
+/// Encodes `value` to fill exactly one path segment.
+///
+/// `what` names the value in the error message (for example `"page ID"`).
+///
+/// # Errors
+///
+/// Rejects a value that no ID, key or name can be, and that percent-encoding
+/// cannot make safe: an empty value, `.` or `..` (URL normalisation removes
+/// those segments, percent-encoded or not), and a value containing `/`, `\` or
+/// a control character.
+pub(crate) fn path_segment(what: &str, value: &str) -> Result<String> {
+    if value.is_empty() {
+        bail!("Invalid {what}: it must not be empty");
+    }
+    if value == "." || value == ".." {
+        bail!("Invalid {what} {value:?}: it must not be \".\" or \"..\"");
+    }
+    if value
+        .chars()
+        .any(|c| matches!(c, '/' | '\\') || c.is_control())
+    {
+        bail!("Invalid {what} {value:?}: it must not contain \"/\", \"\\\" or control characters");
+    }
+    Ok(percent_encode(value))
+}
+
+/// Encodes `value` as the value of one query parameter.
+pub(crate) fn query_value(value: &str) -> String {
+    percent_encode(value)
+}
+
+/// Encodes a comma-separated list as the value of one query parameter,
+/// keeping the commas between `items` literal.
+pub(crate) fn query_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    items
+        .into_iter()
+        .map(query_value)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Percent-encodes every byte outside the RFC 3986 unreserved set.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            // Writing to a `String` cannot fail.
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segment_leaves_ids_and_keys_unchanged() {
+        for id in [
+            "12345",
+            "att98765",
+            "PROJ-123",
+            "customfield_10001",
+            "a.b~c",
+        ] {
+            assert_eq!(path_segment("ID", id).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn path_segment_encodes_reserved_characters() {
+        assert_eq!(
+            path_segment("ID", "a b?c#d%e&f=g+h;i:j@k").unwrap(),
+            "a%20b%3Fc%23d%25e%26f%3Dg%2Bh%3Bi%3Aj%40k"
+        );
+        // An already-encoded dot segment stays literal text.
+        assert_eq!(path_segment("ID", "%2e%2e").unwrap(), "%252e%252e");
+        assert_eq!(path_segment("ID", "é").unwrap(), "%C3%A9");
+    }
+
+    #[test]
+    fn path_segment_rejects_values_that_cannot_be_one_segment() {
+        for bad in ["", ".", "..", "a/b", "../1", "1/..", "a\\b", "a\nb", "a\tb"] {
+            let err = path_segment("page ID", bad).unwrap_err().to_string();
+            assert!(err.starts_with("Invalid page ID"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn path_segment_result_survives_url_parsing_as_one_segment() {
+        let segment = path_segment("ID", "a?b#c%2F..d").unwrap();
+        let url =
+            reqwest::Url::parse(&format!("https://example.atlassian.net/a/{segment}/z")).unwrap();
+        assert_eq!(url.path(), format!("/a/{segment}/z"));
+        assert_eq!(url.query(), None);
+        assert_eq!(url.fragment(), None);
+    }
+
+    #[test]
+    fn query_value_encodes_delimiters_and_round_trips() {
+        let value = "a b&c=d#e?f/g%h+i,j é";
+        let encoded = query_value(value);
+        assert!(!encoded.contains([' ', '&', '=', '#', '?', '+', ',']));
+        let url =
+            reqwest::Url::parse(&format!("https://example.atlassian.net/a?v={encoded}")).unwrap();
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs, vec![("v".to_string(), value.to_string())]);
+    }
+
+    #[test]
+    fn query_list_keeps_separators_and_encodes_items() {
+        assert_eq!(query_list(["A", "B&x=1", "C,D"]), "A,B%26x%3D1,C%2CD");
+        assert_eq!(query_list(std::iter::empty()), "");
+    }
+}
+
+/// Calls every request builder that takes a caller-supplied value, once with
+/// reserved characters and once with a value that cannot be a path segment, and
+/// asserts on the request that reaches the server.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::large_futures)]
+mod builder_tests {
+    use wiremock::MockServer;
+
+    use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+    use crate::atlassian::api::AtlassianApi;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_api::ConfluenceApi;
+    use crate::atlassian::confluence_types::{CommentKind, MovePosition};
+    use crate::atlassian::jira_types::FieldSelection;
+
+    /// Holds every character that could change what a URL means.
+    const RAW: &str = "a?b#c%d&e=f+g h;i";
+    /// [`RAW`] as it must appear on the wire.
+    const ENC: &str = "a%3Fb%23c%25d%26e%3Df%2Bg%20h%3Bi";
+    /// Values that must never be placed in a path.
+    const BAD: [&str; 5] = ["", ".", "..", "../1", "1/2"];
+
+    /// Runs `$call` against a server that answers 404 to everything and asserts
+    /// the first request it received.
+    macro_rules! sends {
+        ($server:ident, $call:expr, $expected:expr) => {{
+            $server.reset().await;
+            let _ = $call.await;
+            let requests = $server.received_requests().await.unwrap();
+            let first = requests.first().map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            });
+            assert_eq!(
+                first.as_deref(),
+                Some(String::from($expected).as_str()),
+                "{}",
+                stringify!($call)
+            );
+        }};
+    }
+
+    /// Asserts that `$call` fails on the value `$bad` without sending anything.
+    macro_rules! rejects {
+        ($server:ident, $bad:ident, $call:expr) => {{
+            $server.reset().await;
+            let error = match $call.await {
+                Ok(_) => panic!("accepted {:?}: {}", $bad, stringify!($call)),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(
+                error.contains("Invalid "),
+                "{:?}: {}: {error}",
+                $bad,
+                stringify!($call)
+            );
+            let requests = $server.received_requests().await.unwrap();
+            assert!(
+                requests.is_empty(),
+                "{:?} sent a request: {}",
+                $bad,
+                stringify!($call)
+            );
+        }};
+    }
+
+    fn body() -> ValidatedAdfDocument {
+        markdown_to_validated_adf("text").unwrap()
+    }
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
+    }
+
+    #[tokio::test]
+    async fn jira_issue_builders_encode_the_issue_key() {
+        let s = MockServer::start().await;
+        let c = client(&s);
+        let adf = body();
+        let none = std::collections::BTreeMap::new();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let files = [file.path().to_path_buf()];
+        let issue = format!("/rest/api/3/issue/{ENC}");
+
+        sends!(
+            s,
+            c.get_issue_with_fields(RAW, FieldSelection::All),
+            format!("GET {issue}?fields=*all&expand=names%2Cschema")
+        );
+        sends!(s, c.update_issue(RAW, &adf, None), format!("PUT {issue}"));
+        sends!(s, c.get_editmeta(RAW), format!("GET {issue}/editmeta"));
+        sends!(
+            s,
+            c.get_comments(RAW, 1),
+            format!("GET {issue}/comment?orderBy=created&maxResults=1&startAt=0")
+        );
+        sends!(s, c.add_comment(RAW, &adf), format!("POST {issue}/comment"));
+        sends!(
+            s,
+            c.update_comment(RAW, RAW, &adf, None),
+            format!("PUT {issue}/comment/{ENC}")
+        );
+        sends!(
+            s,
+            c.delete_comment(RAW, RAW),
+            format!("DELETE {issue}/comment/{ENC}")
+        );
+        sends!(
+            s,
+            c.get_worklogs(RAW, 1),
+            format!("GET {issue}/worklog?maxResults=1")
+        );
+        sends!(
+            s,
+            c.add_worklog(RAW, "1h", None, None),
+            format!("POST {issue}/worklog")
+        );
+        sends!(
+            s,
+            c.update_worklog(RAW, RAW, Some("1h"), None, None),
+            format!("PUT {issue}/worklog/{ENC}")
+        );
+        sends!(
+            s,
+            c.delete_worklog(RAW, RAW),
+            format!("DELETE {issue}/worklog/{ENC}")
+        );
+        sends!(
+            s,
+            c.get_transitions(RAW),
+            format!("GET {issue}/transitions")
+        );
+        sends!(
+            s,
+            c.get_transitions_with_fields(RAW),
+            format!("GET {issue}/transitions?expand=transitions.fields")
+        );
+        sends!(
+            s,
+            c.do_transition(RAW, "1"),
+            format!("POST {issue}/transitions")
+        );
+        sends!(
+            s,
+            c.get_issue_links(RAW),
+            format!("GET {issue}?fields=issuelinks")
+        );
+        sends!(
+            s,
+            c.get_remote_issue_links(RAW),
+            format!("GET {issue}/remotelink")
+        );
+        sends!(
+            s,
+            c.create_remote_issue_link(RAW, "https://example.com", "t", None, None, None),
+            format!("POST {issue}/remotelink")
+        );
+        sends!(
+            s,
+            c.delete_remote_issue_link(RAW, RAW),
+            format!("DELETE {issue}/remotelink/{ENC}")
+        );
+        sends!(s, c.set_issue_parent(RAW, "PROJ-1"), format!("PUT {issue}"));
+        sends!(
+            s,
+            c.modify_issue_labels(RAW, &[], &[]),
+            format!("PUT {issue}")
+        );
+        sends!(s, c.get_issue_id(RAW), format!("GET {issue}?fields="));
+        sends!(
+            s,
+            c.get_dev_status_summary(RAW),
+            format!("GET {issue}?fields=")
+        );
+        sends!(
+            s,
+            c.get_dev_status(RAW, None, None),
+            format!("GET {issue}?fields=")
+        );
+        sends!(
+            s,
+            c.get_attachments(RAW),
+            format!("GET {issue}?fields=attachment")
+        );
+        sends!(
+            s,
+            c.upload_attachments(RAW, &files),
+            format!("POST {issue}/attachments")
+        );
+        sends!(
+            s,
+            c.get_changelog(RAW, 1),
+            format!("GET {issue}/changelog?maxResults=1&startAt=0")
+        );
+        sends!(s, c.delete_issue(RAW), format!("DELETE {issue}"));
+        sends!(s, c.get_watchers(RAW), format!("GET {issue}/watchers"));
+        sends!(
+            s,
+            c.add_watcher(RAW, "abc"),
+            format!("POST {issue}/watchers")
+        );
+        sends!(
+            s,
+            c.remove_watcher(RAW, RAW),
+            format!("DELETE {issue}/watchers?accountId={ENC}")
+        );
+
+        for bad in BAD {
+            rejects!(s, bad, c.get_issue(bad));
+            rejects!(s, bad, c.update_issue(bad, &adf, None));
+            rejects!(
+                s,
+                bad,
+                c.update_issue_with_custom_fields(bad, Some(&adf), None, &none)
+            );
+            rejects!(s, bad, c.get_editmeta(bad));
+            rejects!(s, bad, c.get_comments(bad, 1));
+            rejects!(s, bad, c.add_comment(bad, &adf));
+            rejects!(s, bad, c.update_comment(bad, "1", &adf, None));
+            rejects!(s, bad, c.update_comment("PROJ-1", bad, &adf, None));
+            rejects!(s, bad, c.delete_comment(bad, "1"));
+            rejects!(s, bad, c.delete_comment("PROJ-1", bad));
+            rejects!(s, bad, c.get_worklogs(bad, 1));
+            rejects!(s, bad, c.add_worklog(bad, "1h", None, None));
+            rejects!(s, bad, c.update_worklog(bad, "1", Some("1h"), None, None));
+            rejects!(
+                s,
+                bad,
+                c.update_worklog("PROJ-1", bad, Some("1h"), None, None)
+            );
+            rejects!(s, bad, c.delete_worklog(bad, "1"));
+            rejects!(s, bad, c.delete_worklog("PROJ-1", bad));
+            rejects!(s, bad, c.get_transitions(bad));
+            rejects!(s, bad, c.get_transitions_with_fields(bad));
+            rejects!(s, bad, c.do_transition(bad, "1"));
+            rejects!(s, bad, c.get_issue_links(bad));
+            rejects!(s, bad, c.get_remote_issue_links(bad));
+            rejects!(
+                s,
+                bad,
+                c.create_remote_issue_link(bad, "https://example.com", "t", None, None, None)
+            );
+            rejects!(s, bad, c.delete_remote_issue_link(bad, "1"));
+            rejects!(s, bad, c.delete_remote_issue_link("PROJ-1", bad));
+            rejects!(s, bad, c.set_issue_parent(bad, "PROJ-1"));
+            rejects!(s, bad, c.modify_issue_labels(bad, &[], &[]));
+            rejects!(s, bad, c.get_issue_id(bad));
+            rejects!(s, bad, c.get_dev_status_summary(bad));
+            rejects!(s, bad, c.get_dev_status(bad, None, None));
+            rejects!(s, bad, c.get_attachments(bad));
+            rejects!(s, bad, c.upload_attachments(bad, &files));
+            rejects!(s, bad, c.get_changelog(bad, 1));
+            rejects!(s, bad, c.delete_issue(bad));
+            rejects!(s, bad, c.get_watchers(bad));
+            rejects!(s, bad, c.add_watcher(bad, "abc"));
+            rejects!(s, bad, c.remove_watcher(bad, "abc"));
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_project_field_and_agile_builders_encode_values() {
+        let s = MockServer::start().await;
+        let c = client(&s);
+
+        sends!(
+            s,
+            c.get_project_versions(RAW, None, None),
+            format!("GET /rest/api/3/project/{ENC}/versions")
+        );
+        sends!(
+            s,
+            c.update_project_version(RAW, Some("n"), None, None, None, None, None),
+            format!("PUT /rest/api/3/version/{ENC}")
+        );
+        sends!(
+            s,
+            c.delete_project_version(RAW, Some(RAW), Some(RAW)),
+            format!(
+                "DELETE /rest/api/3/version/{ENC}?moveFixIssuesTo={ENC}&moveAffectedIssuesTo={ENC}"
+            )
+        );
+        sends!(
+            s,
+            c.get_project_components(RAW),
+            format!("GET /rest/api/3/project/{ENC}/components")
+        );
+        sends!(
+            s,
+            c.update_component(RAW, Some("n"), None),
+            format!("PUT /rest/api/3/component/{ENC}")
+        );
+        sends!(
+            s,
+            c.delete_component(RAW, Some(RAW)),
+            format!("DELETE /rest/api/3/component/{ENC}?moveIssuesTo={ENC}")
+        );
+        sends!(
+            s,
+            c.remove_issue_link(RAW),
+            format!("DELETE /rest/api/3/issueLink/{ENC}")
+        );
+        sends!(
+            s,
+            c.delete_attachment(RAW),
+            format!("DELETE /rest/api/3/attachment/{ENC}")
+        );
+        sends!(
+            s,
+            c.get_field_contexts(RAW),
+            format!("GET /rest/api/3/field/{ENC}/context")
+        );
+        sends!(
+            s,
+            c.get_field_options(RAW, Some(RAW)),
+            format!("GET /rest/api/3/field/{ENC}/context/{ENC}/option")
+        );
+        sends!(
+            s,
+            c.get_boards(Some(RAW), Some(RAW), 1),
+            format!(
+                "GET /rest/agile/1.0/board?maxResults=1&startAt=0&projectKeyOrId={ENC}&type={ENC}"
+            )
+        );
+        sends!(
+            s,
+            c.get_sprints(1, Some(RAW), 1),
+            format!("GET /rest/agile/1.0/board/1/sprint?maxResults=1&startAt=0&state={ENC}")
+        );
+        // A comma-separated filter stays a list.
+        sends!(
+            s,
+            c.get_sprints(1, Some("active,future"), 1),
+            "GET /rest/agile/1.0/board/1/sprint?maxResults=1&startAt=0&state=active,future"
+        );
+
+        for bad in BAD {
+            rejects!(s, bad, c.get_project_versions(bad, None, None));
+            rejects!(
+                s,
+                bad,
+                c.update_project_version(bad, Some("n"), None, None, None, None, None)
+            );
+            rejects!(s, bad, c.delete_project_version(bad, None, None));
+            rejects!(s, bad, c.get_project_components(bad));
+            rejects!(s, bad, c.update_component(bad, Some("n"), None));
+            rejects!(s, bad, c.delete_component(bad, None));
+            rejects!(s, bad, c.remove_issue_link(bad));
+            rejects!(s, bad, c.delete_attachment(bad));
+            rejects!(s, bad, c.get_field_contexts(bad));
+            rejects!(s, bad, c.get_field_options(bad, Some("1")));
+            rejects!(s, bad, c.get_field_options("customfield_1", Some(bad)));
+        }
+    }
+
+    #[tokio::test]
+    async fn jira_dev_status_detail_encodes_its_filters() {
+        let s = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "10" })),
+            )
+            .mount(&s)
+            .await;
+
+        let _ = client(&s)
+            .get_dev_status("PROJ-1", Some(RAW), Some(RAW))
+            .await;
+
+        let requests = s.received_requests().await.unwrap();
+        assert_eq!(
+            requests[1].url.query(),
+            Some(format!("issueId=10&applicationType={ENC}&dataType={ENC}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_page_builders_encode_the_page_id() {
+        let s = MockServer::start().await;
+        let api = ConfluenceApi::new(client(&s));
+        let adf = body();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let page = format!("/wiki/api/v2/pages/{ENC}");
+        let content = format!("/wiki/rest/api/content/{ENC}");
+
+        sends!(
+            s,
+            api.get_content(RAW),
+            format!("GET {page}?body-format=atlas_doc_format")
+        );
+        sends!(
+            s,
+            api.update_content(RAW, &adf, None),
+            format!("GET {page}?body-format=atlas_doc_format")
+        );
+        sends!(
+            s,
+            api.resolve_anchor(RAW, "x", None),
+            format!("GET {page}?body-format=atlas_doc_format")
+        );
+        sends!(
+            s,
+            api.get_page_at_version(RAW, 2),
+            format!("GET {page}?body-format=atlas_doc_format&version=2")
+        );
+        sends!(s, api.get_page_metadata(RAW), format!("GET {page}"));
+        sends!(s, api.delete_page(RAW, false), format!("DELETE {page}"));
+        sends!(
+            s,
+            api.delete_page(RAW, true),
+            format!("DELETE {page}?purge=true")
+        );
+        sends!(
+            s,
+            api.get_page_comments(RAW),
+            format!("GET {page}/footer-comments?body-format=atlas_doc_format")
+        );
+        sends!(
+            s,
+            api.get_page_inline_comments(RAW),
+            format!("GET {page}/inline-comments?body-format=atlas_doc_format")
+        );
+        sends!(s, api.get_labels(RAW), format!("GET {page}/labels"));
+        sends!(
+            s,
+            api.list_page_versions(RAW, None, 1),
+            format!("GET {page}/versions?limit=1")
+        );
+        sends!(
+            s,
+            api.list_attachments(RAW, Some(RAW), 1),
+            format!("GET {page}/attachments?limit=1&cursor={ENC}")
+        );
+        sends!(
+            s,
+            api.get_children(RAW),
+            format!("GET {content}/child/page?limit=50")
+        );
+        sends!(
+            s,
+            api.move_page(RAW, RAW, MovePosition::Append),
+            format!("PUT {content}/move/append/{ENC}")
+        );
+        sends!(
+            s,
+            api.copy_page(RAW, "1", "t"),
+            format!("POST {content}/copy")
+        );
+        sends!(
+            s,
+            api.get_content_restrictions(RAW),
+            format!("GET {content}/restriction")
+        );
+        sends!(
+            s,
+            api.grant_content_restriction(RAW, "read", Some(RAW), None),
+            format!("PUT {content}/restriction/byOperation/read/user?accountId={ENC}")
+        );
+        sends!(
+            s,
+            api.grant_content_restriction(RAW, "update", None, Some(RAW)),
+            format!("PUT {content}/restriction/byOperation/update/group/{ENC}")
+        );
+        sends!(
+            s,
+            api.revoke_content_restriction(RAW, "read", Some(RAW), None),
+            format!("DELETE {content}/restriction/byOperation/read/user?accountId={ENC}")
+        );
+        sends!(
+            s,
+            api.revoke_content_restriction(RAW, "update", None, Some(RAW)),
+            format!("DELETE {content}/restriction/byOperation/update/group/{ENC}")
+        );
+        sends!(
+            s,
+            api.add_labels(RAW, &["x".to_string()]),
+            format!("POST {content}/label")
+        );
+        sends!(
+            s,
+            api.remove_label(RAW, RAW),
+            format!("DELETE {content}/label?name={ENC}")
+        );
+        // Characters that are only dangerous in a path are fine in a label.
+        sends!(
+            s,
+            api.remove_label("1", "../a/b"),
+            "DELETE /wiki/rest/api/content/1/label?name=..%2Fa%2Fb"
+        );
+        sends!(
+            s,
+            api.upload_attachment(RAW, file.path(), None, None, false),
+            format!("POST {content}/child/attachment")
+        );
+        sends!(
+            s,
+            api.update_attachment(RAW, RAW, file.path(), None, None, false),
+            format!("POST {content}/child/attachment/{ENC}/data")
+        );
+        sends!(
+            s,
+            api.is_watching_content(RAW, Some(RAW)),
+            format!("GET /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
+        );
+        sends!(
+            s,
+            api.add_content_watcher(RAW, None),
+            format!("POST /wiki/rest/api/user/watch/content/{ENC}")
+        );
+        sends!(
+            s,
+            api.remove_content_watcher(RAW, Some(RAW)),
+            format!("DELETE /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
+        );
+
+        for bad in BAD {
+            rejects!(s, bad, api.get_content(bad));
+            rejects!(s, bad, api.update_content(bad, &adf, None));
+            rejects!(s, bad, api.resolve_anchor(bad, "x", None));
+            rejects!(s, bad, api.get_page_at_version(bad, 2));
+            rejects!(s, bad, api.get_page_metadata(bad));
+            rejects!(s, bad, api.delete_page(bad, false));
+            rejects!(s, bad, api.get_page_comments(bad));
+            rejects!(s, bad, api.get_page_inline_comments(bad));
+            rejects!(s, bad, api.get_labels(bad));
+            rejects!(s, bad, api.list_page_versions(bad, None, 1));
+            rejects!(s, bad, api.list_attachments(bad, None, 1));
+            rejects!(s, bad, api.get_children(bad));
+            rejects!(s, bad, api.move_page(bad, "1", MovePosition::Append));
+            rejects!(s, bad, api.move_page("1", bad, MovePosition::Append));
+            rejects!(s, bad, api.copy_page(bad, "1", "t"));
+            rejects!(s, bad, api.get_content_restrictions(bad));
+            rejects!(
+                s,
+                bad,
+                api.grant_content_restriction(bad, "read", Some("a"), None)
+            );
+            rejects!(
+                s,
+                bad,
+                api.grant_content_restriction("1", bad, Some("a"), None)
+            );
+            rejects!(
+                s,
+                bad,
+                api.grant_content_restriction("1", "read", None, Some(bad))
+            );
+            rejects!(
+                s,
+                bad,
+                api.revoke_content_restriction(bad, "read", Some("a"), None)
+            );
+            rejects!(
+                s,
+                bad,
+                api.revoke_content_restriction("1", bad, Some("a"), None)
+            );
+            rejects!(
+                s,
+                bad,
+                api.revoke_content_restriction("1", "read", None, Some(bad))
+            );
+            rejects!(s, bad, api.add_labels(bad, &["x".to_string()]));
+            rejects!(s, bad, api.remove_label(bad, "x"));
+            rejects!(
+                s,
+                bad,
+                api.upload_attachment(bad, file.path(), None, None, false)
+            );
+            rejects!(
+                s,
+                bad,
+                api.update_attachment(bad, "1", file.path(), None, None, false)
+            );
+            rejects!(
+                s,
+                bad,
+                api.update_attachment("1", bad, file.path(), None, None, false)
+            );
+            rejects!(s, bad, api.is_watching_content(bad, None));
+            rejects!(s, bad, api.add_content_watcher(bad, None));
+            rejects!(s, bad, api.remove_content_watcher(bad, None));
+        }
+        // An empty label names nothing.
+        let empty = "";
+        rejects!(s, empty, api.remove_label("1", empty));
+    }
+
+    #[tokio::test]
+    async fn confluence_space_comment_and_attachment_builders_encode_values() {
+        let s = MockServer::start().await;
+        let api = ConfluenceApi::new(client(&s));
+        let adf = body();
+
+        sends!(
+            s,
+            api.list_spaces(&[RAW, "B,C"], Some(RAW), Some(RAW), Some(RAW), 1),
+            format!(
+                "GET /wiki/api/v2/spaces?limit=1&keys={ENC},B%2CC&type={ENC}&status={ENC}&cursor={ENC}"
+            )
+        );
+        sends!(
+            s,
+            api.list_space_pages(RAW, Some(RAW), Some(RAW), Some(RAW), 1),
+            format!(
+                "GET /wiki/api/v2/spaces/{ENC}/pages?limit=1&status={ENC}&sort={ENC}&cursor={ENC}"
+            )
+        );
+        sends!(
+            s,
+            api.get_space_root_pages(RAW),
+            format!("GET /wiki/api/v2/spaces/{ENC}/pages?depth=root&limit=50")
+        );
+        sends!(
+            s,
+            api.delete_attachment(RAW, false),
+            format!("DELETE /wiki/api/v2/attachments/{ENC}")
+        );
+        // A purge is only ever requested by the flag, not by the ID.
+        sends!(
+            s,
+            api.delete_attachment("att1?purge=true", false),
+            "DELETE /wiki/api/v2/attachments/att1%3Fpurge%3Dtrue"
+        );
+        sends!(
+            s,
+            api.get_attachment(RAW),
+            format!("GET /wiki/api/v2/attachments/{ENC}")
+        );
+        sends!(
+            s,
+            api.download_attachment(RAW),
+            format!("GET /wiki/api/v2/attachments/{ENC}")
+        );
+        for (kind, segment) in [
+            (CommentKind::Footer, "footer-comments"),
+            (CommentKind::Inline, "inline-comments"),
+        ] {
+            let comment = format!("/wiki/api/v2/{segment}/{ENC}");
+            sends!(
+                s,
+                api.get_comment_replies(RAW, kind),
+                format!("GET {comment}/children?body-format=atlas_doc_format")
+            );
+            sends!(
+                s,
+                api.update_page_comment(RAW, kind, &adf),
+                format!("GET {comment}?body-format=atlas_doc_format")
+            );
+            sends!(
+                s,
+                api.delete_page_comment(RAW, kind),
+                format!("DELETE {comment}")
+            );
+        }
+        sends!(
+            s,
+            api.set_inline_comment_resolved(RAW, true),
+            format!("GET /wiki/api/v2/inline-comments/{ENC}?body-format=atlas_doc_format")
+        );
+
+        for bad in BAD {
+            rejects!(s, bad, api.list_space_pages(bad, None, None, None, 1));
+            rejects!(s, bad, api.get_space_root_pages(bad));
+            rejects!(s, bad, api.delete_attachment(bad, false));
+            rejects!(s, bad, api.get_attachment(bad));
+            rejects!(s, bad, api.download_attachment(bad));
+            rejects!(s, bad, api.get_comment_replies(bad, CommentKind::Footer));
+            rejects!(
+                s,
+                bad,
+                api.update_page_comment(bad, CommentKind::Footer, &adf)
+            );
+            rejects!(s, bad, api.delete_page_comment(bad, CommentKind::Inline));
+            rejects!(s, bad, api.set_inline_comment_resolved(bad, true));
+        }
+    }
+
+    /// The second step of a read-then-write comment update uses the same URL.
+    #[tokio::test]
+    async fn confluence_comment_writes_encode_the_comment_id() {
+        let s = MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "version": { "number": 1 } })),
+            )
+            .mount(&s)
+            .await;
+        let api = ConfluenceApi::new(client(&s));
+
+        let _ = api
+            .update_page_comment(RAW, CommentKind::Footer, &body())
+            .await;
+        let _ = api.set_inline_comment_resolved(RAW, true).await;
+
+        let puts: Vec<String> = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(
+            puts,
+            [
+                format!("/wiki/api/v2/footer-comments/{ENC}"),
+                format!("/wiki/api/v2/inline-comments/{ENC}"),
+            ]
+        );
+    }
+}
