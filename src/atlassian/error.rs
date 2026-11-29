@@ -205,6 +205,14 @@ fn failure_hint(status: u16, body: &str) -> &'static str {
             "\nNo Atlassian API answered at this address: check the instance URL, and that the \
              site has this product"
         }
+        // Confluence's answer to a read with credentials it does not accept:
+        // a missing page names the ID instead ("Cannot find a page with id").
+        404 if body.contains("\"code\":\"NOT_FOUND\"")
+            && body.contains("\"title\":\"Not Found\"") =>
+        {
+            "\nConfluence also answers this way when it does not accept the credentials: check \
+             them with `jiraiya auth status --service confluence`"
+        }
         401 => "\nCheck the credentials, and that the account has access to this product",
         // Confluence's answers to credentials it does not accept.
         403 if body.contains("cannot access Confluence")
@@ -415,6 +423,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_confluence_404_without_a_page_id_points_at_the_credentials() {
+        // Issue #88: with rejected credentials Confluence answers a page read
+        // with a bare 404, which read like a missing page.
+        let rejected = failed(
+            404,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
+        );
+        assert!(
+            rejected.contains("auth status --service confluence"),
+            "{rejected}"
+        );
+        let missing = failed(
+            404,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find a page with id [1]","detail":null}]}"#,
+        );
+        assert!(!missing.contains("auth status"), "{missing}");
     }
 
     #[test]
