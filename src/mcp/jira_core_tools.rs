@@ -32,7 +32,7 @@ use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::write_to_file_yaml;
-use super::server::OmniDevServer;
+use super::server::JiraiyaServer;
 
 // ── parameter types ────────────────────────────────────────────────────────
 
@@ -95,7 +95,7 @@ pub struct JiraCreateParams {
     /// counterparts (a warning is returned when they do); passing `description`
     /// or `custom_fields` together with `document` is an error (put custom fields
     /// in the document's `custom_fields:` frontmatter). See resource
-    /// `omni-dev://specs/jfm`.
+    /// `jiraiya://specs/jfm`.
     #[serde(default)]
     pub document: Option<String>,
     /// Filesystem path the server reads the JFM `document` from, instead of
@@ -112,7 +112,7 @@ pub struct JiraCreateParams {
     #[serde(default)]
     pub summary: Option<String>,
     /// Optional description in JFM markdown — see resource
-    /// `omni-dev://specs/jfm` for syntax. JFM is GitHub-style markdown,
+    /// `jiraiya://specs/jfm` for syntax. JFM is GitHub-style markdown,
     /// NOT JIRA wiki markup (use `##` not `h2.`, triple-backtick fences not
     /// `{code}`, backtick inline code not `{{...}}`). Rejected when `document`
     /// is provided (the document body is the description).
@@ -160,7 +160,7 @@ pub struct BulkIssueSpec {
     /// Issue summary / title.
     pub summary: String,
     /// Optional description in JFM markdown — see resource
-    /// `omni-dev://specs/jfm` for syntax. JFM is GitHub-style markdown, NOT
+    /// `jiraiya://specs/jfm` for syntax. JFM is GitHub-style markdown, NOT
     /// JIRA wiki markup (use `##` not `h2.`, triple-backtick fences not
     /// `{code}`, backtick inline code not `{{...}}`).
     #[serde(default)]
@@ -259,7 +259,7 @@ pub struct JiraWriteParams {
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
     /// NOT JIRA wiki markup. Use `##` not `h2.`, triple-backtick fences not
     /// `{code}`, backtick inline code not `{{...}}`. Full reference:
-    /// MCP resource `omni-dev://specs/jfm`.
+    /// MCP resource `jiraiya://specs/jfm`.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the description body from, instead of
@@ -367,7 +367,7 @@ pub struct JiraCommentParams {
     pub key: String,
     /// `list` to fetch comments; `add` to post a new one.
     pub action: String,
-    /// Comment body (JFM markdown — see resource `omni-dev://specs/jfm`).
+    /// Comment body (JFM markdown — see resource `jiraiya://specs/jfm`).
     /// Required for `action = "add"`. Mutually exclusive with `body_path`.
     #[serde(default)]
     pub body: Option<String>,
@@ -398,7 +398,7 @@ pub struct JiraCommentEditParams {
     pub key: String,
     /// Comment ID to update.
     pub comment_id: String,
-    /// New comment body (JFM markdown — see resource `omni-dev://specs/jfm`).
+    /// New comment body (JFM markdown — see resource `jiraiya://specs/jfm`).
     /// Mutually exclusive with `body_path`; exactly one is required.
     #[serde(default)]
     pub body: Option<String>,
@@ -1248,12 +1248,12 @@ async fn run_jira_user_get(client: &AtlassianClient, account_ids: &[String]) -> 
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_core_tool_router` fn.
 #[tool_router(router = jira_core_tool_router, vis = "pub")]
-impl OmniDevServer {
+impl JiraiyaServer {
     /// Tool: fetch a JIRA issue as JFM markdown or raw ADF JSON.
     #[tool(
         description = "Fetch a JIRA issue by key (e.g. `PROJ-123`). Returns JFM markdown \
                        (default, AI-friendly GitHub-style markdown — see resource \
-                       `omni-dev://specs/jfm`) or the raw ADF description JSON when \
+                       `jiraiya://specs/jfm`) or the raw ADF description JSON when \
                        `format = \"adf\"`. When `output_file` is set, the content is written \
                        to that path and the tool returns a short YAML summary \
                        (path/bytes/format) — useful for large issues. Assignee/reporter and \
@@ -1335,7 +1335,7 @@ impl OmniDevServer {
                        first when uncertain about required fields or formatting — validates and \
                        resolves the input and returns the request that would be sent (method, path, \
                        body) without creating the issue (mirrors the CLI's \
-                       `omni-dev atlassian jira create --dry-run`). Returns the new issue key and \
+                       `jiraiya jira create --dry-run`). Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
                        (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`."
     )]
@@ -1392,7 +1392,7 @@ impl OmniDevServer {
                        description unchanged. Supply the description as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both; prefer the \
                        path form when the body is already on disk. JFM is GitHub-style markdown — \
-                       see resource `omni-dev://specs/jfm` for syntax. To set the parent for hierarchy \
+                       see resource `jiraiya://specs/jfm` for syntax. To set the parent for hierarchy \
                        (Epic → Story, Story → Sub-task) use the `jira_link_parent` tool — \
                        the canonical hierarchy surface. `assignee`/`reporter` \
                        accept an `accountId` (use the empty string `\"\"` to clear, `\"-1\"` for \
@@ -1409,7 +1409,7 @@ impl OmniDevServer {
                        supplied. Set `dry_run: true` first when uncertain about required fields \
                        or formatting — validates the input and returns the request that would be \
                        sent (method, path, body) without updating the issue. Mirrors the CLI's \
-                       `omni-dev atlassian jira write --dry-run`."
+                       `jiraiya jira write --dry-run`."
     )]
     pub async fn jira_write(
         &self,
@@ -1454,7 +1454,7 @@ impl OmniDevServer {
                        `jira_transition`; for hierarchy `jira_link_parent` remains the \
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating. Returns `{status: ok, key, \
-                       updated_fields}` as YAML. Mirrors the CLI's `omni-dev atlassian jira \
+                       updated_fields}` as YAML. Mirrors the CLI's `jiraiya jira \
                        write --set-field`."
     )]
     pub async fn jira_edit(
@@ -1532,7 +1532,7 @@ impl OmniDevServer {
         description = "Manage JIRA issue comments on `key` (e.g. `PROJ-123`). \
                        `action = \"list\"` returns comments as YAML; `action = \"add\"` posts the \
                        given `body` (JFM markdown — GitHub-style, see resource \
-                       `omni-dev://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
+                       `jiraiya://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
                        (a filesystem path the server reads) — not both. Listed comment authors \
                        are Atlassian account IDs — resolve them to display names with \
                        `jira_user_get`. To change the text of an existing comment use \
@@ -1558,7 +1558,7 @@ impl OmniDevServer {
         description = "Edit an existing JIRA comment (identified by `key` + `comment_id`; get \
                        the id from `jira_comment` with `action = \"list\"`). To add a new comment \
                        or list comments use `jira_comment` instead. `body` is JFM markdown (see \
-                       resource `omni-dev://specs/jfm`) and replaces the current comment text; \
+                       resource `jiraiya://specs/jfm`) and replaces the current comment text; \
                        supply it as `body` (inline) OR `body_path` (a filesystem path the server \
                        reads) — not both. \
                        Optional \
@@ -1593,7 +1593,7 @@ impl OmniDevServer {
                        from `jira_comment` with `action = \"list\"`). Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. To change a comment's text instead of removing it use \
-                       `jira_comment_edit`. Mirrors `omni-dev atlassian jira comment delete`. \
+                       `jira_comment_edit`. Mirrors `jiraiya jira comment delete`. \
                        Returns a short status line."
     )]
     pub async fn jira_comment_delete(
@@ -1656,7 +1656,7 @@ impl OmniDevServer {
                        author ID from a batch in one call. Unknown, anonymised, or \
                        permission-denied IDs come back as a stub record with an `error` field \
                        (the batch never fails); deactivated accounts resolve normally with \
-                       `active: false`. Mirrors `omni-dev atlassian jira user get`."
+                       `active: false`. Mirrors `jiraiya jira user get`."
     )]
     pub async fn jira_user_get(
         &self,
@@ -1694,8 +1694,8 @@ mod tests {
         CatalogueCache::new(std::time::Duration::from_secs(60))
     }
 
-    fn make_server() -> OmniDevServer {
-        OmniDevServer::new()
+    fn make_server() -> JiraiyaServer {
+        JiraiyaServer::new()
     }
 
     /// Serialize env-backed tests — `create_client()` reads process-wide env
@@ -2767,7 +2767,7 @@ mod tests {
         );
         assert!(msg.contains("To fix:"), "got: {msg}");
         assert!(msg.contains("JFM markdown"), "got: {msg}");
-        assert!(msg.contains("omni-dev://specs/jfm"), "got: {msg}");
+        assert!(msg.contains("jiraiya://specs/jfm"), "got: {msg}");
         assert!(
             msg.contains("Operation value must be an Atlassian Document"),
             "got: {msg}"
@@ -4302,7 +4302,7 @@ mod tests {
         let path = tmp.path().join("comment.md");
         std::fs::write(&path, "edited from disk").unwrap();
 
-        let result = OmniDevServer::new()
+        let result = JiraiyaServer::new()
             .jira_comment_edit(Parameters(JiraCommentEditParams {
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
@@ -4330,7 +4330,7 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let result = OmniDevServer::new()
+        let result = JiraiyaServer::new()
             .jira_comment_delete(Parameters(JiraCommentDeleteParams {
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),
@@ -4344,7 +4344,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn jira_comment_edit_handler_requires_body_or_path() {
         // Neither body source supplied → tool error before any client/HTTP.
-        let err = OmniDevServer::new()
+        let err = JiraiyaServer::new()
             .jira_comment_edit(Parameters(JiraCommentEditParams {
                 key: "PROJ-1".to_string(),
                 comment_id: "100".to_string(),

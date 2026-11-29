@@ -82,7 +82,7 @@ pub struct CreateCommand {
     /// `customfield_<digits>` id matches first, otherwise the display name.
     /// The field must be on the create screen or the command errors listing
     /// the accepted fields; for option fields a value outside the allowed set
-    /// is rejected up front. Run `omni-dev atlassian jira project create-meta`
+    /// is rejected up front. Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// frontmatter `custom_fields:` entry of the same name.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
@@ -121,7 +121,7 @@ impl CreateCommand {
         }
 
         // The instance is resolved by `create_client()` — the global
-        // `--instance` flag (propagated to OMNI_DEV_ATLASSIAN_INSTANCE) overrides
+        // `--instance` flag (propagated to JIRAIYA_INSTANCE) overrides
         // the configured one for every command, this one included (#1117).
         let (client, _instance_url) = create_client()?;
         run_create(&client, &params).await
@@ -747,7 +747,7 @@ mod tests {
 
         // Email/token from env; the instance comes from the `--instance`
         // flag, which `InstanceArg::apply` exports as
-        // `OMNI_DEV_ATLASSIAN_INSTANCE` — here set directly to the mock server
+        // `JIRAIYA_INSTANCE` — here set directly to the mock server
         // (the `EnvGuard` snapshots and restores that var too). #1117.
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let _home = guard.clear_credentials();

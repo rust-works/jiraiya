@@ -39,10 +39,10 @@ use crate::utils::env::{non_empty_var, EnvSource};
 use crate::utils::secret::Secret;
 
 /// Variable overriding `DEFAULT_TIMEOUT_SECS`.
-pub const TIMEOUT_VAR: &str = "OMNI_DEV_SECRET_COMMAND_TIMEOUT_SECS";
+pub const TIMEOUT_VAR: &str = "JIRAIYA_SECRET_COMMAND_TIMEOUT_SECS";
 
 /// Variable overriding `DEFAULT_TTL_SECS`; `0` disables the cache.
-pub const TTL_VAR: &str = "OMNI_DEV_SECRET_COMMAND_TTL_SECS";
+pub const TTL_VAR: &str = "JIRAIYA_SECRET_COMMAND_TTL_SECS";
 
 /// How long a helper may run. Generous, because a biometric prompt needs a
 /// human.
@@ -256,7 +256,7 @@ fn run(command_var: &str, argv: &[String], limits: Limits) -> Result<Secret, Sec
                 hint: if source.kind() == std::io::ErrorKind::NotFound
                     && !std::path::Path::new(&program).is_absolute()
                 {
-                    "; give an absolute path if omni-dev runs as a daemon, whose PATH is minimal"
+                    "; give an absolute path if jiraiya runs as a daemon, whose PATH is minimal"
                 } else {
                     ""
                 },
@@ -528,20 +528,20 @@ mod tests {
 
     #[test]
     fn a_missing_bare_program_names_it_and_hints_at_an_absolute_path() {
-        let err = resolve_now("omni-dev-no-such-helper --flag").unwrap_err();
+        let err = resolve_now("jiraiya-no-such-helper --flag").unwrap_err();
         assert!(matches!(err, SecretEnvError::CommandSpawn { .. }), "{err}");
         let text = err.to_string();
-        assert!(text.contains("omni-dev-no-such-helper"), "{text}");
+        assert!(text.contains("jiraiya-no-such-helper"), "{text}");
         assert!(text.contains("absolute path"), "{text}");
         assert!(!text.contains("--flag"), "arguments leaked: {text}");
     }
 
     #[test]
     fn a_missing_absolute_program_does_not_advise_what_it_already_did() {
-        let text = resolve_now("/nonexistent/omni-dev-helper")
+        let text = resolve_now("/nonexistent/jiraiya-helper")
             .unwrap_err()
             .to_string();
-        assert!(text.contains("/nonexistent/omni-dev-helper"), "{text}");
+        assert!(text.contains("/nonexistent/jiraiya-helper"), "{text}");
         assert!(!text.contains("absolute path"), "{text}");
     }
 

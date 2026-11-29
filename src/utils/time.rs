@@ -1,6 +1,6 @@
-//! Timestamps written in the forms omni-dev has always written them (#2257).
+//! Timestamps written in the forms jiraiya has always written them (#2257).
 //!
-//! omni-dev moved from `chrono` to [`jiff`], and the two print the same instant
+//! jiraiya moved from `chrono` to [`jiff`], and the two print the same instant
 //! differently. chrono writes a fraction with 0, 3, 6 or 9 digits, whichever is
 //! the fewest that hold it; jiff writes the fewest digits outright, so
 //! `.123450` would become `.12345`. The timestamps here are read back by other

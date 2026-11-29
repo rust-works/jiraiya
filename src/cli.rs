@@ -1,4 +1,4 @@
-//! CLI interface for omni-dev.
+//! CLI interface for jiraiya.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -13,16 +13,16 @@ pub mod log;
 pub mod resources;
 
 /// Top-level clap-derived CLI struct; the library entry point for embedding
-/// omni-dev programmatically.
+/// jiraiya programmatically.
 ///
 /// The only global flag is `--profile`, the one flag every credentialed
-/// command reads; it is propagated to `OMNI_DEV_PROFILE` before dispatching to
+/// command reads; it is propagated to `JIRAIYA_PROFILE` before dispatching to
 /// a [`Commands`] variant. Every other flag is declared only on the commands
 /// that read it (#1778).
 #[derive(Parser)]
-#[command(name = "omni-dev")]
+#[command(name = "jiraiya")]
 #[command(
-    about = "AI-powered git commit rewriter, PR generator, and MCP server for Jira, Confluence, and Datadog.",
+    about = "CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.",
     long_about = None
 )]
 // `-V` shows the bare crate version; `--version` adds git provenance (commit,
@@ -30,11 +30,11 @@ pub mod resources;
 #[command(version = crate::VERSION, long_version = crate::build_info::long_version())]
 pub struct Cli {
     /// Selects a named credential/config profile from
-    /// `~/.omni-dev/settings.json` (AWS-CLI style).
+    /// `~/.jiraiya/settings.json` (AWS-CLI style).
     ///
     /// When set, the profile's `env` bundle replaces the base `env` map in the
     /// settings-fallback chain (process env still wins); the base map is not
-    /// consulted. Overrides `OMNI_DEV_PROFILE`. An unknown name is a hard error
+    /// consulted. Overrides `JIRAIYA_PROFILE`. An unknown name is a hard error
     /// listing the known profiles.
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
@@ -47,12 +47,18 @@ pub struct Cli {
 /// Top-level subcommand dispatch enum.
 ///
 /// Each variant wraps the subcommand-specific argument struct (e.g.
-/// [`atlassian::AtlassianCommand`], [`log::LogCommand`]);
+/// [`atlassian::jira::JiraCommand`], [`log::LogCommand`]);
 /// follow the variant's payload type for the per-command argument surface.
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Atlassian: JIRA and Confluence operations.
-    Atlassian(atlassian::AtlassianCommand),
+    /// JIRA issue management, search, agile boards, and more.
+    Jira(atlassian::jira::JiraCommand),
+    /// Confluence page management, search, and more.
+    Confluence(atlassian::confluence::ConfluenceCommand),
+    /// Converts between JFM markdown and ADF JSON.
+    Convert(atlassian::convert::ConvertCommand),
+    /// Manages Atlassian Cloud credentials.
+    Auth(atlassian::auth::AuthCommand),
     /// Search the local invocation + HTTP request log.
     Log(log::LogCommand),
     /// Embedded reference resources (specs, etc.).
@@ -70,10 +76,10 @@ impl Cli {
     /// active profile from. Extracted so it can be unit-tested without
     /// invoking a real subcommand.
     fn propagate_profile_flag(&self) {
-        // The flag beats the env var: setting OMNI_DEV_PROFILE here means the
+        // The flag beats the env var: setting JIRAIYA_PROFILE here means the
         // settings readers (which discover the active profile from that env
         // var) pick up the flag. When the flag is absent we leave any existing
-        // OMNI_DEV_PROFILE untouched, so the env-var path still works.
+        // JIRAIYA_PROFILE untouched, so the env-var path still works.
         if let Some(profile) = &self.profile {
             std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, profile);
         }
@@ -83,7 +89,7 @@ impl Cli {
     /// produced by `load_settings`. The loader is invoked only when a profile is
     /// actually active, so a no-profile invocation reads no disk. Pure over its
     /// inputs — unit-tested with a `MapEnv` and a constructed `Settings` rather
-    /// than the process environment and `~/.omni-dev/settings.json`.
+    /// than the process environment and `~/.jiraiya/settings.json`.
     fn validate_active_profile<E, F>(env: &E, load_settings: F) -> Result<()>
     where
         E: crate::utils::env::EnvSource,
@@ -96,7 +102,7 @@ impl Cli {
     }
 
     /// Thin disk boundary for [`Self::validate_active_profile`]: loads
-    /// `~/.omni-dev/settings.json`, degrading to defaults when it is absent
+    /// `~/.jiraiya/settings.json`, degrading to defaults when it is absent
     /// (silently) or unreadable/unparseable (with a warning) rather than
     /// failing (an unreadable settings file must not block commands that use
     /// no profile). A named function so it can be unit-tested directly instead
@@ -127,7 +133,10 @@ impl Commands {
     /// be tested without the process-global profile check in front of it.
     async fn dispatch(self) -> Result<()> {
         match self {
-            Self::Atlassian(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Jira(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Confluence(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
+            Self::Convert(cmd) => cmd.execute(),
+            Self::Auth(cmd) => cmd.execute().await, // patchcov: coverage ignore-line reason="process-bound: the command opens a real network or daemon connection, or reads the real stdin and credentials, so a test cannot dispatch it; each command is covered through its own run_* seams"
             Self::Log(log_cmd) => log_cmd.execute(),
             Self::Resources(resources_cmd) => resources_cmd.execute(),
             Self::Completions(completions_cmd) => completions_cmd.execute(),
@@ -173,22 +182,16 @@ mod tests {
         let mut cmd = Cli::command();
         cmd.build();
         let mut all = Vec::new();
-        leaves(&cmd, "omni-dev", &mut all);
+        leaves(&cmd, "jiraiya", &mut all);
 
         let under = |path: &str, owners: &[&str]| {
             owners.iter().any(|o| {
-                let o = format!("omni-dev {o}");
+                let o = format!("jiraiya {o}");
                 path == o || path.starts_with(&format!("{o} "))
             })
         };
-        let expected: [(&str, Vec<&str>); 1] = [(
-            "instance",
-            vec![
-                "atlassian jira",
-                "atlassian confluence",
-                "atlassian auth status",
-            ],
-        )];
+        let expected: [(&str, Vec<&str>); 1] =
+            [("instance", vec!["jira", "confluence", "auth status"])];
 
         for (flag, owners) in &expected {
             let mut matched = 0;
@@ -233,12 +236,12 @@ mod tests {
             }
         }
         let mut declared = BTreeSet::new();
-        declared_globals(&Cli::command(), "omni-dev", &mut declared);
+        declared_globals(&Cli::command(), "jiraiya", &mut declared);
         let expected_globals: BTreeSet<String> = [
-            "omni-dev --profile",
-            "omni-dev atlassian jira --instance",
-            "omni-dev atlassian confluence --instance",
-            "omni-dev atlassian auth status --instance",
+            "jiraiya --profile",
+            "jiraiya jira --instance",
+            "jiraiya confluence --instance",
+            "jiraiya auth status --instance",
         ]
         .into_iter()
         .map(str::to_string)
@@ -264,9 +267,9 @@ mod tests {
 
         // A global arg isn't only declared at the root (`--profile`,
         // `--instance`, …) — a subcommand can scope its own `global = true`
-        // arg to just its subtree (e.g. `atlassian jira`'s `--instance`, inherited by
+        // arg to just its subtree (e.g. `jira`'s `--instance`, inherited by
         // every `jira` subcommand but not by sibling top-level commands
-        // like `snowflake`). So globals accumulate as the walk descends,
+        // like `log`). So globals accumulate as the walk descends,
         // not just once at the root.
         //
         // Two distinct clap failure modes share this same root cause and
@@ -329,18 +332,18 @@ mod tests {
             !root_globals.is_empty(),
             "expected the root command to declare global args"
         );
-        walk(&cmd, &HashSet::new(), &HashSet::new(), "omni-dev");
+        walk(&cmd, &HashSet::new(), &HashSet::new(), "jiraiya");
     }
 
     // ── propagate_profile_flag() tests ──
     //
-    // These tests mutate `OMNI_DEV_PROFILE`, which `execute()` reads (via
+    // These tests mutate `JIRAIYA_PROFILE`, which `execute()` reads (via
     // `validate_active_profile`). Every test that reaches `execute()` or loads
     // settings holds `HOME_ENV_MUTEX`, so these serialise on the same mutex —
     // otherwise a profile set here makes a concurrent test fail with "unknown
     // profile".
 
-    const PROFILE_VAR: &str = "OMNI_DEV_PROFILE";
+    const PROFILE_VAR: &str = "JIRAIYA_PROFILE";
 
     /// Locks the shared mutex and snapshots/restores every env var
     /// `propagate_profile_flag` may touch.
@@ -375,7 +378,7 @@ mod tests {
     }
 
     fn cli_with_defaults() -> Cli {
-        Cli::try_parse_from(["omni-dev", "help-all"]).unwrap()
+        Cli::try_parse_from(["jiraiya", "help-all"]).unwrap()
     }
 
     #[test]
@@ -387,13 +390,13 @@ mod tests {
 
     #[test]
     fn parses_profile_flag() {
-        let cli = Cli::try_parse_from(["omni-dev", "--profile", "work", "help-all"]).unwrap();
+        let cli = Cli::try_parse_from(["jiraiya", "--profile", "work", "help-all"]).unwrap();
         assert_eq!(cli.profile.as_deref(), Some("work"));
     }
 
     #[test]
     fn profile_absent_is_none() {
-        let cli = Cli::try_parse_from(["omni-dev", "help-all"]).unwrap();
+        let cli = Cli::try_parse_from(["jiraiya", "help-all"]).unwrap();
         assert!(cli.profile.is_none());
     }
 
@@ -461,7 +464,7 @@ mod tests {
     #[test]
     fn load_settings_or_default_never_panics() {
         // The disk boundary must degrade to defaults rather than panic when
-        // `~/.omni-dev/settings.json` is absent or unreadable. Exercises the
+        // `~/.jiraiya/settings.json` is absent or unreadable. Exercises the
         // production loader directly, no process env or fixture required.
         let _settings = Cli::load_settings_or_default();
     }

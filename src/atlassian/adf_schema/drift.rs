@@ -33,7 +33,7 @@ const NPM_LATEST_URL: &str = "https://registry.npmjs.org/@atlaskit/adf-schema/la
 /// Honoured by [`fetch_latest_drift_report`]. Used by integration tests to
 /// point the binary at a `wiremock` server, and available as an operational
 /// knob for teams running an npm mirror.
-pub const NPM_LATEST_URL_ENV: &str = "OMNI_DEV_ADF_SCHEMA_LATEST_URL";
+pub const NPM_LATEST_URL_ENV: &str = "JIRAIYA_ADF_SCHEMA_LATEST_URL";
 
 /// Per-parent drift: children that upstream now lists but the local snapshot
 /// does not (`added_children`), and children the local snapshot lists but
@@ -200,7 +200,7 @@ pub async fn fetch_latest_drift_report() -> Result<DriftReport> {
 async fn fetch_drift_report_from_url(latest_url: &str) -> Result<DriftReport> {
     let client = reqwest::Client::builder()
         .user_agent(concat!(
-            "omni-dev-adf-schema-drift/",
+            "jiraiya-adf-schema-drift/",
             env!("CARGO_PKG_VERSION")
         ))
         .build()

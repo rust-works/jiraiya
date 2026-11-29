@@ -24,7 +24,7 @@ use std::fmt;
 /// # Examples
 ///
 /// ```
-/// use omni_dev::utils::secret::Secret;
+/// use jiraiya::utils::secret::Secret;
 ///
 /// let token = Secret::new("s3cr3t");
 /// assert_eq!(format!("{token:?}"), "<redacted>");

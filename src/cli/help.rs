@@ -92,7 +92,7 @@ impl HelpGenerator {
         let cmd_name = if path.is_empty() {
             cmd.get_name().to_string()
         } else {
-            format!("omni-dev {path}")
+            format!("jiraiya {path}")
         };
 
         let about = cmd.get_about().map_or_else(
@@ -133,17 +133,17 @@ mod tests {
     #[test]
     fn help_generator_default() {
         let gen = HelpGenerator::default();
-        assert_eq!(gen.app.get_name(), "omni-dev");
+        assert_eq!(gen.app.get_name(), "jiraiya");
     }
 
     #[test]
     fn generate_all_help_contains_all_top_level_commands() {
         let gen = HelpGenerator::new();
         let output = gen.generate_all_help().unwrap();
-        assert!(output.contains("omni-dev atlassian"));
-        assert!(output.contains("omni-dev log"));
-        assert!(output.contains("omni-dev resources"));
-        assert!(output.contains("omni-dev help-all"));
+        assert!(output.contains("jiraiya jira"));
+        assert!(output.contains("jiraiya log"));
+        assert!(output.contains("jiraiya resources"));
+        assert!(output.contains("jiraiya help-all"));
     }
 
     #[test]
@@ -151,11 +151,11 @@ mod tests {
         let gen = HelpGenerator::new();
         let output = gen.generate_all_help().unwrap();
         // Deeply nested commands should be present
-        assert!(output.contains("omni-dev atlassian jira read"));
-        assert!(output.contains("omni-dev atlassian jira comment add"));
-        assert!(output.contains("omni-dev atlassian confluence read"));
-        assert!(output.contains("omni-dev atlassian convert to-adf"));
-        assert!(output.contains("omni-dev log prune"));
+        assert!(output.contains("jiraiya jira read"));
+        assert!(output.contains("jiraiya jira comment add"));
+        assert!(output.contains("jiraiya confluence read"));
+        assert!(output.contains("jiraiya convert to-adf"));
+        assert!(output.contains("jiraiya log prune"));
     }
 
     #[test]
@@ -180,7 +180,7 @@ mod tests {
         let gen = HelpGenerator::new();
         let help = gen.render_command_help(&gen.app, "");
         // The main app help should include the about text
-        assert!(help.contains("AI-powered git commit rewriter"));
+        assert!(help.contains("CLI and MCP server for Jira and Confluence"));
     }
 
     #[test]

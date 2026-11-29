@@ -10,7 +10,7 @@ use crate::cli::atlassian::helpers::{create_client, render_content_item, run_rea
 /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON.
 ///
 /// Any author/version metadata is returned as Atlassian account IDs — resolve
-/// them to display names with `omni-dev atlassian confluence user get`.
+/// them to display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// Confluence page ID (e.g., 12345678).

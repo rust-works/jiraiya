@@ -1,15 +1,14 @@
 [package]
-name = "omni-dev"
-version = "0.47.0"
+name = "jiraiya"
+version = "0.1.0"
 edition = "2021"
 authors = ["John Ky <newhoggy@gmail.com>"]
 license = "BSD-3-Clause"
-description = "AI-powered git commit rewriter, PR generator, and MCP server for Jira, Confluence, and Datadog."
-repository = "https://github.com/rust-works/omni-dev"
-homepage = "https://github.com/rust-works/omni-dev"
-documentation = "https://docs.rs/omni-dev"
+description = "CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown."
+repository = "https://github.com/rust-works/jiraiya"
+documentation = "https://docs.rs/jiraiya"
 readme = "README.md"
-keywords = ["git", "ai", "claude", "mcp", "conventional-commits"]
+keywords = ["jira", "confluence", "atlassian", "mcp", "markdown"]
 categories = ["development-tools", "command-line-utilities"]
 rust-version = "1.92.0"
 exclude = ["scratch/", "changelog.d/"]
@@ -79,16 +78,16 @@ rmcp = { version = "3.12", default-features = false, features = ["base64", "clie
 tokio = { version = "1.52", features = ["test-util"] }
 
 [lib]
-name = "omni_dev"
+name = "jiraiya"
 path = "src/lib.rs"
 
 [[bin]]
-name = "omni-dev"
+name = "jiraiya"
 path = "src/main.rs"
 required-features = []
 
 [[bin]]
-name = "omni-dev-mcp"
+name = "jiraiya-mcp"
 path = "src/mcp_server.rs"
 required-features = ["mcp"]
 

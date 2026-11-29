@@ -1,4 +1,4 @@
-//! # omni-dev
+//! # jiraiya
 //!
 //! A command-line tool and MCP server for Jira and Confluence, built on JFM
 //! (JIRA-Flavoured Markdown).
@@ -20,9 +20,9 @@
 //! ## Library example
 //!
 //! ```rust
-//! use omni_dev::VERSION;
+//! use jiraiya::VERSION;
 //!
-//! println!("omni-dev v{VERSION}");
+//! println!("jiraiya v{VERSION}");
 //! ```
 
 #![warn(missing_docs)]
@@ -43,5 +43,5 @@ mod test_support;
 
 pub use crate::cli::Cli;
 
-/// The current version of omni-dev.
+/// The current version of jiraiya.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

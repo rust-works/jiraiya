@@ -133,7 +133,7 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
 /// accepts an [`AtlassianCredentials`](crate::atlassian::auth::AtlassianCredentials)
 /// resolved from the `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`, and
 /// `ATLASSIAN_API_TOKEN` (or `ATLASSIAN_PAT`) environment variables (falling back to
-/// `~/.omni-dev/settings.json`) by
+/// `~/.jiraiya/settings.json`) by
 /// [`load_credentials`](crate::atlassian::auth::load_credentials).
 ///
 /// Authenticates every request with the selected Basic or Bearer header.
@@ -148,7 +148,7 @@ pub struct AtlassianClient {
 }
 
 /// Maps a raw `(schema.type, schema.custom)` pair from the JIRA field API into
-/// the value omni-dev surfaces as `schema_type`. Rich-text custom fields are
+/// the value jiraiya surfaces as `schema_type`. Rich-text custom fields are
 /// reported as `"richtext"` so callers can detect ADF-required fields without
 /// inspecting the plugin URI; all other fields pass through unchanged.
 fn map_schema_type(raw_type: Option<String>, raw_custom: Option<&str>) -> Option<String> {

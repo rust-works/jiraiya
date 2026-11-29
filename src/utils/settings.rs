@@ -1,6 +1,6 @@
 //! Settings and configuration utilities.
 //!
-//! This module provides functionality to read settings from $HOME/.omni-dev/settings.json
+//! This module provides functionality to read settings from $HOME/.jiraiya/settings.json
 //! and use them as a fallback for environment variables.
 //!
 //! It also owns the write side: [`Settings::upsert_env_vars_in`] and
@@ -38,9 +38,9 @@ pub enum EnvValueSource {
     CliFlag,
     /// The process environment (a shell export or inherited variable).
     ProcessEnv,
-    /// The base `env` map in `$HOME/.omni-dev/settings.json`.
+    /// The base `env` map in `$HOME/.jiraiya/settings.json`.
     SettingsEnv,
-    /// The named profile's `env` map in `$HOME/.omni-dev/settings.json`.
+    /// The named profile's `env` map in `$HOME/.jiraiya/settings.json`.
     SettingsProfile(String),
 }
 
@@ -49,11 +49,11 @@ impl fmt::Display for EnvValueSource {
         match self {
             Self::CliFlag => write!(f, "command-line flag"),
             Self::ProcessEnv => write!(f, "process environment variable (e.g. a shell export)"),
-            Self::SettingsEnv => write!(f, "the env map in $HOME/.omni-dev/settings.json"),
+            Self::SettingsEnv => write!(f, "the env map in $HOME/.jiraiya/settings.json"),
             Self::SettingsProfile(name) => {
                 write!(
                     f,
-                    "the profile '{name}' env map in $HOME/.omni-dev/settings.json"
+                    "the profile '{name}' env map in $HOME/.jiraiya/settings.json"
                 )
             }
         }
@@ -94,10 +94,10 @@ pub fn exported_by_cli_flag(key: &str) -> bool {
 /// Read from the **raw** process environment only (never through the profile
 /// fallback, which would be circular); the `--profile` flag propagates its value
 /// here in `Cli::propagate_profile_flag`.
-pub const PROFILE_ENV_VAR: &str = "OMNI_DEV_PROFILE";
+pub const PROFILE_ENV_VAR: &str = "JIRAIYA_PROFILE";
 
 /// A named credential/config bundle inside `settings.json` — its own `env` map,
-/// selected per invocation via `--profile` / `OMNI_DEV_PROFILE`.
+/// selected per invocation via `--profile` / `JIRAIYA_PROFILE`.
 #[derive(Debug, Default, Deserialize)]
 pub struct Profile {
     /// Environment variable overrides applied when this profile is active.
@@ -105,7 +105,7 @@ pub struct Profile {
     pub env: HashMap<String, String>,
 }
 
-/// The `mcp` section of `settings.json` — defaults for the `omni-dev-mcp`
+/// The `mcp` section of `settings.json` — defaults for the `jiraiya-mcp`
 /// server (issue #620).
 ///
 /// Every field is optional; an unset field falls back to the built-in default,
@@ -119,7 +119,7 @@ pub struct McpSettings {
     pub default_model: Option<String>,
 
     /// Default tracing directive for the server (e.g. `"info"`,
-    /// `"omni_dev::mcp=debug"`). `RUST_LOG` overrides this when set; the
+    /// `"jiraiya::mcp=debug"`). `RUST_LOG` overrides this when set; the
     /// built-in fallback is `"warn"`.
     #[serde(default)]
     pub log_level: Option<String>,
@@ -134,13 +134,13 @@ pub struct McpSettings {
 /// Defaults for the long-lived daemon, independent of the launcher's environment.
 #[derive(Debug, Default, Deserialize)]
 pub struct DaemonSettings {
-    /// Tracing directive (e.g. `"info"` or `"omni_dev::sessions=debug"`).
+    /// Tracing directive (e.g. `"info"` or `"jiraiya::sessions=debug"`).
     /// A valid `RUST_LOG` overrides this; the built-in fallback is `"info"`.
     #[serde(default)]
     pub log_level: Option<String>,
 }
 
-/// Settings loaded from $HOME/.omni-dev/settings.json.
+/// Settings loaded from $HOME/.jiraiya/settings.json.
 #[derive(Debug, Default, Deserialize)]
 pub struct Settings {
     /// Environment variable overrides — the default bundle, consulted only when
@@ -164,7 +164,7 @@ pub struct Settings {
 }
 
 /// Returns the active profile name from `raw` (the process environment), or
-/// `None` when `OMNI_DEV_PROFILE` is unset or empty.
+/// `None` when `JIRAIYA_PROFILE` is unset or empty.
 ///
 /// Reads the **raw** env only, so it is pure over the injected source and never
 /// resolves through the profile fallback.
@@ -185,7 +185,7 @@ pub fn profile_suffix(profile: Option<&str>) -> String {
 ///
 /// Reads the real process environment first, then the active profile's `env`
 /// (or the base `env` when no profile is active) in
-/// `$HOME/.omni-dev/settings.json`.
+/// `$HOME/.jiraiya/settings.json`.
 ///
 /// Pass `&SettingsEnv::load()` from a thin production wrapper; tests inject a
 /// pure `MapEnv` into the same `*_with(&impl EnvSource, …)` seam instead of
@@ -200,14 +200,14 @@ impl SettingsEnv {
     /// Loads settings from the default location, falling back to an empty
     /// settings map if they are absent or unreadable (env-only behaviour),
     /// warning first if the file exists but fails to parse (issue #1744).
-    /// The active profile is read from `OMNI_DEV_PROFILE`.
+    /// The active profile is read from `JIRAIYA_PROFILE`.
     pub fn load() -> Self {
         Self::load_with_profile(active_profile_from(&SystemEnv).as_deref())
     }
 
     /// Like [`load`](Self::load) but with the active profile supplied
     /// explicitly — for tests and embedders that select a profile without
-    /// setting `OMNI_DEV_PROFILE` in the process environment.
+    /// setting `JIRAIYA_PROFILE` in the process environment.
     pub fn load_with_profile(profile: Option<&str>) -> Self {
         Self {
             settings: Settings::load_or_warn_default(),
@@ -427,11 +427,11 @@ impl Settings {
     pub fn get_settings_path() -> Result<PathBuf> {
         let home_dir = dirs::home_dir().context("Failed to determine home directory")?;
 
-        Ok(home_dir.join(".omni-dev").join("settings.json"))
+        Ok(home_dir.join(".jiraiya").join("settings.json"))
     }
 
     /// Returns an environment variable with fallback to settings, honouring the
-    /// active profile from `OMNI_DEV_PROFILE`.
+    /// active profile from `JIRAIYA_PROFILE`.
     pub fn get_env_var(&self, key: &str) -> Option<String> {
         self.resolve_with(&SystemEnv, active_profile_from(&SystemEnv).as_deref(), key)
     }
@@ -488,7 +488,7 @@ impl Settings {
     }
 
     /// An [`EnvSource`] over these settings with the process environment in
-    /// front and the active profile read from `OMNI_DEV_PROFILE` — the
+    /// front and the active profile read from `JIRAIYA_PROFILE` — the
     /// borrowed form of [`SettingsEnv`], for the secret resolver.
     #[must_use]
     pub fn env_source(&self) -> SettingsEnvRef<'_> {
@@ -819,7 +819,7 @@ fn write_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 /// Returns an environment variable with fallback to settings, honouring the
-/// active profile from `OMNI_DEV_PROFILE`.
+/// active profile from `JIRAIYA_PROFILE`.
 pub fn get_env_var(key: &str) -> Result<String> {
     get_env_var_with(&SystemEnv, Settings::load, key)
 }
@@ -916,11 +916,11 @@ mod tests {
             assert!(settings.daemon.log_level.is_none());
         }
         let settings: super::Settings =
-            serde_json::from_str(r#"{"daemon":{"log_level":"info,omni_dev::sessions=debug"}}"#)
+            serde_json::from_str(r#"{"daemon":{"log_level":"info,jiraiya::sessions=debug"}}"#)
                 .unwrap();
         assert_eq!(
             settings.daemon.log_level.as_deref(),
-            Some("info,omni_dev::sessions=debug")
+            Some("info,jiraiya::sessions=debug")
         );
     }
 
@@ -933,7 +933,7 @@ mod tests {
     /// Serialises a test that points `HOME` at a fresh tempdir (so
     /// `Settings::load()` reads a `settings.json` the test wrote) on the
     /// crate-wide [`crate::test_support::HOME_ENV_MUTEX`], and restores `HOME`
-    /// and `OMNI_DEV_PROFILE` when dropped.
+    /// and `JIRAIYA_PROFILE` when dropped.
     struct HomeGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         home: Option<String>,
@@ -1041,7 +1041,7 @@ mod tests {
         // warning (the ordinary case); this covers "file exists but doesn't
         // parse", which must warn rather than silently drop configuration.
         let guard = HomeGuard::take();
-        let settings_dir = guard.dir.path().join(".omni-dev");
+        let settings_dir = guard.dir.path().join(".jiraiya");
         fs::create_dir_all(&settings_dir).unwrap();
         fs::write(settings_dir.join("settings.json"), "{not valid json").unwrap();
 
@@ -1056,24 +1056,24 @@ mod tests {
     #[test]
     fn load_daemon_reads_the_daemon_section_of_settings_json() {
         let guard = HomeGuard::take();
-        let settings_dir = guard.dir.path().join(".omni-dev");
+        let settings_dir = guard.dir.path().join(".jiraiya");
         fs::create_dir_all(&settings_dir).unwrap();
         fs::write(
             settings_dir.join("settings.json"),
-            r#"{"daemon":{"log_level":"omni_dev::sessions=debug"}}"#,
+            r#"{"daemon":{"log_level":"jiraiya::sessions=debug"}}"#,
         )
         .unwrap();
 
         assert_eq!(
             Settings::load_daemon().log_level.as_deref(),
-            Some("omni_dev::sessions=debug")
+            Some("jiraiya::sessions=debug")
         );
     }
 
     #[test]
     fn load_daemon_warns_and_falls_back_when_settings_json_fails_to_parse() {
         let guard = HomeGuard::take();
-        let settings_dir = guard.dir.path().join(".omni-dev");
+        let settings_dir = guard.dir.path().join(".jiraiya");
         fs::create_dir_all(&settings_dir).unwrap();
         fs::write(settings_dir.join("settings.json"), "{not valid json").unwrap();
 
@@ -1465,28 +1465,26 @@ mod tests {
         // secret_var_is_set (its only production callers) read var_triple alone,
         // so this exercises it directly against the same fallback chain
         // SettingsEnv::var uses.
-        let settings = settings_with_env(
-            &[("OMNI_DEV_TEST_SETTINGS_ENV_REF_K", "from-settings")],
-            &[],
-        );
+        let settings =
+            settings_with_env(&[("JIRAIYA_TEST_SETTINGS_ENV_REF_K", "from-settings")], &[]);
         let env_ref = settings.env_source();
         assert_eq!(
-            env_ref.var("OMNI_DEV_TEST_SETTINGS_ENV_REF_K"),
+            env_ref.var("JIRAIYA_TEST_SETTINGS_ENV_REF_K"),
             Some("from-settings".to_string())
         );
-        assert_eq!(env_ref.var("OMNI_DEV_TEST_SETTINGS_ENV_REF_MISSING"), None);
+        assert_eq!(env_ref.var("JIRAIYA_TEST_SETTINGS_ENV_REF_MISSING"), None);
     }
 
     #[test]
     fn settings_env_from_settings_wraps_loaded_settings_without_a_disk_read() {
         let mut base = HashMap::new();
         base.insert(
-            "OMNI_DEV_TEST_FROM_SETTINGS_K".to_string(),
+            "JIRAIYA_TEST_FROM_SETTINGS_K".to_string(),
             "from-base".to_string(),
         );
         let mut work_env = HashMap::new();
         work_env.insert(
-            "OMNI_DEV_TEST_FROM_SETTINGS_K".to_string(),
+            "JIRAIYA_TEST_FROM_SETTINGS_K".to_string(),
             "from-work".to_string(),
         );
         let mut profiles = HashMap::new();
@@ -1499,17 +1497,17 @@ mod tests {
 
         let no_profile = SettingsEnv::from_settings(settings, None);
         assert_eq!(
-            no_profile.var("OMNI_DEV_TEST_FROM_SETTINGS_K"),
+            no_profile.var("JIRAIYA_TEST_FROM_SETTINGS_K"),
             Some("from-base".to_string())
         );
-        assert_eq!(no_profile.var("OMNI_DEV_TEST_FROM_SETTINGS_MISSING"), None);
+        assert_eq!(no_profile.var("JIRAIYA_TEST_FROM_SETTINGS_MISSING"), None);
     }
 
     #[test]
     fn settings_env_from_settings_honours_the_given_profile() {
         let mut work_env = HashMap::new();
         work_env.insert(
-            "OMNI_DEV_TEST_FROM_SETTINGS_PROFILE_K".to_string(),
+            "JIRAIYA_TEST_FROM_SETTINGS_PROFILE_K".to_string(),
             "from-work".to_string(),
         );
         let mut profiles = HashMap::new();
@@ -1521,7 +1519,7 @@ mod tests {
 
         let env = SettingsEnv::from_settings(settings, Some("work"));
         assert_eq!(
-            env.var("OMNI_DEV_TEST_FROM_SETTINGS_PROFILE_K"),
+            env.var("JIRAIYA_TEST_FROM_SETTINGS_PROFILE_K"),
             Some("from-work".to_string())
         );
     }
@@ -1577,11 +1575,11 @@ mod tests {
         );
         assert_eq!(
             EnvValueSource::SettingsEnv.to_string(),
-            "the env map in $HOME/.omni-dev/settings.json"
+            "the env map in $HOME/.jiraiya/settings.json"
         );
         assert_eq!(
             EnvValueSource::SettingsProfile("work".to_string()).to_string(),
-            "the profile 'work' env map in $HOME/.omni-dev/settings.json"
+            "the profile 'work' env map in $HOME/.jiraiya/settings.json"
         );
     }
 
@@ -1822,7 +1820,7 @@ mod tests {
     fn cli_flag_export_registry_roundtrip() {
         // Unique key: the registry is a process-global, additive-only set, so
         // this test must not share keys with other tests (or production code).
-        const KEY: &str = "OMNI_DEV_TEST_1143_REGISTRY_ROUNDTRIP";
+        const KEY: &str = "JIRAIYA_TEST_1143_REGISTRY_ROUNDTRIP";
         assert!(!exported_by_cli_flag(KEY));
         note_cli_flag_export(KEY);
         assert!(exported_by_cli_flag(KEY));
@@ -1831,13 +1829,13 @@ mod tests {
     // ── env-write helpers (injected paths, no HOME mutation — issue #1030) ──
 
     /// Creates a tempdir under `tmp/` (avoids TMPDIR issues in tarpaulin) and
-    /// returns it with a `<dir>/.omni-dev/settings.json` path inside it.
+    /// returns it with a `<dir>/.jiraiya/settings.json` path inside it.
     fn temp_settings_path() -> (TempDir, std::path::PathBuf) {
         let temp_dir = {
             std::fs::create_dir_all("tmp").ok();
             TempDir::new_in("tmp").unwrap()
         };
-        let path = temp_dir.path().join(".omni-dev").join("settings.json");
+        let path = temp_dir.path().join(".jiraiya").join("settings.json");
         (temp_dir, path)
     }
 
@@ -1870,11 +1868,11 @@ mod tests {
     }
 
     /// A settings file as gwi leaves it in a shared home: the `gmail`, `drive` and
-    /// `lease` blocks, a field no omni-dev type models, and an unrelated block
-    /// from a product omni-dev has never heard of.
+    /// `lease` blocks, a field no jiraiya type models, and an unrelated block
+    /// from a product jiraiya has never heard of.
     ///
     /// A literal rather than typed structs: the Google types moved to gwi
-    /// (#2203, ADR-0095), so omni-dev no longer models these blocks but must
+    /// (#2203, ADR-0095), so jiraiya no longer models these blocks but must
     /// still carry them through its own writes (gwi's import reads them).
     const GOOGLE_BLOCKS_SETTINGS: &str = r#"{
         "env": {"KEEP": "me"},
@@ -1932,7 +1930,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_with_a_block_omni_dev_does_not_model_still_load() {
+    fn settings_with_a_block_jiraiya_does_not_model_still_load() {
         let (_tmp, path) = temp_settings_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, GOOGLE_BLOCKS_SETTINGS).unwrap();

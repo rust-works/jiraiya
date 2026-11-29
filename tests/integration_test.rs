@@ -9,7 +9,7 @@ use tempfile::TempDir;
 #[test]
 fn help_all_golden() -> Result<()> {
     // Capture the help-all output using the help generator directly
-    use omni_dev::cli::help::HelpGenerator;
+    use jiraiya::cli::help::HelpGenerator;
 
     let generator = HelpGenerator::new();
     let help_output = generator.generate_all_help()?;
@@ -25,29 +25,29 @@ fn help_all_golden() -> Result<()> {
 
 #[test]
 fn binary_help_flag_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("--help")
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("AI-powered git commit rewriter"));
+    assert!(stdout.contains("CLI and MCP server for Jira and Confluence"));
 }
 
 #[test]
 fn binary_version_flag_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("--version")
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("omni-dev"));
+    assert!(stdout.contains("jiraiya"));
 }
 
 #[test]
 fn binary_unknown_command_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("nonexistent")
         .output()
         .expect("failed to run binary");
@@ -56,7 +56,7 @@ fn binary_unknown_command_fails() {
 
 #[test]
 fn binary_resources_show_jfm_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["resources", "show", "specs/jfm"])
         .output()
         .expect("failed to run binary");
@@ -64,23 +64,23 @@ fn binary_resources_show_jfm_succeeds() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Byte-equality with the embedded const: catches any header drift or
     // accidental trailing newline added by `println!` vs `print!`.
-    assert_eq!(stdout.as_ref(), omni_dev::resources::SPEC_JFM);
+    assert_eq!(stdout.as_ref(), jiraiya::resources::SPEC_JFM);
 }
 
 #[test]
-fn binary_resources_show_accepts_omni_dev_uri_form() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
-        .args(["resources", "show", "omni-dev://specs/jfm"])
+fn binary_resources_show_accepts_jiraiya_uri_form() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+        .args(["resources", "show", "jiraiya://specs/jfm"])
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.as_ref(), omni_dev::resources::SPEC_JFM);
+    assert_eq!(stdout.as_ref(), jiraiya::resources::SPEC_JFM);
 }
 
 #[test]
 fn binary_resources_list_includes_specs_jfm() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["resources", "list"])
         .output()
         .expect("failed to run binary");
@@ -91,7 +91,7 @@ fn binary_resources_list_includes_specs_jfm() {
 
 #[test]
 fn binary_resources_show_unknown_id_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["resources", "show", "specs/does-not-exist"])
         .output()
         .expect("failed to run binary");
@@ -103,61 +103,61 @@ fn binary_resources_show_unknown_id_fails() {
 
 #[test]
 fn binary_help_all_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("help-all")
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("omni-dev atlassian jira"));
-    assert!(stdout.contains("omni-dev atlassian confluence"));
+    assert!(stdout.contains("jiraiya jira"));
+    assert!(stdout.contains("jiraiya confluence"));
 }
 
 #[test]
 fn binary_completions_bash_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["completions", "bash"])
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("complete -F _omni__dev"),
+        stdout.contains("complete -F _jiraiya"),
         "missing bash completion marker; stdout: {stdout}"
     );
 }
 
 #[test]
 fn binary_completions_zsh_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["completions", "zsh"])
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("#compdef omni-dev"),
+        stdout.contains("#compdef jiraiya"),
         "missing zsh compdef marker; stdout: {stdout}"
     );
 }
 
 #[test]
 fn binary_completions_fish_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["completions", "fish"])
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("complete -c omni-dev"),
+        stdout.contains("complete -c jiraiya"),
         "missing fish completion marker; stdout: {stdout}"
     );
 }
 
 #[test]
 fn binary_completions_powershell_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["completions", "powershell"])
         .output()
         .expect("failed to run binary");
@@ -171,19 +171,19 @@ fn binary_completions_powershell_succeeds() {
 
 #[test]
 fn binary_completions_unknown_shell_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(["completions", "banana"])
         .output()
         .expect("failed to run binary");
     assert!(!output.status.success());
 }
 
-/// Runs the binary with `OMNI_DEV_LOG_FILE` pointed at a temp file and the
+/// Runs the binary with `JIRAIYA_LOG_FILE` pointed at a temp file and the
 /// given args, returning the spawned process output.
 fn run_with_log(log_file: &std::path::Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args(args)
-        .env("OMNI_DEV_LOG_FILE", log_file)
+        .env("JIRAIYA_LOG_FILE", log_file)
         .output()
         .expect("failed to run binary")
 }
@@ -209,7 +209,7 @@ fn invocation_appends_at_least_one_line() {
 }
 
 #[test]
-fn omni_dev_log_reads_back_records_byte_identically() {
+fn jiraiya_log_reads_back_records_byte_identically() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
 
@@ -221,7 +221,7 @@ fn omni_dev_log_reads_back_records_byte_identically() {
     assert!(output.status.success());
     let rendered = String::from_utf8(output.stdout).unwrap();
 
-    // `omni-dev log -o json` reproduces the on-disk NDJSON verbatim,
+    // `jiraiya log -o json` reproduces the on-disk NDJSON verbatim,
     // except its own (later) invocation line, which is appended after the read.
     for line in on_disk.lines().filter(|l| !l.is_empty()) {
         assert!(
@@ -242,22 +242,21 @@ fn invocation_command_line_redacts_url_query_secrets() {
     let home = dir.path().join("home");
     fs::create_dir(&home).unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .args([
-            "atlassian",
             "jira",
             "read",
             "PROJ-1",
             "--instance",
             "https://example.invalid/?access_token=hunter2&sig=deadbeef&page=3",
         ])
-        .env("OMNI_DEV_LOG_FILE", &log)
+        .env("JIRAIYA_LOG_FILE", &log)
         .env("HOME", &home)
         .env_remove("ATLASSIAN_EMAIL")
         .env_remove("ATLASSIAN_API_TOKEN")
         .env_remove("ATLASSIAN_PAT")
         .env_remove("ATLASSIAN_INSTANCE_URL")
-        .env_remove("OMNI_DEV_PROFILE")
+        .env_remove("JIRAIYA_PROFILE")
         .output()
         .expect("failed to run binary");
     assert!(
@@ -282,10 +281,10 @@ fn log_disable_appends_nothing() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("log.jsonl");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("help-all")
-        .env("OMNI_DEV_LOG_FILE", &log)
-        .env("OMNI_DEV_LOG_DISABLE", "1")
+        .env("JIRAIYA_LOG_FILE", &log)
+        .env("JIRAIYA_LOG_DISABLE", "1")
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
@@ -311,15 +310,15 @@ fn log_write_failure_does_not_change_exit_code() {
 #[test]
 fn bodies_flag_creates_parent_and_writes_record() {
     // A nested path whose parent does not exist exercises directory creation,
-    // and OMNI_DEV_LOG_BODIES=1 routes the write through the advisory-locked
+    // and JIRAIYA_LOG_BODIES=1 routes the write through the advisory-locked
     // path. (A local command makes no HTTP, so only the invocation is logged.)
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("nested").join("log.jsonl");
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
         .arg("help-all")
-        .env("OMNI_DEV_LOG_FILE", &log)
-        .env("OMNI_DEV_LOG_BODIES", "1")
+        .env("JIRAIYA_LOG_FILE", &log)
+        .env("JIRAIYA_LOG_BODIES", "1")
         .output()
         .expect("failed to run binary");
     assert!(output.status.success());
@@ -438,11 +437,11 @@ fn log_auto_rotates_at_size_cap() {
     // A cap smaller than a single invocation record forces a rotation on
     // every write past the first; keep only two rotated files.
     for _ in 0..5 {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_omni-dev"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
             .arg("help-all")
-            .env("OMNI_DEV_LOG_FILE", &log)
-            .env("OMNI_DEV_LOG_MAX_SIZE", "100")
-            .env("OMNI_DEV_LOG_KEEP_FILES", "2")
+            .env("JIRAIYA_LOG_FILE", &log)
+            .env("JIRAIYA_LOG_MAX_SIZE", "100")
+            .env("JIRAIYA_LOG_KEEP_FILES", "2")
             .output()
             .expect("failed to run binary");
         assert!(output.status.success());

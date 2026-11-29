@@ -170,7 +170,7 @@ pub(crate) fn parse_time_bound(s: &str) -> Result<Timestamp> {
 
 /// Parses a relative duration like `30m`, `2h`, `1d`, `1w`, `45s` into the
 /// absolute cutoff `now - duration`. Shared by `--older-than`
-/// (`omni-dev log prune`) and the relative arm of [`parse_time_bound`].
+/// (`jiraiya log prune`) and the relative arm of [`parse_time_bound`].
 pub(crate) fn parse_since(s: &str) -> Result<Timestamp> {
     let s = s.trim();
     let (num, unit) = s.split_at(

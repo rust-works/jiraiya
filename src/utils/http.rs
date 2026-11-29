@@ -40,16 +40,16 @@ pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Env var overriding [`DEFAULT_CONNECT_TIMEOUT`]. Value is whole seconds;
 /// a missing, non-numeric, or non-positive value falls back to the default.
-pub(crate) const CONNECT_TIMEOUT_ENV_VAR: &str = "OMNI_DEV_HTTP_CONNECT_TIMEOUT_SECS";
+pub(crate) const CONNECT_TIMEOUT_ENV_VAR: &str = "JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS";
 
 /// Env var overriding [`DEFAULT_READ_TIMEOUT`]. Value is whole seconds; a
 /// missing, non-numeric, or non-positive value falls back to the default.
 ///
 /// Both env vars are separate from `claude::ai::TIMEOUT_ENV_VAR`
-/// (`OMNI_DEV_AI_TIMEOUT_SECS`) so the REST-client family can be tuned
+/// (`JIRAIYA_AI_TIMEOUT_SECS`) so the REST-client family can be tuned
 /// independently of the AI backends, mirroring the existing
-/// `OMNI_DEV_CLAUDE_CLI_TIMEOUT_SECS`/`OMNI_DEV_AI_TIMEOUT_SECS` split.
-pub(crate) const READ_TIMEOUT_ENV_VAR: &str = "OMNI_DEV_HTTP_READ_TIMEOUT_SECS";
+/// `JIRAIYA_CLAUDE_CLI_TIMEOUT_SECS`/`JIRAIYA_AI_TIMEOUT_SECS` split.
+pub(crate) const READ_TIMEOUT_ENV_VAR: &str = "JIRAIYA_HTTP_READ_TIMEOUT_SECS";
 
 /// Resolves the connect-phase timeout, honouring [`CONNECT_TIMEOUT_ENV_VAR`].
 ///

@@ -1,7 +1,7 @@
 //! Atlassian credential management.
 //!
 //! Loads and saves Atlassian Basic and Bearer credentials from/to the
-//! `~/.omni-dev/settings.json` file — the active profile's `env` map when a
+//! `~/.jiraiya/settings.json` file — the active profile's `env` map when a
 //! profile is selected, the base `env` map otherwise (issue #1116).
 
 use anyhow::Result;
@@ -28,7 +28,7 @@ pub const ATLASSIAN_API_TOKEN: &str = "ATLASSIAN_API_TOKEN";
 /// via [`crate::cli::atlassian::InstanceArg::apply`]; takes precedence
 /// over `ATLASSIAN_INSTANCE_URL` / settings.json. A caller-supplied override
 /// (e.g. via [`load_credentials_with_instance`]) still wins over it.
-pub const ATLASSIAN_INSTANCE_OVERRIDE_ENV: &str = "OMNI_DEV_ATLASSIAN_INSTANCE";
+pub const ATLASSIAN_INSTANCE_OVERRIDE_ENV: &str = "JIRAIYA_INSTANCE";
 
 /// Environment variable / settings key for a Server/Data Center PAT.
 pub const ATLASSIAN_PAT: &str = "ATLASSIAN_PAT";
@@ -273,7 +273,7 @@ fn scope_status_from(env: &impl EnvSource) -> AtlassianScopeStatus {
     }
 }
 
-/// Saves Atlassian credentials to `~/.omni-dev/settings.json`.
+/// Saves Atlassian credentials to `~/.jiraiya/settings.json`.
 ///
 /// Reads the existing settings file, merges the new credential keys into
 /// the active profile's `env` map (the base `env` when no profile is active
@@ -290,7 +290,7 @@ pub fn save_credentials(credentials: &AtlassianCredentials) -> Result<()> {
 /// map (`profiles.<name>.env` when `profile` is `Some`, base `env` otherwise).
 ///
 /// Tests inject a tempdir path and an explicit profile instead of mutating
-/// `HOME` / `OMNI_DEV_PROFILE` (issue #1030).
+/// `HOME` / `JIRAIYA_PROFILE` (issue #1030).
 pub(crate) fn save_credentials_to(
     settings_path: &std::path::Path,
     profile: Option<&str>,
@@ -317,7 +317,7 @@ pub(crate) fn save_credentials_to(
     Settings::replace_env_vars_in(settings_path, profile, &vars, &remove)
 }
 
-/// Removes Atlassian credential keys from `~/.omni-dev/settings.json` — from
+/// Removes Atlassian credential keys from `~/.jiraiya/settings.json` — from
 /// the active profile's `env` map when a profile is active, the base `env`
 /// otherwise (issue #1116).
 ///
@@ -336,7 +336,7 @@ pub fn remove_credentials() -> Result<bool> {
 /// otherwise).
 ///
 /// Tests inject a tempdir path and an explicit profile instead of mutating
-/// `HOME` / `OMNI_DEV_PROFILE` (issue #1030).
+/// `HOME` / `JIRAIYA_PROFILE` (issue #1030).
 pub(crate) fn remove_credentials_at(
     settings_path: &std::path::Path,
     profile: Option<&str>,
@@ -367,7 +367,7 @@ pub(crate) mod test_util {
     };
     use crate::utils::settings::PROFILE_ENV_VAR;
 
-    /// Mutex shared by every test that mutates `HOME`, `OMNI_DEV_PROFILE`, or
+    /// Mutex shared by every test that mutates `HOME`, `JIRAIYA_PROFILE`, or
     /// the Atlassian credential env vars. Serialises those tests against each
     /// other so parallel execution doesn't race on process-wide env state.
     ///
@@ -378,7 +378,7 @@ pub(crate) mod test_util {
     /// no real exclusion.
     pub(crate) static AUTH_ENV_MUTEX: &std::sync::Mutex<()> = &crate::test_support::HOME_ENV_MUTEX;
 
-    /// RAII guard: snapshots `HOME`, `OMNI_DEV_PROFILE`, and every Atlassian
+    /// RAII guard: snapshots `HOME`, `JIRAIYA_PROFILE`, and every Atlassian
     /// credential env var on construction and restores them on drop.
     /// Concentrating the save/restore branches into one place (here) instead
     /// of inlining them in each test keeps coverage high — every test
@@ -413,7 +413,7 @@ pub(crate) mod test_util {
         }
 
         /// Clears the three Atlassian credential env vars plus
-        /// `OMNI_DEV_PROFILE` and points `HOME` at a fresh empty tempdir so
+        /// `JIRAIYA_PROFILE` and points `HOME` at a fresh empty tempdir so
         /// `load_credentials()` returns `CredentialsNotFound` and settings
         /// writes target the base `env` map. Useful for testing the Err
         /// propagation path of code that calls `create_client()` and the
@@ -435,7 +435,7 @@ pub(crate) mod test_util {
 
         /// Sets the three Atlassian credential env vars to point at a wiremock
         /// (or any HTTP) endpoint. The matching `HOME` is replaced with a
-        /// fresh tempdir so any `~/.omni-dev/settings.json` on the developer's
+        /// fresh tempdir so any `~/.jiraiya/settings.json` on the developer's
         /// machine does not bleed in.
         pub(crate) fn set_credentials(&self, instance_url: &str) -> tempfile::TempDir {
             let dir = {
@@ -575,7 +575,7 @@ mod tests {
     fn status_reports_presence_flags_from_settings_without_leaking_secrets() {
         let guard = EnvGuard::take();
         let dir = with_empty_home(&guard);
-        let omni_dir = dir.path().join(".omni-dev");
+        let omni_dir = dir.path().join(".jiraiya");
         fs::create_dir_all(&omni_dir).unwrap();
         fs::write(
             omni_dir.join("settings.json"),
@@ -618,7 +618,7 @@ mod tests {
         assert!(!scope.has_token);
     }
 
-    /// The production wrapper resolves `~/.omni-dev/settings.json` from
+    /// The production wrapper resolves `~/.jiraiya/settings.json` from
     /// `HOME`, which `dirs::home_dir()` reads internally — so this one test
     /// must redirect `HOME` (under the shared [`EnvGuard`]). Every other save
     /// test injects a path into `save_credentials_to` instead (issue #1030).
@@ -636,7 +636,7 @@ mod tests {
         };
         save_credentials(&creds).unwrap();
 
-        let settings_path = dir.path().join(".omni-dev").join("settings.json");
+        let settings_path = dir.path().join(".jiraiya").join("settings.json");
         let val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(val["env"]["ATLASSIAN_EMAIL"], "wrapper@example.com");
@@ -662,7 +662,7 @@ mod tests {
         // Present → removed.
         assert!(remove_credentials().unwrap());
 
-        let settings_path = dir.path().join(".omni-dev").join("settings.json");
+        let settings_path = dir.path().join(".jiraiya").join("settings.json");
         let val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert!(val["env"].get(ATLASSIAN_EMAIL).is_none());
@@ -683,7 +683,7 @@ mod tests {
                 std::fs::create_dir_all("tmp").ok();
                 tempfile::TempDir::new_in("tmp").unwrap()
             };
-            let settings_path = temp_dir.path().join(".omni-dev").join("settings.json");
+            let settings_path = temp_dir.path().join(".jiraiya").join("settings.json");
 
             let creds = AtlassianCredentials {
                 instance_url: "https://save.atlassian.net".to_string(),
@@ -719,7 +719,7 @@ mod tests {
                 std::fs::create_dir_all("tmp").ok();
                 tempfile::TempDir::new_in("tmp").unwrap()
             };
-            let omni_dir = temp_dir.path().join(".omni-dev");
+            let omni_dir = temp_dir.path().join(".jiraiya");
             fs::create_dir_all(&omni_dir).unwrap();
             let settings_path = omni_dir.join("settings.json");
             fs::write(
@@ -757,7 +757,7 @@ mod tests {
             std::fs::create_dir_all("tmp").ok();
             tempfile::TempDir::new_in("tmp").unwrap()
         };
-        let omni_dir = temp_dir.path().join(".omni-dev");
+        let omni_dir = temp_dir.path().join(".jiraiya");
         fs::create_dir_all(&omni_dir).unwrap();
         let settings_path = omni_dir.join("settings.json");
         fs::write(&settings_path, r#"{"env": {"OTHER_KEY": "keep_me"}}"#).unwrap();
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn load_credentials_honours_instance_override_env() {
-        // The global `--instance` flag (exported as OMNI_DEV_ATLASSIAN_INSTANCE)
+        // The global `--instance` flag (exported as JIRAIYA_INSTANCE)
         // overrides the instance for every command, even with no configured
         // ATLASSIAN_INSTANCE_URL (#1117). A blank value is ignored.
         let guard = EnvGuard::take();

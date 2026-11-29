@@ -54,7 +54,7 @@ pub struct JiraIssue {
 /// populated for [`Self::Named`] and [`Self::All`].
 #[derive(Debug, Clone, Default)]
 pub enum FieldSelection {
-    /// Only the standard fields omni-dev tracks (summary, description,
+    /// Only the standard fields jiraiya tracks (summary, description,
     /// status, issuetype, assignee, priority, labels).
     #[default]
     Standard,

@@ -1,4 +1,4 @@
-//! `omni-dev log` — search and pretty-print the local invocation + HTTP log.
+//! `jiraiya log` — search and pretty-print the local invocation + HTTP log.
 //!
 //! Read-only and synchronous. Streams [`request_log::log_file_path`] line by
 //! line, applies the filter matrix, and renders each match as `oneline`,
@@ -16,7 +16,7 @@ use crate::request_log;
 use crate::utils::env::{EnvSource, SystemEnv};
 use query::Filter;
 
-/// Output rendering for `omni-dev log`.
+/// Output rendering for `jiraiya log`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lowercase")]
 pub enum Format {
@@ -88,7 +88,7 @@ pub struct LogCommand {
     /// Read the fail-closed audit log (`audit.jsonl`) instead of the
     /// best-effort request log — the leased-write lifecycle and refusal
     /// trail ([ADR-0080](../../docs/adrs/adr-0080.md) §11), not subject to
-    /// `OMNI_DEV_LOG_DISABLE`, rotation or `prune`. Every filter, the
+    /// `JIRAIYA_LOG_DISABLE`, rotation or `prune`. Every filter, the
     /// `--query` mini-language and all three output formats apply
     /// unchanged; only the file being read differs.
     #[arg(long)]
@@ -103,7 +103,7 @@ enum LogAction {
 }
 
 impl LogCommand {
-    /// Executes the `omni-dev log` command.
+    /// Executes the `jiraiya log` command.
     pub fn execute(mut self) -> Result<()> {
         if let Some(action) = self.action {
             // `self.audit` only affects the bare search below — a subcommand
@@ -117,7 +117,7 @@ impl LogCommand {
                 };
                 bail!(
                     "--audit has no effect here: it must follow the subcommand, e.g. \
-                     `omni-dev log {sub} --audit`, not `omni-dev log --audit {sub}`"
+                     `jiraiya log {sub} --audit`, not `jiraiya log --audit {sub}`"
                 );
             }
             return match action {
@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> LogCommand {
-        let mut full = vec!["omni-dev", "log"];
+        let mut full = vec!["jiraiya", "log"];
         full.extend_from_slice(args);
         match Wrapper::try_parse_from(full).unwrap().cmd {
             Wrapped::Log(cmd) => cmd,
@@ -269,19 +269,19 @@ mod tests {
 
     #[test]
     fn resolve_path_reads_audit_jsonl_only_when_the_flag_is_set() {
-        let env = MapEnv::new().with("OMNI_DEV_AUDIT_LOG_FILE", "/tmp/omni-dev-test-audit.jsonl");
+        let env = MapEnv::new().with("JIRAIYA_AUDIT_LOG_FILE", "/tmp/jiraiya-test-audit.jsonl");
 
         // Without `--audit`, this resolves through `log_file_path` — some
-        // path other than the audit override (`OMNI_DEV_LOG_FILE` is unset
+        // path other than the audit override (`JIRAIYA_LOG_FILE` is unset
         // in `env`, so it falls to the state/data-dir default). With
         // `--audit`, it must be exactly the override above.
         assert_ne!(
             parse(&[]).resolve_path_with(&env).unwrap(),
-            std::path::PathBuf::from("/tmp/omni-dev-test-audit.jsonl")
+            std::path::PathBuf::from("/tmp/jiraiya-test-audit.jsonl")
         );
         assert_eq!(
             parse(&["--audit"]).resolve_path_with(&env).unwrap(),
-            std::path::PathBuf::from("/tmp/omni-dev-test-audit.jsonl")
+            std::path::PathBuf::from("/tmp/jiraiya-test-audit.jsonl")
         );
     }
 
@@ -295,7 +295,7 @@ mod tests {
             .execute()
             .unwrap_err();
         assert!(
-            format!("{err}").contains("omni-dev log prune --audit"),
+            format!("{err}").contains("jiraiya log prune --audit"),
             "{err}"
         );
     }

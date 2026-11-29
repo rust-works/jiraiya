@@ -55,7 +55,7 @@ pub enum ConfluenceSubcommands {
     /// Confluence drops the inline comments tied to those anchors. Edit the JFM
     /// produced by `read` and keep its `localId`s intact — do not hand-author a
     /// fresh body or push content produced with local IDs stripped (see
-    /// `atlassian convert from-adf --strip-local-ids`).
+    /// `convert from-adf --strip-local-ids`).
     Write(write::WriteCommand),
     /// Interactive fetch-edit-push cycle for a Confluence page.
     Edit(edit::EditCommand),

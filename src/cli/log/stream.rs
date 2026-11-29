@@ -283,7 +283,7 @@ mod tests {
         assert!(text.contains(r#""id":"1""#));
     }
 
-    /// The Google writers move to gwi (#2203, ADR-0095), but `omni-dev log` must
+    /// The Google writers move to gwi (#2203, ADR-0095), but `jiraiya log` must
     /// keep reading what they already wrote.
     #[test]
     fn backlog_renders_legacy_drive_mutation_and_audit_lines() {

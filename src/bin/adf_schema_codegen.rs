@@ -40,7 +40,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use omni_dev::atlassian::adf_schema::drift::{hex_encode, parse_upstream_full_json};
+use jiraiya::atlassian::adf_schema::drift::{hex_encode, parse_upstream_full_json};
 
 /// Sidecar provenance file. Mirrors the JSON shape of
 /// `assets/adf-schema/provenance.json`.

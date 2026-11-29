@@ -1,6 +1,6 @@
 //! Append-only, local invocation + HTTP request log (`log.jsonl`).
 //!
-//! Every `omni-dev` invocation appends one `kind: "invocation"` line; every
+//! Every `jiraiya` invocation appends one `kind: "invocation"` line; every
 //! outbound HTTP request made by one of the integration clients appends one
 //! `kind: "http"` line correlated to it by a shared `invocation_id`. The log
 //! is **local-machine state** written under the platform state/data directory
@@ -10,15 +10,15 @@
 //!
 //! - **Best effort.** [`record`] swallows every error (logging only at
 //!   `tracing::debug`); a logging failure can never change the program's exit
-//!   code. Honors `OMNI_DEV_LOG_DISABLE=1` for an absolute opt-out of this
+//!   code. Honors `JIRAIYA_LOG_DISABLE=1` for an absolute opt-out of this
 //!   log only. The separate `audit.jsonl` (written by the Drive lease audit
 //!   trail before it moved to gwi, #2203) is never rotated, pruned or disabled
-//!   by it; omni-dev still reads that file but no longer writes it.
+//!   by it; jiraiya still reads that file but no longer writes it.
 //! - **No secrets.** Auth headers/tokens are never written; only a non-secret
 //!   `auth_principal` identity is kept. Headers are redacted centrally
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
 //!   are redacted (`redact_url`) before writing, and request/response bodies
-//!   are opt-in via `OMNI_DEV_LOG_BODIES=1`.
+//!   are opt-in via `JIRAIYA_LOG_BODIES=1`.
 //! - **Forward compatible.** A single [`LogRecord`] is used for both writing
 //!   and reading: every field is `#[serde(default)]`, and every optional field
 //!   is `skip_serializing_if`, so a newer reader never chokes on an older line
@@ -43,14 +43,14 @@ const LOG_FILE_NAME: &str = "log.jsonl";
 /// [`LOG_FILE_NAME`] ([ADR-0080](../docs/adrs/adr-0080.md) §11). Distinctness
 /// from the default `log.jsonl` path is enforced by
 /// [`resolves_to_audit_file`], not merely implied by having a different
-/// constant. omni-dev no longer writes this file (its only writer, the Drive
+/// constant. jiraiya no longer writes this file (its only writer, the Drive
 /// lease audit trail, moved to gwi, #2203); it still reads, and refuses to
 /// rotate or prune, what an earlier version left there.
 const AUDIT_FILE_NAME: &str = "audit.jsonl";
 
 /// Number of rotated log files kept by default when
-/// [`OMNI_DEV_LOG_MAX_SIZE`](rotation_config) enables rotation but
-/// `OMNI_DEV_LOG_KEEP_FILES` is unset. (Rotation on write is unix-only.)
+/// [`JIRAIYA_LOG_MAX_SIZE`](rotation_config) enables rotation but
+/// `JIRAIYA_LOG_KEEP_FILES` is unset. (Rotation on write is unix-only.)
 #[cfg(unix)]
 const DEFAULT_KEEP_FILES: u32 = 3;
 
@@ -73,21 +73,21 @@ pub enum RecordKind {
     /// See `crate::cli::git` worktree subcommands.
     Worktree,
     /// One per Drive/Sheets/Docs content-mutating attempt. **Read-only legacy
-    /// kind**: omni-dev no longer writes it (the Drive commands moved to
-    /// [gwi](https://github.com/rust-works/gwi), #2203), but `omni-dev log`
+    /// kind**: jiraiya no longer writes it (the Drive commands moved to
+    /// [gwi](https://github.com/rust-works/gwi), #2203), but `jiraiya log`
     /// still decodes and renders the records an earlier version left in
-    /// `log.jsonl`. Removal condition: when omni-dev 0.46.0, the last release
+    /// `log.jsonl`. Removal condition: when jiraiya 0.46.0, the last release
     /// that wrote these records, is no longer a supported upgrade source. Until
     /// then removal would turn those lines into [`RecordKind::Unknown`], losing
     /// their kind label, `--kind` filtering and context rendering.
     DriveMutation,
     /// One per leased-write lifecycle event, from the separate `audit.jsonl`
     /// ([ADR-0080](../docs/adrs/adr-0080.md) §11). **Read-only legacy kind**:
-    /// omni-dev no longer writes it (its only writer, the Drive lease audit
-    /// trail, moved to gwi, #2203), but `omni-dev log --audit` still reads the
+    /// jiraiya no longer writes it (its only writer, the Drive lease audit
+    /// trail, moved to gwi, #2203), but `jiraiya log --audit` still reads the
     /// file an earlier version left behind. See [`audit_file_path`]. Removal
     /// condition: the same as [`RecordKind::DriveMutation`], applied to
-    /// `audit.jsonl` and to `omni-dev log --audit` itself.
+    /// `audit.jsonl` and to `jiraiya log --audit` itself.
     Audit,
     /// A kind written by a newer version that this reader does not know.
     #[serde(other)]
@@ -116,10 +116,10 @@ impl RecordKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// A direct `omni-dev` CLI invocation.
+    /// A direct `jiraiya` CLI invocation.
     #[default]
     Cli,
-    /// An `omni-dev-mcp` tool call.
+    /// An `jiraiya-mcp` tool call.
     Mcp,
     /// Work performed inside the long-lived daemon process.
     Daemon,
@@ -152,9 +152,9 @@ pub struct LogRecord {
     /// Writing process id.
     #[serde(default)]
     pub pid: u32,
-    /// `omni-dev` version that wrote the record.
+    /// `jiraiya` version that wrote the record.
     #[serde(default)]
-    pub omni_dev_version: String,
+    pub jiraiya_version: String,
     /// Working directory at write time.
     #[serde(default)]
     pub cwd: String,
@@ -175,7 +175,7 @@ pub struct LogRecord {
     /// Wall time of the whole invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Whitelisted, non-secret `OMNI_DEV_*` env snapshot.
+    /// Whitelisted, non-secret `JIRAIYA_*` env snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// What drove the run (`cli`/`mcp`/`daemon`).
@@ -211,16 +211,16 @@ pub struct LogRecord {
     /// the secret itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_principal: Option<String>,
-    /// Redacted request headers (only when `OMNI_DEV_LOG_HEADERS=1`).
+    /// Redacted request headers (only when `JIRAIYA_LOG_HEADERS=1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub request_headers: BTreeMap<String, String>,
-    /// Redacted response headers (only when `OMNI_DEV_LOG_HEADERS=1`).
+    /// Redacted response headers (only when `JIRAIYA_LOG_HEADERS=1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub response_headers: BTreeMap<String, String>,
-    /// Request body (only when `OMNI_DEV_LOG_BODIES=1`).
+    /// Request body (only when `JIRAIYA_LOG_BODIES=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
-    /// Response body (only when `OMNI_DEV_LOG_BODIES=1`).
+    /// Response body (only when `JIRAIYA_LOG_BODIES=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body: Option<String>,
     /// Free-form correlation tags.
@@ -249,7 +249,7 @@ impl LogRecord {
             timestamp: now_rfc3339_millis(),
             hostname: hostname(),
             pid: std::process::id(),
-            omni_dev_version: crate::VERSION.to_string(),
+            jiraiya_version: crate::VERSION.to_string(),
             cwd: cwd(),
             system_user: system_user(),
             ..Self::default()
@@ -341,42 +341,42 @@ where
     CTX.scope(ctx, fut).await
 }
 
-/// Whether logging is disabled entirely (`OMNI_DEV_LOG_DISABLE=1`).
+/// Whether logging is disabled entirely (`JIRAIYA_LOG_DISABLE=1`).
 pub fn disabled() -> bool {
     disabled_with(&SystemEnv)
 }
 
 /// [`disabled`], reading through an injected [`EnvSource`] (STYLE-0028).
 fn disabled_with(env: &impl EnvSource) -> bool {
-    truthy_var(env, "OMNI_DEV_LOG_DISABLE")
+    truthy_var(env, "JIRAIYA_LOG_DISABLE")
 }
 
-/// Whether request/response bodies may be recorded (`OMNI_DEV_LOG_BODIES=1`).
+/// Whether request/response bodies may be recorded (`JIRAIYA_LOG_BODIES=1`).
 pub fn bodies_enabled() -> bool {
     bodies_enabled_with(&SystemEnv)
 }
 
 /// [`bodies_enabled`], reading through an injected [`EnvSource`] (STYLE-0028).
 fn bodies_enabled_with(env: &impl EnvSource) -> bool {
-    truthy_var(env, "OMNI_DEV_LOG_BODIES")
+    truthy_var(env, "JIRAIYA_LOG_BODIES")
 }
 
-/// Whether (redacted) headers may be recorded (`OMNI_DEV_LOG_HEADERS=1`).
+/// Whether (redacted) headers may be recorded (`JIRAIYA_LOG_HEADERS=1`).
 pub fn headers_enabled() -> bool {
-    truthy_var(&SystemEnv, "OMNI_DEV_LOG_HEADERS")
+    truthy_var(&SystemEnv, "JIRAIYA_LOG_HEADERS")
 }
 
-/// The default location of an omni-dev runtime file: `state_dir` (falling
-/// back to `data_dir`) joined with `omni-dev/<component>`. `pub(crate)`
+/// The default location of an jiraiya runtime file: `state_dir` (falling
+/// back to `data_dir`) joined with `jiraiya/<component>`. `pub(crate)`
 /// rather than private so other runtime files can resolve their location the
 /// same way and share this rather than re-deriving it.
-pub(crate) fn omni_dev_state_subpath(component: &str) -> Option<PathBuf> {
+pub(crate) fn jiraiya_state_subpath(component: &str) -> Option<PathBuf> {
     let base = dirs::state_dir().or_else(dirs::data_dir)?;
-    Some(base.join("omni-dev").join(component))
+    Some(base.join("jiraiya").join(component))
 }
 
-/// Resolves the log file path: `OMNI_DEV_LOG_FILE` override, else
-/// `state_dir` (falling back to `data_dir`) joined with `omni-dev/log.jsonl`.
+/// Resolves the log file path: `JIRAIYA_LOG_FILE` override, else
+/// `state_dir` (falling back to `data_dir`) joined with `jiraiya/log.jsonl`.
 pub fn log_file_path() -> Option<PathBuf> {
     log_file_path_with(&SystemEnv)
 }
@@ -386,7 +386,7 @@ pub fn log_file_path() -> Option<PathBuf> {
 /// `LogCommand::resolve_path_with` needs it for its own env-injected test.
 ///
 /// Refuses (returns `None`) when the resolved path names the same file as
-/// [`audit_file_path_with`] — an `OMNI_DEV_LOG_FILE` misconfiguration that
+/// [`audit_file_path_with`] — an `JIRAIYA_LOG_FILE` misconfiguration that
 /// would otherwise let ordinary best-effort records
 /// (`try_record`/`append_with_rotation`) and `prune` reach the fail-closed
 /// audit sink, since none of those consumers get a chance to guard against
@@ -397,13 +397,13 @@ pub fn log_file_path() -> Option<PathBuf> {
 /// defense in depth against a caller that bypasses this resolver — means
 /// every future consumer of [`log_file_path`] is covered automatically.
 pub(crate) fn log_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
-    let path = non_empty_var(env, "OMNI_DEV_LOG_FILE")
+    let path = non_empty_var(env, "JIRAIYA_LOG_FILE")
         .map(PathBuf::from)
-        .or_else(|| omni_dev_state_subpath(LOG_FILE_NAME))?;
+        .or_else(|| jiraiya_state_subpath(LOG_FILE_NAME))?;
     if resolves_to_audit_file_with(&path, env) {
         tracing::warn!(
-            "request_log: OMNI_DEV_LOG_FILE resolves to the audit log ({}); refusing to use it \
-             as the request log path — set OMNI_DEV_LOG_FILE and/or OMNI_DEV_AUDIT_LOG_FILE to \
+            "request_log: JIRAIYA_LOG_FILE resolves to the audit log ({}); refusing to use it \
+             as the request log path — set JIRAIYA_LOG_FILE and/or JIRAIYA_AUDIT_LOG_FILE to \
              distinct paths",
             path.display()
         );
@@ -414,12 +414,12 @@ pub(crate) fn log_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
 
 /// Resolves the audit log file path.
 ///
-/// `OMNI_DEV_AUDIT_LOG_FILE` override, else `state_dir` (falling back to
-/// `data_dir`) joined with `omni-dev/audit.jsonl` — a sibling of
+/// `JIRAIYA_AUDIT_LOG_FILE` override, else `state_dir` (falling back to
+/// `data_dir`) joined with `jiraiya/audit.jsonl` — a sibling of
 /// [`log_file_path`]'s default, resolved through the same two helpers so
 /// the two sinks' policy can't drift apart. Since either can be redirected
 /// independently via its own env override, nothing here *guarantees* the
-/// two stay distinct; [`resolves_to_audit_file`] checks that wherever omni-dev
+/// two stay distinct; [`resolves_to_audit_file`] checks that wherever jiraiya
 /// would rotate or prune a path instead of merely assuming it.
 ///
 /// The body is the same in every build; only `test_audit_file_override`
@@ -432,14 +432,14 @@ pub fn audit_file_path() -> Option<PathBuf> {
 }
 
 /// The pure override-or-default half of [`audit_file_path`]: honors
-/// `OMNI_DEV_AUDIT_LOG_FILE` through an injected [`EnvSource`] (STYLE-0028),
+/// `JIRAIYA_AUDIT_LOG_FILE` through an injected [`EnvSource`] (STYLE-0028),
 /// deliberately **not** consulting `TEST_AUDIT_ROUTE` — that per-thread
 /// routing is a test-build-only safety net for the *ambient* entry point,
 /// orthogonal to this function's own override-or-default algorithm.
 /// `pub(crate)` rather than private: `cli::log`'s `LogCommand::resolve_path_with`
 /// needs it for its own env-injected test.
 pub(crate) fn audit_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
-    non_empty_var(env, "OMNI_DEV_AUDIT_LOG_FILE")
+    non_empty_var(env, "JIRAIYA_AUDIT_LOG_FILE")
         .map(PathBuf::from)
         .or_else(default_audit_file_path)
 }
@@ -483,7 +483,7 @@ const MAX_HAND_FOLLOWED_SYMLINK_HOPS: u32 = 8;
 /// ([`lexically_normalize`]), then tries [`std::fs::canonicalize`] (an
 /// existing file, with every symlink in the chain followed); a target that
 /// does not exist yet fails that outright, so a symlink is then followed by
-/// hand — load-bearing for a `OMNI_DEV_LOG_FILE` symlink whose target
+/// hand — load-bearing for a `JIRAIYA_LOG_FILE` symlink whose target
 /// `audit.jsonl` has not been created yet, since a plain "canonicalize the
 /// parent" would otherwise compare the link's own name against the target's
 /// and answer "different" right up until the first write creates the target
@@ -549,7 +549,7 @@ fn normalize_with_budget(path: &Path, hops: u32) -> PathBuf {
 /// Windows), rather than a hand-rolled `(dev, ino)` check that would have
 /// no non-unix equivalent. That call requires both paths to exist, though,
 /// so it fails for the case that actually motivated this function: a
-/// `OMNI_DEV_LOG_FILE` symlink whose target `audit.jsonl` has not been
+/// `JIRAIYA_LOG_FILE` symlink whose target `audit.jsonl` has not been
 /// created yet. [`normalize`] is the fallback for exactly that gap.
 fn same_file(a: &Path, b: &Path) -> bool {
     if let Ok(same) = same_file::is_same_file(a, b) {
@@ -561,7 +561,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Whether `path` resolves to the same file as [`audit_file_path`] — the
 /// check [`prune`] and [`append_with_rotation`] refuse on, so neither
 /// destructive operation can be pointed at the fail-closed audit sink by a
-/// `..`-spelled, relative, or symlinked `OMNI_DEV_LOG_FILE` (ADR-0080 §11).
+/// `..`-spelled, relative, or symlinked `JIRAIYA_LOG_FILE` (ADR-0080 §11).
 ///
 /// Both callers check this once, before reading/rewriting `path`, not
 /// through a handle held across the whole operation — a symlink at `path`
@@ -596,7 +596,7 @@ fn test_audit_file_override() -> Option<PathBuf> {
 /// Test builds resolve the audit file to the scratch default instead of the
 /// real machine's, so a test that reads [`audit_file_path`] (the `log --audit`
 /// tests) can never touch a developer's actual `audit.jsonl`. A test that wants
-/// to observe `OMNI_DEV_AUDIT_LOG_FILE` honoring an override calls
+/// to observe `JIRAIYA_AUDIT_LOG_FILE` honoring an override calls
 /// [`audit_file_path_with`] directly with an injected [`EnvSource`] instead
 /// (STYLE-0028).
 #[cfg(test)]
@@ -604,10 +604,10 @@ fn test_audit_file_override() -> Option<PathBuf> {
     default_audit_file_path()
 }
 
-/// Where [`audit_file_path`] lands when `OMNI_DEV_AUDIT_LOG_FILE` is unset.
+/// Where [`audit_file_path`] lands when `JIRAIYA_AUDIT_LOG_FILE` is unset.
 #[cfg(not(test))]
 fn default_audit_file_path() -> Option<PathBuf> {
-    omni_dev_state_subpath(AUDIT_FILE_NAME)
+    jiraiya_state_subpath(AUDIT_FILE_NAME)
 }
 
 /// Test-build variant of the function above: one shared scratch path for
@@ -646,15 +646,15 @@ pub fn record(entry: &LogRecord) {
 /// The fallible append used by [`record`]; all errors flow back to be swallowed.
 ///
 /// Refuses a [`RecordKind::Audit`] entry outright: that kind belongs to the
-/// separate `audit.jsonl` (no longer written by omni-dev, #2203), and routing
+/// separate `audit.jsonl` (no longer written by jiraiya, #2203), and routing
 /// it through this best-effort path would subject a forensic record to
-/// `OMNI_DEV_LOG_DISABLE`, rotation and `prune`.
+/// `JIRAIYA_LOG_DISABLE`, rotation and `prune`.
 fn try_record(entry: &LogRecord) -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
 
     ensure!(
         entry.kind != RecordKind::Audit,
-        "an audit-kind record does not belong in log.jsonl; omni-dev no longer writes audit.jsonl"
+        "an audit-kind record does not belong in log.jsonl; jiraiya no longer writes audit.jsonl"
     );
     let path = log_file_path().context("could not resolve the log file path")?;
     append_record_to(&path, entry, append_line)
@@ -671,7 +671,7 @@ fn append_record_to(
     use anyhow::Context;
 
     // Only create and tighten the parent when it's missing — re-`chmod`ing an
-    // existing dir (e.g. a user-chosen OMNI_DEV_LOG_FILE location, or a shared
+    // existing dir (e.g. a user-chosen JIRAIYA_LOG_FILE location, or a shared
     // temp dir) is both wrong and may fail; the file itself is always 0600.
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -686,7 +686,7 @@ fn append_record_to(
 
 /// Appends a single line with `O_APPEND | O_CREATE`, creating the file `0600`.
 /// A pre-existing looser-perm file (an older version's, or a user-set
-/// `OMNI_DEV_LOG_FILE` target) is re-tightened to `0600` on every open, via
+/// `JIRAIYA_LOG_FILE` target) is re-tightened to `0600` on every open, via
 /// the handle so there is no path race (#1139).
 /// When bodies are enabled (lines may exceed the atomic-write size) an advisory
 /// exclusive lock guards the write; the common no-body path relies on
@@ -704,7 +704,7 @@ fn append_line(path: &std::path::Path, line: &str) -> anyhow::Result<()> {
     append_line_no_rotation(path, line)
 }
 
-/// The same append as [`append_line`], minus the `OMNI_DEV_LOG_MAX_SIZE`
+/// The same append as [`append_line`], minus the `JIRAIYA_LOG_MAX_SIZE`
 /// rotation check — used by [`append_line`] itself once rotation is confirmed
 /// inactive, and by the rotation path once it holds the lock.
 #[cfg(unix)]
@@ -743,15 +743,15 @@ fn append_line(path: &std::path::Path, line: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// --- Size management: rotation on write + `omni-dev log prune` ---
+// --- Size management: rotation on write + `jiraiya log prune` ---
 //
 // The log is default-on for every invocation and every outbound request, so on
 // an active machine it would otherwise grow without bound (#1121). Two bounds
 // are offered, both opt-in:
 //
-//   * Automatic size-capped rotation on write, gated on `OMNI_DEV_LOG_MAX_SIZE`
-//     (+ `OMNI_DEV_LOG_KEEP_FILES`) — numbered `log.jsonl.1`, `.2`, … files.
-//   * The explicit `omni-dev log prune` command (age- and/or size-based), which
+//   * Automatic size-capped rotation on write, gated on `JIRAIYA_LOG_MAX_SIZE`
+//     (+ `JIRAIYA_LOG_KEEP_FILES`) — numbered `log.jsonl.1`, `.2`, … files.
+//   * The explicit `jiraiya log prune` command (age- and/or size-based), which
 //     rewrites the file in place via a same-dir temp file + atomic rename.
 
 /// Returns `path` with `suffix` appended to its final component (kept in the
@@ -793,7 +793,7 @@ pub(crate) fn parse_size(s: &str) -> anyhow::Result<u64> {
 }
 
 /// Resolved rotation policy from the environment. `None` means rotation is off
-/// (the default): `OMNI_DEV_LOG_MAX_SIZE` unset, empty, invalid, or `0`.
+/// (the default): `JIRAIYA_LOG_MAX_SIZE` unset, empty, invalid, or `0`.
 /// Rotation on write is a unix-only feature.
 #[cfg(unix)]
 struct RotationConfig {
@@ -803,12 +803,12 @@ struct RotationConfig {
     keep_files: u32,
 }
 
-/// Reads the rotation policy from `OMNI_DEV_LOG_MAX_SIZE` /
-/// `OMNI_DEV_LOG_KEEP_FILES`. A set-but-invalid `OMNI_DEV_LOG_MAX_SIZE` logs at
+/// Reads the rotation policy from `JIRAIYA_LOG_MAX_SIZE` /
+/// `JIRAIYA_LOG_KEEP_FILES`. A set-but-invalid `JIRAIYA_LOG_MAX_SIZE` logs at
 /// debug and disables rotation rather than failing the write.
 #[cfg(unix)]
 fn rotation_config() -> Option<RotationConfig> {
-    let raw = std::env::var("OMNI_DEV_LOG_MAX_SIZE").ok()?;
+    let raw = std::env::var("JIRAIYA_LOG_MAX_SIZE").ok()?;
     if raw.trim().is_empty() {
         return None;
     }
@@ -816,11 +816,11 @@ fn rotation_config() -> Option<RotationConfig> {
         Ok(0) => return None,
         Ok(n) => n,
         Err(e) => {
-            tracing::debug!("request_log: ignoring invalid OMNI_DEV_LOG_MAX_SIZE: {e}");
+            tracing::debug!("request_log: ignoring invalid JIRAIYA_LOG_MAX_SIZE: {e}");
             return None;
         }
     };
-    let keep_files = std::env::var("OMNI_DEV_LOG_KEEP_FILES")
+    let keep_files = std::env::var("JIRAIYA_LOG_KEEP_FILES")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_KEEP_FILES);
@@ -941,9 +941,9 @@ pub struct PruneOutcome {
 /// Refuses outright when `path` [resolves to the audit file](resolves_to_audit_file)
 /// — regardless of who computed `path`, since `--audit`'s own refusal
 /// (`src/cli/log/prune.rs`) only catches that one flag, not a
-/// `OMNI_DEV_LOG_FILE` override spelled to name `audit.jsonl` directly, via
+/// `JIRAIYA_LOG_FILE` override spelled to name `audit.jsonl` directly, via
 /// `..`, or via a symlink. Exemption from pruning is the point (ADR-0080
-/// §11); this applies even under `dry_run`, since `omni-dev log --audit` is
+/// §11); this applies even under `dry_run`, since `jiraiya log --audit` is
 /// the supported way to read the file.
 pub fn prune(path: &Path, opts: &PruneOptions) -> anyhow::Result<PruneOutcome> {
     use anyhow::Context as _;
@@ -951,7 +951,7 @@ pub fn prune(path: &Path, opts: &PruneOptions) -> anyhow::Result<PruneOutcome> {
     anyhow::ensure!(
         !resolves_to_audit_file(path),
         "refusing to prune {}: it resolves to the audit log, which is exempt from pruning by \
-         design (ADR-0080 §11); read it with `omni-dev log --audit` instead",
+         design (ADR-0080 §11); read it with `jiraiya log --audit` instead",
         path.display()
     );
 
@@ -1598,21 +1598,21 @@ fn hostname() -> String {
 }
 
 /// Names matching these substrings have their env values redacted, guarding
-/// against any future secret-bearing `OMNI_DEV_*` var.
+/// against any future secret-bearing `JIRAIYA_*` var.
 const SECRETISH: &[&str] = &["TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD"];
 
-/// Snapshot of `OMNI_DEV_*` env vars, with secret-looking values redacted.
+/// Snapshot of `JIRAIYA_*` env vars, with secret-looking values redacted.
 fn whitelisted_env() -> BTreeMap<String, String> {
     scrub_env(std::env::vars())
 }
 
-/// Keeps the `OMNI_DEV_*` entries of `vars`, redacting the value of a
+/// Keeps the `JIRAIYA_*` entries of `vars`, redacting the value of a
 /// secret-looking name outright and scrubbing the secret query parameters of
 /// any other value with [`redact_url`], the same scrub argv gets. A flag such
-/// as `--instance` is forwarded into an `OMNI_DEV_*` variable, so without the
+/// as `--instance` is forwarded into an `JIRAIYA_*` variable, so without the
 /// second step a secret the argv scrub removed would reach the log here.
 fn scrub_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
-    vars.filter(|(k, _)| k.starts_with("OMNI_DEV_"))
+    vars.filter(|(k, _)| k.starts_with("JIRAIYA_"))
         .map(|(k, v)| {
             let secretish = SECRETISH.iter().any(|needle| k.contains(needle));
             let value = if secretish {
@@ -1625,16 +1625,16 @@ fn scrub_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, S
         .collect()
 }
 
-/// Lines as omni-dev 0.46.0 wrote them, kept as literals rather than builder calls:
+/// Lines as jiraiya 0.46.0 wrote them, kept as literals rather than builder calls:
 /// the Google writers move to gwi (#2203, ADR-0095), but the reader must keep
 /// decoding and rendering what they left behind in `log.jsonl` and `audit.jsonl`.
 #[cfg(test)]
 pub(crate) mod legacy_lines {
     /// A `drivemutation` line from `log.jsonl`.
-    pub(crate) const DRIVE_MUTATION: &str = r#"{"id":"rec-1","invocation_id":"inv-3","kind":"drivemutation","timestamp":"2026-06-22T12:34:56.789Z","hostname":"host","pid":4242,"omni_dev_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","move"],"duration_ms":17,"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"added_principals":"alice@example.com","crosses_drive_boundary":"true","file_id":"f1","file_name":"report.pdf","resolved_folder_id":"dest1","status":"blocked"}}"#;
+    pub(crate) const DRIVE_MUTATION: &str = r#"{"id":"rec-1","invocation_id":"inv-3","kind":"drivemutation","timestamp":"2026-06-22T12:34:56.789Z","hostname":"host","pid":4242,"jiraiya_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","move"],"duration_ms":17,"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"added_principals":"alice@example.com","crosses_drive_boundary":"true","file_id":"f1","file_name":"report.pdf","resolved_folder_id":"dest1","status":"blocked"}}"#;
 
     /// An `audit` line from `audit.jsonl`.
-    pub(crate) const AUDIT: &str = r#"{"id":"rec-2","invocation_id":"inv-3","kind":"audit","timestamp":"2026-06-22T12:35:00.000Z","hostname":"host","pid":4242,"omni_dev_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","lease-acquire"],"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"file_id":"f1","integration":"drive","lease_id":"lease-1","verdict":"acquired","version_after":"7"}}"#;
+    pub(crate) const AUDIT: &str = r#"{"id":"rec-2","invocation_id":"inv-3","kind":"audit","timestamp":"2026-06-22T12:35:00.000Z","hostname":"host","pid":4242,"jiraiya_version":"0.46.0","cwd":"/work/repo","system_user":"user","command":["drive","lease-acquire"],"source":"mcp","mcp_tool":"drive_file_move","service":"drive","context":{"file_id":"f1","integration":"drive","lease_id":"lease-1","verdict":"acquired","version_after":"7"}}"#;
 }
 
 #[cfg(test)]
@@ -1647,22 +1647,22 @@ mod tests {
     fn env_snapshot_scrubs_url_query_secrets_from_forwarded_flags() {
         let vars = [
             (
-                "OMNI_DEV_ATLASSIAN_INSTANCE",
+                "JIRAIYA_INSTANCE",
                 "https://example.invalid/?access_token=hunter2&page=3",
             ),
-            ("OMNI_DEV_API_TOKEN", "sekret"),
-            ("OMNI_DEV_LOG_FILE", "/tmp/log.jsonl"),
+            ("JIRAIYA_API_TOKEN", "sekret"),
+            ("JIRAIYA_LOG_FILE", "/tmp/log.jsonl"),
             ("UNRELATED", "https://example.invalid/?token=x"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()));
         let env = scrub_env(vars);
         assert_eq!(
-            env["OMNI_DEV_ATLASSIAN_INSTANCE"],
+            env["JIRAIYA_INSTANCE"],
             "https://example.invalid/?access_token=REDACTED&page=3"
         );
-        assert_eq!(env["OMNI_DEV_API_TOKEN"], "REDACTED");
-        assert_eq!(env["OMNI_DEV_LOG_FILE"], "/tmp/log.jsonl");
+        assert_eq!(env["JIRAIYA_API_TOKEN"], "REDACTED");
+        assert_eq!(env["JIRAIYA_LOG_FILE"], "/tmp/log.jsonl");
         assert!(!env.contains_key("UNRELATED"));
     }
 
@@ -1934,7 +1934,7 @@ mod tests {
         let real_default = dirs::state_dir()
             .or_else(dirs::data_dir)
             .unwrap()
-            .join("omni-dev")
+            .join("jiraiya")
             .join(AUDIT_FILE_NAME);
 
         let unset = MapEnv::new();
@@ -1992,7 +1992,7 @@ mod tests {
         let audit_write_path = &source[start..end];
         assert!(
             !audit_write_path.contains("disabled"),
-            "the fail-closed audit sink must never gate on OMNI_DEV_LOG_DISABLE:\n{audit_write_path}"
+            "the fail-closed audit sink must never gate on JIRAIYA_LOG_DISABLE:\n{audit_write_path}"
         );
     }
 
@@ -2017,8 +2017,8 @@ mod tests {
         let shared = dir.path().join("shared.jsonl");
         let shared_str = shared.to_str().unwrap();
         let env = MapEnv::new()
-            .with("OMNI_DEV_LOG_FILE", shared_str)
-            .with("OMNI_DEV_AUDIT_LOG_FILE", shared_str);
+            .with("JIRAIYA_LOG_FILE", shared_str)
+            .with("JIRAIYA_AUDIT_LOG_FILE", shared_str);
 
         let mut resolved = Some(PathBuf::new());
         let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
@@ -2039,8 +2039,8 @@ mod tests {
         std::fs::write(&audit, "{}\n").unwrap();
         let dotted = dir.path().join("sub/../audit.jsonl");
         let env = MapEnv::new()
-            .with("OMNI_DEV_LOG_FILE", dotted.to_str().unwrap())
-            .with("OMNI_DEV_AUDIT_LOG_FILE", audit.to_str().unwrap());
+            .with("JIRAIYA_LOG_FILE", dotted.to_str().unwrap())
+            .with("JIRAIYA_AUDIT_LOG_FILE", audit.to_str().unwrap());
 
         assert!(log_file_path_with(&env).is_none());
     }
@@ -2078,7 +2078,7 @@ mod tests {
 
     #[test]
     fn prune_refuses_the_audit_file_even_under_dry_run() {
-        // Exemption from pruning is the point, and `omni-dev log --audit` is
+        // Exemption from pruning is the point, and `jiraiya log --audit` is
         // the supported way to read the file — a read-only dry run is not a
         // carve-out.
         let audit = audit_file_path().unwrap();
@@ -2114,7 +2114,7 @@ mod tests {
     #[test]
     fn scrub_argv_redacts_sensitive_header_in_both_forms() {
         let out = scrub_argv(&argv(&[
-            "omni-dev",
+            "jiraiya",
             "--header",
             "Authorization: Bearer sekret",
             "--header=Cookie: session=abc",
@@ -2122,7 +2122,7 @@ mod tests {
         assert_eq!(
             out,
             argv(&[
-                "omni-dev",
+                "jiraiya",
                 "--header",
                 "Authorization: REDACTED",
                 "--header=Cookie: REDACTED",
@@ -2132,54 +2132,54 @@ mod tests {
 
     #[test]
     fn scrub_argv_keeps_non_sensitive_headers() {
-        let input = argv(&["omni-dev", "--header", "Content-Type: application/json"]);
+        let input = argv(&["jiraiya", "--header", "Content-Type: application/json"]);
         assert_eq!(scrub_argv(&input), input);
     }
 
     #[test]
     fn scrub_argv_redacts_colonless_header_wholesale() {
-        let out = scrub_argv(&argv(&["omni-dev", "--header", "sekret"]));
-        assert_eq!(out, argv(&["omni-dev", "--header", "REDACTED"]));
+        let out = scrub_argv(&argv(&["jiraiya", "--header", "sekret"]));
+        assert_eq!(out, argv(&["jiraiya", "--header", "REDACTED"]));
     }
 
     #[test]
     fn scrub_argv_redacts_inline_body_but_keeps_at_file() {
-        let out = scrub_argv(&argv(&["omni-dev", "--body", r#"{"secret":1}"#]));
-        assert_eq!(out, argv(&["omni-dev", "--body", "REDACTED"]));
+        let out = scrub_argv(&argv(&["jiraiya", "--body", r#"{"secret":1}"#]));
+        assert_eq!(out, argv(&["jiraiya", "--body", "REDACTED"]));
 
-        let file_form = argv(&["omni-dev", "--body", "@payload.json"]);
+        let file_form = argv(&["jiraiya", "--body", "@payload.json"]);
         assert_eq!(scrub_argv(&file_form), file_form);
 
-        let out = scrub_argv(&argv(&["omni-dev", "--body=sekret"]));
-        assert_eq!(out, argv(&["omni-dev", "--body=REDACTED"]));
+        let out = scrub_argv(&argv(&["jiraiya", "--body=sekret"]));
+        assert_eq!(out, argv(&["jiraiya", "--body=REDACTED"]));
     }
 
     #[test]
     fn scrub_argv_redacts_find_replace_content_in_both_flag_forms() {
         let out = scrub_argv(&argv(&[
-            "omni-dev",
+            "jiraiya",
             "--find",
             "customer@example.com",
             "--replacement=redacted",
         ]));
         assert_eq!(
             out,
-            argv(&["omni-dev", "--find", "REDACTED", "--replacement=REDACTED",])
+            argv(&["jiraiya", "--find", "REDACTED", "--replacement=REDACTED",])
         );
     }
 
     #[test]
     fn scrub_argv_redacts_secretish_flag_values() {
-        let out = scrub_argv(&argv(&["omni-dev", "--api-key", "abc", "--auth-token=xyz"]));
+        let out = scrub_argv(&argv(&["jiraiya", "--api-key", "abc", "--auth-token=xyz"]));
         assert_eq!(
             out,
-            argv(&["omni-dev", "--api-key", "REDACTED", "--auth-token=REDACTED"])
+            argv(&["jiraiya", "--api-key", "REDACTED", "--auth-token=REDACTED"])
         );
     }
 
     #[test]
     fn scrub_argv_exempts_path_flags_and_positionals() {
-        let input = argv(&["omni-dev", "--token-file", "/tmp/t", "PROJ-123"]);
+        let input = argv(&["jiraiya", "--token-file", "/tmp/t", "PROJ-123"]);
         assert_eq!(scrub_argv(&input), input);
     }
 
@@ -2189,7 +2189,7 @@ mod tests {
         // redact_url layer, not the flag layer (#1162). Both argv shapes plus a
         // bare positional URL are covered; the benign `page` param survives.
         let space = scrub_argv(&argv(&[
-            "omni-dev",
+            "jiraiya",
             "browser",
             "bridge",
             "request",
@@ -2202,7 +2202,7 @@ mod tests {
         );
 
         let eq_form = scrub_argv(&argv(&[
-            "omni-dev",
+            "jiraiya",
             "--url=/api/export?access_token=hunter2&page=3",
         ]));
         assert_eq!(
@@ -2210,7 +2210,7 @@ mod tests {
             "--url=/api/export?access_token=REDACTED&page=3"
         );
 
-        let positional = scrub_argv(&argv(&["omni-dev", "https://h/cb#id_token=xyz"]));
+        let positional = scrub_argv(&argv(&["jiraiya", "https://h/cb#id_token=xyz"]));
         assert_eq!(
             *positional.last().unwrap(),
             "https://h/cb#id_token=REDACTED"
@@ -2220,7 +2220,7 @@ mod tests {
     #[test]
     fn scrub_argv_leaves_benign_argv_byte_identical() {
         let input = argv(&[
-            "omni-dev",
+            "jiraiya",
             "browser",
             "bridge",
             "request",
@@ -2234,7 +2234,7 @@ mod tests {
 
     #[test]
     fn scrub_argv_handles_trailing_flag_without_value() {
-        let input = argv(&["omni-dev", "--body"]);
+        let input = argv(&["jiraiya", "--body"]);
         assert_eq!(scrub_argv(&input), input);
     }
 

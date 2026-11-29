@@ -1,14 +1,13 @@
 //! Atlassian CLI commands for JIRA and Confluence.
 
-pub(crate) mod auth;
+pub mod auth;
 pub mod confluence;
-pub(crate) mod convert;
+pub mod convert;
 pub(crate) mod format;
 pub(crate) mod helpers;
 pub mod jira;
 
-use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::Args;
 
 /// `--instance`: per-invocation Atlassian tenant override.
 ///
@@ -24,7 +23,7 @@ pub struct InstanceArg {
     /// Takes precedence over `ATLASSIAN_INSTANCE_URL` / settings.json (email
     /// and API token still come from the environment/settings). Lets a
     /// multi-site user target a specific tenant per invocation. Equivalent to
-    /// setting `OMNI_DEV_ATLASSIAN_INSTANCE`.
+    /// setting `JIRAIYA_INSTANCE`.
     #[arg(long, global = true, value_name = "URL")]
     pub instance: Option<String>,
 }
@@ -43,50 +42,17 @@ impl InstanceArg {
     }
 }
 
-/// Atlassian: JIRA and Confluence operations.
-#[derive(Parser)]
-pub struct AtlassianCommand {
-    /// The Atlassian subcommand to execute.
-    #[command(subcommand)]
-    pub command: AtlassianSubcommands,
-}
-
-/// Atlassian subcommands.
-#[derive(Subcommand)]
-pub enum AtlassianSubcommands {
-    /// JIRA issue management, search, agile boards, and more.
-    Jira(jira::JiraCommand),
-    /// Confluence page management, search, and more.
-    Confluence(confluence::ConfluenceCommand),
-    /// Converts between JFM markdown and ADF JSON.
-    Convert(convert::ConvertCommand),
-    /// Manages Atlassian Cloud credentials.
-    Auth(auth::AuthCommand),
-}
-
-impl AtlassianCommand {
-    /// Executes the Atlassian command.
-    pub async fn execute(self) -> Result<()> {
-        match self.command {
-            AtlassianSubcommands::Jira(cmd) => cmd.execute().await,
-            AtlassianSubcommands::Confluence(cmd) => cmd.execute().await,
-            AtlassianSubcommands::Convert(cmd) => cmd.execute(),
-            AtlassianSubcommands::Auth(cmd) => cmd.execute().await,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // ── InstanceArg (#1778) ──
 
-    const INSTANCE_VAR: &str = "OMNI_DEV_ATLASSIAN_INSTANCE";
+    const INSTANCE_VAR: &str = "JIRAIYA_INSTANCE";
 
     /// Serialises on the shared Atlassian env lock, which the credential-loading
     /// tests that read this variable also hold, and restores
-    /// `OMNI_DEV_ATLASSIAN_INSTANCE`.
+    /// `JIRAIYA_INSTANCE`.
     struct InstanceEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         saved: Option<String>,
@@ -143,119 +109,19 @@ mod tests {
 
         let url = "https://x.atlassian.net";
         for argv in [
-            &[
-                "omni-dev",
-                "atlassian",
-                "jira",
-                "--instance",
-                url,
-                "read",
-                "K-1",
-            ][..],
-            &[
-                "omni-dev",
-                "atlassian",
-                "jira",
-                "read",
-                "K-1",
-                "--instance",
-                url,
-            ],
-            &[
-                "omni-dev",
-                "atlassian",
-                "confluence",
-                "--instance",
-                url,
-                "read",
-                "1",
-            ],
-            &["omni-dev", "atlassian", "auth", "status", "--instance", url],
+            &["jiraiya", "jira", "--instance", url, "read", "K-1"][..],
+            &["jiraiya", "jira", "read", "K-1", "--instance", url],
+            &["jiraiya", "confluence", "--instance", url, "read", "1"],
+            &["jiraiya", "auth", "status", "--instance", url],
         ] {
             assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
         }
         for argv in [
-            &[
-                "omni-dev",
-                "--instance",
-                url,
-                "atlassian",
-                "jira",
-                "read",
-                "K-1",
-            ][..],
-            &[
-                "omni-dev",
-                "atlassian",
-                "--instance",
-                url,
-                "jira",
-                "read",
-                "K-1",
-            ],
-            &["omni-dev", "atlassian", "auth", "login", "--instance", url],
-            &[
-                "omni-dev",
-                "git",
-                "commit",
-                "message",
-                "view",
-                "--instance",
-                url,
-            ],
+            &["jiraiya", "--instance", url, "jira", "read", "K-1"][..],
+            &["jiraiya", "auth", "login", "--instance", url],
+            &["jiraiya", "convert", "to-adf", "--instance", url],
         ] {
             assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
         }
-    }
-
-    #[test]
-    fn atlassian_subcommands_jira_variant() {
-        let cmd = AtlassianCommand {
-            command: AtlassianSubcommands::Jira(jira::JiraCommand {
-                command: jira::JiraSubcommands::Edit(jira::edit::EditCommand {
-                    key: "PROJ-1".to_string(),
-                }),
-                instance: crate::cli::atlassian::InstanceArg::default(),
-            }),
-        };
-        assert!(matches!(cmd.command, AtlassianSubcommands::Jira(_)));
-    }
-
-    #[test]
-    fn atlassian_subcommands_confluence_variant() {
-        let cmd = AtlassianCommand {
-            command: AtlassianSubcommands::Confluence(confluence::ConfluenceCommand {
-                command: confluence::ConfluenceSubcommands::Edit(confluence::edit::EditCommand {
-                    id: "12345".to_string(),
-                }),
-                instance: crate::cli::atlassian::InstanceArg::default(),
-            }),
-        };
-        assert!(matches!(cmd.command, AtlassianSubcommands::Confluence(_)));
-    }
-
-    #[test]
-    fn atlassian_subcommands_auth_variant() {
-        let cmd = AtlassianCommand {
-            command: AtlassianSubcommands::Auth(auth::AuthCommand {
-                command: auth::AuthSubcommands::Login(auth::LoginCommand {
-                    auth_mode: crate::atlassian::auth::AuthMode::Basic,
-                }),
-            }),
-        };
-        assert!(matches!(cmd.command, AtlassianSubcommands::Auth(_)));
-    }
-
-    #[test]
-    fn atlassian_subcommands_convert_variant() {
-        let cmd = AtlassianCommand {
-            command: AtlassianSubcommands::Convert(convert::ConvertCommand {
-                command: convert::ConvertSubcommands::FromAdf(convert::FromAdfCommand {
-                    file: None,
-                    strip_local_ids: false,
-                }),
-            }),
-        };
-        assert!(matches!(cmd.command, AtlassianSubcommands::Convert(_)));
     }
 }

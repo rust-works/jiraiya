@@ -3,7 +3,7 @@
 //! The MCP server already writes the request log on every tool call (see
 //! `src/mcp/server.rs`), so `log_search` lets an agent introspect its own
 //! invocation and HTTP history. It reuses the CLI's filter matrix and renderers
-//! (`crate::cli::log::run_search_capture`) — the same code behind `omni-dev
+//! (`crate::cli::log::run_search_capture`) — the same code behind `jiraiya
 //! log` — capturing the output into a string instead of streaming to stdout.
 //! `--follow` has no MCP analogue (it never returns) and is intentionally absent.
 
@@ -14,7 +14,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
-use super::server::OmniDevServer;
+use super::server::JiraiyaServer;
 use super::truncate::build_truncated_result;
 use crate::cli::log::{Format, SearchRequest};
 
@@ -92,12 +92,12 @@ pub struct LogSearchParams {
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `log_tool_router` fn.
 #[tool_router(router = log_tool_router, vis = "pub")]
-impl OmniDevServer {
+impl JiraiyaServer {
     /// Tool: search the local invocation + HTTP request log.
     #[tool(
-        description = "Search the local omni-dev request log — every CLI/MCP invocation and the \
+        description = "Search the local jiraiya request log — every CLI/MCP invocation and the \
                        HTTP requests it issued — and return matching records as text. Read-only. \
-                       Mirrors `omni-dev log` (the `--follow` tail has no MCP form). All filters \
+                       Mirrors `jiraiya log` (the `--follow` tail has no MCP form). All filters \
                        are optional and AND-ed: `since`/`until` (`30m`/`2h`, a date, or an \
                        RFC3339 timestamp), `method`, `status` \
                        (`200`/`5xx`/`4xx,5xx`), `service`, `command`, `url`, `grep` (regex), \
@@ -164,14 +164,14 @@ mod tests {
 
     #[tokio::test]
     async fn log_search_handler_returns_result_for_ambient_log() {
-        use crate::mcp::server::OmniDevServer;
+        use crate::mcp::server::JiraiyaServer;
         use rmcp::handler::server::wrapper::Parameters;
 
         // Read-only against whatever the ambient log path resolves to (a missing
         // file yields an empty result). Exercises the handler + the CLI
         // `run_search_capture` wiring without mutating any env. A `status` filter
         // that parses ensures the filter-build path runs.
-        let server = OmniDevServer::new();
+        let server = JiraiyaServer::new();
         let params = LogSearchParams {
             status: Some("5xx".to_string()),
             limit: Some(1),
@@ -185,12 +185,12 @@ mod tests {
 
     #[tokio::test]
     async fn log_search_handler_reports_invalid_query() {
-        use crate::mcp::server::OmniDevServer;
+        use crate::mcp::server::JiraiyaServer;
         use rmcp::handler::server::wrapper::Parameters;
 
         // An unbalanced query expression fails at Filter::build, surfacing a
         // tool error before any file read.
-        let server = OmniDevServer::new();
+        let server = JiraiyaServer::new();
         let params = LogSearchParams {
             query: vec!["(status:5xx AND".to_string()],
             ..Default::default()

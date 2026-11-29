@@ -104,7 +104,7 @@ fn save_login_to(
     };
     auth::save_credentials_to(settings_path, profile, &credentials)?;
     println!(
-        "\nCredentials saved to ~/.omni-dev/settings.json{}",
+        "\nCredentials saved to ~/.jiraiya/settings.json{}",
         profile_suffix(profile)
     );
     println!("  Instance: {instance_url}");
@@ -112,7 +112,7 @@ fn save_login_to(
     if let AtlassianAuth::Basic { email, .. } = &credentials.auth {
         println!("  Email: {email}");
     }
-    println!("\nRun `omni-dev atlassian auth status` to verify.");
+    println!("\nRun `jiraiya auth status` to verify.");
     Ok(())
 }
 
@@ -133,12 +133,12 @@ impl LogoutCommand {
 
 /// Removes Atlassian credential keys from an explicit settings-file path and
 /// profile so tests inject both instead of mutating `HOME` /
-/// `OMNI_DEV_PROFILE` (issue #1030).
+/// `JIRAIYA_PROFILE` (issue #1030).
 fn run_logout(settings_path: &std::path::Path, profile: Option<&str>) -> Result<()> {
     let removed = auth::remove_credentials_at(settings_path, profile)?;
     if removed {
         println!(
-            "Atlassian credentials removed from ~/.omni-dev/settings.json{}",
+            "Atlassian credentials removed from ~/.jiraiya/settings.json{}",
             profile_suffix(profile)
         );
     } else {
@@ -286,7 +286,7 @@ mod tests {
     fn temp_settings() -> (tempfile::TempDir, std::path::PathBuf) {
         std::fs::create_dir_all("tmp").ok();
         let dir = tempfile::TempDir::new_in("tmp").unwrap();
-        let path = dir.path().join(".omni-dev").join("settings.json");
+        let path = dir.path().join(".jiraiya").join("settings.json");
         (dir, path)
     }
 
@@ -374,7 +374,7 @@ mod tests {
             ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL,
         };
         let (dir, settings_path) = temp_settings();
-        std::fs::create_dir_all(dir.path().join(".omni-dev")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".jiraiya")).unwrap();
         std::fs::write(
             &settings_path,
             r#"{"env": {
@@ -406,7 +406,7 @@ mod tests {
     fn run_logout_with_profile_removes_profile_credentials_and_keeps_base() {
         use crate::atlassian::auth::ATLASSIAN_EMAIL;
         let (dir, settings_path) = temp_settings();
-        std::fs::create_dir_all(dir.path().join(".omni-dev")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".jiraiya")).unwrap();
         std::fs::write(
             &settings_path,
             r#"{
@@ -433,7 +433,7 @@ mod tests {
         use crate::atlassian::auth::ATLASSIAN_EMAIL;
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let dir = guard.clear_credentials();
-        let omni_dir = dir.path().join(".omni-dev");
+        let omni_dir = dir.path().join(".jiraiya");
         std::fs::create_dir_all(&omni_dir).unwrap();
         let settings_path = omni_dir.join("settings.json");
         std::fs::write(
@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// `LogoutCommand::execute` resolves the settings path from `HOME` and the
-    /// profile from `OMNI_DEV_PROFILE`, so this one test redirects both under
+    /// profile from `JIRAIYA_PROFILE`, so this one test redirects both under
     /// the shared [`crate::atlassian::auth::test_util::EnvGuard`]; every other
     /// logout test injects them into `run_logout` (issue #1030).
     #[test]
@@ -463,7 +463,7 @@ mod tests {
         use crate::atlassian::auth::ATLASSIAN_EMAIL;
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
         let dir = guard.clear_credentials();
-        let omni_dir = dir.path().join(".omni-dev");
+        let omni_dir = dir.path().join(".jiraiya");
         std::fs::create_dir_all(&omni_dir).unwrap();
         let settings_path = omni_dir.join("settings.json");
         std::fs::write(

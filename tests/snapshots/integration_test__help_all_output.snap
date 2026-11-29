@@ -3,47 +3,31 @@ source: tests/integration_test.rs
 assertion_line: 18
 expression: help_output
 ---
-omni-dev - AI-powered git commit rewriter, PR generator, and MCP server for Jira, Confluence, and Datadog.
+jiraiya - CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
 
-AI-powered git commit rewriter, PR generator, and MCP server for Jira, Confluence, and Datadog.
+CLI and MCP server for Jira and Confluence, reading and writing them as JFM markdown.
 
-Usage: omni-dev [OPTIONS] <COMMAND>
-
-Commands:
-  atlassian  Atlassian: JIRA and Confluence operations
-  log        Search the local invocation + HTTP request log
-  resources  Embedded reference resources (specs, etc.)
-  help-all   Displays comprehensive help for all commands
-  help       Print this message or the help of the given subcommand(s)
-
-Options:
-      --profile <NAME>  Selects a named credential/config profile from `~/.omni-dev/settings.json` (AWS-CLI style)
-  -h, --help            Print help (see more with '--help')
-  -V, --version         Print version
-
-
-================================================================================
-
-omni-dev atlassian - Atlassian: JIRA and Confluence operations
-
-Atlassian: JIRA and Confluence operations
-
-Usage: atlassian <COMMAND>
+Usage: jiraiya [OPTIONS] <COMMAND>
 
 Commands:
   jira        JIRA issue management, search, agile boards, and more
   confluence  Confluence page management, search, and more
   convert     Converts between JFM markdown and ADF JSON
   auth        Manages Atlassian Cloud credentials
+  log         Search the local invocation + HTTP request log
+  resources   Embedded reference resources (specs, etc.)
+  help-all    Displays comprehensive help for all commands
   help        Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+      --profile <NAME>  Selects a named credential/config profile from `~/.jiraiya/settings.json` (AWS-CLI style)
+  -h, --help            Print help (see more with '--help')
+  -V, --version         Print version
 
 
 ================================================================================
 
-omni-dev atlassian auth - Manages Atlassian Cloud credentials
+jiraiya auth - Manages Atlassian Cloud credentials
 
 Manages Atlassian Cloud credentials
 
@@ -61,7 +45,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian auth login - Configures Atlassian credentials interactively
+jiraiya auth login - Configures Atlassian credentials interactively
 
 Configures Atlassian credentials interactively
 
@@ -74,7 +58,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian auth logout - Removes Atlassian credentials from settings.json
+jiraiya auth logout - Removes Atlassian credentials from settings.json
 
 Removes Atlassian credentials from settings.json
 
@@ -86,7 +70,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian auth status - Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool)
+jiraiya auth status - Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool)
 
 Shows the current authentication status (mirrors the `atlassian_auth_status` MCP tool)
 
@@ -100,7 +84,22 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence - Confluence page management, search, and more
+jiraiya completions - Generates shell completion scripts
+
+Generates shell completion scripts
+
+Usage: completions <SHELL>
+
+Arguments:
+  <SHELL>  Target shell (`bash`, `elvish`, `fish`, `powershell`, `zsh`) [possible values: bash, elvish, fish, powershell, zsh]
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence - Confluence page management, search, and more
 
 Confluence page management, search, and more
 
@@ -135,7 +134,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment - Manages attachments on Confluence pages
+jiraiya confluence attachment - Manages attachments on Confluence pages
 
 Manages attachments on Confluence pages
 
@@ -155,7 +154,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment delete - Deletes an attachment by ID (mirrors the `confluence_attachment_delete` MCP tool)
+jiraiya confluence attachment delete - Deletes an attachment by ID (mirrors the `confluence_attachment_delete` MCP tool)
 
 Deletes an attachment by ID (mirrors the `confluence_attachment_delete` MCP tool)
 
@@ -173,7 +172,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment download - Downloads an attachment binary by ID (mirrors the `confluence_attachment_download` MCP tool)
+jiraiya confluence attachment download - Downloads an attachment binary by ID (mirrors the `confluence_attachment_download` MCP tool)
 
 Downloads an attachment binary by ID (mirrors the `confluence_attachment_download` MCP tool)
 
@@ -189,7 +188,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment list - Lists attachments on a Confluence page (mirrors the `confluence_attachment_list` MCP tool)
+jiraiya confluence attachment list - Lists attachments on a Confluence page (mirrors the `confluence_attachment_list` MCP tool)
 
 Lists attachments on a Confluence page (mirrors the `confluence_attachment_list` MCP tool)
 
@@ -207,7 +206,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment update - Uploads a new binary version of an existing attachment (mirrors the `confluence_attachment_update` MCP tool)
+jiraiya confluence attachment update - Uploads a new binary version of an existing attachment (mirrors the `confluence_attachment_update` MCP tool)
 
 Uploads a new binary version of an existing attachment (mirrors the `confluence_attachment_update` MCP tool)
 
@@ -227,7 +226,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence attachment upload - Uploads a file as an attachment to a Confluence page (mirrors the `confluence_attachment_upload` MCP tool)
+jiraiya confluence attachment upload - Uploads a file as an attachment to a Confluence page (mirrors the `confluence_attachment_upload` MCP tool)
 
 Uploads a file as an attachment to a Confluence page (mirrors the `confluence_attachment_upload` MCP tool)
 
@@ -246,7 +245,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence children - Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
+jiraiya confluence children - Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
 
 Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
 
@@ -265,7 +264,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment - Manages comments on a Confluence page
+jiraiya confluence comment - Manages comments on a Confluence page
 
 Manages comments on a Confluence page
 
@@ -290,7 +289,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment add - Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
+jiraiya confluence comment add - Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
 
 Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
 
@@ -307,7 +306,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment add-inline - Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
+jiraiya confluence comment add-inline - Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
 
 Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
 
@@ -326,7 +325,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment audit - Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool)
+jiraiya confluence comment audit - Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool)
 
 Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool)
 
@@ -342,7 +341,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment delete - Deletes a comment (mirrors the `confluence_comment_delete` MCP tool)
+jiraiya confluence comment delete - Deletes a comment (mirrors the `confluence_comment_delete` MCP tool)
 
 Deletes a comment (mirrors the `confluence_comment_delete` MCP tool)
 
@@ -360,7 +359,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment edit - Edits an existing comment's body (mirrors the `confluence_comment_edit` MCP tool)
+jiraiya confluence comment edit - Edits an existing comment's body (mirrors the `confluence_comment_edit` MCP tool)
 
 Edits an existing comment's body (mirrors the `confluence_comment_edit` MCP tool)
 
@@ -378,7 +377,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment list - Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
+jiraiya confluence comment list - Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
 
 Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
 
@@ -396,7 +395,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment reanchor - Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool)
+jiraiya confluence comment reanchor - Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool)
 
 Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool)
 
@@ -416,7 +415,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment reopen - Reopens a resolved inline comment (mirrors the `confluence_comment_reopen` MCP tool)
+jiraiya confluence comment reopen - Reopens a resolved inline comment (mirrors the `confluence_comment_reopen` MCP tool)
 
 Reopens a resolved inline comment (mirrors the `confluence_comment_reopen` MCP tool)
 
@@ -431,7 +430,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment replies - Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool)
+jiraiya confluence comment replies - Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool)
 
 Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool)
 
@@ -449,7 +448,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence comment resolve - Resolves an inline comment (mirrors the `confluence_comment_resolve` MCP tool)
+jiraiya confluence comment resolve - Resolves an inline comment (mirrors the `confluence_comment_resolve` MCP tool)
 
 Resolves an inline comment (mirrors the `confluence_comment_resolve` MCP tool)
 
@@ -464,7 +463,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence compare - Compares two versions of a Confluence page (structural diff)
+jiraiya confluence compare - Compares two versions of a Confluence page (structural diff)
 
 Compares two versions of a Confluence page (structural diff)
 
@@ -481,7 +480,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence compare run - Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
+jiraiya confluence compare run - Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
 
 Diff two versions of a Confluence page (mirrors the `confluence_compare` MCP tool)
 
@@ -515,7 +514,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence compare section - Drill in to a section diff using a cursor from a prior `run` (mirrors the `confluence_compare_section` MCP tool)
+jiraiya confluence compare section - Drill in to a section diff using a cursor from a prior `run` (mirrors the `confluence_compare_section` MCP tool)
 
 Drill in to a section diff using a cursor from a prior `run` (mirrors the `confluence_compare_section` MCP tool)
 
@@ -529,7 +528,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence copy - Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
+jiraiya confluence copy - Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
 
 Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
 
@@ -546,7 +545,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence create - Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
+jiraiya confluence create - Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
 
 Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
 
@@ -566,7 +565,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence delete - Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
+jiraiya confluence delete - Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
 
 Deletes a Confluence page (mirrors the `confluence_delete` MCP tool)
 
@@ -584,7 +583,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence download - Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
+jiraiya confluence download - Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
 
 Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
 
@@ -608,7 +607,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence edit - Interactive fetch-edit-push cycle for a Confluence page
+jiraiya confluence edit - Interactive fetch-edit-push cycle for a Confluence page
 
 Interactive fetch-edit-push cycle for a Confluence page
 
@@ -623,7 +622,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence history - Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
+jiraiya confluence history - Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
 
 Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
 
@@ -641,7 +640,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence label - Manages labels on Confluence pages
+jiraiya confluence label - Manages labels on Confluence pages
 
 Manages labels on Confluence pages
 
@@ -659,7 +658,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence label add - Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
+jiraiya confluence label add - Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
 
 Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
 
@@ -675,7 +674,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence label list - Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
+jiraiya confluence label list - Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
 
 Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
 
@@ -691,7 +690,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence label remove - Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
+jiraiya confluence label remove - Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
 
 Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
 
@@ -709,7 +708,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence move - Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
+jiraiya confluence move - Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
 
 Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
 
@@ -726,7 +725,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence read - Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
+jiraiya confluence read - Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
 
 Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
 
@@ -744,7 +743,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence restriction - Manages read/update restrictions on Confluence pages
+jiraiya confluence restriction - Manages read/update restrictions on Confluence pages
 
 Manages read/update restrictions on Confluence pages
 
@@ -762,7 +761,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence restriction get - Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
+jiraiya confluence restriction get - Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
 
 Shows the current restrictions on a page (mirrors the `confluence_restriction_get` MCP tool)
 
@@ -777,7 +776,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence restriction grant - Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool)
+jiraiya confluence restriction grant - Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool)
 
 Grants a user or group a restriction for an operation (mirrors the `confluence_restriction_grant` MCP tool)
 
@@ -795,7 +794,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence restriction revoke - Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool)
+jiraiya confluence restriction revoke - Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool)
 
 Revokes a user's or group's restriction for an operation (mirrors the `confluence_restriction_revoke` MCP tool)
 
@@ -813,7 +812,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence search - Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
+jiraiya confluence search - Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
 
 Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
 
@@ -830,7 +829,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence space - Confluence space operations
+jiraiya confluence space - Confluence space operations
 
 Confluence space operations
 
@@ -847,7 +846,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence space list - Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool)
+jiraiya confluence space list - Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool)
 
 Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool)
 
@@ -865,7 +864,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence space pages - Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool)
+jiraiya confluence space pages - Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool)
 
 Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool)
 
@@ -885,7 +884,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence user - Confluence user operations
+jiraiya confluence user - Confluence user operations
 
 Confluence user operations
 
@@ -902,7 +901,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
+jiraiya confluence user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
 Resolves account IDs to user records — the reverse of `search` (mirrors the `confluence_user_get` MCP tool)
 
@@ -916,7 +915,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence user search - Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
+jiraiya confluence user search - Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
 
 Searches Confluence users by display name or email (mirrors the `confluence_user_search` MCP tool)
 
@@ -931,7 +930,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence watcher - Manages watchers on Confluence pages
+jiraiya confluence watcher - Manages watchers on Confluence pages
 
 Manages watchers on Confluence pages
 
@@ -949,7 +948,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence watcher add - Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
+jiraiya confluence watcher add - Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
 
 Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
 
@@ -965,7 +964,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence watcher remove - Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
+jiraiya confluence watcher remove - Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
 
 Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
 
@@ -981,7 +980,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence watcher status - Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
+jiraiya confluence watcher status - Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
 
 Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
 
@@ -997,7 +996,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian confluence write - Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
+jiraiya confluence write - Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
 
 Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
 
@@ -1016,7 +1015,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian convert - Converts between JFM markdown and ADF JSON
+jiraiya convert - Converts between JFM markdown and ADF JSON
 
 Converts between JFM markdown and ADF JSON
 
@@ -1033,7 +1032,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian convert from-adf - Converts ADF JSON to JFM markdown (mirrors the `atlassian_convert` MCP tool)
+jiraiya convert from-adf - Converts ADF JSON to JFM markdown (mirrors the `atlassian_convert` MCP tool)
 
 Converts ADF JSON to JFM markdown (mirrors the `atlassian_convert` MCP tool)
 
@@ -1049,7 +1048,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian convert to-adf - Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
+jiraiya convert to-adf - Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
 
 Converts JFM markdown to ADF JSON (mirrors the `atlassian_convert` MCP tool)
 
@@ -1066,7 +1065,19 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira - JIRA issue management, search, agile boards, and more
+jiraiya help-all - Displays comprehensive help for all commands
+
+Displays comprehensive help for all commands
+
+Usage: help-all
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira - JIRA issue management, search, agile boards, and more
 
 JIRA issue management, search, agile boards, and more
 
@@ -1104,7 +1115,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira attachment - Downloads JIRA issue attachments
+jiraiya jira attachment - Downloads JIRA issue attachments
 
 Downloads JIRA issue attachments
 
@@ -1123,7 +1134,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira attachment delete - Deletes an attachment by ID (mirrors the `jira_attachment_delete` MCP tool)
+jiraiya jira attachment delete - Deletes an attachment by ID (mirrors the `jira_attachment_delete` MCP tool)
 
 Deletes an attachment by ID (mirrors the `jira_attachment_delete` MCP tool)
 
@@ -1140,7 +1151,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira attachment download - Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool)
+jiraiya jira attachment download - Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool)
 
 Downloads all attachments (or filtered by pattern) (mirrors the `jira_attachment_download` MCP tool)
 
@@ -1157,7 +1168,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira attachment images - Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
+jiraiya jira attachment images - Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
 
 Downloads only image attachments (mirrors the `jira_attachment_images` MCP tool)
 
@@ -1173,7 +1184,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira attachment upload - Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
+jiraiya jira attachment upload - Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
 
 Uploads one or more files as attachments to an issue (mirrors the `jira_attachment_upload` MCP tool)
 
@@ -1189,7 +1200,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira board - Manages JIRA agile boards
+jiraiya jira board - Manages JIRA agile boards
 
 Manages JIRA agile boards
 
@@ -1206,7 +1217,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira board issues - Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
+jiraiya jira board issues - Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
 
 Lists issues on a board (mirrors the `jira_board_issues` MCP tool)
 
@@ -1222,7 +1233,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira board list - Lists agile boards (mirrors the `jira_board_list` MCP tool)
+jiraiya jira board list - Lists agile boards (mirrors the `jira_board_list` MCP tool)
 
 Lists agile boards (mirrors the `jira_board_list` MCP tool)
 
@@ -1238,7 +1249,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira changelog - Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
+jiraiya jira changelog - Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
 
 Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
 
@@ -1255,7 +1266,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira comment - Manages comments on a JIRA issue
+jiraiya jira comment - Manages comments on a JIRA issue
 
 Manages comments on a JIRA issue
 
@@ -1274,7 +1285,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira comment add - Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`)
+jiraiya jira comment add - Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`)
 
 Adds a comment to a JIRA issue (mirrors the `jira_comment` MCP tool with `action: add`)
 
@@ -1291,7 +1302,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira comment delete - Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool)
+jiraiya jira comment delete - Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool)
 
 Deletes a comment from a JIRA issue (mirrors the `jira_comment_delete` MCP tool)
 
@@ -1309,7 +1320,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira comment edit - Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool)
+jiraiya jira comment edit - Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool)
 
 Edits an existing comment on a JIRA issue (mirrors the `jira_comment_edit` MCP tool)
 
@@ -1333,7 +1344,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira comment list - Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action: list`)
+jiraiya jira comment list - Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action: list`)
 
 Lists comments on a JIRA issue (mirrors the `jira_comment` MCP tool with `action: list`)
 
@@ -1350,7 +1361,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira component - Manages JIRA project components
+jiraiya jira component - Manages JIRA project components
 
 Manages JIRA project components
 
@@ -1369,7 +1380,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira component create - Creates a new project component (mirrors the `jira_component_create` MCP tool)
+jiraiya jira component create - Creates a new project component (mirrors the `jira_component_create` MCP tool)
 
 Creates a new project component (mirrors the `jira_component_create` MCP tool)
 
@@ -1384,7 +1395,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira component delete - Deletes a component (mirrors the `jira_component_delete` MCP tool)
+jiraiya jira component delete - Deletes a component (mirrors the `jira_component_delete` MCP tool)
 
 Deletes a component (mirrors the `jira_component_delete` MCP tool)
 
@@ -1406,7 +1417,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira component list - Lists components for a project (mirrors the `jira_component_list` MCP tool)
+jiraiya jira component list - Lists components for a project (mirrors the `jira_component_list` MCP tool)
 
 Lists components for a project (mirrors the `jira_component_list` MCP tool)
 
@@ -1420,7 +1431,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira component update - Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
+jiraiya jira component update - Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
 
 Updates a component's name/description (mirrors the `jira_component_update` MCP tool)
 
@@ -1437,7 +1448,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira create - Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
+jiraiya jira create - Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
 
 Creates a new JIRA issue (mirrors the `jira_create` MCP tool)
 
@@ -1473,7 +1484,7 @@ ADF INPUT (--format adf):
 
 ================================================================================
 
-omni-dev atlassian jira delete - Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
+jiraiya jira delete - Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
 
 Deletes a JIRA issue (mirrors the `jira_delete` MCP tool)
 
@@ -1490,7 +1501,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira dev - Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
+jiraiya jira dev - Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
 
 Shows development status (linked PRs, branches, repositories) for a JIRA issue (mirrors the `jira_dev` MCP tool)
 
@@ -1509,7 +1520,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira edit - Interactive fetch-edit-push cycle for a JIRA issue
+jiraiya jira edit - Interactive fetch-edit-push cycle for a JIRA issue
 
 Interactive fetch-edit-push cycle for a JIRA issue
 
@@ -1524,7 +1535,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira field - Manages JIRA field definitions and options
+jiraiya jira field - Manages JIRA field definitions and options
 
 Manages JIRA field definitions and options
 
@@ -1541,7 +1552,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira field list - Lists all field definitions (mirrors the `jira_field_list` MCP tool)
+jiraiya jira field list - Lists all field definitions (mirrors the `jira_field_list` MCP tool)
 
 Lists all field definitions (mirrors the `jira_field_list` MCP tool)
 
@@ -1555,7 +1566,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira field options - Shows options for a custom field (mirrors the `jira_field_options` MCP tool)
+jiraiya jira field options - Shows options for a custom field (mirrors the `jira_field_options` MCP tool)
 
 Shows options for a custom field (mirrors the `jira_field_options` MCP tool)
 
@@ -1570,7 +1581,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira label - Adds or removes labels on a JIRA issue incrementally
+jiraiya jira label - Adds or removes labels on a JIRA issue incrementally
 
 Adds or removes labels on a JIRA issue incrementally
 
@@ -1587,7 +1598,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira label add - Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool)
+jiraiya jira label add - Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool)
 
 Adds one or more labels to a JIRA issue (mirrors the `jira_label_add` MCP tool)
 
@@ -1603,7 +1614,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira label remove - Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MCP tool)
+jiraiya jira label remove - Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MCP tool)
 
 Removes one or more labels from a JIRA issue (mirrors the `jira_label_remove` MCP tool)
 
@@ -1619,7 +1630,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link - Manages JIRA issue links
+jiraiya jira link - Manages JIRA issue links
 
 Manages JIRA issue links
 
@@ -1640,7 +1651,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link create - Creates a link between two issues (mirrors the `jira_link_create` MCP tool)
+jiraiya jira link create - Creates a link between two issues (mirrors the `jira_link_create` MCP tool)
 
 Creates a link between two issues (mirrors the `jira_link_create` MCP tool)
 
@@ -1655,7 +1666,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link list - Lists links on a JIRA issue (mirrors the `jira_link_list` MCP tool)
+jiraiya jira link list - Lists links on a JIRA issue (mirrors the `jira_link_list` MCP tool)
 
 Lists links on a JIRA issue (mirrors the `jira_link_list` MCP tool)
 
@@ -1671,7 +1682,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link parent - Sets an issue's parent — Epic → Story or Story → Sub-task (mirrors the `jira_link_parent` MCP tool)
+jiraiya jira link parent - Sets an issue's parent — Epic → Story or Story → Sub-task (mirrors the `jira_link_parent` MCP tool)
 
 Sets an issue's parent — Epic → Story or Story → Sub-task (mirrors the `jira_link_parent` MCP tool)
 
@@ -1685,7 +1696,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link remote - Manages remote (external URL) issue links
+jiraiya jira link remote - Manages remote (external URL) issue links
 
 Manages remote (external URL) issue links
 
@@ -1703,7 +1714,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link remote create - Adds a remote (external URL) link to a JIRA issue (mirrors the `jira_link_remote_create` MCP tool)
+jiraiya jira link remote create - Adds a remote (external URL) link to a JIRA issue (mirrors the `jira_link_remote_create` MCP tool)
 
 Adds a remote (external URL) link to a JIRA issue (mirrors the `jira_link_remote_create` MCP tool)
 
@@ -1723,7 +1734,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link remote delete - Deletes a remote (external URL) link from a JIRA issue (mirrors the `jira_link_remote_delete` MCP tool)
+jiraiya jira link remote delete - Deletes a remote (external URL) link from a JIRA issue (mirrors the `jira_link_remote_delete` MCP tool)
 
 Deletes a remote (external URL) link from a JIRA issue (mirrors the `jira_link_remote_delete` MCP tool)
 
@@ -1741,7 +1752,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link remote list - Lists remote (external URL) links on a JIRA issue (mirrors the `jira_link_remote_list` MCP tool)
+jiraiya jira link remote list - Lists remote (external URL) links on a JIRA issue (mirrors the `jira_link_remote_list` MCP tool)
 
 Lists remote (external URL) links on a JIRA issue (mirrors the `jira_link_remote_list` MCP tool)
 
@@ -1757,7 +1768,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link remove - Removes an issue link by ID (mirrors the `jira_link_remove` MCP tool)
+jiraiya jira link remove - Removes an issue link by ID (mirrors the `jira_link_remove` MCP tool)
 
 Removes an issue link by ID (mirrors the `jira_link_remove` MCP tool)
 
@@ -1772,7 +1783,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira link types - Lists available issue link types (mirrors the `jira_link_types` MCP tool)
+jiraiya jira link types - Lists available issue link types (mirrors the `jira_link_types` MCP tool)
 
 Lists available issue link types (mirrors the `jira_link_types` MCP tool)
 
@@ -1785,7 +1796,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira project - Lists JIRA projects
+jiraiya jira project - Lists JIRA projects
 
 Lists JIRA projects
 
@@ -1802,7 +1813,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira project create-meta - Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
+jiraiya jira project create-meta - Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
 
 Shows the create-screen fields for a project + issue type (mirrors the `jira_project_create_meta` MCP tool)
 
@@ -1817,7 +1828,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira project list - Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
+jiraiya jira project list - Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
 
 Lists all accessible JIRA projects (mirrors the `jira_project_list` MCP tool)
 
@@ -1831,7 +1842,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira read - Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool)
+jiraiya jira read - Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool)
 
 Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON (mirrors the `jira_read` MCP tool)
 
@@ -1850,7 +1861,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira search - Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
+jiraiya jira search - Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
 
 Searches JIRA issues using JQL (mirrors the `jira_search` MCP tool)
 
@@ -1868,7 +1879,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint - Manages JIRA agile sprints
+jiraiya jira sprint - Manages JIRA agile sprints
 
 Manages JIRA agile sprints
 
@@ -1889,7 +1900,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint add - Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
+jiraiya jira sprint add - Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
 
 Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
 
@@ -1903,7 +1914,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint create - Creates a new sprint (mirrors the `jira_sprint_create` MCP tool)
+jiraiya jira sprint create - Creates a new sprint (mirrors the `jira_sprint_create` MCP tool)
 
 Creates a new sprint (mirrors the `jira_sprint_create` MCP tool)
 
@@ -1920,7 +1931,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint delete - Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool)
+jiraiya jira sprint delete - Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool)
 
 Deletes a sprint (mirrors the `jira_sprint_delete` MCP tool)
 
@@ -1935,7 +1946,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint issues - Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool)
+jiraiya jira sprint issues - Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool)
 
 Lists issues in a sprint (mirrors the `jira_sprint_issues` MCP tool)
 
@@ -1951,7 +1962,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint list - Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool)
+jiraiya jira sprint list - Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool)
 
 Lists sprints for a board (mirrors the `jira_sprint_list` MCP tool)
 
@@ -1967,7 +1978,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira sprint update - Updates an existing sprint (mirrors the `jira_sprint_update` MCP tool)
+jiraiya jira sprint update - Updates an existing sprint (mirrors the `jira_sprint_update` MCP tool)
 
 Updates an existing sprint (mirrors the `jira_sprint_update` MCP tool)
 
@@ -1985,7 +1996,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira transition - Lists or executes workflow transitions on a JIRA issue
+jiraiya jira transition - Lists or executes workflow transitions on a JIRA issue
 
 Lists or executes workflow transitions on a JIRA issue
 
@@ -2002,7 +2013,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira transition execute - Executes a workflow transition on a JIRA issue (mirrors the `jira_transition` MCP tool)
+jiraiya jira transition execute - Executes a workflow transition on a JIRA issue (mirrors the `jira_transition` MCP tool)
 
 Executes a workflow transition on a JIRA issue (mirrors the `jira_transition` MCP tool)
 
@@ -2021,7 +2032,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira transition list - Lists workflow transitions available from the issue's current status (mirrors the `jira_transition_list` MCP tool)
+jiraiya jira transition list - Lists workflow transitions available from the issue's current status (mirrors the `jira_transition_list` MCP tool)
 
 Lists workflow transitions available from the issue's current status (mirrors the `jira_transition_list` MCP tool)
 
@@ -2037,7 +2048,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira user - JIRA user operations (search by name or email)
+jiraiya jira user - JIRA user operations (search by name or email)
 
 JIRA user operations (search by name or email)
 
@@ -2054,7 +2065,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
+jiraiya jira user get - Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
 
 Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
 
@@ -2068,7 +2079,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira user search - Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
+jiraiya jira user search - Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
 
 Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
 
@@ -2083,7 +2094,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version - Manages JIRA project versions (release versions)
+jiraiya jira version - Manages JIRA project versions (release versions)
 
 Manages JIRA project versions (release versions)
 
@@ -2104,7 +2115,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version archive - Archives a version (mirrors the `jira_version_archive` MCP tool)
+jiraiya jira version archive - Archives a version (mirrors the `jira_version_archive` MCP tool)
 
 Archives a version (mirrors the `jira_version_archive` MCP tool)
 
@@ -2119,7 +2130,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version create - Creates a new project version (mirrors the `jira_version_create` MCP tool)
+jiraiya jira version create - Creates a new project version (mirrors the `jira_version_create` MCP tool)
 
 Creates a new project version (mirrors the `jira_version_create` MCP tool)
 
@@ -2138,7 +2149,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version delete - Deletes a version (mirrors the `jira_version_delete` MCP tool)
+jiraiya jira version delete - Deletes a version (mirrors the `jira_version_delete` MCP tool)
 
 Deletes a version (mirrors the `jira_version_delete` MCP tool)
 
@@ -2162,7 +2173,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version list - Lists versions for a project (mirrors the `jira_version_list` MCP tool)
+jiraiya jira version list - Lists versions for a project (mirrors the `jira_version_list` MCP tool)
 
 Lists versions for a project (mirrors the `jira_version_list` MCP tool)
 
@@ -2180,7 +2191,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version release - Marks a version as released (mirrors the `jira_version_release` MCP tool)
+jiraiya jira version release - Marks a version as released (mirrors the `jira_version_release` MCP tool)
 
 Marks a version as released (mirrors the `jira_version_release` MCP tool)
 
@@ -2196,7 +2207,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira version rename - Renames a version (mirrors the `jira_version_rename` MCP tool)
+jiraiya jira version rename - Renames a version (mirrors the `jira_version_rename` MCP tool)
 
 Renames a version (mirrors the `jira_version_rename` MCP tool)
 
@@ -2213,7 +2224,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira watcher - Manages watchers on a JIRA issue
+jiraiya jira watcher - Manages watchers on a JIRA issue
 
 Manages watchers on a JIRA issue
 
@@ -2231,7 +2242,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira watcher add - Adds a user as a watcher on an issue (mirrors the `jira_watcher_add` MCP tool)
+jiraiya jira watcher add - Adds a user as a watcher on an issue (mirrors the `jira_watcher_add` MCP tool)
 
 Adds a user as a watcher on an issue (mirrors the `jira_watcher_add` MCP tool)
 
@@ -2247,7 +2258,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira watcher list - Lists current watchers on an issue (mirrors the `jira_watcher_list` MCP tool)
+jiraiya jira watcher list - Lists current watchers on an issue (mirrors the `jira_watcher_list` MCP tool)
 
 Lists current watchers on an issue (mirrors the `jira_watcher_list` MCP tool)
 
@@ -2263,7 +2274,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira watcher remove - Removes a user from watchers on an issue (mirrors the `jira_watcher_remove` MCP tool)
+jiraiya jira watcher remove - Removes a user from watchers on an issue (mirrors the `jira_watcher_remove` MCP tool)
 
 Removes a user from watchers on an issue (mirrors the `jira_watcher_remove` MCP tool)
 
@@ -2281,7 +2292,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira worklog - Manages worklogs (time tracking) on a JIRA issue
+jiraiya jira worklog - Manages worklogs (time tracking) on a JIRA issue
 
 Manages worklogs (time tracking) on a JIRA issue
 
@@ -2300,7 +2311,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira worklog add - Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
+jiraiya jira worklog add - Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
 
 Adds a worklog entry to a JIRA issue (mirrors the `jira_worklog_add` MCP tool)
 
@@ -2318,7 +2329,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira worklog delete - Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP tool)
+jiraiya jira worklog delete - Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP tool)
 
 Deletes a worklog entry from a JIRA issue (mirrors the `jira_worklog_delete` MCP tool)
 
@@ -2336,7 +2347,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira worklog edit - Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool)
+jiraiya jira worklog edit - Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool)
 
 Edits a worklog entry on a JIRA issue (mirrors the `jira_worklog_update` MCP tool)
 
@@ -2355,7 +2366,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira worklog list - Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
+jiraiya jira worklog list - Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
 
 Lists worklogs on a JIRA issue (mirrors the `jira_worklog_list` MCP tool)
 
@@ -2372,7 +2383,7 @@ Options:
 
 ================================================================================
 
-omni-dev atlassian jira write - Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
+jiraiya jira write - Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
 
 Pushes content to a JIRA issue (mirrors the `jira_write` MCP tool)
 
@@ -2385,7 +2396,7 @@ Arguments:
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
-      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `"-1"` triggers JIRA automatic assignment. Use `omni-dev atlassian jira user search` to resolve a name or email to an `accountId`
+      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `"-1"` triggers JIRA automatic assignment. Use `jiraiya jira user search` to resolve a name or email to an `accountId`
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. Same conventions as `--assignee`
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. Values are parsed as YAML scalars (numbers, bools) when possible, falling back to strings. Array fields (labels, components, versions) accept comma-separated values (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Overrides values from the frontmatter `custom_fields:` map for the same name
       --force                   Skips the confirmation prompt
@@ -2395,34 +2406,7 @@ Options:
 
 ================================================================================
 
-omni-dev completions - Generates shell completion scripts
-
-Generates shell completion scripts
-
-Usage: completions <SHELL>
-
-Arguments:
-  <SHELL>  Target shell (`bash`, `elvish`, `fish`, `powershell`, `zsh`) [possible values: bash, elvish, fish, powershell, zsh]
-
-Options:
-  -h, --help  Print help
-
-
-================================================================================
-
-omni-dev help-all - Displays comprehensive help for all commands
-
-Displays comprehensive help for all commands
-
-Usage: help-all
-
-Options:
-  -h, --help  Print help
-
-
-================================================================================
-
-omni-dev log - Search the local invocation + HTTP request log
+jiraiya log - Search the local invocation + HTTP request log
 
 Search the local invocation + HTTP request log
 
@@ -2447,13 +2431,13 @@ Options:
   -o, --output <OUTPUT>    Output format [default: oneline] [possible values: oneline, json, full]
   -n, --limit <N>          Show at most N (most recent) matching records
   -f, --follow             Follow the log, printing new matching records as they are appended
-      --audit              Read the fail-closed audit log (`audit.jsonl`) instead of the best-effort request log — the leased-write lifecycle and refusal trail ([ADR-0080](../../docs/adrs/adr-0080.md) §11), not subject to `OMNI_DEV_LOG_DISABLE`, rotation or `prune`. Every filter, the `--query` mini-language and all three output formats apply unchanged; only the file being read differs
+      --audit              Read the fail-closed audit log (`audit.jsonl`) instead of the best-effort request log — the leased-write lifecycle and refusal trail ([ADR-0080](../../docs/adrs/adr-0080.md) §11), not subject to `JIRAIYA_LOG_DISABLE`, rotation or `prune`. Every filter, the `--query` mini-language and all three output formats apply unchanged; only the file being read differs
   -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
 
-omni-dev log prune - Prune old records to bound the log's on-disk growth
+jiraiya log prune - Prune old records to bound the log's on-disk growth
 
 Prune old records to bound the log's on-disk growth
 
@@ -2469,7 +2453,7 @@ Options:
 
 ================================================================================
 
-omni-dev resources - Embedded reference resources (specs, etc.)
+jiraiya resources - Embedded reference resources (specs, etc.)
 
 Embedded reference resources (specs, etc.)
 
@@ -2486,7 +2470,7 @@ Options:
 
 ================================================================================
 
-omni-dev resources list - List every embedded resource id, one per line
+jiraiya resources list - List every embedded resource id, one per line
 
 List every embedded resource id, one per line
 
@@ -2498,14 +2482,14 @@ Options:
 
 ================================================================================
 
-omni-dev resources show - Print the raw content of an embedded resource to stdout
+jiraiya resources show - Print the raw content of an embedded resource to stdout
 
 Print the raw content of an embedded resource to stdout
 
 Usage: show <ID>
 
 Arguments:
-  <ID>  Resource id. Accepts `specs/jfm` or `omni-dev://specs/jfm` (the `omni-dev://` scheme is stripped before lookup)
+  <ID>  Resource id. Accepts `specs/jfm` or `jiraiya://specs/jfm` (the `jiraiya://` scheme is stripped before lookup)
 
 Options:
   -h, --help  Print help

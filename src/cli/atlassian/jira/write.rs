@@ -54,7 +54,7 @@ pub struct WriteCommand {
 
     /// Sets the assignee `accountId`. The empty string `""` clears the
     /// assignee; `"-1"` triggers JIRA automatic assignment. Use
-    /// `omni-dev atlassian jira user search` to resolve a name or email
+    /// `jiraiya jira user search` to resolve a name or email
     /// to an `accountId`.
     #[arg(long, value_name = "ACCOUNT_ID")]
     pub assignee: Option<String>,

@@ -41,7 +41,7 @@ use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::write_to_file_yaml;
-use super::server::OmniDevServer;
+use super::server::JiraiyaServer;
 
 // ── Parameter structs ───────────────────────────────────────────────
 
@@ -88,7 +88,7 @@ pub struct ConfluenceCreateParams {
     /// works. The `space_key`/`title`/`parent_id` parameters below still
     /// override their frontmatter counterparts (a warning is returned when they
     /// do); passing `content` together with `document` is an error. See resource
-    /// `omni-dev://specs/jfm`.
+    /// `jiraiya://specs/jfm`.
     #[serde(default)]
     pub document: Option<String>,
     /// Filesystem path the server reads the JFM `document` from, instead of
@@ -109,7 +109,7 @@ pub struct ConfluenceCreateParams {
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
     /// NOT Confluence wiki markup. Use `##` not `h2.`, triple-backtick fences
     /// not `{code}`, backtick inline code not `{{...}}`. Full reference:
-    /// MCP resource `omni-dev://specs/jfm`.
+    /// MCP resource `jiraiya://specs/jfm`.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the page body from, instead of
@@ -143,7 +143,7 @@ pub struct ConfluenceWriteParams {
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
     /// NOT Confluence wiki markup. Use `##` not `h2.`, triple-backtick fences
     /// not `{code}`, backtick inline code not `{{...}}`. Full reference:
-    /// MCP resource `omni-dev://specs/jfm`.
+    /// MCP resource `jiraiya://specs/jfm`.
     ///
     /// Preserve the `localId` attributes (and inline-comment anchor spans) from
     /// the original `confluence_read` output: they anchor inline comments and
@@ -834,7 +834,7 @@ fn resolve_output_dir(requested: Option<String>) -> Result<(PathBuf, Option<temp
         Ok((path, None))
     } else {
         let tmp = tempfile::Builder::new()
-            .prefix("omni-dev-confluence-download-")
+            .prefix("jiraiya-confluence-download-")
             .tempdir()
             .context("Failed to create download tempdir")?;
         let path = tmp.path().to_path_buf();
@@ -1421,7 +1421,7 @@ fn resolve_attachment_path(
         }
     } else {
         let tmp = tempfile::Builder::new()
-            .prefix("omni-dev-confluence-attachment-")
+            .prefix("jiraiya-confluence-attachment-")
             .tempdir()
             .context("Failed to create temp dir for attachment download")?;
         Ok(tmp.keep().join(attachment_filename(title, attachment_id)))
@@ -1451,7 +1451,7 @@ pub async fn delete_attachment_result(
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `confluence_tool_router` fn.
 #[tool_router(router = confluence_tool_router, vis = "pub")]
-impl OmniDevServer {
+impl JiraiyaServer {
     /// Tool: fetch a Confluence page as JFM markdown (default) or ADF JSON.
     #[tool(
         description = "Fetch a Confluence page by numeric ID (e.g. \"12345678\"). Returns JFM markdown by \
@@ -1471,7 +1471,7 @@ impl OmniDevServer {
                        comments use `confluence_comment_audit` / `confluence_comment_reanchor`. \
                        Any author/version metadata is returned as Atlassian account IDs — resolve them to \
                        display names with `confluence_user_get`. \
-                       Mirrors `omni-dev atlassian confluence read`."
+                       Mirrors `jiraiya confluence read`."
     )]
     pub async fn confluence_read(
         &self,
@@ -1496,7 +1496,7 @@ impl OmniDevServer {
                        titles, and space keys — feed an ID into `confluence_read` for the body. \
                        Use `confluence_children`/`confluence_space_pages` instead when you want to \
                        enumerate a known page tree or space rather than query by text. \
-                       Mirrors `omni-dev atlassian confluence search --cql`."
+                       Mirrors `jiraiya confluence search --cql`."
     )]
     pub async fn confluence_search(
         &self,
@@ -1518,14 +1518,14 @@ impl OmniDevServer {
                        read → edit → create round-trip. Explicit `space_key`/`title`/`parent_id` \
                        override frontmatter and a warning is returned when they do. JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
-                       `omni-dev://specs/jfm`. The `document`/`content` bodies each also accept a \
+                       `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
                        disk — prefer it when the body is already on disk, to avoid emitting a large \
                        body inline. Set `dry_run: true` first when uncertain about \
                        required fields or formatting — validates the input and returns the request \
                        that would be sent (method, path, body) without creating the page. \
                        Returns the new page's ID. \
-                       Mirrors `omni-dev atlassian confluence create` (and its `--dry-run`)."
+                       Mirrors `jiraiya confluence create` (and its `--dry-run`)."
     )]
     pub async fn confluence_create(
         &self,
@@ -1547,7 +1547,7 @@ impl OmniDevServer {
                        fresh body or send content produced with local IDs stripped (`atlassian_convert` \
                        with `strip_local_ids`). \
                        JFM is GitHub-style markdown, NOT Confluence wiki markup — see resource \
-                       `omni-dev://specs/jfm` for syntax. \
+                       `jiraiya://specs/jfm` for syntax. \
                        Provide the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. Prefer `content_path` when the body is \
                        already on disk: emitting a large body inline is slow, and pages routinely \
@@ -1555,7 +1555,7 @@ impl OmniDevServer {
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input and returns the request that would be \
                        sent (method, path, body) without updating the page. \
-                       Mirrors `omni-dev atlassian confluence write --force` (and `--dry-run`)."
+                       Mirrors `jiraiya confluence write --force` (and `--dry-run`)."
     )]
     pub async fn confluence_write(
         &self,
@@ -1578,7 +1578,7 @@ impl OmniDevServer {
     #[tool(
         description = "Delete a Confluence page. IRREVERSIBLE. Requires the caller to pass `confirm: true` \
                        to prevent accidental deletions. Set `purge: true` to permanently purge instead of \
-                       moving to trash (requires space admin). Mirrors `omni-dev atlassian confluence delete --force`."
+                       moving to trash (requires space admin). Mirrors `jiraiya confluence delete --force`."
     )]
     pub async fn confluence_delete(
         &self,
@@ -1598,7 +1598,7 @@ impl OmniDevServer {
                        `\"before\"`, or `\"after\"` (sibling reorder relative to target). \
                        Same-space only — cross-space moves are not supported. \
                        Returns the moved page's metadata as YAML (id, title, parent_id, ancestors). \
-                       Mirrors `omni-dev atlassian confluence move`."
+                       Mirrors `jiraiya confluence move`."
     )]
     pub async fn confluence_move(
         &self,
@@ -1613,7 +1613,7 @@ impl OmniDevServer {
         description = "Copy a single Confluence page under a destination parent page \
                        (`parent_id`), giving the copy `title`. Carries the source page's \
                        attachments, labels, and properties (not its restrictions). Single-page \
-                       copy only. Returns YAML with the new page id. Mirrors `omni-dev atlassian \
+                       copy only. Returns YAML with the new page id. Mirrors `jiraiya \
                        confluence copy`."
     )]
     pub async fn confluence_copy(
@@ -1637,7 +1637,7 @@ impl OmniDevServer {
     #[tool(
         description = "Report whether a user watches a Confluence page (`account_id` defaults \
                        to the authenticated user). Returns YAML `{watching: bool}`. Mirrors \
-                       `omni-dev atlassian confluence watcher status`."
+                       `jiraiya confluence watcher status`."
     )]
     pub async fn confluence_watcher_status(
         &self,
@@ -1660,7 +1660,7 @@ impl OmniDevServer {
     #[tool(
         description = "Add a watcher to a Confluence page (`account_id` defaults to the \
                        authenticated user). Returns YAML `{watching: true}`. Mirrors \
-                       `omni-dev atlassian confluence watcher add`."
+                       `jiraiya confluence watcher add`."
     )]
     pub async fn confluence_watcher_add(
         &self,
@@ -1682,7 +1682,7 @@ impl OmniDevServer {
     #[tool(
         description = "Remove a watcher from a Confluence page (`account_id` defaults to the \
                        authenticated user). Returns YAML `{watching: false}`. Mirrors \
-                       `omni-dev atlassian confluence watcher remove`."
+                       `jiraiya confluence watcher remove`."
     )]
     pub async fn confluence_watcher_remove(
         &self,
@@ -1704,7 +1704,7 @@ impl OmniDevServer {
     #[tool(
         description = "Show the read/update restrictions on a Confluence page. Returns the raw \
                        restriction JSON as YAML (the model is deeply nested — user/group arrays \
-                       per operation). Mirrors `omni-dev atlassian confluence restriction get`."
+                       per operation). Mirrors `jiraiya confluence restriction get`."
     )]
     pub async fn confluence_restriction_get(
         &self,
@@ -1726,7 +1726,7 @@ impl OmniDevServer {
         description = "Grant a user or group a read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian confluence restriction grant`."
+                       `jiraiya confluence restriction grant`."
     )]
     pub async fn confluence_restriction_grant(
         &self,
@@ -1754,7 +1754,7 @@ impl OmniDevServer {
         description = "Revoke a user's or group's read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian confluence restriction revoke`."
+                       `jiraiya confluence restriction revoke`."
     )]
     pub async fn confluence_restriction_revoke(
         &self,
@@ -1785,7 +1785,7 @@ impl OmniDevServer {
                        binaries into an `attachments/` subdirectory beside its content file. \
                        Returns a YAML manifest summary of downloaded pages. To read a single \
                        page's body instead (no files written), use `confluence_read`. \
-                       Mirrors `omni-dev atlassian confluence download`."
+                       Mirrors `jiraiya confluence download`."
     )]
     pub async fn confluence_download(
         &self,
@@ -1803,7 +1803,7 @@ impl OmniDevServer {
                        exclusive. Supports optional recursion with a max depth, so this is the tool for \
                        walking a page hierarchy. To enumerate EVERY page in a space (flat, with status/sort \
                        filters and cursor pagination) use `confluence_space_pages` instead. Mirrors \
-                       `omni-dev atlassian confluence children`."
+                       `jiraiya confluence children`."
     )]
     pub async fn confluence_children(
         &self,
@@ -1833,7 +1833,7 @@ impl OmniDevServer {
                        `confluence_read` for content. `since` filters to versions at or \
                        after a numeric version (\"5\") or ISO 8601 date \
                        (\"2026-01-01T00:00:00Z\"). `limit` defaults to 20; `0` means \
-                       unlimited. Mirrors `omni-dev atlassian confluence history`."
+                       unlimited. Mirrors `jiraiya confluence history`."
     )]
     pub async fn confluence_history(
         &self,
@@ -1864,7 +1864,7 @@ impl OmniDevServer {
                        Comment authors are returned as Atlassian account IDs \
                        (e.g. `557058:...`) — resolve them to display names with \
                        `confluence_user_get` (pass every distinct author ID in one \
-                       call). Mirrors `omni-dev atlassian confluence comment list`.")]
+                       call). Mirrors `jiraiya confluence comment list`.")]
     pub async fn confluence_comment_list(
         &self,
         Parameters(params): Parameters<ConfluenceCommentListParams>,
@@ -1886,7 +1886,7 @@ impl OmniDevServer {
                        path the server reads) — not both. \
                        For inline (anchored) comments, use \
                        `confluence_comment_add_inline`. Mirrors \
-                       `omni-dev atlassian confluence comment add`."
+                       `jiraiya confluence comment add`."
     )]
     pub async fn confluence_comment_add(
         &self,
@@ -1917,7 +1917,7 @@ impl OmniDevServer {
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
                        does not match or `match_index` is out of range. Mirrors \
-                       `omni-dev atlassian confluence comment add-inline`."
+                       `jiraiya confluence comment add-inline`."
     )]
     pub async fn confluence_comment_add_inline(
         &self,
@@ -1949,7 +1949,7 @@ impl OmniDevServer {
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". The \
                        new body replaces the current text; supply it as `content` (inline) OR \
                        `content_path` (a filesystem path the server reads) — not both. Returns \
-                       YAML. Mirrors `omni-dev atlassian confluence comment edit`."
+                       YAML. Mirrors `jiraiya confluence comment edit`."
     )]
     pub async fn confluence_comment_edit(
         &self,
@@ -1974,7 +1974,7 @@ impl OmniDevServer {
     #[tool(description = "Delete a Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
-                       refuses and makes no API call. Returns YAML. Mirrors `omni-dev atlassian \
+                       refuses and makes no API call. Returns YAML. Mirrors `jiraiya \
                        confluence comment delete`.")]
     pub async fn confluence_comment_delete(
         &self,
@@ -1993,7 +1993,7 @@ impl OmniDevServer {
     #[tool(
         description = "Resolve an inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only. Returns YAML. Mirrors \
-                       `omni-dev atlassian confluence comment resolve`."
+                       `jiraiya confluence comment resolve`."
     )]
     pub async fn confluence_comment_resolve(
         &self,
@@ -2011,7 +2011,7 @@ impl OmniDevServer {
     #[tool(
         description = "Reopen a resolved inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only. Returns YAML. Mirrors \
-                       `omni-dev atlassian confluence comment reopen`."
+                       `jiraiya confluence comment reopen`."
     )]
     pub async fn confluence_comment_reopen(
         &self,
@@ -2031,7 +2031,7 @@ impl OmniDevServer {
                        `kind` must be \"footer\" or \"inline\" — Confluence stores \
                        reply chains on kind-specific endpoints, so the caller must \
                        commit to one. `limit` of 0 returns every reply. Mirrors \
-                       `omni-dev atlassian confluence comment replies`."
+                       `jiraiya confluence comment replies`."
     )]
     pub async fn confluence_comment_replies(
         &self,
@@ -2058,7 +2058,7 @@ impl OmniDevServer {
                        per-comment `status` (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
                        current anchored text, and a `suggested_new_anchor` for drifted comments. \
                        Read-only — fix drift with `confluence_comment_reanchor`. Mirrors \
-                       `omni-dev atlassian confluence comment audit`."
+                       `jiraiya confluence comment audit`."
     )]
     pub async fn confluence_comment_audit(
         &self,
@@ -2083,7 +2083,7 @@ impl OmniDevServer {
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
                        which would discard the annotation marks. Set `dry_run: true` to validate \
                        and preview the move without writing. Mirrors \
-                       `omni-dev atlassian confluence comment reanchor`."
+                       `jiraiya confluence comment reanchor`."
     )]
     pub async fn confluence_comment_reanchor(
         &self,
@@ -2107,7 +2107,7 @@ impl OmniDevServer {
     /// Lists labels on a Confluence page.
     #[tool(description = "List labels on a Confluence page (auto-paginated). \
                        `limit` of 0 returns every label. Mirrors \
-                       `omni-dev atlassian confluence label list`.")]
+                       `jiraiya confluence label list`.")]
     pub async fn confluence_label_list(
         &self,
         Parameters(params): Parameters<ConfluenceLabelListParams>,
@@ -2122,7 +2122,7 @@ impl OmniDevServer {
 
     /// Adds labels to a Confluence page.
     #[tool(description = "Add one or more labels to a Confluence page. Mirrors \
-                       `omni-dev atlassian confluence label add`.")]
+                       `jiraiya confluence label add`.")]
     pub async fn confluence_label_add(
         &self,
         Parameters(params): Parameters<ConfluenceLabelAddParams>,
@@ -2140,7 +2140,7 @@ impl OmniDevServer {
         description = "Remove one or more labels from a Confluence page. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
                        removal to proceed; otherwise the tool refuses with an error. \
-                       Mirrors `omni-dev atlassian confluence label remove`."
+                       Mirrors `jiraiya confluence label remove`."
     )]
     pub async fn confluence_label_remove(
         &self,
@@ -2158,7 +2158,7 @@ impl OmniDevServer {
     #[tool(
         description = "Search Confluence users by display name or email. `limit` of 0 \
                        returns every match; defaults to 25. Mirrors \
-                       `omni-dev atlassian confluence user search`."
+                       `jiraiya confluence user search`."
     )]
     pub async fn confluence_user_search(
         &self,
@@ -2181,7 +2181,7 @@ impl OmniDevServer {
                        `account_type`. Pass every distinct author ID from a batch in one call. \
                        Unknown, anonymised, or permission-denied IDs come back as a stub record \
                        with an `error` field (the batch never fails). Mirrors \
-                       `omni-dev atlassian confluence user get`."
+                       `jiraiya confluence user get`."
     )]
     pub async fn confluence_user_get(
         &self,
@@ -2202,7 +2202,7 @@ impl OmniDevServer {
                        overrides the stored name; `comment` is recorded as a version note; \
                        `minor_edit` (default false) marks the upload as minor. \
                        Returns YAML describing the new attachment. Mirrors \
-                       `omni-dev atlassian confluence attachment upload`."
+                       `jiraiya confluence attachment upload`."
     )]
     pub async fn confluence_attachment_upload(
         &self,
@@ -2230,7 +2230,7 @@ impl OmniDevServer {
                        its version instead of creating a second attachment. `file_path` is a path \
                        on the MCP server's filesystem (streamed from disk). Optional `filename` / \
                        `comment` / `minor_edit` as with upload. Returns YAML describing the \
-                       updated attachment. Mirrors `omni-dev atlassian confluence attachment \
+                       updated attachment. Mirrors `jiraiya confluence attachment \
                        update`."
     )]
     pub async fn confluence_attachment_update(
@@ -2258,7 +2258,7 @@ impl OmniDevServer {
         description = "List attachments on a Confluence page (one page per call). \
                        Pass the returned `next_cursor` back as `cursor` to fetch the next \
                        page. `limit` defaults to 25. Mirrors \
-                       `omni-dev atlassian confluence attachment list`."
+                       `jiraiya confluence attachment list`."
     )]
     pub async fn confluence_attachment_list(
         &self,
@@ -2284,7 +2284,7 @@ impl OmniDevServer {
                        `output_path` is omitted, the file is written to a fresh temp \
                        directory whose path is in the result; the assistant can then \
                        read it via the filesystem tool. Mirrors \
-                       `omni-dev atlassian confluence attachment download`."
+                       `jiraiya confluence attachment download`."
     )]
     pub async fn confluence_attachment_download(
         &self,
@@ -2309,7 +2309,7 @@ impl OmniDevServer {
                        `status` (common values: `current`, `archived`). Filters \
                        combine as AND. Pass the returned `next_cursor` back as \
                        `cursor` to fetch the next page. `limit` defaults to 25. \
-                       Mirrors `omni-dev atlassian confluence space list`."
+                       Mirrors `jiraiya confluence space list`."
     )]
     pub async fn confluence_space_list(
         &self,
@@ -2347,7 +2347,7 @@ impl OmniDevServer {
                        passed through to the Confluence v2 API verbatim. Pass the \
                        returned `next_cursor` back as `cursor` to fetch the next \
                        page. `limit` defaults to 25. \
-                       Mirrors `omni-dev atlassian confluence space pages`."
+                       Mirrors `jiraiya confluence space pages`."
     )]
     pub async fn confluence_space_pages(
         &self,
@@ -2372,7 +2372,7 @@ impl OmniDevServer {
     #[tool(
         description = "Delete a Confluence attachment by ID. Set `purge: true` to \
                        permanently purge instead of moving to trash (requires space admin). \
-                       Mirrors `omni-dev atlassian confluence attachment delete --force`."
+                       Mirrors `jiraiya confluence attachment delete --force`."
     )]
     pub async fn confluence_attachment_delete(
         &self,
@@ -2399,7 +2399,7 @@ impl OmniDevServer {
                        \n\nDetail levels: `summary` (counts only), `outline` (default — \
                        per-section change kind + drill-in cursors), `full` (embeds per-section \
                        deltas, budget-truncated). \
-                       \n\nMirrors `omni-dev atlassian confluence compare run`."
+                       \n\nMirrors `jiraiya confluence compare run`."
     )]
     pub async fn confluence_compare(
         &self,
@@ -2418,7 +2418,7 @@ impl OmniDevServer {
                        `confluence_compare` (outline mode). Stateless: the cursor encodes \
                        the page ID and version pair. Output formats: \"unified\" (default), \
                        \"side_by_side\", \"markdown_inline\". Mirrors \
-                       `omni-dev atlassian confluence compare section`.")]
+                       `jiraiya confluence compare section`.")]
     pub async fn confluence_compare_section(
         &self,
         Parameters(params): Parameters<ConfluenceCompareSectionParams>,
@@ -3879,8 +3879,8 @@ mod tests {
 
     use rmcp::handler::server::wrapper::Parameters;
 
-    fn make_server() -> OmniDevServer {
-        OmniDevServer::new()
+    fn make_server() -> JiraiyaServer {
+        JiraiyaServer::new()
     }
 
     /// Clear env vars so `create_client()` fails cleanly — lets us drive the
@@ -5014,7 +5014,7 @@ mod tests {
 
     #[test]
     fn tool_router_registers_all_confluence_tools() {
-        let router = OmniDevServer::confluence_tool_router();
+        let router = JiraiyaServer::confluence_tool_router();
         for name in [
             "confluence_read",
             "confluence_search",

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::catalogue_cache::CatalogueCache;
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
-use super::server::OmniDevServer;
+use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject};
 use crate::cli::atlassian::helpers::create_client;
@@ -200,7 +200,7 @@ fn resolve_output_dir(requested: Option<&str>) -> Result<PathBuf> {
         Ok(PathBuf::from(dir))
     } else {
         let tmp = tempfile::Builder::new()
-            .prefix("omni-dev-jira-attachment-")
+            .prefix("jiraiya-jira-attachment-")
             .tempdir()
             .context("Failed to create temp dir for attachment download")?;
         Ok(tmp.keep())
@@ -1390,7 +1390,7 @@ const fn default_limit_50() -> u32 {
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_tool_router` fn.
 #[tool_router(router = jira_tool_router, vis = "pub")]
-impl OmniDevServer {
+impl JiraiyaServer {
     // ── attachments ────────────────────────────────────────────────
 
     /// Tool: download all attachments on an issue (optionally filtered by
@@ -1401,7 +1401,7 @@ impl OmniDevServer {
                        (id, filename, mime_type, size, on-disk path) for each downloaded file. \
                        If `output_dir` is omitted, files are written to a fresh temp directory \
                        whose path is in the result; the assistant can then read them via the \
-                       filesystem tool. Mirrors `omni-dev atlassian jira attachment download`."
+                       filesystem tool. Mirrors `jiraiya jira attachment download`."
     )]
     pub async fn jira_attachment_download(
         &self,
@@ -1423,7 +1423,7 @@ impl OmniDevServer {
         description = "Download image attachments (PNG, JPEG, GIF, SVG, WebP) on a JIRA issue \
                        to disk. Returns YAML metadata for each downloaded image. If \
                        `output_dir` is omitted, files are written to a fresh temp directory. \
-                       Mirrors `omni-dev atlassian jira attachment images`."
+                       Mirrors `jiraiya jira attachment images`."
     )]
     pub async fn jira_attachment_images(
         &self,
@@ -1445,7 +1445,7 @@ impl OmniDevServer {
                        `file_paths` as absolute paths on the MCP server's filesystem; each is \
                        streamed from disk and rides a single multipart request. Returns YAML \
                        metadata (id, filename, mime_type, size, content_url) for each created \
-                       attachment. Mirrors `omni-dev atlassian jira attachment upload`."
+                       attachment. Mirrors `jiraiya jira attachment upload`."
     )]
     pub async fn jira_attachment_upload(
         &self,
@@ -1466,7 +1466,7 @@ impl OmniDevServer {
         description = "Delete a JIRA attachment by ID. **DESTRUCTIVE AND IRREVERSIBLE** (JIRA \
                        has no trash). You must explicitly pass `confirm: true` for the deletion \
                        to proceed; otherwise the tool returns an error without contacting the \
-                       API. Returns YAML `{status: ok}` on success. Mirrors `omni-dev atlassian \
+                       API. Returns YAML `{status: ok}` on success. Mirrors `jiraiya \
                        jira attachment delete --force`."
     )]
     pub async fn jira_attachment_delete(
@@ -1495,7 +1495,7 @@ impl OmniDevServer {
     /// Tool: list agile boards.
     #[tool(
         description = "List JIRA agile boards, optionally filtered by project key and/or board \
-                       type (`scrum`/`kanban`). Returns YAML. Mirrors `omni-dev atlassian jira \
+                       type (`scrum`/`kanban`). Returns YAML. Mirrors `jiraiya jira \
                        board list`."
     )]
     pub async fn jira_board_list(
@@ -1524,7 +1524,7 @@ impl OmniDevServer {
         description = "List issues on a JIRA agile board (every issue on the board, across its \
                        backlog and all its sprints). Accepts an optional JQL filter. Returns YAML. \
                        To scope to a single sprint's issues instead, use `jira_sprint_issues`. \
-                       Mirrors `omni-dev atlassian jira board issues`."
+                       Mirrors `jiraiya jira board issues`."
     )]
     pub async fn jira_board_issues(
         &self,
@@ -1550,7 +1550,7 @@ impl OmniDevServer {
     /// Tool: list sprints on a board.
     #[tool(
         description = "List sprints on an agile board, optionally filtered by state \
-                       (`active`/`future`/`closed`). Returns YAML. Mirrors `omni-dev atlassian \
+                       (`active`/`future`/`closed`). Returns YAML. Mirrors `jiraiya \
                        jira sprint list`."
     )]
     pub async fn jira_sprint_list(
@@ -1577,7 +1577,7 @@ impl OmniDevServer {
         description = "List issues in one JIRA sprint (get sprint IDs from `jira_sprint_list`). \
                        Accepts an optional JQL filter. Returns YAML. For every issue on a board \
                        regardless of sprint, use `jira_board_issues` instead. \
-                       Mirrors `omni-dev atlassian jira sprint issues`."
+                       Mirrors `jiraiya jira sprint issues`."
     )]
     pub async fn jira_sprint_issues(
         &self,
@@ -1601,7 +1601,7 @@ impl OmniDevServer {
     /// Tool: add issues to a sprint.
     #[tool(
         description = "Add one or more issues to a JIRA sprint by issue key. Returns YAML \
-                       `{status: ok}` on success. Mirrors `omni-dev atlassian jira sprint add`."
+                       `{status: ok}` on success. Mirrors `jiraiya jira sprint add`."
     )]
     pub async fn jira_sprint_add(
         &self,
@@ -1619,7 +1619,7 @@ impl OmniDevServer {
     /// Tool: create a sprint.
     #[tool(
         description = "Create a new sprint on a JIRA agile board. Returns YAML for the created \
-                       sprint. Mirrors `omni-dev atlassian jira sprint create`."
+                       sprint. Mirrors `jiraiya jira sprint create`."
     )]
     pub async fn jira_sprint_create(
         &self,
@@ -1645,7 +1645,7 @@ impl OmniDevServer {
     /// Tool: update sprint metadata or state.
     #[tool(
         description = "Update sprint name, state (`future`/`active`/`closed`), dates, or goal. \
-                       Returns YAML `{status: ok}`. Mirrors `omni-dev atlassian jira sprint \
+                       Returns YAML `{status: ok}`. Mirrors `jiraiya jira sprint \
                        update`."
     )]
     pub async fn jira_sprint_update(
@@ -1674,7 +1674,7 @@ impl OmniDevServer {
     #[tool(
         description = "Delete a JIRA sprint (by `sprint_id`). Irreversible: pass `confirm: true` \
                        to authorise — without it the tool refuses and makes no API call. Returns \
-                       YAML `{status: ok}`. Mirrors `omni-dev atlassian jira sprint delete`."
+                       YAML `{status: ok}`. Mirrors `jiraiya jira sprint delete`."
     )]
     pub async fn jira_sprint_delete(
         &self,
@@ -1694,7 +1694,7 @@ impl OmniDevServer {
     /// Tool: list project versions.
     #[tool(
         description = "List versions for a JIRA project, optionally filtered by `released` \
-                       and `archived` flags. Returns YAML. Mirrors `omni-dev atlassian jira \
+                       and `archived` flags. Returns YAML. Mirrors `jiraiya jira \
                        version list`."
     )]
     pub async fn jira_version_list(
@@ -1714,7 +1714,7 @@ impl OmniDevServer {
     #[tool(
         description = "Create a new version in a JIRA project. Dates must be `YYYY-MM-DD` and \
                        are validated client-side. Returns YAML for the created version. \
-                       Mirrors `omni-dev atlassian jira version create`."
+                       Mirrors `jiraiya jira version create`."
     )]
     pub async fn jira_version_create(
         &self,
@@ -1743,7 +1743,7 @@ impl OmniDevServer {
     #[tool(
         description = "Mark a JIRA project version as released (by `version_id` from \
                        `jira_version_list`). Optional `release_date` (`YYYY-MM-DD`, validated \
-                       client-side). Returns YAML `{status: ok}`. Mirrors `omni-dev atlassian \
+                       client-side). Returns YAML `{status: ok}`. Mirrors `jiraiya \
                        jira version release`."
     )]
     pub async fn jira_version_release(
@@ -1762,7 +1762,7 @@ impl OmniDevServer {
     /// Tool: archive a project version.
     #[tool(
         description = "Archive a JIRA project version (by `version_id` from `jira_version_list`). \
-                       Returns YAML `{status: ok}`. Mirrors `omni-dev atlassian jira version \
+                       Returns YAML `{status: ok}`. Mirrors `jiraiya jira version \
                        archive`."
     )]
     pub async fn jira_version_archive(
@@ -1782,7 +1782,7 @@ impl OmniDevServer {
     #[tool(
         description = "Rename a JIRA project version (by `version_id` from `jira_version_list`), \
                        optionally updating its `description`. Returns YAML `{status: ok}`. \
-                       Mirrors `omni-dev atlassian jira version rename`."
+                       Mirrors `jiraiya jira version rename`."
     )]
     pub async fn jira_version_rename(
         &self,
@@ -1809,7 +1809,7 @@ impl OmniDevServer {
                        Optionally reassign affected issues first via `move_fix_issues_to` / \
                        `move_affected_issues_to` (target version ids). Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
-                       API call. Returns YAML `{status: ok}`. Mirrors `omni-dev atlassian jira \
+                       API call. Returns YAML `{status: ok}`. Mirrors `jiraiya jira \
                        version delete`."
     )]
     pub async fn jira_version_delete(
@@ -1836,8 +1836,8 @@ impl OmniDevServer {
 
     /// Tool: list a project's components.
     #[tool(
-        description = "List a JIRA project's components. Returns YAML. Mirrors `omni-dev \
-                       atlassian jira component list`."
+        description = "List a JIRA project's components. Returns YAML. Mirrors `jiraiya \
+                       jira component list`."
     )]
     pub async fn jira_component_list(
         &self,
@@ -1856,7 +1856,7 @@ impl OmniDevServer {
     #[tool(
         description = "Create a JIRA project component (`project`, `name`, optional \
                        `description`). Returns YAML for the created component. Mirrors \
-                       `omni-dev atlassian jira component create`."
+                       `jiraiya jira component create`."
     )]
     pub async fn jira_component_create(
         &self,
@@ -1881,7 +1881,7 @@ impl OmniDevServer {
     #[tool(
         description = "Update a JIRA component's `name` and/or `description` (by `component_id` \
                        from `jira_component_list`; supply at least one field). Returns YAML \
-                       `{status: ok}`. Mirrors `omni-dev atlassian jira component update`."
+                       `{status: ok}`. Mirrors `jiraiya jira component update`."
     )]
     pub async fn jira_component_update(
         &self,
@@ -1908,7 +1908,7 @@ impl OmniDevServer {
                        Optionally reassign referencing issues via `move_issues_to`. \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian jira component delete`."
+                       `jiraiya jira component delete`."
     )]
     pub async fn jira_component_delete(
         &self,
@@ -1934,7 +1934,7 @@ impl OmniDevServer {
     /// Tool: list watchers on an issue.
     #[tool(
         description = "List watchers on a JIRA issue. Returns YAML with watch_count and an \
-                       array of watcher accounts. Mirrors `omni-dev atlassian jira watcher list`."
+                       array of watcher accounts. Mirrors `jiraiya jira watcher list`."
     )]
     pub async fn jira_watcher_list(
         &self,
@@ -1953,7 +1953,7 @@ impl OmniDevServer {
     #[tool(
         description = "Add a user (by Atlassian `accountId`, not a name or email — resolve one \
                        with `jira_user_search`) as a watcher on a JIRA issue. \
-                       Returns YAML `{status: ok}`. Mirrors `omni-dev atlassian jira watcher add`."
+                       Returns YAML `{status: ok}`. Mirrors `jiraiya jira watcher add`."
     )]
     pub async fn jira_watcher_add(
         &self,
@@ -1975,7 +1975,7 @@ impl OmniDevServer {
                        issue. Destructive operation: callers must explicitly pass \
                        `confirm: true` for the removal to proceed; otherwise the tool \
                        refuses with an error. Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian jira watcher remove`."
+                       `jiraiya jira watcher remove`."
     )]
     pub async fn jira_watcher_remove(
         &self,
@@ -1996,7 +1996,7 @@ impl OmniDevServer {
     #[tool(
         description = "List inward and outward links on a JIRA issue. Returns YAML with one \
                        entry per link (id, link_type, direction, linked_issue_key, \
-                       linked_issue_summary). Mirrors `omni-dev atlassian jira link list`."
+                       linked_issue_summary). Mirrors `jiraiya jira link list`."
     )]
     pub async fn jira_link_list(
         &self,
@@ -2015,8 +2015,8 @@ impl OmniDevServer {
     #[tool(
         description = "List the configured JIRA issue link-type catalogue (id, name, inward, \
                        outward). Global per JIRA instance — returns the configured types, not \
-                       the ones used in any particular issue. Returns YAML. Mirrors `omni-dev \
-                       atlassian jira link types`."
+                       the ones used in any particular issue. Returns YAML. Mirrors `jiraiya \
+                       jira link types`."
     )]
     pub async fn jira_link_types(
         &self,
@@ -2040,7 +2040,7 @@ impl OmniDevServer {
                        otherwise the tool refuses with an error. Returns YAML \
                        `{status: ok}`. Set `dry_run: true` to preview the request that would be \
                        sent (method, path) without removing the link — no `confirm` needed for a \
-                       dry-run. Mirrors `omni-dev atlassian jira link remove`."
+                       dry-run. Mirrors `jiraiya jira link remove`."
     )]
     pub async fn jira_link_remove(
         &self,
@@ -2061,7 +2061,7 @@ impl OmniDevServer {
                        to non-JIRA resources (Confluence pages, Bitbucket PRs, external \
                        trackers). Read-only. Returns YAML with one entry per remote link \
                        (id, optional global_id, optional relationship, object.{url, title, \
-                       summary, icon}). Mirrors `omni-dev atlassian jira link remote list`."
+                       summary, icon}). Mirrors `jiraiya jira link remote list`."
     )]
     pub async fn jira_link_remote_list(
         &self,
@@ -2083,7 +2083,7 @@ impl OmniDevServer {
                        `relationship`, and `global_id` are optional (reusing an existing \
                        `global_id` updates that link instead of duplicating it). Returns YAML \
                        `{status: ok, id}`. Set `dry_run: true` to preview the request without \
-                       creating it. Mirrors `omni-dev atlassian jira link remote create`."
+                       creating it. Mirrors `jiraiya jira link remote create`."
     )]
     pub async fn jira_link_remote_create(
         &self,
@@ -2115,7 +2115,7 @@ impl OmniDevServer {
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. Set `dry_run: true` to preview the request without deleting \
                        (and without requiring `confirm`). Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian jira link remote delete`."
+                       `jiraiya jira link remote delete`."
     )]
     pub async fn jira_link_remote_delete(
         &self,
@@ -2146,7 +2146,7 @@ impl OmniDevServer {
                        use `jira_link_parent` instead. Returns YAML `{status: ok}`. \
                        Set `dry_run: true` to preview the request that would be sent (method, \
                        path, body) without creating the link. \
-                       Mirrors `omni-dev atlassian jira link create`."
+                       Mirrors `jiraiya jira link create`."
     )]
     pub async fn jira_link_create(
         &self,
@@ -2176,7 +2176,7 @@ impl OmniDevServer {
                        the parent issue key (e.g. the epic); `child` is the issue placed \
                        under it. Returns YAML `{status: ok}`. Set `dry_run: true` to preview \
                        the request that would be sent (method, path, body) without setting the \
-                       parent. Mirrors `omni-dev atlassian jira link parent`."
+                       parent. Mirrors `jiraiya jira link parent`."
     )]
     pub async fn jira_link_parent(
         &self,
@@ -2195,8 +2195,8 @@ impl OmniDevServer {
 
     /// Tool: list worklog entries for an issue.
     #[tool(
-        description = "List worklog entries on a JIRA issue. Returns YAML. Mirrors `omni-dev \
-                       atlassian jira worklog list`."
+        description = "List worklog entries on a JIRA issue. Returns YAML. Mirrors `jiraiya \
+                       jira worklog list`."
     )]
     pub async fn jira_worklog_list(
         &self,
@@ -2214,8 +2214,8 @@ impl OmniDevServer {
     /// Tool: log time on an issue.
     #[tool(
         description = "Log time on a JIRA issue. `time_spent` accepts JIRA's duration format \
-                       (e.g., `1h 30m`, `2d`). Returns YAML `{status: ok}`. Mirrors `omni-dev \
-                       atlassian jira worklog add`."
+                       (e.g., `1h 30m`, `2d`). Returns YAML `{status: ok}`. Mirrors `jiraiya \
+                       jira worklog add`."
     )]
     pub async fn jira_worklog_add(
         &self,
@@ -2242,8 +2242,8 @@ impl OmniDevServer {
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
                        e.g. `1h 30m`), `started` (ISO 8601), or `comment`; omitted fields keep \
-                       their current value. Returns YAML `{status: ok}`. Mirrors `omni-dev \
-                       atlassian jira worklog edit`."
+                       their current value. Returns YAML `{status: ok}`. Mirrors `jiraiya \
+                       jira worklog edit`."
     )]
     pub async fn jira_worklog_update(
         &self,
@@ -2271,7 +2271,7 @@ impl OmniDevServer {
         description = "Delete a JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Irreversible: pass `confirm: true` to authorise — \
                        without it the tool refuses and makes no API call. Returns YAML \
-                       `{status: ok}`. Mirrors `omni-dev atlassian jira worklog delete`."
+                       `{status: ok}`. Mirrors `jiraiya jira worklog delete`."
     )]
     pub async fn jira_worklog_delete(
         &self,
@@ -2293,7 +2293,7 @@ impl OmniDevServer {
         description = "Add one or more labels to a JIRA issue incrementally (leaves the issue's \
                        other labels untouched, unlike `jira_edit` with a full `labels` array). \
                        JIRA labels cannot contain spaces. Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian jira label add`."
+                       `jiraiya jira label add`."
     )]
     pub async fn jira_label_add(
         &self,
@@ -2312,7 +2312,7 @@ impl OmniDevServer {
     #[tool(
         description = "Remove one or more labels from a JIRA issue incrementally (leaves the \
                        issue's other labels untouched). Returns YAML `{status: ok}`. Mirrors \
-                       `omni-dev atlassian jira label remove`."
+                       `jiraiya jira label remove`."
     )]
     pub async fn jira_label_remove(
         &self,
@@ -2332,7 +2332,7 @@ impl OmniDevServer {
     /// Tool: list JIRA field definitions.
     #[tool(
         description = "List JIRA field definitions, optionally filtered by name substring. \
-                       Returns YAML. Mirrors `omni-dev atlassian jira field list`. \
+                       Returns YAML. Mirrors `jiraiya jira field list`. \
                        The `schema_type` is `\"richtext\"` for ADF-required custom fields \
                        (e.g. Acceptance Criteria); `schema_custom`, when present, holds \
                        the raw plugin URI (e.g. \
@@ -2356,7 +2356,7 @@ impl OmniDevServer {
     #[tool(
         description = "List allowed option values for a JIRA custom field. If `context_id` is \
                        omitted, the first context for the field is auto-discovered. Returns \
-                       YAML. Mirrors `omni-dev atlassian jira field options`."
+                       YAML. Mirrors `jiraiya jira field options`."
     )]
     pub async fn jira_field_options(
         &self,
@@ -2375,7 +2375,7 @@ impl OmniDevServer {
 
     /// Tool: list JIRA projects.
     #[tool(
-        description = "List JIRA projects. Returns YAML. Mirrors `omni-dev atlassian jira \
+        description = "List JIRA projects. Returns YAML. Mirrors `jiraiya jira \
                        project list`."
     )]
     pub async fn jira_project_list(
@@ -2398,7 +2398,7 @@ impl OmniDevServer {
                        create screen, returns `required`, `schema_type`, allowed values \
                        (resolving option/select/cascading-select), and any default. Collapses the \
                        create→HTTP 400→`jira_field_list`→`jira_field_options` recovery loop into a \
-                       single pre-flight call. Returns YAML. Mirrors `omni-dev atlassian jira \
+                       single pre-flight call. Returns YAML. Mirrors `jiraiya jira \
                        project create-meta`."
     )]
     pub async fn jira_project_create_meta(
@@ -2421,7 +2421,7 @@ impl OmniDevServer {
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
                        per change (author, timestamp, items). The author is an Atlassian \
                        account ID — resolve it to a display name with `jira_user_get`. \
-                       Mirrors `omni-dev atlassian jira changelog`."
+                       Mirrors `jiraiya jira changelog`."
     )]
     pub async fn jira_changelog(
         &self,
@@ -2444,7 +2444,7 @@ impl OmniDevServer {
         description = "Delete a JIRA issue. **DESTRUCTIVE AND IRREVERSIBLE.** You must \
                        explicitly pass `confirm: true` for the deletion to proceed; otherwise \
                        the tool returns an error without contacting the API. Returns YAML \
-                       `{status: ok}` on success. Mirrors `omni-dev atlassian jira delete`."
+                       `{status: ok}` on success. Mirrors `jiraiya jira delete`."
     )]
     pub async fn jira_delete(
         &self,
@@ -2778,7 +2778,7 @@ mod tests {
         let file = dir.path().join("log.txt");
         fs::write(&file, b"hello").unwrap();
 
-        let srv = OmniDevServer::new();
+        let srv = JiraiyaServer::new();
         let result = srv
             .jira_attachment_upload(Parameters(AttachmentUploadParams {
                 key: "PROJ-1".to_string(),
@@ -2792,7 +2792,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn jira_attachment_delete_handler_without_confirm_returns_tool_error() {
         // Rejects before create_client, so no env/mock is needed.
-        let srv = OmniDevServer::new();
+        let srv = JiraiyaServer::new();
         let result = srv
             .jira_attachment_delete(Parameters(AttachmentDeleteParams {
                 attachment_id: "10042".to_string(),
@@ -2813,7 +2813,7 @@ mod tests {
             .await;
         let _home = guard.set_credentials(&server.uri());
 
-        let srv = OmniDevServer::new();
+        let srv = JiraiyaServer::new();
         let result = srv
             .jira_attachment_delete(Parameters(AttachmentDeleteParams {
                 attachment_id: "10042".to_string(),
@@ -4272,7 +4272,7 @@ mod tests {
     }
 
     /// Drives the production `jira_project_create_meta` tool handler end-to-end
-    /// — `OmniDevServer::new()` -> `create_client()` (reading credentials from
+    /// — `JiraiyaServer::new()` -> `create_client()` (reading credentials from
     /// env) -> `project_create_meta_yaml` — with credentials pointed at a mock
     /// server behind the canonical `EnvGuard`, covering the env-reading handler
     /// wrapper the helper tests above bypass.
@@ -4304,7 +4304,7 @@ mod tests {
         let guard = EnvGuard::take();
         let _home = guard.set_credentials(&server.uri());
 
-        let srv = OmniDevServer::new();
+        let srv = JiraiyaServer::new();
         let result = srv
             .jira_project_create_meta(Parameters(ProjectCreateMetaParams {
                 project: "PROJ".to_string(),
@@ -4420,7 +4420,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_worklog_update(Parameters(WorklogUpdateParams {
                 key: "PROJ-1".to_string(),
                 worklog_id: "100".to_string(),
@@ -4442,7 +4442,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_worklog_delete(Parameters(WorklogDeleteParams {
                 key: "PROJ-1".to_string(),
                 worklog_id: "100".to_string(),
@@ -4464,7 +4464,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_version_release(Parameters(VersionReleaseParams {
                 version_id: "10000".to_string(),
                 release_date: Some("2026-06-01".to_string()),
@@ -4485,7 +4485,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_version_archive(Parameters(VersionArchiveParams {
                 version_id: "10000".to_string(),
             }))
@@ -4505,7 +4505,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_version_rename(Parameters(VersionRenameParams {
                 version_id: "10000".to_string(),
                 name: "2.0".to_string(),
@@ -4525,7 +4525,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_version_delete(Parameters(VersionDeleteParams {
                 version_id: "10000".to_string(),
                 move_fix_issues_to: None,
@@ -4548,7 +4548,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_link_remote_create(Parameters(LinkRemoteCreateParams {
                 key: "PROJ-1".to_string(),
                 url: "https://x/doc".to_string(),
@@ -4572,7 +4572,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_link_remote_delete(Parameters(LinkRemoteDeleteParams {
                 key: "PROJ-1".to_string(),
                 link_id: "10010".to_string(),
@@ -4593,7 +4593,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_sprint_delete(Parameters(SprintDeleteParams {
                 sprint_id: 42,
                 confirm: true,
@@ -4612,7 +4612,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_label_add(Parameters(LabelMutateParams {
                 key: "PROJ-1".to_string(),
                 labels: vec!["backend".to_string()],
@@ -4631,7 +4631,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_label_remove(Parameters(LabelMutateParams {
                 key: "PROJ-1".to_string(),
                 labels: vec!["stale".to_string()],
@@ -4652,7 +4652,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_component_list(Parameters(ComponentListParams {
                 project: "PROJ".to_string(),
             }))
@@ -4673,7 +4673,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_component_create(Parameters(ComponentCreateParams {
                 project: "PROJ".to_string(),
                 name: "Backend".to_string(),
@@ -4696,7 +4696,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_component_update(Parameters(ComponentUpdateParams {
                 component_id: "10000".to_string(),
                 name: Some("Renamed".to_string()),
@@ -4716,7 +4716,7 @@ mod tests {
             .mount(&server)
             .await;
         let (_g, _home) = handler_env(&server);
-        let r = OmniDevServer::new()
+        let r = JiraiyaServer::new()
             .jira_component_delete(Parameters(ComponentDeleteParams {
                 component_id: "10000".to_string(),
                 move_issues_to: None,

@@ -1,6 +1,6 @@
 //! Shared create-from-frontmatter resolution for the CLI and MCP create paths.
 //!
-//! Both `omni-dev atlassian {jira,confluence} create` and the MCP
+//! Both `jiraiya {jira,confluence} create` and the MCP
 //! `jira_create` / `confluence_create` tools resolve a JFM document
 //! (frontmatter + body) plus explicit overrides into the fields needed to
 //! create an issue/page. Keeping that logic here — instead of duplicating it

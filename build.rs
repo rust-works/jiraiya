@@ -1,6 +1,6 @@
 //! Build script: captures git provenance (commit SHA, dirty flag, commit date)
 //! plus a build timestamp at compile time, exposing them to the crate as
-//! `OMNI_DEV_*` compile-time environment variables read by `src/build_info.rs`.
+//! `JIRAIYA_*` compile-time environment variables read by `src/build_info.rs`.
 //!
 //! Every value is best-effort: outside a git checkout (a crates.io download or a
 //! release tarball has no `.git`) the corresponding variable is simply left
@@ -35,13 +35,13 @@ fn emit(key: &str, value: Option<&str>) {
 }
 
 fn main() {
-    emit("OMNI_DEV_GIT_SHA", git(&["rev-parse", "HEAD"]).as_deref());
+    emit("JIRAIYA_GIT_SHA", git(&["rev-parse", "HEAD"]).as_deref());
     emit(
-        "OMNI_DEV_GIT_SHA_SHORT",
+        "JIRAIYA_GIT_SHA_SHORT",
         git(&["rev-parse", "--short", "HEAD"]).as_deref(),
     );
     emit(
-        "OMNI_DEV_GIT_COMMIT_DATE",
+        "JIRAIYA_GIT_COMMIT_DATE",
         git(&["show", "-s", "--format=%cI", "HEAD"]).as_deref(),
     );
 
@@ -49,7 +49,7 @@ fn main() {
     // emission on that (a bare repo or non-checkout leaves the flag unset).
     if git(&["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true") {
         let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
-        println!("cargo:rustc-env=OMNI_DEV_GIT_DIRTY={dirty}");
+        println!("cargo:rustc-env=JIRAIYA_GIT_DIRTY={dirty}");
     }
 
     // Build timestamp: honour SOURCE_DATE_EPOCH for reproducible builds, else the
@@ -66,7 +66,7 @@ fn main() {
                 .map(|d| d.as_secs())
         });
     if let Some(epoch) = epoch {
-        println!("cargo:rustc-env=OMNI_DEV_BUILD_EPOCH={epoch}");
+        println!("cargo:rustc-env=JIRAIYA_BUILD_EPOCH={epoch}");
     }
 
     // Rerun triggers: recompute when HEAD or the checked-out branch ref moves.

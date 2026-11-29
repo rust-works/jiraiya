@@ -8,7 +8,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
-use super::server::OmniDevServer;
+use super::server::JiraiyaServer;
 
 /// Parameters for `atlassian_auth_status` (none).
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -16,7 +16,7 @@ pub struct AtlassianAuthStatusParams {}
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `config_tool_router` fn.
 #[tool_router(router = config_tool_router, vis = "pub")]
-impl OmniDevServer {
+impl JiraiyaServer {
     /// Reports which Atlassian credential scopes have credentials configured.
     ///
     /// Boolean presence flags only — never returns secret values.
@@ -25,7 +25,7 @@ impl OmniDevServer {
                        Returns credential presence flags, auth_mode (basic or bearer), and configuration_state only — NEVER includes the email, API \
                        token, PAT, or any other secret. The instance URL (non-secret) is returned \
                        verbatim. Checks local configuration only; it does NOT call the Atlassian \
-                       API, read secret files, or run credential helpers to validate the credentials (unlike `omni-dev atlassian auth status`, \
+                       API, read secret files, or run credential helpers to validate the credentials (unlike `jiraiya auth status`, \
                        which signs in and prints the authenticated user). Takes no arguments. \
                        Read-only. Output is YAML."
     )]

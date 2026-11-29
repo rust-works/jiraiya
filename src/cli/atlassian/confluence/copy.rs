@@ -81,7 +81,7 @@ mod tests {
         std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
 
         // Ensure no global --instance override leaks in from another test.
-        std::env::remove_var("OMNI_DEV_ATLASSIAN_INSTANCE");
+        std::env::remove_var("JIRAIYA_INSTANCE");
 
         let cmd = CopyCommand {
             id: "12345".to_string(),

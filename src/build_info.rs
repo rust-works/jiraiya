@@ -13,22 +13,22 @@ use serde::{Deserialize, Serialize};
 
 /// Full 40-character commit SHA the binary was built from, or `None` when built
 /// outside a git checkout.
-pub const GIT_SHA: Option<&str> = option_env!("OMNI_DEV_GIT_SHA");
+pub const GIT_SHA: Option<&str> = option_env!("JIRAIYA_GIT_SHA");
 
 /// Abbreviated commit SHA (e.g. `a6d304fd`), or `None` outside a checkout.
-pub const GIT_SHA_SHORT: Option<&str> = option_env!("OMNI_DEV_GIT_SHA_SHORT");
+pub const GIT_SHA_SHORT: Option<&str> = option_env!("JIRAIYA_GIT_SHA_SHORT");
 
 /// Committer date of the built commit in strict ISO-8601, or `None` outside a
 /// checkout.
-pub const GIT_COMMIT_DATE: Option<&str> = option_env!("OMNI_DEV_GIT_COMMIT_DATE");
+pub const GIT_COMMIT_DATE: Option<&str> = option_env!("JIRAIYA_GIT_COMMIT_DATE");
 
 /// Raw `"true"`/`"false"` working-tree dirty flag, or `None` when built outside
 /// a git work tree. Interpreted by [`git_dirty`].
-const GIT_DIRTY: Option<&str> = option_env!("OMNI_DEV_GIT_DIRTY");
+const GIT_DIRTY: Option<&str> = option_env!("JIRAIYA_GIT_DIRTY");
 
 /// Build time as integer seconds since the Unix epoch, or `None` if the build
 /// script could not read a clock. Formatted by [`build_timestamp`].
-const BUILD_EPOCH: Option<&str> = option_env!("OMNI_DEV_BUILD_EPOCH");
+const BUILD_EPOCH: Option<&str> = option_env!("JIRAIYA_BUILD_EPOCH");
 
 /// Whether the working tree had uncommitted changes at build time.
 ///
@@ -53,7 +53,7 @@ pub fn build_timestamp() -> Option<String> {
 }
 
 /// Git provenance of the running binary, surfaced on the daemon `status`/`ping`
-/// wire and in `omni-dev --version`.
+/// wire and in `jiraiya --version`.
 ///
 /// Every field is optional and additive: each is omitted from the wire when
 /// absent, so a daemon built without git metadata stays byte-identical to a
@@ -91,7 +91,7 @@ pub fn provenance() -> Provenance {
     }
 }
 
-/// Long version string for `omni-dev --version`: the crate version plus git
+/// Long version string for `jiraiya --version`: the crate version plus git
 /// provenance when available, e.g. `0.36.0 (a6d304fd 2026-07-20, dirty)`.
 ///
 /// Degrades to the bare crate version when built outside a git checkout.

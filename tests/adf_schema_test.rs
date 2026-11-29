@@ -7,8 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::needless_collect)]
 
-use omni_dev::atlassian::adf::AdfDocument;
-use omni_dev::atlassian::adf_schema::{
+use jiraiya::atlassian::adf::AdfDocument;
+use jiraiya::atlassian::adf_schema::{
     permits_child, validate_document, AdfSchemaViolation, Quantifier, SCHEMA_VERSION,
 };
 
@@ -311,7 +311,7 @@ fn status_hex_color_validates_and_round_trips_via_public_api() {
 
 #[test]
 fn status_hex_color_survives_jfm_round_trip() {
-    use omni_dev::atlassian::convert::{adf_to_markdown, markdown_to_adf};
+    use jiraiya::atlassian::convert::{adf_to_markdown, markdown_to_adf};
 
     let input = ":status[Ready]{color=#aB12Cd}\n";
     let doc = markdown_to_adf(input).unwrap();

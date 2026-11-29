@@ -5,7 +5,7 @@
 //! [ADR-0090](../../docs/adrs/adr-0090.md),
 //! [STYLE-0030](../../docs/STYLE_GUIDE.md)).
 //!
-//! Every secret omni-dev reads from the environment (or the settings.json
+//! Every secret jiraiya reads from the environment (or the settings.json
 //! `env` fallback) is registered in [`SECRET_ENV_VARS`] and read only through
 //! [`secret_var`] / [`secret_var_any`]. Each accepts a `<NAME>_FILE` companion
 //! naming a file whose contents are the secret — the Docker/Kubernetes secrets
@@ -55,7 +55,7 @@ pub const FILE_SUFFIX: &str = "_FILE";
 /// the secret (ADR-0090).
 pub const COMMAND_SUFFIX: &str = "_COMMAND";
 
-/// Every secret environment variable omni-dev reads. Each is read only
+/// Every secret environment variable jiraiya reads. Each is read only
 /// through this module and so always accepts a `<NAME>_FILE` companion.
 ///
 /// The grep guard in this module's tests fails the build if a secret-shaped
@@ -347,7 +347,7 @@ pub fn secret_var(env: &impl EnvSource, name: &str) -> Result<Option<Secret>, Se
 ///
 /// [`secret_var`]'s rules, for a secret that is not an environment variable:
 /// a settings.json field with a `<field>_file` companion (STYLE-0030, #2008).
-/// No field in omni-dev's own settings is one since the named Gmail and Drive
+/// No field in jiraiya's own settings is one since the named Gmail and Drive
 /// accounts moved to gwi (#2203); [`secret_var`] is the production caller,
 /// and the function stays public as the seam STYLE-0030 names for the next
 /// such field. The labels only name the pair in errors, e.g.

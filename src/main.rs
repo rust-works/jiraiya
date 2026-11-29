@@ -2,8 +2,8 @@ use std::process;
 use std::time::Instant;
 
 use clap::{CommandFactory, Parser};
-use omni_dev::request_log::{self, InvocationOutcome, RequestLogContext, Source};
-use omni_dev::Cli;
+use jiraiya::request_log::{self, InvocationOutcome, RequestLogContext, Source};
+use jiraiya::Cli;
 
 fn main() {
     // Capture argv before clap consumes it, so the invocation record can log the
@@ -136,10 +136,10 @@ mod tests {
     #[test]
     fn resolve_command_path_walks_the_subcommand_chain() {
         assert_eq!(
-            resolve_command_path(&argv(&["omni-dev", "resources", "list"])),
+            resolve_command_path(&argv(&["jiraiya", "resources", "list"])),
             ["resources", "list"]
         );
         // A parse failure (here `--help`) yields an empty path.
-        assert!(resolve_command_path(&argv(&["omni-dev", "--help"])).is_empty());
+        assert!(resolve_command_path(&argv(&["jiraiya", "--help"])).is_empty());
     }
 }

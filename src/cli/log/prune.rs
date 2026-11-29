@@ -1,4 +1,4 @@
-//! `omni-dev log prune` — bound the local log's on-disk growth.
+//! `jiraiya log prune` — bound the local log's on-disk growth.
 //!
 //! Removes records by age (`--older-than`) and/or by size (`--max-size`),
 //! rewriting `log.jsonl` in place via a same-directory temp file + atomic
@@ -33,7 +33,7 @@ pub struct PruneCommand {
 }
 
 impl PruneCommand {
-    /// Executes the `omni-dev log prune` command.
+    /// Executes the `jiraiya log prune` command.
     pub fn execute(self) -> Result<()> {
         if self.audit {
             bail!(
@@ -113,7 +113,7 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> PruneCommand {
-        let mut full = vec!["omni-dev", "prune"];
+        let mut full = vec!["jiraiya", "prune"];
         full.extend_from_slice(args);
         match Wrapper::try_parse_from(full).unwrap().cmd {
             Wrapped::Prune(cmd) => cmd,
