@@ -774,21 +774,26 @@ impl AdfNode {
         }
     }
 
-    /// Creates an inline extension node.
+    /// Creates an inline extension node.  `fallback_text` is its `text`
+    /// attribute: ADF gives the node no text of its own.
     #[must_use]
     pub fn inline_extension(
         extension_type: &str,
         extension_key: &str,
         fallback_text: Option<&str>,
     ) -> Self {
+        let mut attrs = serde_json::json!({
+            "extensionType": extension_type,
+            "extensionKey": extension_key,
+        });
+        if let Some(text) = fallback_text {
+            attrs["text"] = serde_json::Value::String(text.to_string());
+        }
         Self {
             node_type: "inlineExtension".to_string(),
-            attrs: Some(serde_json::json!({
-                "extensionType": extension_type,
-                "extensionKey": extension_key,
-            })),
+            attrs: Some(attrs),
             content: None,
-            text: fallback_text.map(String::from),
+            text: None,
             marks: None,
             local_id: None,
             parameters: None,
@@ -1366,13 +1371,15 @@ mod tests {
     fn inline_extension_structure() {
         let node = AdfNode::inline_extension("com.test", "inline-key", Some("fallback"));
         assert_eq!(node.node_type, "inlineExtension");
-        assert_eq!(node.text.as_deref(), Some("fallback"));
+        assert_eq!(node.attrs.as_ref().unwrap()["text"], "fallback");
+        assert!(node.text.is_none());
     }
 
     #[test]
     fn inline_extension_no_fallback() {
         let node = AdfNode::inline_extension("com.test", "inline-key", None);
         assert!(node.text.is_none());
+        assert!(node.attrs.unwrap().get("text").is_none());
     }
 
     #[test]

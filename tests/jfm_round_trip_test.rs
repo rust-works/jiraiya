@@ -1720,10 +1720,18 @@ fn inline_nodes_with(v: &str) -> Vec<AdfNode> {
     .map(node)
     .collect();
     nodes.push(AdfNode::inline_extension(v, v, Some(v)));
+    nodes.push(node(
+        json!({"type": "inlineExtension", "attrs": {"extensionType": v,
+        "extensionKey": v, "text": v, "localId": v,
+        "parameters": {"macroParams": {v: {"value": v}}, "list": [v]}}}),
+    ));
+    nodes.push(node(
+        json!({"type": "inlineExtension", "attrs": {"extensionType": v,
+        "extensionKey": v, "future": v}}),
+    ));
     // The same, carrying a comment whose attributes are as awkward.
     let commented: Vec<AdfNode> = nodes
         .iter()
-        .filter(|n| n.node_type != "inlineExtension")
         .map(|n| {
             let mut n = n.clone();
             n.marks = Some(vec![mark(comment.clone())]);
