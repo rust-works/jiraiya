@@ -134,6 +134,9 @@ pub(crate) struct ConfluenceExpandable {
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceUserSearchResponse {
     pub(crate) results: Vec<ConfluenceUserSearchEntry>,
+    /// The page size the server applied, which can be below the one requested.
+    #[serde(default)]
+    pub(crate) limit: Option<u32>,
     #[serde(rename = "_links", default)]
     pub(crate) links: Option<ConfluenceSearchLinks>,
 }
