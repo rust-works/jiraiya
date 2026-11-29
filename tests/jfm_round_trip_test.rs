@@ -655,7 +655,7 @@ fn plain_text_survives_after_a_hard_break() {
                 vec![line.clone(), brk(), AdfNode::text("b")],
                 vec![line.clone(), brk(), line.clone(), brk(), line.clone()],
                 vec![brk(), line.clone()],
-                vec![line.clone(), brk(), brk(), line.clone()],
+                vec![line.clone(), brk(), brk(), line],
             ] {
                 check_inline(&mut report, &content);
             }
