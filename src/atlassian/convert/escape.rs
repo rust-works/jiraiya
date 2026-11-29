@@ -11,9 +11,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::{
-    escape_list_marker, is_horizontal_rule, is_list_start, is_table_separator,
-    trailing_local_id_attrs, try_dispatch_inline_directive, try_parse_bracketed_span,
-    try_parse_emoji_shortcode, try_parse_link, MAX_NESTING_DEPTH,
+    escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
+    is_table_separator, split_leading_item_ids, starts_nested_list, trailing_local_id_attrs,
+    try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji_shortcode,
+    try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::directive::{
@@ -175,9 +176,24 @@ pub(super) fn guard_lines(content: &str, place: Place) -> String {
                 continue;
             }
             Place::Paragraph => is_horizontal_rule(line) || is_directive_fence(line),
-            Place::Heading => !first && (body.starts_with("![") || body.starts_with(":::")),
-            // A marker line is not read as a block, except as an image.
-            Place::ListItem => body.starts_with("![") || (!first && body.starts_with(":::")),
+            Place::Heading => {
+                !first && (body.starts_with("![") || body.starts_with(":::") || is_leaf_block(body))
+            }
+            // A marker line is read as a block if it is an image, a block
+            // directive or a list (with or without ids ahead of it); later
+            // lines end the item's text at any directive.
+            // The item's ids may yet follow the text, which makes a lone
+            // marker the start of a list too.
+            Place::ListItem if first && starts_nested_list(&format!("{body} x")) => {
+                guarded.push(escape_list_start(line));
+                continue;
+            }
+            Place::ListItem => {
+                body.starts_with("![")
+                    || is_directive_block(body)
+                    || (first && split_leading_item_ids(body).is_some())
+                    || (!first && (body.starts_with(":::") || is_leaf_block(body)))
+            }
             // Leading space is dropped after the cell's own attributes, and
             // braces where those go are taken for them.
             Place::TableCell if indent > 0 => {
@@ -206,12 +222,7 @@ fn guard_block_start(line: &str, next: Option<&str>) -> String {
     let indent = line.len() - line.trim_start().len();
     let body = &line[indent..];
     if is_list_start(line) {
-        // `* ` can only be the delimiter of emphasis whose text starts with a
-        // space: text asterisks are escaped already.
-        if body.starts_with("* ") {
-            return insert_escape(line, indent + 1);
-        }
-        return format!("{}{}", &line[..indent], escape_list_marker(body));
+        return escape_list_start(line);
     }
     let starts_block = is_heading(body)
         || is_horizontal_rule(line)
@@ -226,6 +237,28 @@ fn guard_block_start(line: &str, next: Option<&str>) -> String {
     } else {
         line.to_string()
     }
+}
+
+/// Escapes a line that would be read as the first line of a list item, or would
+/// be once something followed it.
+fn escape_list_start(line: &str) -> String {
+    let indent = line.len() - line.trim_start().len();
+    let body = &line[indent..];
+    // A marker with nothing after it.
+    if matches!(body, "-" | "+" | "*") {
+        return insert_escape(line, indent);
+    }
+    if let Some(number) = body.strip_suffix('.') {
+        if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+            return insert_escape(line, indent + number.len());
+        }
+    }
+    // `* ` can only be the delimiter of emphasis whose text starts with a
+    // space: text asterisks are escaped already.
+    if body.starts_with("* ") {
+        return insert_escape(line, indent + 1);
+    }
+    format!("{}{}", &line[..indent], escape_list_marker(body))
 }
 
 fn insert_escape(line: &str, at: usize) -> String {

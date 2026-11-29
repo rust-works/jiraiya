@@ -646,6 +646,10 @@ This is an informational panel with **rich** content.
 - Closed by matching colon count with no name
 - Content between open/close is parsed as markdown
 - Attributes are optional
+- `:::tr`, `:::th` and `:::td` are read only inside `:::table`, `:::column`
+  only inside `:::layout`, and `:::caption` only directly after an image or
+  inside `:::table`. One of these anywhere else, or a name JFM does not have, is
+  an error: write `\:::name` to keep such a line as text
 
 ### Attribute Syntax
 
@@ -686,6 +690,43 @@ The converter uses a line-oriented parser that processes blocks in order:
 8. Leaf directives (`::name[content]{attrs}`)
 9. Images (`![alt](url)`)
 10. Paragraphs (default fallback)
+
+A paragraph ends at a line that is a block of its own, with or without a blank
+line before it: among others an image, a leaf directive, or the opening line of
+`:::panel`, `:::expand`, `:::nested-expand`, `:::layout`, `:::decisions`,
+`:::table` or `:::extension`. A line indented two spaces after a hard break is
+still the paragraph's text.
+
+An image is a block when its line holds nothing but the image and its
+`{attrs}`. A line with other text beside the image is a paragraph, in which the
+image is read as a link.
+
+### Blocks in List Items
+
+The text of a list item is its first paragraph, and lines indented two spaces
+under it are further blocks of the item. When the marker line itself holds the
+start of a block, that block is the item's first one, and the indented lines
+belong to it:
+
+````markdown
+- ```rust
+  fn main() {}
+  ```
+- ![alt](https://example.com/a.png)
+  :::caption
+  Caption text
+  :::
+- ::extension{type=com.example key=toc}
+- - an item of a list inside the item
+  - and another
+````
+
+This applies to code fences, images, leaf directives, the containers listed
+above, and list markers (`- - x`, `- 1. x`). To start an item's text with one of
+these, escape it: `- \- not a list`. ADF's content rules still apply, so a panel
+or card in a list item is rejected when the document is validated. A marker line
+holding only dashes or asterisks, such as `- - -`, is not a list. A task
+item holds only text, so `- [ ] - x` is the text `- x`.
 
 Inline content within paragraphs is parsed for:
 - Bold, italic, code, strikethrough
@@ -929,6 +970,14 @@ parent list node:
 Only a block that the item's text ends with is read this way; braces that are
 text there are written `\{...}` when they could be taken for it.
 
+In an item that starts with a list, ids at the end of the marker line belong to
+the first item of the inner list, so those of the outer item are written ahead
+of it:
+
+```markdown
+- {localId=outer-id} - Inner item {localId=inner-id}
+```
+
 The `paraLocalId` attribute preserves the localId of a `paragraph` wrapper
 inside a `taskItem` when the original ADF used paragraph children rather than
 direct inline content.
@@ -986,6 +1035,7 @@ else:
 | `[ ]`, `[x]` after a bullet         | `\[ ]`             | Task item                         |
 | `:::`                               | `\:::`             | Opening or closing a container    |
 | `::name`                            | `\::name`          | Leaf directive                    |
+| `- `, `N. ` on a list item's line   | `\- `, `N\. `       | List inside the item              |
 | `![`                                | `\![`              | Image                             |
 | `\|` above a `\|---\|` line            | `\\|`               | Table                             |
 | `{align=…}` and other block attrs   | `\{`               | Attributes of the block above     |
