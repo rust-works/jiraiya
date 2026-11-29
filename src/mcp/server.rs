@@ -244,6 +244,9 @@ mod tests {
             "confluence_attachment_download",
             "confluence_attachment_delete",
             "confluence_space_list",
+            "confluence_task_list",
+            "confluence_task_get",
+            "confluence_task_update",
         ] {
             assert!(
                 server.tool_router.has_route(name),

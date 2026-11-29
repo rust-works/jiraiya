@@ -22,6 +22,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi};
+use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
     CopiedPage, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
@@ -724,6 +725,76 @@ pub struct ConfluenceSpacePagesParams {
     /// Defaults to 25.
     #[serde(default)]
     pub limit: Option<u32>,
+}
+
+/// Parameters for the `confluence_task_list` tool.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTaskListParams {
+    /// Only tasks with this status: `incomplete` or `complete`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Only tasks assigned to this account ID, or `me` for the caller.
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// Only tasks created by this account ID, or `me`.
+    #[serde(default)]
+    pub created_by: Option<String>,
+    /// Only tasks completed by this account ID, or `me`.
+    #[serde(default)]
+    pub completed_by: Option<String>,
+    /// Only tasks in the space with this key (e.g. `ENG`).
+    #[serde(default)]
+    pub space: Option<String>,
+    /// Only tasks on this page ID.
+    #[serde(default)]
+    pub page_id: Option<String>,
+    /// Only tasks on this blog post ID.
+    #[serde(default)]
+    pub blog_post_id: Option<String>,
+    /// Only tasks due at or after this ISO 8601 date or timestamp.
+    #[serde(default)]
+    pub due_from: Option<String>,
+    /// Only tasks due at or before this ISO 8601 date (the whole UTC day) or
+    /// timestamp.
+    #[serde(default)]
+    pub due_to: Option<String>,
+    /// Only tasks created at or after this ISO 8601 date or timestamp.
+    #[serde(default)]
+    pub created_from: Option<String>,
+    /// Only tasks created at or before this ISO 8601 date (the whole UTC day)
+    /// or timestamp.
+    #[serde(default)]
+    pub created_to: Option<String>,
+    /// Only tasks completed at or after this ISO 8601 date or timestamp.
+    #[serde(default)]
+    pub completed_from: Option<String>,
+    /// Only tasks completed at or before this ISO 8601 date (the whole UTC
+    /// day) or timestamp.
+    #[serde(default)]
+    pub completed_to: Option<String>,
+    /// Pagination cursor (use `next_cursor` from a previous call).
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Maximum number of tasks per response (1-250), 0 for every task.
+    /// Defaults to 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Parameters for the `confluence_task_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTaskGetParams {
+    /// Task ID (the `id` from `confluence_task_list`).
+    pub task_id: String,
+}
+
+/// Parameters for the `confluence_task_update` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceTaskUpdateParams {
+    /// Task ID (the `id` from `confluence_task_list`).
+    pub task_id: String,
+    /// The new status: `complete` or `incomplete` (reopen).
+    pub status: String,
 }
 
 /// Parameters for the `confluence_compare` tool.
@@ -1493,6 +1564,48 @@ pub async fn fetch_space_pages_yaml(
         .list_space_pages(&space_id, status, sort, cursor, limit)
         .await?;
     to_yaml(&page)
+}
+
+/// Builds the YAML output for the `confluence_task_list` tool: resolves the
+/// filters (space key, `me`, dates) and fetches one page of tasks.
+pub async fn list_tasks_yaml(
+    api: &ConfluenceApi,
+    params: &ConfluenceTaskListParams,
+) -> Result<String> {
+    let query = TaskQuery {
+        status: params
+            .status
+            .as_deref()
+            .map(TaskStatus::parse)
+            .transpose()?,
+        assignee: params.assignee.clone(),
+        created_by: params.created_by.clone(),
+        completed_by: params.completed_by.clone(),
+        space: params.space.clone(),
+        page_id: params.page_id.clone(),
+        blog_post_id: params.blog_post_id.clone(),
+        due_from: params.due_from.clone(),
+        due_to: params.due_to.clone(),
+        created_from: params.created_from.clone(),
+        created_to: params.created_to.clone(),
+        completed_from: params.completed_from.clone(),
+        completed_to: params.completed_to.clone(),
+    };
+    let filter = api.resolve_task_query(&query).await?;
+    let page: TaskPage = api
+        .list_tasks(
+            &filter,
+            params.cursor.as_deref(),
+            params.limit.unwrap_or(25),
+        )
+        .await?;
+    to_yaml(&page)
+}
+
+/// Builds the YAML output for the `confluence_task_update` tool.
+pub async fn update_task_yaml(api: &ConfluenceApi, task_id: &str, status: &str) -> Result<String> {
+    let status = TaskStatus::parse(status)?;
+    to_yaml(&api.set_task_status(task_id, status).await?)
 }
 
 /// YAML result for the `confluence_attachment_download` tool.
@@ -2661,6 +2774,78 @@ impl JiraiyaServer {
             params.cursor.as_deref(),
             params.limit.unwrap_or(25),
         )
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Lists Confluence tasks (paginated).
+    #[tool(
+        description = "List the Confluence tasks (action items) the caller can view, one \
+                       response page per call. Filters, combined as AND: `status` \
+                       (`incomplete` or `complete`), `assignee`, `created_by`, `completed_by` \
+                       (an account ID, or `me` for the caller), `space` (a space key), \
+                       `page_id`, `blog_post_id`, and inclusive date ranges `due_from`/`due_to`, \
+                       `created_from`/`created_to`, `completed_from`/`completed_to` (ISO 8601; a \
+                       date alone is a whole UTC day, a timestamp without an offset is UTC). \
+                       Each task has `id`, `status`, `text` (its content as one line), \
+                       `assignedTo`, `dueAt`, `pageId` or `blogPostId`, `spaceId` and \
+                       `localId` (the `taskItem` in the page). Pass the returned `next_cursor` \
+                       back as `cursor` for the next page. `limit` defaults to 25; `0` returns \
+                       every task. Mirrors `jiraiya confluence task list`."
+    )]
+    pub async fn confluence_task_list(
+        &self,
+        Parameters(params): Parameters<ConfluenceTaskListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            list_tasks_yaml(&api, &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Shows one Confluence task.
+    #[tool(description = "Fetch one Confluence task by `task_id` (the `id` from \
+                       `confluence_task_list`). Returns the same fields as the listing. \
+                       Mirrors `jiraiya confluence task get`.")]
+    pub async fn confluence_task_get(
+        &self,
+        Parameters(params): Parameters<ConfluenceTaskGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            to_yaml(&api.get_task(&params.task_id).await?)
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Completes or reopens a Confluence task.
+    #[tool(
+        description = "Complete or reopen a Confluence task: `status` is `complete` or \
+                       `incomplete`. Only the status changes. Each change adds a version to \
+                       the containing page, so a copy of the page read earlier no longer \
+                       matches its version; read the page again before writing it, or the \
+                       write would hit the version check (or, forced, put the old task state \
+                       back). Nothing is sent when the task already has that status. Returns \
+                       YAML `{task, changed}`. Needs permission to edit the containing page. \
+                       Mirrors `jiraiya confluence task complete` / `task reopen`."
+    )]
+    pub async fn confluence_task_update(
+        &self,
+        Parameters(params): Parameters<ConfluenceTaskUpdateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            update_task_yaml(&api, &params.task_id, &params.status).await
+        })
         .await
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -8405,6 +8590,206 @@ mod tests {
             .is_err());
         assert!(tools
             .confluence_restore(Parameters(restore_params(None, false)))
+            .await
+            .is_err());
+    }
+
+    // ── confluence_task_* handlers ──────────────────────────────────
+
+    fn mcp_task_json(id: &str, status: &str) -> serde_json::Value {
+        let body = serde_json::json!({
+            "type": "doc", "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Ship it"}]}]
+        })
+        .to_string();
+        serde_json::json!({
+            "id": id,
+            "status": status,
+            "spaceId": "100",
+            "pageId": "200",
+            "body": {"atlas_doc_format": {"value": body}}
+        })
+    }
+
+    fn result_text(result: &CallToolResult) -> String {
+        result.content[0].as_text().unwrap().text.clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_list_handler_translates_filters() {
+        use wiremock::matchers::{method, path, query_param};
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/rest/api/user/current"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"accountId": "acc-me", "displayName": "Me"})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces"))
+            .and(query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "100", "key": "ENG"}]})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/tasks"))
+            .and(query_param("status", "complete"))
+            .and(query_param("completed-by", "acc-me"))
+            .and(query_param("space-id", "100"))
+            .and(query_param("blogpost-id", "300"))
+            .and(query_param("completed-at-from", "1798675200000"))
+            .and(query_param("limit", "25"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [mcp_task_json("301", "complete")],
+                    "_links": {"next": "/wiki/api/v2/tasks?cursor=c2"}
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_task_list(Parameters(ConfluenceTaskListParams {
+                status: Some("Complete".to_string()),
+                completed_by: Some("me".to_string()),
+                space: Some("ENG".to_string()),
+                blog_post_id: Some("300".to_string()),
+                completed_from: Some("2026-12-31".to_string()),
+                ..ConfluenceTaskListParams::default()
+            }))
+            .await
+            .unwrap();
+        let yaml = result_text(&result);
+        assert!(yaml.contains("id: \"301\""), "{yaml}");
+        assert!(yaml.contains("text: Ship it"), "{yaml}");
+        assert!(yaml.contains("next_cursor: c2"), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_list_handler_rejects_a_bad_status_without_a_request() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let err = make_server()
+            .confluence_task_list(Parameters(ConfluenceTaskListParams {
+                status: Some("done".to_string()),
+                ..ConfluenceTaskListParams::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid task status"), "{err}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_get_handler_returns_the_task() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/tasks/301"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(mcp_task_json("301", "incomplete")),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_task_get(Parameters(ConfluenceTaskGetParams {
+                task_id: "301".to_string(),
+            }))
+            .await
+            .unwrap();
+        let yaml = result_text(&result);
+        assert!(yaml.contains("status: incomplete"), "{yaml}");
+        assert!(yaml.contains("pageId: \"200\""), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_update_handler_puts_the_status() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/tasks/301"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(mcp_task_json("301", "complete")),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/tasks/301"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"status": "incomplete"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(mcp_task_json("301", "incomplete")),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_task_update(Parameters(ConfluenceTaskUpdateParams {
+                task_id: "301".to_string(),
+                status: "incomplete".to_string(),
+            }))
+            .await
+            .unwrap();
+        let yaml = result_text(&result);
+        assert!(yaml.contains("changed: true"), "{yaml}");
+        assert!(yaml.contains("status: incomplete"), "{yaml}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_update_handler_rejects_a_bad_status_without_a_request() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let err = make_server()
+            .confluence_task_update(Parameters(ConfluenceTaskUpdateParams {
+                task_id: "301".to_string(),
+                status: "closed".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid task status"), "{err}");
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_task_handlers_fail_without_credentials() {
+        let _lock = env_lock();
+        clear_env();
+        let server = make_server();
+        assert!(server
+            .confluence_task_list(Parameters(ConfluenceTaskListParams::default()))
+            .await
+            .is_err());
+        assert!(server
+            .confluence_task_get(Parameters(ConfluenceTaskGetParams {
+                task_id: "1".to_string(),
+            }))
+            .await
+            .is_err());
+        assert!(server
+            .confluence_task_update(Parameters(ConfluenceTaskUpdateParams {
+                task_id: "1".to_string(),
+                status: "complete".to_string(),
+            }))
             .await
             .is_err());
     }
