@@ -2735,6 +2735,12 @@ fn split_emphasis_code_marks(nodes: &mut [AdfNode]) -> usize {
 /// Prepends a mark before existing marks to preserve outside-in ordering.
 fn prepend_mark(node: &mut AdfNode, mark: AdfMark) {
     if let Some(ref mut marks) = node.marks {
+        // A run carries a mark once: `_*a*_` is emphasised, not doubly so.
+        // ADF does not repeat a mark, and two `em` marks were written back as
+        // `**a**`, which is bold.
+        if marks.iter().any(|m| m.mark_type == mark.mark_type) {
+            return;
+        }
         marks.insert(0, mark);
     } else {
         node.marks = Some(vec![mark]);
@@ -3391,6 +3397,13 @@ fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Whether `node` carries a mark of type `mark_type`.
+fn has_mark(node: &AdfNode, mark_type: &str) -> bool {
+    node.marks
+        .as_ref()
+        .is_some_and(|marks| marks.iter().any(|m| m.mark_type == mark_type))
+}
+
 /// The text nodes of `[link_text](written)`, or `None` when that is no link, as
 /// it names nothing and shows nothing.
 fn parse_link_nodes(link_text: &str, written: &str, depth: usize) -> Option<Vec<AdfNode>> {
@@ -3407,6 +3420,14 @@ fn parse_link_nodes(link_text: &str, written: &str, depth: usize) -> Option<Vec<
         return Some(vec![AdfNode::text_with_marks(link_text, vec![mark])]);
     }
     let mut nodes = parse_inline_impl(&images_as_link_text(link_text), false, depth + 1);
+    if nodes.iter().any(|node| has_mark(node, "link")) {
+        // As in CommonMark, a link cannot contain another: the inner one is
+        // the link, and the outer brackets and destination are text.
+        nodes.insert(0, AdfNode::text("["));
+        nodes.push(AdfNode::text(&format!("]({written})")));
+        merge_adjacent_text(&mut nodes);
+        return Some(nodes);
+    }
     for node in &mut nodes {
         prepend_mark(node, mark.clone());
     }
@@ -25515,5 +25536,67 @@ C
         }
         let doc = markdown_to_adf(&md).unwrap();
         assert_eq!(doc.content[0].node_type, "paragraph");
+    }
+
+    // ── Issue #88: nested links, repeated marks, `<url>` destinations ──
+
+    /// The inline nodes of the first paragraph of `md`.
+    fn first_paragraph_nodes(md: &str) -> Vec<AdfNode> {
+        let doc = markdown_to_adf(md).unwrap();
+        doc.content[0].content.clone().unwrap()
+    }
+
+    #[test]
+    fn a_link_inside_a_link_leaves_the_outer_one_as_text() {
+        let nodes =
+            first_paragraph_nodes("[a [b](https://example.com/in) c](https://example.com/out)");
+        let texts: Vec<_> = nodes.iter().map(|n| n.text.as_deref().unwrap()).collect();
+        assert_eq!(texts, ["[a ", "b", " c](https://example.com/out)"]);
+        assert_eq!(mark_types(&nodes[1]), ["link"]);
+        assert_eq!(
+            nodes[1].marks.as_ref().unwrap()[0].attrs.as_ref().unwrap()["href"],
+            "https://example.com/in"
+        );
+        assert!(nodes[0].marks.is_none() && nodes[2].marks.is_none());
+    }
+
+    #[test]
+    fn emphasis_nested_in_the_same_emphasis_is_one_mark() {
+        for (md, mark) in [
+            ("_*a*_", "em"),
+            ("*_a_*", "em"),
+            ("**__a__**", "strong"),
+            ("__**a**__", "strong"),
+        ] {
+            let nodes = first_paragraph_nodes(md);
+            let last = nodes.last().unwrap();
+            assert_eq!(last.text.as_deref(), Some("a"), "{md}");
+            assert_eq!(mark_types(last), [mark], "{md}");
+        }
+        // Written back, italic stays italic rather than turning bold.
+        let doc = markdown_to_adf("_*a*_").unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(md.trim(), "*a*");
+    }
+
+    #[test]
+    fn a_destination_in_angle_brackets_is_the_url_inside_them() {
+        for md in [
+            "[x](<https://example.com/p>)",
+            "[x](<https://example.com/p> \"t\")",
+        ] {
+            let nodes = first_paragraph_nodes(md);
+            let attrs = nodes[0].marks.as_ref().unwrap()[0].attrs.as_ref().unwrap();
+            assert_eq!(attrs["href"], "https://example.com/p", "{md}");
+            let doc = markdown_to_adf(md).unwrap();
+            crate::atlassian::adf_validated::ValidatedAdfDocument::try_new(doc).unwrap();
+        }
+        // A URL that itself starts with `<` is written so as to come back.
+        let md = "[x](\\<x>)";
+        let nodes = first_paragraph_nodes(md);
+        let attrs = nodes[0].marks.as_ref().unwrap()[0].attrs.as_ref().unwrap();
+        assert_eq!(attrs["href"], "<x>");
+        let written = adf_to_markdown(&markdown_to_adf(md).unwrap()).unwrap();
+        assert_eq!(written.trim(), md);
     }
 }

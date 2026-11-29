@@ -398,6 +398,10 @@ ADF v1.
 > safe direction: without stripping, the document would be rejected by the
 > mark validator at write time (issue #1005).
 
+> **Repeated marks.** Emphasis inside emphasis of the same kind adds nothing:
+> `_*text*_` is italic and `**__text__**` bold, each carrying its mark once.
+> Written back, they are `*text*` and `**text**`.
+
 > **Mark combinations.** ADF models inline text marks as two
 > mutually-exclusive groups: a *monospace* run (`code`, optionally with
 > `link`/`annotation`) and a *styled* run (`strong`, `em`, `strike`,
@@ -438,6 +442,11 @@ title.
 
 A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 `[]()` names nothing, and stays as written.
+
+A link cannot hold another link. As in CommonMark, the inner one is the link and
+the outer brackets and destination are text: `[a [b](https://example.com/in) c](https://example.com/out)`
+is the text `[a `, `b` linked to `https://example.com/in`, and
+` c](https://example.com/out)`.
 
 A link cannot hold an image, so one in a link's text is replaced by its alt
 text, or without any by its URL: `see [![logo](https://example.com/a.png)](https://example.com) now`
@@ -730,9 +739,11 @@ document is validated.
 The destination of a link or image runs to the `)` that matches its `(`, so
 paired parentheses need no escape: `[wiki](https://example.com/A_(b))`. As in
 CommonMark, a backslash before ASCII punctuation stands for that character:
-`[x](https://example.com/a\)b)`. ADF to JFM conversion adds one only where the
-character would otherwise end the destination or the formatting around the
-link.
+`[x](https://example.com/a\)b)`. A destination may also be written in angle
+brackets, `[x](<https://example.com/p>)`, which are not part of the URL. ADF to
+JFM conversion adds a backslash only where the character would otherwise end
+the destination or the formatting around the link, or before a `<` that starts
+the URL.
 
 ### Leaf Block Directives
 
