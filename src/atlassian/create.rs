@@ -185,11 +185,37 @@ pub fn resolve_jira_create(
     })
 }
 
+/// Resolves the custom fields of a new issue against the project's create
+/// screen, keyed by field ID. Reads `createmeta` only when custom fields are
+/// given.
+///
+/// This is every check a create makes before its POST, so the create dry runs
+/// use it to reject the same input.
+pub async fn resolve_create_custom_fields(
+    client: &AtlassianClient,
+    project: &str,
+    issue_type: &str,
+    custom_scalars: &BTreeMap<String, serde_norway::Value>,
+    custom_sections: &[CustomFieldSection],
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    if custom_scalars.is_empty() && custom_sections.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let createmeta = client.get_createmeta(project, issue_type).await?;
+    if createmeta.fields.is_empty() {
+        anyhow::bail!(
+            "No create screen found for project {project:?} and issue type {issue_type:?}: check \
+             that both exist and that you may create issues in the project"
+        );
+    }
+    resolve_custom_fields(custom_scalars, custom_sections, &createmeta)
+}
+
 /// Creates a JIRA issue from resolved fields.
 ///
 /// Fast path when no custom fields are requested: one POST to
-/// `/rest/api/3/issue`. With custom fields, fetches `createmeta` to resolve
-/// human names to IDs and dispatch values by schema before sending.
+/// `/rest/api/3/issue`. With custom fields, they are first resolved by
+/// [`resolve_create_custom_fields`].
 #[allow(clippy::too_many_arguments)]
 pub async fn create_resolved_jira_issue(
     client: &AtlassianClient,
@@ -201,12 +227,9 @@ pub async fn create_resolved_jira_issue(
     custom_scalars: &BTreeMap<String, serde_norway::Value>,
     custom_sections: &[CustomFieldSection],
 ) -> Result<JiraCreatedIssue> {
-    let custom_fields = if custom_scalars.is_empty() && custom_sections.is_empty() {
-        BTreeMap::new()
-    } else {
-        let createmeta = client.get_createmeta(project, issue_type).await?;
-        resolve_custom_fields(custom_scalars, custom_sections, &createmeta)?
-    };
+    let custom_fields =
+        resolve_create_custom_fields(client, project, issue_type, custom_scalars, custom_sections)
+            .await?;
 
     client
         .create_issue_with_custom_fields(

@@ -242,12 +242,21 @@ ADF still errors) but changes nothing, returning the request it would have sent
 as YAML: `dry_run: true`, the `method` and `path`, and the request `body`. A dry
 run of a link removal does not need `confirm`.
 
-A few dry runs also read the target, to report what the real call would:
-`jira_write` with a document reads the issue, and `confluence_write` reads the
-page and refuses a document that does not fit it (see
-[Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)).
-Without credentials, `confluence_write` returns the preview with a warning that
-only the input was checked.
+A dry run also makes the read-only checks the real call makes, so it fails
+where that call would fail before writing. These read from the site:
+
+| Tool                          | What a dry run reads                                                                                 |
+|-------------------------------|------------------------------------------------------------------------------------------------------|
+| `jira_create`                 | the create screen, when custom fields are given                                                      |
+| `jira_edit`                   | the edit screen, to resolve field names and values                                                   |
+| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                               |
+| `confluence_create`           | the space                                                                                            |
+| `confluence_write`            | the page (see [Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)) |
+| `confluence_comment_reanchor` | the page and its inline comments                                                                     |
+
+The other dry runs make no API calls. Without credentials, `confluence_create`
+and `confluence_write` return the preview with a warning that only the input was
+checked.
 
 ### `confirm: true`
 

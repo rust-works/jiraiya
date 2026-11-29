@@ -1625,8 +1625,9 @@ impl JiraiyaServer {
                        disk — prefer it when the body is already on disk, to avoid emitting a large \
                        body inline. The page is published unless the document says \
                        `status: draft`. Set `dry_run: true` first when uncertain about \
-                       required fields or formatting — validates the input and returns the request \
-                       that would be sent (method, path, body) without creating the page. \
+                       required fields or formatting — validates the input, looks up the space, and \
+                       returns the request that would be sent (method, path, body) without \
+                       creating the page. \
                        Returns the new page's ID. \
                        Mirrors `jiraiya confluence create` (and its `--dry-run`)."
     )]
@@ -2668,13 +2669,14 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
         }
 
         if params.dry_run {
-            let preview = confluence_create_dry_run_preview(
+            let preview = confluence_create_dry_run(
                 &resolved.space_key,
                 &resolved.title,
                 resolved.parent_id.as_deref(),
                 resolved.status,
                 &resolved.adf,
-            )?;
+            )
+            .await?;
             return Ok(prepend_warnings(&resolved.shadowed, preview));
         }
 
@@ -2714,13 +2716,14 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
     };
 
     if params.dry_run {
-        return confluence_create_dry_run_preview(
+        return confluence_create_dry_run(
             space_key,
             title,
             params.parent_id.as_deref(),
             PageStatus::Current,
             &adf,
-        );
+        )
+        .await;
     }
 
     let (client, _instance_url) = create_client()?;
@@ -2737,13 +2740,43 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
     Ok(id)
 }
 
-/// Builds the would-be `POST /wiki/api/v2/pages` request for a create dry-run.
-/// `space_key` is resolved to a numeric `spaceId` at send time (a read), so it
-/// is shown here as `spaceKey` rather than reproducing that lookup. On the wire
-/// the ADF is embedded as a JSON string under `body.value`; it is shown here as
-/// a nested value for readability.
-fn confluence_create_dry_run_preview(
+/// A create dry run: looks up the space, as the create does, and returns the
+/// request that would be sent. Without credentials the preview still checks the
+/// input, with a warning.
+async fn confluence_create_dry_run(
     space_key: &str,
+    title: &str,
+    parent_id: Option<&str>,
+    status: PageStatus,
+    adf: &ValidatedAdfDocument,
+) -> Result<String> {
+    let (space_id, warning) = match create_client() {
+        Ok((client, _instance_url)) => {
+            let id = ConfluenceApi::new(client)
+                .resolve_space_id(space_key)
+                .await?;
+            (Some(id), None)
+        }
+        Err(err) => (
+            None,
+            Some(format!(
+                "warning: the space was not read ({err:#}); only the input was checked\n"
+            )),
+        ),
+    };
+    let space = match &space_id {
+        Some(id) => ("spaceId", id.as_str()),
+        None => ("spaceKey", space_key),
+    };
+    let preview = confluence_create_dry_run_preview(space, title, parent_id, status, adf)?;
+    Ok(warning.unwrap_or_default() + &preview)
+}
+
+/// Builds the would-be `POST /wiki/api/v2/pages` request for a create dry-run.
+/// `space` is the body's space property: the `spaceId` sent on the wire, or the
+/// `spaceKey` when the ID could not be looked up.
+fn confluence_create_dry_run_preview(
+    space: (&str, &str),
     title: &str,
     parent_id: Option<&str>,
     status: PageStatus,
@@ -2751,8 +2784,8 @@ fn confluence_create_dry_run_preview(
 ) -> Result<String> {
     let mut body = serde_json::Map::new();
     body.insert(
-        "spaceKey".to_string(),
-        serde_json::Value::String(space_key.to_string()),
+        space.0.to_string(),
+        serde_json::Value::String(space.1.to_string()),
     );
     body.insert(
         "title".to_string(),
@@ -7007,11 +7040,13 @@ mod tests {
 
     // ── dry_run (issue #1048) ───────────────────────────────────────────────
     //
-    // The dry-run branch returns before `create_client()`, so no credentials or
-    // network are needed. Validation runs first, so malformed ADF still errors.
+    // Validation runs first, so malformed ADF errors without a request. Without
+    // credentials a dry run still previews the input.
 
-    #[tokio::test]
-    async fn run_confluence_create_dry_run_returns_request_without_calling_api() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_without_credentials_warns_and_previews() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
         let params = ConfluenceCreateParams {
             content_path: None,
             document_path: None,
@@ -7024,6 +7059,10 @@ mod tests {
             dry_run: true,
         };
         let yaml = run_confluence_create(&params).await.unwrap();
+        assert!(
+            yaml.starts_with("warning: the space was not read"),
+            "{yaml}"
+        );
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("method: POST"));
         assert!(yaml.contains("path: /wiki/api/v2/pages"));
@@ -7052,11 +7091,68 @@ mod tests {
         assert!(err.to_string().contains("invalid ADF nesting"));
     }
 
-    #[tokio::test]
-    async fn run_confluence_create_dry_run_from_document_previews_without_api() {
+    /// Runs a create dry run against a site whose space lookup returns
+    /// `spaces`, and returns its result with the requests it made.
+    async fn create_dry_run_against(
+        spaces: serde_json::Value,
+    ) -> (Result<String>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": spaces })),
+            )
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let params = ConfluenceCreateParams {
+            content_path: None,
+            document_path: None,
+            document: None,
+            space_key: Some("ENG".to_string()),
+            title: Some("My Page".to_string()),
+            content: Some("# Hello".to_string()),
+            parent_id: None,
+            format: None,
+            dry_run: true,
+        };
+        let result = run_confluence_create(&params).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_looks_up_the_space() {
+        let _lock = env_lock();
+        let (result, requests) =
+            create_dry_run_against(serde_json::json!([{"id": "98765", "key": "ENG", "name": "E"}]))
+                .await;
+        let yaml = result.unwrap();
+        assert!(yaml.starts_with("dry_run: true"), "{yaml}");
+        assert!(yaml.contains("spaceId: '98765'"), "{yaml}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "GET");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_rejects_a_missing_space() {
+        let _lock = env_lock();
+        let (result, requests) = create_dry_run_against(serde_json::json!([])).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Space with key \"ENG\" not found"
+        );
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_from_document_previews_without_credentials() {
         // Document-mode dry-run resolves the JFM frontmatter and previews the
-        // create without contacting the API (the function returns before
-        // `create_client()`).
+        // create even when the space cannot be looked up.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
         let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: Doc Title\nspace_key: ENG\n---\n\nBody\n";
         let params = ConfluenceCreateParams {
             dry_run: true,

@@ -20,7 +20,8 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without making any API calls.
+    /// Prints what would be deleted without deleting it. Reads the page to
+    /// name it.
     #[arg(long)]
     pub dry_run: bool,
 

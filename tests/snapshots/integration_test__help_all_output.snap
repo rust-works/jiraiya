@@ -409,7 +409,7 @@ Options:
       --anchor-text <ANCHOR_TEXT>  Exact text on the current page to move the comment's anchor to
       --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page. Required for ambiguous anchors; rejected if out of range
       --force                      Skips the confirmation prompt
-      --dry-run                    Prints what would change without writing the page
+      --dry-run                    Prints what would change without writing the page. Reads the page and its comments and makes every check the re-anchor makes
   -h, --help                       Print help
 
 
@@ -559,7 +559,7 @@ Options:
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter
       --title <TITLE>    Page title. Overrides frontmatter
       --parent <PARENT>  Parent page ID for nesting under an existing page
-      --dry-run          Shows what would be sent without creating
+      --dry-run          Shows what would be sent without creating. Reads the space to check that it exists
   -h, --help             Print help (see more with '--help')
 
 
@@ -576,7 +576,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the page to name it
       --purge    Permanently purges the page instead of moving to trash (requires space admin)
   -h, --help     Print help
 
@@ -1465,7 +1465,7 @@ Options:
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
-      --dry-run                 Shows what would be sent without creating
+      --dry-run                 Shows what would be sent without creating. With custom fields, reads the project's create screen to check them; otherwise no API calls are made
   -h, --help                    Print help (see more with '--help')
 
 JFM FRONTMATTER (--format jfm):
@@ -1497,7 +1497,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without making any API calls
+      --dry-run  Prints what would be deleted without deleting it. Reads the issue to name it
   -h, --help     Print help
 
 
@@ -2402,7 +2402,7 @@ Options:
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. Same conventions as `--assignee`
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. Values are parsed as YAML scalars (numbers, bools) when possible, falling back to strings. Array fields (labels, components, versions) accept comma-separated values (`Labels=a,b,c`) or a YAML list (`Labels=[a, b]`). Overrides values from the frontmatter `custom_fields:` map for the same name
       --force                   Skips the confirmation prompt
-      --dry-run                 Shows what would change without writing. Reads the issue to compare it with the document
+      --dry-run                 Shows what would change without writing. With a document, reads the issue to compare it; with `--set-field`, reads its edit screen to check the values. Otherwise no API calls are made
   -h, --help                    Print help (see more with '--help')
 
 

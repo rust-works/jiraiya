@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraWorklogList;
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -190,6 +191,8 @@ impl DeleteCommand {
         reader: &mut (dyn std::io::BufRead + Send),
         writer: &mut (dyn std::io::Write + Send),
     ) -> Result<()> {
+        path_segment("issue key", &self.key)?;
+        path_segment("worklog ID", &self.worklog_id)?;
         if !self.force || self.dry_run {
             let prompt = format!("Delete worklog {} on {}? [y/N] ", self.worklog_id, self.key);
             let dry_run_message =
@@ -671,6 +674,30 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Would delete worklog 100 on PROJ-1."));
         assert!(!out.contains("Deleted worklog"));
+    }
+
+    #[tokio::test]
+    async fn delete_worklog_dry_run_rejects_ids_the_delete_would_reject() {
+        for (key, worklog_id, wanted) in [
+            ("PROJ/1", "100", "Invalid issue key"),
+            ("PROJ-1", "..", "Invalid worklog ID"),
+        ] {
+            let client = mock_client("http://127.0.0.1:1");
+            let cmd = DeleteCommand {
+                key: key.to_string(),
+                worklog_id: worklog_id.to_string(),
+                force: false,
+                dry_run: true,
+            };
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let mut output = Vec::<u8>::new();
+            let err = cmd
+                .execute_with_io(&client, &mut input, &mut output)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(wanted), "{err}");
+            assert!(output.is_empty());
+        }
     }
 
     /// Answering "y" takes the `GuardOutcome::Proceed` arm.

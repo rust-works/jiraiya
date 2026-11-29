@@ -11,8 +11,9 @@ use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment, InlineAnchor};
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::inline_comment::{
-    audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus,
+    audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
 };
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -283,7 +284,8 @@ pub struct ReanchorCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would change without writing the page.
+    /// Prints what would change without writing the page. Reads the page and
+    /// its comments and makes every check the re-anchor makes.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -309,10 +311,22 @@ impl ReanchorCommand {
             "Re-anchor inline comment {} on page {} to {:?}? [y/N] ",
             self.comment, self.id, self.anchor_text
         );
-        let dry_run_message = format!(
-            "Would re-anchor inline comment {} on page {} to {:?}.",
-            self.comment, self.id, self.anchor_text
-        );
+        let dry_run_message = if self.dry_run {
+            // Everything the re-anchor does short of writing the page, so the
+            // preview fails when the re-anchor would.
+            let preview = reanchor_inline_comment(
+                api,
+                &self.id,
+                &self.comment,
+                &self.anchor_text,
+                self.match_index,
+                true,
+            )
+            .await?;
+            describe_reanchor_preview(&self.id, &preview)
+        } else {
+            String::new()
+        };
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &prompt,
@@ -344,6 +358,22 @@ impl ReanchorCommand {
         )?;
         Ok(())
     }
+}
+
+/// The `comment reanchor --dry-run` report.
+fn describe_reanchor_preview(page_id: &str, preview: &ReanchorOutcome) -> String {
+    let mut out = format!(
+        "Would re-anchor inline comment {} on page {page_id} to {:?}.",
+        preview.comment_id, preview.new_anchor_text
+    );
+    match &preview.previous_anchored_text {
+        Some(text) => out.push_str(&format!("\n  Anchored now: {text:?}")),
+        None => out.push_str("\n  Anchored now: nothing"),
+    }
+    if let Some(selection) = &preview.original_selection {
+        out.push_str(&format!("\n  Originally highlighted: {selection:?}"));
+    }
+    out
 }
 
 /// Edits an existing comment's body on a Confluence page.
@@ -425,6 +455,7 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("comment ID", &self.comment_id)?;
         let kind: CommentKind = self.kind.into();
         let prompt = format!("Delete {kind} comment {}? [y/N] ", self.comment_id);
         let dry_run_message = format!("Would delete {kind} comment {}.", self.comment_id);
@@ -1112,6 +1143,29 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Would delete inline comment 555."));
         assert!(!out.contains("Deleted comment"));
+    }
+
+    #[tokio::test]
+    async fn delete_comment_rejects_an_invalid_id_before_previewing_or_prompting() {
+        for (force, dry_run) in [(false, true), (false, false), (true, false)] {
+            let server = wiremock::MockServer::start().await;
+            let api = mock_api(&server);
+            let cmd = DeleteCommand {
+                comment_id: "1/2".to_string(),
+                kind: CommentKindArg::Footer,
+                force,
+                dry_run,
+            };
+            let mut input = std::io::Cursor::new(b"y\n".to_vec());
+            let mut output = Vec::<u8>::new();
+            let err = cmd
+                .execute_with_io(&api, &mut input, &mut output)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Invalid comment ID"), "{err}");
+            assert!(output.is_empty());
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
     }
 
     // ── CommentCommand::execute() end-to-end ───────────────────────
@@ -1965,21 +2019,60 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn reanchor_execute_with_io_dry_run_makes_no_api_calls() {
+    /// Runs `command` as a dry run against the re-anchor fixture, returning
+    /// its result, its output and the requests it made.
+    async fn reanchor_dry_run(
+        command: ReanchorCommand,
+    ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
+        mount_reanchor_fixture(&server).await;
         let api = mock_api(&server);
 
-        let cmd = reanchor_command(false, true);
         let mut reader = io::Cursor::new(Vec::new());
         let mut writer: Vec<u8> = Vec::new();
-        cmd.execute_with_io(&api, &mut reader, &mut writer)
-            .await
-            .unwrap();
+        let result = command
+            .execute_with_io(&api, &mut reader, &mut writer)
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        (result, String::from_utf8(writer).unwrap(), requests)
+    }
 
-        let out = String::from_utf8(writer).unwrap();
-        assert!(out.contains("Would re-anchor inline comment ic1"));
-        assert!(server.received_requests().await.unwrap().is_empty());
+    #[tokio::test]
+    async fn reanchor_execute_with_io_dry_run_reads_and_writes_nothing() {
+        // `--dry-run` wins over `--force`.
+        for force in [false, true] {
+            let (result, out, requests) = reanchor_dry_run(reanchor_command(force, true)).await;
+            result.unwrap();
+            assert_eq!(
+                out,
+                "Would re-anchor inline comment ic1 on page 12345 to \"the anchor\".\n  \
+                 Anchored now: nothing\n  Originally highlighted: \"old\"\n"
+            );
+            assert!(!requests.is_empty());
+            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        }
+    }
+
+    #[tokio::test]
+    async fn reanchor_dry_run_rejects_what_the_reanchor_would_reject() {
+        let unknown_comment = ReanchorCommand {
+            comment: "99999999".to_string(),
+            ..reanchor_command(false, true)
+        };
+        let missing_text = ReanchorCommand {
+            anchor_text: "no such text".to_string(),
+            ..reanchor_command(false, true)
+        };
+        let index_out_of_range = ReanchorCommand {
+            match_index: Some(9),
+            ..reanchor_command(false, true)
+        };
+        for command in [unknown_comment, missing_text, index_out_of_range] {
+            let (result, out, requests) = reanchor_dry_run(command).await;
+            assert!(result.is_err(), "{out}");
+            assert_eq!(out, "");
+            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        }
     }
 
     #[tokio::test]

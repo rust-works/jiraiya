@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{JiraIssueLink, JiraLinkType, JiraRemoteIssueLink};
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -143,6 +144,7 @@ impl RemoveLinkCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("link ID", &self.link_id)?;
         let prompt = format!("Remove link {}? [y/N] ", self.link_id);
         let dry_run_message = format!("Would remove link {}.", self.link_id);
 
@@ -320,6 +322,8 @@ impl DeleteRemoteLinkCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("issue key", &self.key)?;
+        path_segment("remote link ID", &self.link_id)?;
         let prompt = format!(
             "Delete remote link {} on {}? [y/N] ",
             self.link_id, self.key

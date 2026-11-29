@@ -8,11 +8,15 @@ use clap::Parser;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::create::{create_resolved_jira_issue, resolve_jira_create};
+use crate::atlassian::create::{
+    create_resolved_jira_issue, resolve_create_custom_fields, resolve_jira_create,
+};
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::document::CustomFieldSection;
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{create_client, print_create_dry_run, read_input};
+use crate::cli::atlassian::helpers::{
+    create_client, print_create_dry_run, read_input, FieldPreview,
+};
 
 /// `--help` epilogue documenting the fields accepted only via JFM frontmatter,
 /// so they are discoverable without first triggering a runtime error.
@@ -88,7 +92,9 @@ pub struct CreateCommand {
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
-    /// Shows what would be sent without creating.
+    /// Shows what would be sent without creating. With custom fields, reads
+    /// the project's create screen to check them; otherwise no API calls are
+    /// made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -108,22 +114,26 @@ struct CreateParams {
 impl CreateCommand {
     /// Executes the create command.
     pub async fn execute(self) -> Result<()> {
-        let params = self.resolve_params()?;
-
-        if self.dry_run {
-            return print_create_dry_run(
-                &params.project,
-                &params.issue_type,
-                &params.summary,
-                &params.adf,
-                &params.labels,
-            );
-        }
-
         // The instance is resolved by `create_client()` — the global
         // `--instance` flag (propagated to JIRAIYA_INSTANCE) overrides
         // the configured one for every command, this one included (#1117).
-        let (client, _instance_url) = create_client()?;
+        self.dispatch(|| create_client().map(|(client, _)| client))
+            .await
+    }
+
+    /// Runs the command, building a client with `make_client` only when the
+    /// chosen branch needs to talk to the API.
+    async fn dispatch<F>(self, make_client: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let params = self.resolve_params()?;
+
+        if self.dry_run {
+            return dry_run(&params, make_client).await;
+        }
+
+        let client = make_client()?;
         run_create(&client, &params).await
     }
 
@@ -209,6 +219,55 @@ impl CreateCommand {
             custom_sections: Vec::new(),
         })
     }
+}
+
+/// Shows the issue that would be created. Custom fields are resolved against
+/// the create screen, as the create would resolve them; without them nothing is
+/// read.
+async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
+where
+    F: FnOnce() -> Result<AtlassianClient>,
+{
+    let has_fields = !params.custom_scalars.is_empty() || !params.custom_sections.is_empty();
+    let resolved = if has_fields {
+        match make_client() {
+            Ok(client) => Some(
+                resolve_create_custom_fields(
+                    &client,
+                    &params.project,
+                    &params.issue_type,
+                    &params.custom_scalars,
+                    &params.custom_sections,
+                )
+                .await?,
+            ),
+            // The rest of the input can still be checked offline.
+            Err(err) => {
+                eprintln!(
+                    "warning: the create screen was not read ({err:#}); custom fields were not \
+                     validated"
+                );
+                None
+            }
+        }
+    } else {
+        Some(BTreeMap::new())
+    };
+    let fields = match &resolved {
+        Some(fields) => FieldPreview::Resolved(fields),
+        None => FieldPreview::Unchecked {
+            scalars: &params.custom_scalars,
+            sections: &params.custom_sections,
+        },
+    };
+    print_create_dry_run(
+        &params.project,
+        &params.issue_type,
+        &params.summary,
+        &params.adf,
+        &params.labels,
+        fields,
+    )
 }
 
 /// Creates a JIRA issue from resolved parameters via the shared
@@ -469,6 +528,104 @@ mod tests {
 
         let err = cmd.resolve_params().unwrap_err();
         assert!(err.to_string().contains("--project is required"));
+    }
+
+    /// Runs `jira create --dry-run --set-field field` against a create screen
+    /// with one option field, and returns its result with the requests made.
+    async fn dry_run_with_field(field: &str) -> (Result<()>, Vec<wiremock::Request>) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/createmeta"))
+            .and(wiremock::matchers::query_param("projectKeys", "PROJ"))
+            .and(wiremock::matchers::query_param("issuetypeNames", "Task"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "projects": [{"issuetypes": [{"fields": {
+                        "customfield_10001": {
+                            "name": "Flagged",
+                            "schema": {"type": "array", "items": "option"},
+                            "allowedValues": [{"value": "Impediment"}]
+                        }
+                    }}]}]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: Some("PROJ".to_string()),
+            r#type: None,
+            summary: Some("S".to_string()),
+            set_fields: vec![field.to_string()],
+            dry_run: true,
+        };
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = cmd.dispatch(move || Ok(client)).await;
+        (result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn dry_run_checks_set_fields_against_the_create_screen() {
+        let (result, requests) = dry_run_with_field("Flagged=Impediment").await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "GET");
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_a_value_the_create_would_reject() {
+        for (field, wanted) in [
+            ("Flagged=Bogus", "'Bogus' is not an allowed option"),
+            ("Nope=1", "Unknown custom field 'Nope'"),
+        ] {
+            let (result, requests) = dry_run_with_field(field).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains(wanted), "{field}: {err}");
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_without_custom_fields_needs_no_client() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: Some("PROJ".to_string()),
+            r#type: None,
+            summary: Some("S".to_string()),
+            set_fields: vec![],
+            dry_run: true,
+        };
+        cmd.dispatch(|| panic!("a dry run without custom fields reads nothing"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_custom_fields_works_without_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            project: Some("PROJ".to_string()),
+            r#type: None,
+            summary: Some("S".to_string()),
+            set_fields: vec!["Flagged=Bogus".to_string()],
+            dry_run: true,
+        };
+        cmd.dispatch(|| anyhow::bail!("no credentials configured"))
+            .await
+            .unwrap();
     }
 
     #[test]

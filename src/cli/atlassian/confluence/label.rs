@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::ConfluenceLabel;
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -144,6 +145,7 @@ impl RemoveCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        path_segment("content ID", &self.id)?;
         for label in &self.labels {
             check_label_name(label)?;
         }
