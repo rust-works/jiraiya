@@ -67,21 +67,47 @@ impl Attrs {
 }
 
 /// Formats a `key=value` pair for a JFM `{...}` attribute block, quoting the
-/// value if it contains whitespace, a closing brace, quote, or backslash.
+/// value if an unquoted one would not be read back as it is.
 ///
-/// The parser treats whitespace and `}` as value terminators for unquoted
-/// values, so values containing these characters must be quoted and escaped
-/// to round-trip correctly.
+/// The parser ends an unquoted value at whitespace or `}` and takes a leading
+/// quote for a quoted one.  Brackets, backticks and the other characters here
+/// are quoted too, so that the surrounding `[…]` syntax can be told from them.
 pub fn format_kv(k: &str, v: &str) -> String {
-    let needs_quoting = v
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '}' | '"' | '\\'));
-    if needs_quoting {
-        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("{k}=\"{escaped}\"")
+    if v.chars().any(needs_quoting) {
+        format_quoted(k, v)
     } else {
         format!("{k}={v}")
     }
+}
+
+fn needs_quoting(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '{' | '}' | '"' | '\'' | '\\' | '[' | ']' | '`')
+}
+
+/// Formats a `key="value"` pair, escaping what a quoted value cannot hold as it
+/// is: the quote, the backslash and the line breaks.
+pub fn format_quoted(k: &str, v: &str) -> String {
+    let mut out = format!("{k}=\"");
+    for c in v.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a `key='value'` pair, the form JSON values are written in.  Only the
+/// quote and the backslash are escaped, so the value stays readable.
+pub fn format_single_quoted(k: &str, v: &str) -> String {
+    let escaped = v.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("{k}='{escaped}'")
 }
 
 /// Parses a `{...}` attribute block starting at `start` in `text`.
@@ -102,38 +128,26 @@ pub fn parse_attrs(text: &str, start: usize) -> Option<(usize, Attrs)> {
 }
 
 /// Finds the closing `}` that matches the opening `{` at position 0.
-/// Skips over quoted strings.
+/// Skips over quoted values, which start with a quote right after the `=`.
 fn find_matching_brace(text: &str) -> Option<usize> {
     let mut chars = text[1..].char_indices();
+    let mut previous = '{';
     while let Some((i, ch)) = chars.next() {
         match ch {
             '}' => return Some(i + 1),
-            '"' => {
-                // Skip quoted string
-                loop {
-                    match chars.next() {
-                        Some((_, '\\')) => {
-                            chars.next();
-                        }
-                        Some((_, '"')) | None => break,
-                        _ => {}
+            quote @ ('"' | '\'') if previous == '=' => loop {
+                match chars.next() {
+                    Some((_, '\\')) => {
+                        chars.next();
                     }
+                    Some((_, c)) if c == quote => break,
+                    None => break,
+                    _ => {}
                 }
-            }
-            '\'' => {
-                // Skip single-quoted string
-                loop {
-                    match chars.next() {
-                        Some((_, '\\')) => {
-                            chars.next();
-                        }
-                        Some((_, '\'')) | None => break,
-                        _ => {}
-                    }
-                }
-            }
+            },
             _ => {}
         }
+        previous = ch;
     }
     None
 }
@@ -199,6 +213,10 @@ fn parse_value(text: &str) -> Option<(String, &str)> {
 }
 
 /// Parses a quoted value (double or single quotes) with backslash escaping.
+///
+/// In double quotes a backslash stands before the character it escapes, and
+/// `\n` and `\r` are line breaks.  In single quotes, which hold JSON, only the
+/// quote and the backslash can be escaped and any other backslash is itself.
 fn parse_quoted_value(text: &str, quote: char) -> Option<(String, &str)> {
     let mut chars = text[1..].char_indices();
     let mut value = String::new();
@@ -206,7 +224,15 @@ fn parse_quoted_value(text: &str, quote: char) -> Option<(String, &str)> {
     while let Some((i, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, escaped)) = chars.next() {
-                value.push(escaped);
+                match escaped {
+                    'n' if quote == '"' => value.push('\n'),
+                    'r' if quote == '"' => value.push('\r'),
+                    c if quote == '\'' && c != '\\' && c != '\'' => {
+                        value.push('\\');
+                        value.push(c);
+                    }
+                    c => value.push(c),
+                }
             }
         } else if ch == quote {
             return Some((value, &text[i + 2..]));
@@ -450,6 +476,68 @@ mod tests {
         let rendered = format!("{{{}}}", format_kv("msg", original));
         let (_, attrs) = parse_attrs(&rendered, 0).unwrap();
         assert_eq!(attrs.get("msg"), Some(original));
+    }
+
+    /// Issue #9: every value comes back, whichever characters it holds.
+    #[test]
+    fn quoted_forms_round_trip_awkward_values() {
+        for value in [
+            "What does \"done\" mean?",
+            "John's page",
+            "'",
+            "\"",
+            "a\\",
+            "C:\\new",
+            "\\n",
+            "two\nlines\r\n",
+            "{a} b}",
+            "[x](y)`",
+            "' x=\"",
+        ] {
+            for formatted in [
+                format_kv("k", value),
+                format_quoted("k", value),
+                format_single_quoted("k", &value.replace(['\n', '\r'], " ")),
+            ] {
+                let block = format!("{{{formatted} other=1}}");
+                let (end, attrs) = parse_attrs(&block, 0).unwrap();
+                assert_eq!(end, block.len(), "{block}");
+                let expected = if formatted.contains("='") {
+                    value.replace(['\n', '\r'], " ")
+                } else {
+                    value.to_string()
+                };
+                assert_eq!(attrs.get("k"), Some(expected.as_str()), "{block}");
+                assert_eq!(attrs.get("other"), Some("1"), "{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn double_quoted_line_break_escapes() {
+        let (_, attrs) = parse_attrs(r#"{title="a\nb\rc\\n"}"#, 0).unwrap();
+        assert_eq!(attrs.get("title"), Some("a\nb\rc\\n"));
+    }
+
+    #[test]
+    fn single_quoted_json_keeps_its_own_escapes() {
+        let (_, attrs) = parse_attrs(r#"{params='{"a":"x\"y\nz","b":"\'"}'}"#, 0).unwrap();
+        assert_eq!(attrs.get("params"), Some(r#"{"a":"x\"y\nz","b":"'"}"#));
+    }
+
+    #[test]
+    fn quote_inside_unquoted_value_is_text() {
+        let (end, attrs) = parse_attrs("{title=John's id=a\"b}", 0).unwrap();
+        assert_eq!(end, 21);
+        assert_eq!(attrs.get("title"), Some("John's"));
+        assert_eq!(attrs.get("id"), Some("a\"b"));
+    }
+
+    #[test]
+    fn format_kv_quotes_what_unquoted_values_cannot_hold() {
+        for value in ["it's", "a{b", "[1]", "`x`"] {
+            assert_eq!(format_kv("k", value), format!("k=\"{value}\""));
+        }
     }
 
     #[test]

@@ -11,8 +11,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::{
-    escape_list_marker, extract_trailing_local_id, is_horizontal_rule, is_list_start,
-    is_table_separator, try_dispatch_inline_directive, try_parse_bracketed_span,
+    escape_list_marker, is_horizontal_rule, is_list_start, is_table_separator,
+    trailing_local_id_attrs, try_dispatch_inline_directive, try_parse_bracketed_span,
     try_parse_emoji_shortcode, try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
@@ -193,11 +193,7 @@ pub(super) fn guard_lines(content: &str, place: Place) -> String {
             (*line).to_string()
         });
     }
-    let mut guarded = guarded.join("\n");
-    if place == Place::ListItem {
-        guard_trailing_local_id(&mut guarded);
-    }
-    guarded
+    guarded.join("\n")
 }
 
 /// Escapes the first line of a paragraph, which the block parser reads from its
@@ -252,13 +248,15 @@ fn is_block_attrs(body: &str) -> bool {
             .is_some_and(|(_, attrs)| BLOCK_ATTR_KEYS.iter().any(|key| attrs.get(key).is_some()))
 }
 
-/// Escapes text at the end of a list item that would be read as the item's
-/// `localId`.
-fn guard_trailing_local_id(content: &mut String) {
-    let (_, local_id, para_local_id) = extract_trailing_local_id(content);
-    if local_id.is_some() || para_local_id.is_some() {
-        if let Some(brace) = content.rfind('{') {
-            content.insert(brace, '\\');
+/// Appends a list item's `ids` to its content, escaping any braces of the
+/// content that the parser would take for the start of them, or for ids when
+/// the item has none.
+pub(super) fn append_list_item_ids(mut content: String, ids: &str) -> String {
+    loop {
+        let line = format!("{content}{ids}");
+        match trailing_local_id_attrs(line.trim_end()) {
+            Some((brace, _)) if brace < content.len() => content.insert(brace, '\\'),
+            _ => return line,
         }
     }
 }
@@ -301,27 +299,38 @@ pub(super) fn url_safe_in_bracket_content(url: &str) -> bool {
         && find_closing_bracket(&format!("[{url}]")) == Some(url.len() + 1)
 }
 
-/// Escapes the brackets and backticks inside the quoted attribute values of a
-/// directive that is written inside a `[…]` wrapper, so that the wrapper is not
-/// taken to end, or a code span to start, within a value.
-pub(super) fn shield_quoted_values(directive: &str) -> Cow<'_, str> {
-    if !directive.contains("=\"") {
-        return Cow::Borrowed(directive);
+/// The characters that, inside a quoted attribute value, could be taken for the
+/// end of a surrounding `[…]` wrapper or the start of a code span.
+pub(super) const BRACKET_CHARS: &[char] = &['[', ']', '`'];
+
+/// The characters that, inside a quoted attribute value, could be taken for the
+/// end of surrounding emphasis or strikethrough.
+pub(super) const EMPHASIS_CHARS: &[char] = &['*', '_', '~'];
+
+/// Escapes `chars` wherever they appear inside the quoted attribute values of
+/// `jfm`, a directive or the attributes closing a wrapper, which is written
+/// inside syntax that those characters could end.  The content of the directive
+/// is left as it is.
+pub(super) fn shield_quoted_values<'a>(jfm: &'a str, chars: &[char]) -> Cow<'a, str> {
+    let attrs = attrs_start(jfm);
+    if !jfm[attrs..].contains("=\"") || !jfm[attrs..].contains(chars) {
+        return Cow::Borrowed(jfm);
     }
-    let mut out = String::with_capacity(directive.len());
+    let mut out = String::with_capacity(jfm.len());
+    out.push_str(&jfm[..attrs]);
     let mut quoted = false;
-    let mut chars = directive.chars();
+    let mut rest = jfm[attrs..].chars();
     let mut previous = ' ';
-    while let Some(ch) = chars.next() {
+    while let Some(ch) = rest.next() {
         if quoted {
             match ch {
                 '\\' => {
                     out.push(ch);
-                    out.extend(chars.next());
+                    out.extend(rest.next());
                     continue;
                 }
                 '"' => quoted = false,
-                '[' | ']' | '`' => out.push('\\'),
+                c if chars.contains(&c) => out.push('\\'),
                 _ => {}
             }
         } else if ch == '"' && previous == '=' {
@@ -331,6 +340,18 @@ pub(super) fn shield_quoted_values(directive: &str) -> Cow<'_, str> {
         previous = ch;
     }
     Cow::Owned(out)
+}
+
+/// Returns where the attributes of `jfm` start: after the content of a
+/// directive that has one.  A closing `]` of a wrapper counts as no content.
+fn attrs_start(jfm: &str) -> usize {
+    let brace = jfm.find('{').unwrap_or(jfm.len());
+    match jfm.find('[') {
+        Some(open) if open < brace => {
+            find_closing_bracket(&jfm[open..]).map_or(jfm.len(), |close| open + close + 1)
+        }
+        _ => 0,
+    }
 }
 
 /// Escapes the content of a directive which takes it as text, such as
