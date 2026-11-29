@@ -42,6 +42,7 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `jira search`, `jira board list`, `jira board issues`, `jira board backlog`         | 50                |
 | `jira sprint list`, `jira sprint issues`, `jira project list`, `jira worklog list`  | 50                |
 | `jira changelog` (entries per issue)                                                | 50                |
+| `jira filter list`                                                                  | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`                                                                  | 25                |
 | `confluence search`, `confluence user search`, `confluence group search`            | 25                |
@@ -74,6 +75,7 @@ These commands ask for confirmation:
 | `jira bulk transition`    |                                 |
 | `jira bulk edit`          |                                 |
 | `jira bulk create`        |                                 |
+| `jira filter delete`      |                                 |
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -254,13 +256,15 @@ jiraiya jira search --project PROJ --count            # an estimate, nothing fet
 
 `--project`, `--assignee` and `--status` are combined with `AND` and sent as
 literal values. `--jql` is sent as written, and cannot be combined with them:
-put those conditions in the query. At least one of the four is required. [`jira
-project statuses`](#projects) lists a project's status names. The table shows
-key, status, assignee and summary. When the limit cuts the results short,
-`total` in YAML or JSON output is Jira's approximate count of every match, and
-the table says how many it shows of how many; otherwise `total` is the number of
-issues returned. For board and sprint listings `total` is the count Jira
-reports.
+put those conditions in the query. `--filter <ID>` reads a [saved
+filter](#saved-filters) and runs its JQL; it cannot be combined with the other
+four, and an ID that does not exist or is not shared with you is an error. At
+least one of the five is required. [`jira project statuses`](#projects) lists a
+project's status names. The table shows key, status, assignee and summary. When
+the limit cuts the results short, `total` in YAML or JSON output is Jira's
+approximate count of every match, and the table says how many it shows of how
+many; otherwise `total` is the number of issues returned. For board and sprint
+listings `total` is the count Jira reports.
 
 `--fields` adds fields to every issue, without reading each one: the table gets
 a column per field, and YAML or JSON lists them under each issue's
@@ -271,6 +275,30 @@ like `jira read --fields`, and also works on `jira board issues` and
 `--count` prints Jira's estimate of how many issues match instead of listing
 them. Jira refuses a query with no restriction here, such as a bare
 `ORDER BY created`.
+
+### Saved filters
+
+```bash
+jiraiya jira filter list                         # every filter you can see
+jiraiya jira filter list --name bugs             # names containing "bugs"; also --owner ACCOUNT_ID
+jiraiya jira filter list --mine                  # or --favourite
+jiraiya jira filter show 10000                   # name, owner, description, JQL and URL
+jiraiya jira filter create --name "Open bugs" --jql 'project = PROJ AND type = Bug' --favourite
+jiraiya jira filter update 10000 --jql 'project = PROJ AND type = Bug ORDER BY priority'
+jiraiya jira filter favourite 10000              # or unfavourite
+jiraiya jira filter delete 10000
+jiraiya jira search --filter 10000
+```
+
+- `list` shows ID, name, owner, a `*` for your favourites, and JQL. `--mine`,
+  `--favourite` and `--name`/`--owner` choose different lists and cannot be
+  combined. `--owner` takes an account ID, which
+  [`jira user search`](#users) finds.
+- A filter name must be unique among your filters. A new filter gets your
+  account's default sharing; jiraiya does not change who a filter is shared with.
+- `update` changes only the fields given and keeps the others;
+  `--description ""` clears the description. Only the owner can update a
+  filter, and only the owner or a Jira administrator can delete one.
 
 ### Creating issues
 
