@@ -68,13 +68,12 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement at [INSERT EMAIL]. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the community leaders responsible for enforcement, the project maintainers, through the contact details on their GitHub profiles. Do not report an incident in a public issue. You can also use GitHub's [report abuse](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam) feature. All complaints will be reviewed and investigated promptly and fairly.
 
 ### Enforcement Process
 
 1. **Report**: Community members can report violations through:
-   - Email to project maintainers
-   - Private message to maintainers
+   - A private message to the maintainers
    - GitHub's reporting features
 
 2. **Investigation**: The maintainer team will:
@@ -142,15 +141,14 @@ Community leaders will follow these Community Impact Guidelines in determining t
 ## Resources and Support
 
 ### Getting Help
-* **Technical Questions**: Use GitHub Discussions or issues
+* **Technical Questions**: Use [GitHub issues](https://github.com/rust-works/jiraiya/issues)
 * **Community Questions**: Reach out to maintainers
-* **Code of Conduct Issues**: Email maintainers directly
+* **Code of Conduct Issues**: Contact the maintainers privately (see [Enforcement](#enforcement))
 
 ### Learning Resources
 * [Contributing Guidelines](CONTRIBUTING.md)
-* [Developer Guide](docs/DEVELOPER_GUIDE.md)
-* [User Guide](docs/USER_GUIDE.md)
-* [Nushell Community](https://nushell.sh/community/)
+* [Style Guide](docs/STYLE_GUIDE.md)
+* [README](README.md)
 
 ### Mental Health and Well-being
 We recognize that contributing to open source can be stressful. If you're experiencing difficulties:
@@ -169,14 +167,14 @@ For answers to common questions about this code of conduct, see the FAQ at [http
 
 ## Contact Information
 
-For questions about this Code of Conduct or to report violations:
+For questions about this Code of Conduct:
 
 * **Primary Contact**: Project Maintainers
-* **Repository**: [https://github.com/nushell-works/nu_plugin_nw_ulid](https://github.com/nushell-works/nu_plugin_nw_ulid)
-* **Community Discussions**: [https://github.com/nushell-works/nu_plugin_nw_ulid/discussions](https://github.com/nushell-works/nu_plugin_nw_ulid/discussions)
+* **Repository**: [https://github.com/rust-works/jiraiya](https://github.com/rust-works/jiraiya)
+
+Report violations privately, as described under [Enforcement](#enforcement).
 
 ---
 
 **Version**: 1.0  
-**Last Updated**: August 18, 2025  
-**Next Review**: February 18, 2026
+**Last Updated**: November 30, 2026

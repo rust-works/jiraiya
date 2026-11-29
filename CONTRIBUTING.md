@@ -52,10 +52,11 @@ Thank you for your interest in contributing to jiraiya.
    cargo fmt
    cargo clippy --all-features --all-targets -- -D warnings
    cargo test --all-features
+   cargo doc --no-deps --document-private-items --all-features
    ```
 
-   `./scripts/build.sh` runs the build, format check, clippy and tests in one
-   go.
+   `./scripts/build.sh` runs the build, format check, clippy, tests and
+   documentation build in one go.
 
 4. If you changed the CLI surface (a subcommand, flag or help text), review
    the golden snapshot of `jiraiya help-all` in

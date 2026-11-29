@@ -2,16 +2,19 @@
 //!
 //! When a mutating create/write/link tool such as `jira_create`, `jira_write`,
 //! `jira_edit`, the `jira_link_{create,parent,remove}` tools, `confluence_create`,
-//! or `confluence_write` is called with `dry_run: true`, it performs all local
-//! resolution and ADF validation but stops short of the network call, returning
-//! the **would-be HTTP request** (method, path, body) as YAML instead. This lets
-//! an AI agent validate required fields and JFM→ADF formatting before committing
-//! an irreversible mutation — the MCP-side mirror of the CLI's `--dry-run` flag
+//! or `confluence_write` is called with `dry_run: true`, it resolves and
+//! validates as the call itself would and returns the **would-be HTTP request**
+//! (method, path, body) as YAML instead of sending the mutation. This lets an AI
+//! agent check required fields and JFM→ADF formatting before committing an
+//! irreversible mutation — the MCP-side mirror of the CLI's `--dry-run` flag
 //! (see issue #1048).
 //!
+//! A dry run sends no write, but it is not always offline: where there is
+//! something to check, such as custom field names and option values or the target
+//! page, it first makes the same read-only requests as the call itself.
+//!
 //! Other tools expose dry-run previews without this HTTP-request helper. For
-//! example, `confluence_comment_reanchor` computes a comment move preview, and
-//! `git_twiddle_commits` formats its own amendment preview.
+//! example, `confluence_comment_reanchor` computes a comment move preview.
 //!
 //! The preview is rendered as YAML (the AI-friendly default per ADR-0020 /
 //! ADR-0021) rather than printed, since the MCP server speaks JSON-RPC over

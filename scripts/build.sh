@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Build script that runs cargo build, fmt check, clippy, and tests.
+# Build script that runs cargo build, fmt check, clippy, tests and docs.
 # Exits on first failure. Mirrors what CI checks so snapshot drift
 # (e.g. tests/snapshots/integration_test__help_all_output.snap) is
 # caught locally rather than only in CI. See
@@ -25,5 +25,10 @@ echo "✅ Clippy checks passed!"
 
 echo "🧪 Running tests..."
 cargo test --all-features
+
+echo "✅ Tests passed!"
+
+echo "📚 Building documentation..."
+cargo doc --no-deps --document-private-items --all-features
 
 echo "✅ All checks passed! 🎉"
