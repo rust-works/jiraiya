@@ -25,7 +25,9 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
 use crate::atlassian::jira_types::{
-    AgileBoard, AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileSprint,
+    AgileBoard, AgileBoardColumn, AgileBoardConfig, AgileBoardConfigResponse, AgileBoardEstimation,
+    AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileIssueResult,
+    AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
     DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse,
     EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraAttachment,
@@ -47,7 +49,7 @@ use crate::atlassian::jira_types::{
     JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
     JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
     JiraUserSearchResult, JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog,
-    JiraWorklogList, JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
+    JiraWorklogList, JiraWorklogResponse, RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
@@ -226,6 +228,34 @@ fn listed_issue(
             .unwrap_or(usize::MAX)
     });
     listed
+}
+
+/// Most issues one agile move or rank request may carry.
+const AGILE_ISSUE_BATCH: usize = 50;
+
+/// An agile API ID, which Jira sends as a string or a number, as a string.
+fn json_id(id: &serde_json::Value) -> String {
+    match id {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Converts one entry of a 207 answer to a move or rank request.
+fn agile_issue_result(entry: AgileIssueStatusEntry) -> AgileIssueResult {
+    let ok = (200..300).contains(&entry.status);
+    let mut errors = entry.errors;
+    if !ok && errors.is_empty() {
+        errors.push(format!("HTTP {}", entry.status));
+    }
+    AgileIssueResult {
+        issue: entry
+            .issue_key
+            .or_else(|| entry.issue_id.as_ref().map(json_id))
+            .unwrap_or_default(),
+        ok,
+        errors,
+    }
 }
 
 /// JIRA's standard error envelope returned by REST API v3 on validation
@@ -5420,6 +5450,504 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.delete_sprint(999).await.unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── backlog, board configuration, sprint read, move and rank ───
+
+    fn backlog_issue(key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "key": key,
+            "fields": {"summary": format!("{key} summary"), "status": {"name": "To Do"}}
+        })
+    }
+
+    fn pat_client(base: &str) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            base,
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_board_backlog_on_cloud_pages_the_software_api_by_token() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/board/3/backlog"))
+            .and(query_param_is_missing("nextPageToken"))
+            .and(query_param_is_missing("startAt"))
+            .and(query_param("maxResults", "100"))
+            .and(query_param("jql", "type = Bug"))
+            .and(query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [backlog_issue("PROJ-2"), backlog_issue("PROJ-1")],
+                    "nextPageToken": "page-2",
+                    "isLast": false
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/board/3/backlog"))
+            .and(query_param("nextPageToken", "page-2"))
+            .and(query_param("jql", "type = Bug"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [backlog_issue("PROJ-7")],
+                    "isLast": true
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client
+            .get_board_backlog(3, Some("type = Bug"), 0)
+            .await
+            .unwrap();
+        let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["PROJ-2", "PROJ-1", "PROJ-7"]);
+        assert_eq!(result.total, 3);
+        assert_eq!(result.issues[0].status.as_deref(), Some("To Do"));
+    }
+
+    #[tokio::test]
+    async fn get_board_backlog_on_server_pages_the_agile_api_by_offset() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/3/backlog"))
+            .and(query_param("startAt", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0, "maxResults": 2, "total": 3,
+                    "issues": [backlog_issue("PROJ-2"), backlog_issue("PROJ-1")]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/3/backlog"))
+            .and(query_param("startAt", "2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 2, "maxResults": 2, "total": 3,
+                    "issues": [backlog_issue("PROJ-7")]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat_client(&server.uri())
+            .get_board_backlog(3, None, 0)
+            .await
+            .unwrap();
+        let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["PROJ-2", "PROJ-1", "PROJ-7"]);
+        assert_eq!(result.total, 3);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn get_board_backlog_stops_at_the_limit() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/software/1.0/board/3/backlog"))
+            .and(query_param("maxResults", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [backlog_issue("PROJ-2"), backlog_issue("PROJ-1")],
+                    "nextPageToken": "page-2",
+                    "isLast": false
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_board_backlog(3, None, 1).await.unwrap();
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.issues[0].key, "PROJ-2");
+        assert!(result.has_more);
+    }
+
+    #[tokio::test]
+    async fn get_board_backlog_reports_a_missing_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/board/999/backlog",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_board_backlog(999, None, 50).await.unwrap_err();
+        assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_maps_columns_estimation_and_rank() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/84/configuration"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 84,
+                    "name": "Board",
+                    "type": "kanban",
+                    "location": {"type": "project", "key": "PROJ", "id": "10010", "name": "Project"},
+                    "filter": {"id": "1001"},
+                    "subQuery": {"query": "resolution = EMPTY"},
+                    "columnConfig": {
+                        "columns": [
+                            {"name": "To Do", "statuses": [{"id": "1"}, {"id": "4"}]},
+                            {"name": "In progress", "min": 2, "max": 4, "statuses": [{"id": 3}]}
+                        ],
+                        "constraintType": "issueCount"
+                    },
+                    "estimation": {
+                        "type": "field",
+                        "field": {"fieldId": "customfield_10002", "displayName": "Story Points"}
+                    },
+                    "ranking": {"rankCustomFieldId": 10020}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let config = client.get_board_configuration(84).await.unwrap();
+        assert_eq!(config.name, "Board");
+        assert_eq!(config.board_type.as_deref(), Some("kanban"));
+        assert_eq!(config.filter_id.as_deref(), Some("1001"));
+        assert_eq!(config.sub_query.as_deref(), Some("resolution = EMPTY"));
+        assert_eq!(
+            config.location.as_ref().and_then(|l| l.key.as_deref()),
+            Some("PROJ")
+        );
+        assert_eq!(config.columns.len(), 2);
+        assert_eq!(config.columns[0].status_ids, ["1", "4"]);
+        assert_eq!(config.columns[1].status_ids, ["3"]);
+        assert_eq!(
+            (config.columns[1].min, config.columns[1].max),
+            (Some(2), Some(4))
+        );
+        assert_eq!(config.constraint_type.as_deref(), Some("issueCount"));
+        let estimation = config.estimation.unwrap();
+        assert_eq!(estimation.estimation_type, "field");
+        assert_eq!(estimation.field_id.as_deref(), Some("customfield_10002"));
+        assert_eq!(estimation.field_name.as_deref(), Some("Story Points"));
+        assert_eq!(config.rank_field_id, Some(10020));
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_tolerates_a_sparse_answer() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/5/configuration",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 5, "name": "Bare"})),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let config = client.get_board_configuration(5).await.unwrap();
+        assert!(config.columns.is_empty());
+        assert!(config.estimation.is_none());
+        assert!(config.rank_field_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_sprint_reads_one_sprint() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/37"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 37, "state": "closed", "name": "sprint 1",
+                    "startDate": "2015-04-11T15:22:00.000+10:00",
+                    "endDate": "2015-04-20T01:22:00.000+10:00",
+                    "originBoardId": 5, "goal": "sprint 1 goal"
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let sprint = client.get_sprint(37).await.unwrap();
+        assert_eq!(sprint.id, 37);
+        assert_eq!(sprint.state, "closed");
+        assert_eq!(sprint.goal.as_deref(), Some("sprint 1 goal"));
+    }
+
+    #[tokio::test]
+    async fn get_sprint_reports_a_missing_sprint() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/999"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert!(client
+            .get_sprint(999)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("404"));
+    }
+
+    /// The JSON bodies the server received, in order.
+    async fn received_bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    fn keys(range: std::ops::RangeInclusive<u32>) -> Vec<String> {
+        range.map(|n| format!("PROJ-{n}")).collect()
+    }
+
+    #[tokio::test]
+    async fn move_issues_to_backlog_posts_the_issues() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/backlog/issue"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"issues": ["PROJ-1", "10001"]}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .move_issues_to_backlog(&["PROJ-1", "10001"])
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (2, 0));
+        assert_eq!(results.issues[1].issue, "10001");
+        assert!(results.issues.iter().all(|r| r.ok));
+    }
+
+    #[tokio::test]
+    async fn move_issues_to_backlog_sends_at_most_fifty_issues_a_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/backlog/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=120);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client.move_issues_to_backlog(&refs).await.unwrap();
+        assert_eq!(results.succeeded, 120);
+
+        let bodies = received_bodies(&server).await;
+        let sizes: Vec<usize> = bodies
+            .iter()
+            .map(|b| b["issues"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [50, 50, 20]);
+        assert_eq!(bodies[1]["issues"][0], "PROJ-51");
+        assert!(bodies.iter().all(|b| b.get("rankBeforeIssue").is_none()));
+    }
+
+    #[tokio::test]
+    async fn move_issues_to_board_backlog_ranks_every_batch_before_the_anchor() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/backlog/7/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .move_issues_to_board_backlog(7, &refs, Some(&RankPosition::Before("PROJ-99".into())))
+            .await
+            .unwrap();
+
+        for body in received_bodies(&server).await {
+            assert_eq!(body["rankBeforeIssue"], "PROJ-99");
+            assert!(body.get("rankAfterIssue").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn move_issues_to_board_posts_to_the_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/7/issue"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"issues": ["PROJ-1"], "rankAfterIssue": "PROJ-5"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .move_issues_to_board(7, &["PROJ-1"], Some(&RankPosition::After("PROJ-5".into())))
+            .await
+            .unwrap();
+        assert_eq!(results.succeeded, 1);
+    }
+
+    #[tokio::test]
+    async fn rank_issues_after_chains_each_batch_after_the_previous_one() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=110);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .rank_issues(&refs, &RankPosition::After("PROJ-500".into()))
+            .await
+            .unwrap();
+
+        let anchors: Vec<String> = received_bodies(&server)
+            .await
+            .iter()
+            .map(|b| b["rankAfterIssue"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(anchors, ["PROJ-500", "PROJ-50", "PROJ-100"]);
+    }
+
+    #[tokio::test]
+    async fn rank_issues_reports_a_partial_failure_per_issue() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issues": ["PROJ-1", "PROJ-2", "PROJ-3"],
+                "rankBeforeIssue": "PROJ-4"
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_json(serde_json::json!({
+                    "entries": [
+                        {"issueId": 10000, "issueKey": "PROJ-1", "status": 200},
+                        {"issueId": 10001, "issueKey": "PROJ-2", "status": 200},
+                        {"issueId": 10002, "status": 503,
+                         "errors": ["JIRA Agile cannot execute the rank operation at this time."]}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .rank_issues(
+                &["PROJ-1", "PROJ-2", "PROJ-3"],
+                &RankPosition::Before("PROJ-4".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (2, 1));
+        assert_eq!(results.issues[2].issue, "10002");
+        assert!(!results.issues[2].ok);
+        assert!(results.issues[2].errors[0].contains("cannot execute"));
+    }
+
+    #[test]
+    fn agile_issue_result_names_the_status_when_jira_gives_no_reason() {
+        let result = agile_issue_result(AgileIssueStatusEntry {
+            issue_key: Some("PROJ-1".into()),
+            issue_id: None,
+            status: 400,
+            errors: vec![],
+        });
+        assert!(!result.ok);
+        assert_eq!(result.errors, ["HTTP 400"]);
+    }
+
+    #[tokio::test]
+    async fn rank_issues_says_how_many_were_ranked_before_a_request_failed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("bad anchor"))
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .rank_issues(&refs, &RankPosition::Before("PROJ-99".into()))
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("50 of 60 issues were already ranked"),
+            "{message}"
+        );
+        assert!(message.contains("400"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn rank_issues_first_request_failure_is_jiras_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .rank_issues(&["PROJ-1"], &RankPosition::Before("PROJ-2".into()))
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(!message.contains("already"), "{message}");
     }
 
     #[tokio::test]
@@ -10844,6 +11372,332 @@ impl AtlassianClient {
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
+    }
+
+    /// Lists a board's backlog in rank order, with auto-pagination.
+    ///
+    /// Jira Cloud serves the backlog from the Jira Software API
+    /// (`/rest/software/1.0/board/{id}/backlog`, paged by token), where the
+    /// agile 1.0 endpoint is deprecated. Server and Data Center have only the
+    /// agile 1.0 endpoint (paged by offset), so a client authenticated with a
+    /// personal access token uses that one.
+    pub async fn get_board_backlog(
+        &self,
+        board_id: u64,
+        jql: Option<&str>,
+        limit: u32,
+    ) -> Result<JiraSearchResult> {
+        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let mut all_issues = Vec::new();
+        let mut start_at: u32 = 0;
+        let mut page_token: Option<String> = None;
+        // Set when the limit is reached before the last page.
+        let mut has_more = false;
+        // The count the agile API reports; the software API sends none.
+        let mut total: u32 = 0;
+        let base = match self.auth_mode {
+            AuthMode::Basic => format!(
+                "{}/rest/software/1.0/board/{}/backlog",
+                self.instance_url, board_id
+            ),
+            AuthMode::Bearer => format!(
+                "{}/rest/agile/1.0/board/{}/backlog",
+                self.instance_url, board_id
+            ),
+        };
+
+        loop {
+            let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
+            if remaining == 0 {
+                has_more = true;
+                break;
+            }
+            let page_size = remaining.min(PAGE_SIZE);
+
+            // Naming the fields keeps `description` out of the response: the
+            // agile and software APIs render it as wiki markup, not ADF.
+            let mut params: Vec<(&str, String)> = vec![
+                ("maxResults", page_size.to_string()),
+                ("fields", LISTED_ISSUE_FIELDS.join(",")),
+            ];
+            match self.auth_mode {
+                AuthMode::Basic => {
+                    if let Some(token) = &page_token {
+                        params.push(("nextPageToken", token.clone()));
+                    }
+                }
+                AuthMode::Bearer => params.push(("startAt", start_at.to_string())),
+            }
+            if let Some(jql_str) = jql {
+                params.push(("jql", jql_str.to_string()));
+            }
+            let url = reqwest::Url::parse_with_params(
+                &base,
+                params.iter().map(|(k, v)| (*k, v.as_str())),
+            )
+            .context("Failed to build board backlog URL")?;
+
+            let response = Self::ensure_success(self.get_json(url.as_str()).await?).await?;
+
+            let (issues, names, done) = match self.auth_mode {
+                AuthMode::Basic => {
+                    let page: SoftwareBacklogPage =
+                        Self::parse_json(response, "Failed to parse board backlog response")
+                            .await?;
+                    page_token = page.next_page_token;
+                    (
+                        page.issues,
+                        page.names,
+                        page.is_last || page_token.is_none(),
+                    )
+                }
+                AuthMode::Bearer => {
+                    let page: AgileIssueListResponse =
+                        Self::parse_json(response, "Failed to parse board backlog response")
+                            .await?;
+                    let count = page.issues.len() as u32;
+                    start_at += count;
+                    total = total.max(page.total);
+                    let done = page.is_last || (page.total > 0 && start_at >= page.total);
+                    (page.issues, page.names, done)
+                }
+            };
+
+            let page_count = issues.len();
+            // A page can be shorter than asked for; never return more than the limit.
+            let take = (effective_limit as usize).saturating_sub(all_issues.len());
+            if page_count > take {
+                has_more = true;
+            }
+            all_issues.extend(
+                issues
+                    .into_iter()
+                    .take(take)
+                    .map(|issue| listed_issue(issue, &names, &[])),
+            );
+
+            if has_more || done || page_count == 0 {
+                break;
+            }
+        }
+
+        Ok(JiraSearchResult {
+            total: total.max(all_issues.len() as u32),
+            issues: all_issues,
+            has_more,
+        })
+    }
+
+    /// Fetches a board's configuration: columns, filter, estimation and rank
+    /// field.
+    pub async fn get_board_configuration(&self, board_id: u64) -> Result<AgileBoardConfig> {
+        let url = format!(
+            "{}/rest/agile/1.0/board/{}/configuration",
+            self.instance_url, board_id
+        );
+        let response = self.get_json(&url).await?;
+        let raw: AgileBoardConfigResponse = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse board configuration response",
+        )
+        .await?;
+        let (columns, constraint_type) = match raw.column_config {
+            Some(config) => (
+                config
+                    .columns
+                    .into_iter()
+                    .map(|column| AgileBoardColumn {
+                        name: column.name,
+                        status_ids: column
+                            .statuses
+                            .into_iter()
+                            .map(|status| json_id(&status.id))
+                            .collect(),
+                        min: column.min,
+                        max: column.max,
+                    })
+                    .collect(),
+                config.constraint_type,
+            ),
+            None => (Vec::new(), None),
+        };
+        Ok(AgileBoardConfig {
+            id: raw.id,
+            name: raw.name,
+            board_type: raw.board_type,
+            location: raw.location,
+            filter_id: raw.filter.map(|filter| json_id(&filter.id)),
+            sub_query: raw.sub_query.and_then(|sub| sub.query),
+            columns,
+            constraint_type,
+            estimation: raw.estimation.map(|estimation| {
+                let (field_id, field_name) = estimation
+                    .field
+                    .map_or((None, None), |f| (f.field_id, f.display_name));
+                AgileBoardEstimation {
+                    estimation_type: estimation.estimation_type,
+                    field_id,
+                    field_name,
+                }
+            }),
+            rank_field_id: raw.ranking.and_then(|r| r.rank_custom_field_id),
+        })
+    }
+
+    /// Fetches one sprint by ID.
+    pub async fn get_sprint(&self, sprint_id: u64) -> Result<AgileSprint> {
+        let url = format!("{}/rest/agile/1.0/sprint/{}", self.instance_url, sprint_id);
+        let response = self.get_json(&url).await?;
+        let entry: AgileSprintEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse sprint response",
+        )
+        .await?;
+        Ok(AgileSprint {
+            id: entry.id,
+            name: entry.name,
+            state: entry.state,
+            start_date: entry.start_date,
+            end_date: entry.end_date,
+            goal: entry.goal,
+        })
+    }
+
+    /// Moves issues to the backlog, taking them out of their active and future
+    /// sprints (`POST /rest/agile/1.0/backlog/issue`).
+    pub async fn move_issues_to_backlog(&self, issues: &[&str]) -> Result<AgileIssueResults> {
+        let url = format!("{}/rest/agile/1.0/backlog/issue", self.instance_url);
+        self.agile_issue_batches(Method::POST, &url, issues, None, "moved to the backlog")
+            .await
+    }
+
+    /// Moves issues to one board's backlog, optionally ranked before or after
+    /// another issue (`POST /rest/agile/1.0/backlog/{boardId}/issue`).
+    pub async fn move_issues_to_board_backlog(
+        &self,
+        board_id: u64,
+        issues: &[&str],
+        position: Option<&RankPosition>,
+    ) -> Result<AgileIssueResults> {
+        let url = format!(
+            "{}/rest/agile/1.0/backlog/{}/issue",
+            self.instance_url, board_id
+        );
+        self.agile_issue_batches(
+            Method::POST,
+            &url,
+            issues,
+            position,
+            "moved to the board's backlog",
+        )
+        .await
+    }
+
+    /// Moves issues from a board's backlog onto the board, optionally ranked
+    /// before or after another issue (`POST /rest/agile/1.0/board/{boardId}/issue`).
+    pub async fn move_issues_to_board(
+        &self,
+        board_id: u64,
+        issues: &[&str],
+        position: Option<&RankPosition>,
+    ) -> Result<AgileIssueResults> {
+        let url = format!(
+            "{}/rest/agile/1.0/board/{}/issue",
+            self.instance_url, board_id
+        );
+        self.agile_issue_batches(Method::POST, &url, issues, position, "moved onto the board")
+            .await
+    }
+
+    /// Ranks issues before or after another issue
+    /// (`PUT /rest/agile/1.0/issue/rank`), keeping their given order.
+    pub async fn rank_issues(
+        &self,
+        issues: &[&str],
+        position: &RankPosition,
+    ) -> Result<AgileIssueResults> {
+        let url = format!("{}/rest/agile/1.0/issue/rank", self.instance_url);
+        self.agile_issue_batches(Method::PUT, &url, issues, Some(position), "ranked")
+            .await
+    }
+
+    /// Sends `issues` to a move or rank endpoint in requests of at most
+    /// [`AGILE_ISSUE_BATCH`] issues, and collects the outcome for each issue.
+    ///
+    /// Jira answers 204 when every issue of a request succeeded and 207 with
+    /// a status per issue when only some did. Any other answer fails the call;
+    /// the error then says how many issues earlier requests had already
+    /// `done`, since those are not undone.
+    ///
+    /// Ranking keeps the given order across requests: every batch ranked
+    /// before an issue lands just after the batch before it, and a batch
+    /// ranked after an issue goes after the last issue of the previous batch.
+    async fn agile_issue_batches(
+        &self,
+        method: Method,
+        url: &str,
+        issues: &[&str],
+        position: Option<&RankPosition>,
+        done: &str,
+    ) -> Result<AgileIssueResults> {
+        let mut results = Vec::with_capacity(issues.len());
+        let mut after_anchor: Option<&str> = None;
+        for batch in issues.chunks(AGILE_ISSUE_BATCH) {
+            let mut body = serde_json::json!({ "issues": batch });
+            match position {
+                Some(RankPosition::Before(anchor)) => {
+                    body["rankBeforeIssue"] = serde_json::Value::from(anchor.as_str());
+                }
+                Some(RankPosition::After(anchor)) => {
+                    body["rankAfterIssue"] =
+                        serde_json::Value::from(after_anchor.unwrap_or(anchor.as_str()));
+                }
+                None => {}
+            }
+            let sent = async {
+                let response = if method == Method::PUT {
+                    self.put_json(url, &body).await?
+                } else {
+                    self.post_json(url, &body).await?
+                };
+                let response = Self::ensure_success(response).await?;
+                if response.status() == reqwest::StatusCode::MULTI_STATUS {
+                    let parsed: AgileIssueStatusResponse =
+                        Self::parse_json(response, "Failed to parse per-issue results").await?;
+                    Ok::<_, anyhow::Error>(Some(parsed.entries))
+                } else {
+                    Ok(None)
+                }
+            }
+            .await;
+            let entries = match sent {
+                Ok(entries) => entries,
+                Err(error) if results.is_empty() => return Err(error),
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "{} of {} issues were already {done} before this request failed",
+                        results.len(),
+                        issues.len()
+                    )))
+                }
+            };
+            match entries {
+                None => results.extend(batch.iter().map(|issue| AgileIssueResult {
+                    issue: (*issue).to_string(),
+                    ok: true,
+                    errors: Vec::new(),
+                })),
+                Some(entries) => results.extend(entries.into_iter().map(agile_issue_result)),
+            }
+            after_anchor = batch.last().copied();
+        }
+        let succeeded = results.iter().filter(|r| r.ok).count() as u32;
+        let failed = results.len() as u32 - succeeded;
+        Ok(AgileIssueResults {
+            succeeded,
+            failed,
+            issues: results,
+        })
     }
 
     /// Lists versions for a JIRA project.
