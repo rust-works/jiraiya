@@ -44,16 +44,25 @@ errors="$(mktemp "$scratch/commit-message-errors.XXXXXXXX")" || {
 }
 trap 'rm -f "$output" "$errors"' EXIT
 
+# Whether the JSON report holds and the jq filter (the last argument, after any
+# jq options) prints exactly `true`. jq's `-e` exit status is not used: for an
+# empty report, which omni-dev leaves on a credential or API failure, releases
+# such as jq 1.6 exit 0, and that blocked instead of failing open.
+report_says() {
+  [ -s "$output" ] || return 1
+  [ "$(jq "$@" "$output" 2>/dev/null)" = "true" ]
+}
+
 omni-dev git commit message check --strict --quiet -o json >"$output" 2>"$errors"
 status=$?
 case "$status" in
   0)
     # The CLI can return a partial successful report after some API requests
     # fail. Do not cache it (or malformed output) as a fully checked HEAD.
-    if [ -s "$errors" ] || ! jq -e '
+    if [ -s "$errors" ] || ! report_says '
       (.commits | type == "array") and
       (.summary.error_count == 0) and (.summary.warning_count == 0)
-    ' "$output" >/dev/null 2>&1; then
+    '; then
       note "check was incomplete or its report was invalid; retry after recovery"
       [ ! -s "$errors" ] || cat "$errors" >&2
       exit 0
@@ -71,7 +80,7 @@ case "$status" in
   1|2)
     # Exit 1 also represents credential/API failures. Only a structured report
     # with the matching finding count is evidence of failed validation.
-    if jq -e --argjson status "$status" '
+    if report_says --argjson status "$status" '
       (.commits | type == "array") and
       (if $status == 1 then
          ((.summary.error_count | numbers) > 0) and
@@ -80,7 +89,7 @@ case "$status" in
          ((.summary.warning_count | numbers) > 0) and
          any(.commits[].issues[]; .severity == "warning")
        end)
-    ' "$output" >/dev/null 2>&1; then
+    '; then
       {
         echo "Commit messages need attention before stopping:"
         cat "$output"

@@ -131,6 +131,24 @@ esac
         self.assert_clean(self.run_hook())
         self.assertEqual(self.call_count(), 9)
 
+    def test_infrastructure_fails_open_whatever_jq_exits_with(self):
+        # Issue #88: with jq 1.6, `jq -e` on the empty report left by a
+        # credential or API failure exited 0, which blocked. This jq exits 0
+        # whatever it is given, and prints nothing for an empty input.
+        real = shutil.which('jq')
+        (self.bin / 'jq').unlink()
+        (self.bin / 'jq').write_text(f'#!/bin/bash\n"{real}" "$@"\nexit 0\n')
+        (self.bin / 'jq').chmod(0o755)
+        for mode in ('credentials', 'api', 'malformed', 'wrong-count', 'missing-findings',
+                     'partial', 'malformed-clean'):
+            with self.subTest(mode=mode):
+                result = self.run_hook(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('check skipped', result.stderr)
+        result = self.run_hook('error')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assert_clean(self.run_hook())
+
     def test_absent_binary_fails_open(self):
         self.cli.unlink()
         result = self.run_hook()
