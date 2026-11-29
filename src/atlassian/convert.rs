@@ -10,10 +10,14 @@ use tracing::{debug, warn};
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, parse_attrs, Attrs};
 use crate::atlassian::directive::{
-    is_container_close, try_parse_container_open, try_parse_inline_directive,
+    find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
     try_parse_leaf_directive,
 };
 use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
+
+mod escape;
+
+use escape::{guard_lines, InlineBuf, Place};
 
 // ── Markdown → ADF ──────────────────────────────────────────────────
 
@@ -1709,8 +1713,12 @@ fn parse_ordered_list_marker(line: &str) -> Option<(u32, &str)> {
 
 /// Returns true if a line ends with a hardBreak marker
 /// (trailing backslash or two trailing spaces).
+///
+/// Backslashes pair up from the left, each pair standing for one backslash of
+/// text, so only an odd number of them ends in a hardBreak.
 fn has_trailing_hard_break(line: &str) -> bool {
-    line.ends_with('\\') || line.ends_with("  ")
+    let backslashes = line.len() - line.trim_end_matches('\\').len();
+    backslashes % 2 == 1 || line.ends_with("  ")
 }
 
 /// Returns true if the already-trimmed continuation line starts with a
@@ -2862,28 +2870,9 @@ fn try_parse_bracketed_span(text: &str, i: usize, depth: usize) -> Option<(usize
         return None;
     }
 
-    // Find the matching ] by counting bracket depth (supports nested brackets
-    // such as [[text](url)]{underline} for underline-before-link ordering).
-    // Backslash-escaped brackets are skipped (issue #493).
-    let mut bracket_depth: usize = 0;
-    let mut bracket_close = None;
-    let bs_bytes = rest.as_bytes();
-    for (j, ch) in rest.char_indices() {
-        match ch {
-            '\\' if j + 1 < bs_bytes.len()
-                && (bs_bytes[j + 1] == b'[' || bs_bytes[j + 1] == b']') => {}
-            '[' if j == 0 || bs_bytes[j - 1] != b'\\' => bracket_depth += 1,
-            ']' if j == 0 || bs_bytes[j - 1] != b'\\' => {
-                bracket_depth -= 1;
-                if bracket_depth == 0 {
-                    bracket_close = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let bracket_close = bracket_close?;
+    // The matching ] allows for nested brackets, such as
+    // [[text](url)]{underline} for underline-before-link ordering.
+    let bracket_close = find_closing_bracket(rest)?;
     // Make sure this isn't a link: next char after ] must be { not (
     let after_bracket = &rest[bracket_close + 1..];
     if !after_bracket.starts_with('{') {
@@ -3017,6 +3006,8 @@ fn try_dispatch_inline_directive(text: &str, pos: usize, depth: usize) -> Option
             }
             if marks.is_empty() {
                 AdfNode::text(content)
+            } else if content.is_empty() {
+                return None; // nothing to mark: leave it as written
             } else {
                 // Parse inner content to handle nested syntax (e.g., links).
                 // Prepend span marks before inner marks to preserve ordering.
@@ -3210,28 +3201,7 @@ fn try_parse_link(text: &str, i: usize) -> Option<(usize, &str, &str)> {
         return None;
     }
 
-    // Find the matching ] by counting bracket depth, skipping escaped brackets
-    let mut depth: usize = 0;
-    let mut text_end = None;
-    let bytes = rest.as_bytes();
-    for (j, ch) in rest.char_indices() {
-        match ch {
-            '\\' if j + 1 < bytes.len() && (bytes[j + 1] == b'[' || bytes[j + 1] == b']') => {
-                // Skip backslash-escaped bracket (issue #493)
-            }
-            '[' if j == 0 || bytes[j - 1] != b'\\' => depth += 1,
-            ']' if j == 0 || bytes[j - 1] != b'\\' => {
-                depth -= 1;
-                if depth == 0 {
-                    text_end = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let text_end = text_end?;
+    let text_end = find_closing_bracket(rest)?;
     let link_text = &rest[1..text_end];
     // Must be immediately followed by (
     let after_bracket = &rest[text_end + 1..];
@@ -3618,29 +3588,16 @@ fn render_block_node_separated(
                 let mut buf = String::new();
                 render_inline_content(node, &mut buf, opts);
                 if paragraph_needs_directive_form(&buf) {
-                    output.push_str(&format!("::paragraph[{buf}]{dir_attrs}\n"));
+                    let bracketed = inline_buf(node.content.iter().flatten(), opts);
+                    let bracketed = bracketed.finish_in_brackets();
+                    output.push_str(&format!("::paragraph[{bracketed}]{dir_attrs}\n"));
                 } else {
-                    // Escape a leading list-marker pattern so paragraph
-                    // text is not re-parsed as a list item (issue #402).
-                    // Indent continuation lines produced by hardBreaks so
-                    // they are not re-parsed as list items (issue #455).
-                    let mut is_first_line = true;
-                    for line in buf.split('\n') {
-                        if is_first_line {
-                            if is_list_start(line) {
-                                output.push_str(&escape_list_marker(line));
-                            } else {
-                                output.push_str(line);
-                            }
-                            is_first_line = false;
-                        } else {
-                            output.push('\n');
-                            if !line.is_empty() {
-                                output.push_str("  ");
-                            }
-                            output.push_str(line);
-                        }
-                    }
+                    // Escape whatever would make the block parser read a line
+                    // as something else (issue #7), and indent continuation
+                    // lines produced by hardBreaks so they are not re-parsed
+                    // as list items (issue #455).
+                    let buf = guard_lines(&buf, Place::Paragraph);
+                    push_with_continuations(&buf, output);
                     output.push('\n');
                 }
             }
@@ -3660,19 +3617,7 @@ fn render_block_node_separated(
             render_inline_content(node, &mut buf, opts);
             // Indent continuation lines produced by hardBreaks so they stay
             // within the heading when re-parsed (issue #433).
-            let mut is_first_line = true;
-            for line in buf.split('\n') {
-                if is_first_line {
-                    output.push_str(line);
-                    is_first_line = false;
-                } else {
-                    output.push('\n');
-                    if !line.is_empty() {
-                        output.push_str("  ");
-                    }
-                    output.push_str(line);
-                }
-            }
+            push_with_continuations(&guard_lines(&buf, Place::Heading), output);
             output.push('\n');
         }
         "codeBlock" => {
@@ -3717,7 +3662,7 @@ fn render_block_node_separated(
                     // marker, escape the leading `[` so the round-trip
                     // preserves this as a `bulletList` rather than promoting
                     // it to a `taskList` (issue #548).
-                    if starts_with_task_marker(&output[content_start..]) {
+                    if starts_with_task_marker(output[content_start..].trim_start()) {
                         output.insert(content_start, '\\');
                     }
                 }
@@ -3729,7 +3674,13 @@ fn render_block_node_separated(
                 for (i, item) in items.iter().enumerate() {
                     let num = start + i as u64;
                     output.push_str(&format!("{num}. "));
+                    let content_start = output.len();
                     render_list_item_content(item, output, opts);
+                    // The space after an ordered marker swallows any that
+                    // the item's text starts with.
+                    if output[content_start..].starts_with([' ', '\t']) {
+                        output.insert(content_start, '\\');
+                    }
                 }
             }
         }
@@ -3789,10 +3740,7 @@ fn render_block_node_separated(
                             output.push_str(&format!(":::caption{{{}}}\n", cap_parts.join(" ")));
                         }
                         if let Some(ref caption_content) = child.content {
-                            for inline in caption_content {
-                                render_inline_node(inline, output, opts);
-                            }
-                            output.push('\n');
+                            render_caption_content(caption_content, output, opts);
                         }
                         output.push_str(":::\n");
                     }
@@ -4187,19 +4135,7 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
         let buf = buf.trim_end_matches('\n');
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #402).
-        let mut is_first_line = true;
-        for line in buf.split('\n') {
-            if is_first_line {
-                output.push_str(line);
-                is_first_line = false;
-            } else {
-                output.push('\n');
-                if !line.is_empty() {
-                    output.push_str("  ");
-                }
-                output.push_str(line);
-            }
-        }
+        push_with_continuations(&guard_lines(buf, Place::ListItem), output);
         // Emit paragraph + listItem localIds as trailing inline attrs on the first line
         emit_list_item_local_ids(item, first, output, opts);
         output.push('\n');
@@ -4210,26 +4146,11 @@ fn render_list_item_content(item: &AdfNode, output: &mut String, opts: &RenderOp
             .iter()
             .position(|c| !is_inline_node_type(&c.node_type))
             .unwrap_or(content.len());
-        let mut buf = String::new();
-        for child in &content[..rest_start] {
-            render_inline_node(child, &mut buf, opts);
-        }
+        let buf = inline_buf(&content[..rest_start], opts).finish();
         // Indent continuation lines produced by hardBreaks so they stay
         // within the list item when re-parsed (issue #521).
         let buf = buf.trim_end_matches('\n');
-        let mut is_first_line = true;
-        for line in buf.split('\n') {
-            if is_first_line {
-                output.push_str(line);
-                is_first_line = false;
-            } else {
-                output.push('\n');
-                if !line.is_empty() {
-                    output.push_str("  ");
-                }
-                output.push_str(line);
-            }
-        }
+        push_with_continuations(&guard_lines(buf, Place::ListItem), output);
         // No paragraph wrapper — pass a bare node so paraLocalId is omitted.
         let bare = AdfNode::text("");
         emit_list_item_local_ids(item, &bare, output, opts);
@@ -4535,10 +4456,7 @@ fn render_directive_table(
                 output.push_str(&format!(":::caption{{{}}}\n", cap_parts.join(" ")));
             }
             if let Some(ref content) = row.content {
-                for child in content {
-                    render_inline_node(child, output, opts);
-                }
-                output.push('\n');
+                render_caption_content(content, output, opts);
             }
             output.push_str(":::\n");
             continue;
@@ -4736,7 +4654,9 @@ fn render_inline_content_from_first_paragraph(
     if let Some(ref content) = cell.content {
         if let Some(first) = content.first() {
             if first.node_type == "paragraph" {
-                render_inline_content(first, output, opts);
+                let mut buf = String::new();
+                render_inline_content(first, &mut buf, opts);
+                output.push_str(&guard_lines(&buf, Place::TableCell));
             }
         }
     }
@@ -4863,20 +4783,68 @@ fn render_media(
 
 /// Renders inline content (text nodes with marks) from a block node's children.
 fn render_inline_content(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
-    if let Some(ref content) = node.content {
-        for child in content {
-            render_inline_node(child, output, opts);
+    output.push_str(&inline_buf(node.content.iter().flatten(), opts).finish());
+}
+
+/// Renders a run of inline nodes into a buffer still to be escaped as a whole.
+fn inline_buf<'a>(nodes: impl IntoIterator<Item = &'a AdfNode>, opts: &RenderOptions) -> InlineBuf {
+    let mut buf = InlineBuf::default();
+    for node in nodes {
+        render_inline_node(node, &mut buf, opts);
+    }
+    buf
+}
+
+/// Writes inline content, indenting the lines that follow a hardBreak.
+fn push_with_continuations(content: &str, output: &mut String) {
+    for (idx, line) in content.split('\n').enumerate() {
+        if idx > 0 {
+            output.push('\n');
+            if !line.is_empty() {
+                output.push_str("  ");
+            }
         }
+        output.push_str(line);
+    }
+}
+
+/// Writes the inline content of a `:::caption`, ending its last line.
+fn render_caption_content(content: &[AdfNode], output: &mut String, opts: &RenderOptions) {
+    let buf = inline_buf(content, opts).finish();
+    output.push_str(&guard_lines(&buf, Place::Caption));
+    output.push('\n');
+}
+
+/// Preserves an inline node that has no JFM form as JSON in an
+/// `:adf-unsupported[]{json="…"}` directive — the inline mirror of the
+/// block-level ```adf-unsupported``` fence (ADR-0029).  Read back by
+/// `try_dispatch_inline_directive`, so a read → edit → write round-trips
+/// instead of collapsing to a lossy `<!-- unsupported inline -->` comment
+/// (issue #1117).
+fn render_unsupported_inline(node: &AdfNode, output: &mut String) {
+    if let Ok(json) = serde_json::to_string(node) {
+        output.push_str(":adf-unsupported[]{");
+        output.push_str(&format_kv("json", &json));
+        output.push('}');
     }
 }
 
 /// Renders a single inline ADF node to markdown.
-fn render_inline_node(node: &AdfNode, output: &mut String, opts: &RenderOptions) {
+fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptions) {
     match node.node_type.as_str() {
         "text" => {
             let text = node.text.as_deref().unwrap_or("");
             let marks = node.marks.as_deref().unwrap_or(&[]);
             let has_code = marks.iter().any(|m| m.mark_type == "code");
+            // A carriage return at the end of a line is read as part of the
+            // line break and no escape stands for it, and a code span cannot
+            // hold a line break: keep such a node whole.
+            if text.ends_with('\r') || (has_code && text.contains('\n')) {
+                let mut unsupported = String::new();
+                render_unsupported_inline(node, &mut unsupported);
+                output.syntax(&unsupported);
+                return;
+            }
             // Issue #477: Escape literal backslashes before the newline
             // encoding below so they are not consumed as JFM escape
             // sequences on round-trip.  Code marks emit content verbatim,
@@ -4917,7 +4885,7 @@ fn render_inline_node(node: &AdfNode, output: &mut String, opts: &RenderOptions)
             render_marked_text(text, marks, output);
         }
         "hardBreak" => {
-            output.push_str("\\\n");
+            output.syntax("\\\n");
         }
         other => {
             // Issue #471: Non-text inline nodes (emoji, status, date, mention, etc.)
@@ -4935,7 +4903,7 @@ fn render_inline_node(node: &AdfNode, output: &mut String, opts: &RenderOptions)
                 .collect();
 
             if annotations.is_empty() {
-                output.push_str(&body);
+                output.syntax(&body);
             } else {
                 let mut attr_parts = Vec::new();
                 for ann in &annotations {
@@ -4952,11 +4920,7 @@ fn render_inline_node(node: &AdfNode, output: &mut String, opts: &RenderOptions)
                         }
                     }
                 }
-                output.push('[');
-                output.push_str(&body);
-                output.push_str("]{");
-                output.push_str(&attr_parts.join(" "));
-                output.push('}');
+                output.syntax(&format!("[{body}]{{{}}}", attr_parts.join(" ")));
             }
         }
     }
@@ -5128,19 +5092,7 @@ fn render_non_text_inline_body(
                 output.push_str(&format!(":media-inline[]{{{}}}", attr_parts.join(" ")));
             }
         }
-        _ => {
-            // Preserve an unsupported inline node losslessly as an
-            // `:adf-unsupported[]{json="…"}` directive carrying the full node
-            // JSON — the inline mirror of the block-level ```adf-unsupported```
-            // fence (ADR-0029). Read back by `try_dispatch_inline_directive`,
-            // so a read → edit → write round-trips instead of collapsing to a
-            // lossy `<!-- unsupported inline -->` comment (issue #1117).
-            if let Ok(json) = serde_json::to_string(node) {
-                output.push_str(":adf-unsupported[]{");
-                output.push_str(&format_kv("json", &json));
-                output.push('}');
-            }
-        }
+        _ => render_unsupported_inline(node, output),
     }
 }
 
@@ -5156,9 +5108,11 @@ fn render_non_text_inline_body(
 /// single exception is `[strong, em]` (exactly those two marks in that order),
 /// which is rendered as `***text***` to preserve the familiar compact form;
 /// the parser's triple-delimiter rule round-trips it back to `[strong, em]`.
-fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
+fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     if marks.iter().any(|m| m.mark_type == "code") {
-        render_code_marked_text(text, marks, output);
+        let mut code = String::new();
+        render_code_marked_text(text, marks, &mut code);
+        output.syntax(&code);
         return;
     }
 
@@ -5175,9 +5129,9 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
         let escaped = escape_backticks(&escaped);
         let escaped = escape_tilde_runs(&escaped, false);
         let escaped = escape_bare_urls(&escaped);
-        output.push_str("***");
-        output.push_str(&escaped);
-        output.push_str("***");
+        output.syntax("***");
+        output.literal(&escaped);
+        output.syntax("***");
         return;
     }
 
@@ -5256,13 +5210,14 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut String) {
         }
     }
 
-    // Apply wrappers from innermost (last) to outermost (first).
-    let mut result = escaped;
-    for (open, close) in wrappers.iter().rev() {
-        result.insert_str(0, open);
-        result.push_str(close);
+    // The first wrapper is the outermost.
+    for (open, _) in &wrappers {
+        output.syntax(open);
     }
-    output.push_str(&result);
+    output.literal(&escaped);
+    for (_, close) in wrappers.iter().rev() {
+        output.syntax(close);
+    }
 }
 
 /// Renders a text node with a `code` mark.  Code content is emitted verbatim
@@ -5947,6 +5902,126 @@ mod tests {
             let md = adf_to_markdown(&doc).unwrap();
             assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md:?}");
         }
+    }
+
+    // ── issue #7: plain text is not reparsed as markup ──────────────
+
+    /// The JFM for one paragraph holding `content`, after checking that it
+    /// parses back to the same paragraph.
+    fn paragraph_jfm(content: Vec<AdfNode>) -> String {
+        let mut doc = AdfDocument::new();
+        doc.content = vec![AdfNode::paragraph(content)];
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc, "{md:?}");
+        md
+    }
+
+    #[test]
+    fn markup_shaped_text_is_escaped() {
+        for (text, md) in [
+            ("# of users", r"\# of users"),
+            ("> 90% uptime", r"\> 90% uptime"),
+            ("---", r"\---"),
+            (
+                "type :status[x]{color=blue} literally",
+                r"type \:status[x]{color=blue} literally",
+            ),
+            (":::panel", r"\:::panel"),
+            ("::paragraph[x]", r"\::paragraph[x]"),
+            ("a ~~tilde~~ pair", r"a \~\~tilde\~\~ pair"),
+            ("see [docs](below)", r"see \[docs](below)"),
+            ("[x]{underline}", r"\[x]{underline}"),
+            ("![a](b)", r"!\[a](b)"),
+            ("|---|", r"|---|"),
+            ("{align=center}", r"\{align=center}"),
+            ("\u{a0}- x", "\u{a0}\\- x"),
+            // The escape ahead of the URL ends the word the underscores sat in.
+            ("a__http://x_y", r"a\_\_\http://x_y"),
+        ] {
+            assert_eq!(
+                paragraph_jfm(vec![AdfNode::text(text)]),
+                format!("{md}\n"),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_not_escaped() {
+        for text in [
+            "a - b > c # d",
+            "[WIP] title",
+            "array[0] and map{key}",
+            "see (below) {braces} ~ish | pipe",
+            "ratio 3:1 at 10:30",
+            "#hashtag -flag +1 1.5 2) x",
+            "std::path and a::b",
+            "well --- then",
+            "email@example.com!",
+        ] {
+            assert_eq!(
+                paragraph_jfm(vec![AdfNode::text(text)]),
+                format!("{text}\n"),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_after_a_hard_break_are_guarded() {
+        for (text, md) in [
+            ("---", r"\---"),
+            (":::", r"\:::"),
+            // Only the first line of a paragraph can start a block.
+            ("# x", "# x"),
+            ("> x", "> x"),
+            ("- x", "- x"),
+        ] {
+            let content = vec![
+                AdfNode::text("a"),
+                AdfNode::hard_break(),
+                AdfNode::text(text),
+            ];
+            assert_eq!(paragraph_jfm(content), format!("a\\\n  {md}\n"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn braces_after_a_directive_are_text() {
+        let content = vec![AdfNode::placeholder("p"), AdfNode::text("{a}")];
+        assert_eq!(paragraph_jfm(content), ":placeholder[p]\\{a}\n");
+    }
+
+    #[test]
+    fn list_item_text_is_not_taken_for_its_local_id() {
+        let mut doc = AdfDocument::new();
+        doc.content = vec![AdfNode::bullet_list(vec![AdfNode::list_item(vec![
+            AdfNode::paragraph(vec![AdfNode::text("set {localId=abc}")]),
+        ])])];
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(md, "- set \\{localId=abc}\n");
+        assert_eq!(markdown_to_adf(&md).unwrap(), doc);
+    }
+
+    #[test]
+    fn text_ending_in_a_backslash_ends_no_line() {
+        // Two backslashes are one of text, not a hardBreak, so the nested
+        // list stays a list.
+        let doc = markdown_to_adf("- a\\\\\n  - b\n").unwrap();
+        let item = &doc.content[0].content.as_ref().unwrap()[0];
+        let types: Vec<_> = item
+            .content
+            .iter()
+            .flatten()
+            .map(|n| n.node_type.as_str())
+            .collect();
+        assert_eq!(types, ["paragraph", "bulletList"]);
+    }
+
+    #[test]
+    fn empty_colour_span_is_left_as_text() {
+        let doc = markdown_to_adf(":span[]{color=#ff0000}").unwrap();
+        assert_eq!(adf_to_plain_text(&doc), ":span[]{color=#ff0000}");
     }
 
     #[test]
