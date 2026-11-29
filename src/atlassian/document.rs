@@ -558,6 +558,7 @@ fn after_opening_delimiter(input: &str) -> Option<&str> {
 /// Whether `input` opens with a `---` line, and so has to be read as a document
 /// wherever one is accepted. A byte-order mark and blank lines before it are
 /// ignored.
+#[cfg(any(feature = "mcp", test))]
 pub(crate) fn opens_frontmatter(input: &str) -> bool {
     after_opening_delimiter(input).is_some()
 }
