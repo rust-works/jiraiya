@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::convert::adf_to_plain_text;
 
@@ -111,7 +111,7 @@ pub async fn audit_inline_comments(
     api: &ConfluenceApi,
     page_id: &str,
 ) -> Result<Vec<CommentDrift>> {
-    let doc = fetch_page_adf(api, page_id).await?;
+    let (doc, _) = fetch_page_adf(api, page_id).await?;
     let plain = adf_to_plain_text(&doc);
     let comments = api.get_page_inline_comments(page_id).await?;
 
@@ -189,7 +189,7 @@ pub async fn reanchor_inline_comment(
     })?;
     let original_selection = comment.inline_original_selection.clone();
 
-    let mut doc = fetch_page_adf(api, page_id).await?;
+    let (mut doc, version) = fetch_page_adf(api, page_id).await?;
 
     let previous_runs = collect_annotation_runs(&doc, &marker);
     let previous_anchored_text = if previous_runs.is_empty() {
@@ -204,7 +204,10 @@ pub async fn reanchor_inline_comment(
     let validated =
         ValidatedAdfDocument::try_new(doc).context("re-anchored ADF failed schema validation")?;
     if !dry_run {
-        api.update_content(page_id, &validated, None).await?;
+        // The new ADF is the old page with a mark moved: writing it over a newer
+        // version would undo that version's changes.
+        api.update_content(page_id, &validated, None, version)
+            .await?;
     }
 
     Ok(ReanchorOutcome {
@@ -217,13 +220,19 @@ pub async fn reanchor_inline_comment(
     })
 }
 
-/// Fetches the current-version ADF of `page_id` as a typed [`AdfDocument`].
-async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<AdfDocument> {
+/// Fetches the current-version ADF of `page_id` as a typed [`AdfDocument`],
+/// with that version's number.
+async fn fetch_page_adf(api: &ConfluenceApi, page_id: &str) -> Result<(AdfDocument, Option<u32>)> {
     let page = api.get_content(page_id).await?;
-    match page.body_adf {
-        Some(value) => serde_json::from_value(value).context("failed to parse page ADF"),
-        None => Ok(AdfDocument::new()),
-    }
+    let version = match page.metadata {
+        ContentMetadata::Confluence { version, .. } => version,
+        ContentMetadata::Jira { .. } => None,
+    };
+    let doc = match page.body_adf {
+        Some(value) => serde_json::from_value(value).context("failed to parse page ADF")?,
+        None => AdfDocument::new(),
+    };
+    Ok((doc, version))
 }
 
 /// Classifies a comment's anchor from its current runs vs. the original highlight.
@@ -822,6 +831,15 @@ mod tests {
     /// Mounts the page-read endpoints (`get_content` + its space lookup) so the
     /// page returns `page` as its ADF body.
     async fn mount_page(server: &wiremock::MockServer, id: &str, page: &AdfDocument) {
+        mount_page_at_version(server, id, page, 1).await;
+    }
+
+    async fn mount_page_at_version(
+        server: &wiremock::MockServer,
+        id: &str,
+        page: &AdfDocument,
+        version: u32,
+    ) {
         let value = serde_json::to_string(page).unwrap();
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!("/wiki/api/v2/pages/{id}")))
@@ -831,7 +849,7 @@ mod tests {
                     "title": "Mock",
                     "status": "current",
                     "spaceId": "98",
-                    "version": {"number": 1},
+                    "version": {"number": version},
                     "body": {"atlas_doc_format": {"value": value}}
                 })),
             )
@@ -956,6 +974,57 @@ mod tests {
         let adf_value = sent["body"]["value"].as_str().unwrap();
         let updated: AdfDocument = serde_json::from_str(adf_value).unwrap();
         assert_eq!(collect_annotation_runs(&updated, "aaa"), vec!["200ms"]);
+    }
+
+    #[tokio::test]
+    async fn reanchor_does_not_overwrite_a_page_changed_after_it_was_read() {
+        let server = wiremock::MockServer::start().await;
+        let page = doc(vec![vec![
+            annotated("old", "aaa"),
+            AdfNode::text(" and 200ms here."),
+        ]]);
+        // The first read sees version 1; by the time of the update the page is
+        // at version 2.
+        let value = serde_json::to_string(&page).unwrap();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Mock",
+                    "status": "current",
+                    "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": value}}
+                })),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_page_at_version(&server, "12345", &page, 2).await;
+        mount_inline_comments(
+            &server,
+            "12345",
+            serde_json::json!({
+                "results": [
+                    {"id": "ic1", "version": {"authorId": "a", "createdAt": "t"},
+                     "properties": {"inlineMarkerRef": "aaa", "inlineOriginalSelection": "old"}}
+                ]
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        let err = reanchor_inline_comment(&api, "12345", "ic1", "200ms", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Version conflict"), "{err}");
     }
 
     #[tokio::test]

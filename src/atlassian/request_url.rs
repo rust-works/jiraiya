@@ -580,7 +580,7 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.update_content(RAW, &adf, None),
+            api.update_content(RAW, &adf, None, None),
             format!("GET {page}?body-format=atlas_doc_format")
         );
         sends!(
@@ -712,7 +712,7 @@ mod builder_tests {
 
         for bad in BAD {
             rejects!(s, bad, api.get_content(bad));
-            rejects!(s, bad, api.update_content(bad, &adf, None));
+            rejects!(s, bad, api.update_content(bad, &adf, None, None));
             rejects!(s, bad, api.resolve_anchor(bad, "x", None));
             rejects!(s, bad, api.get_page_at_version(bad, 2));
             rejects!(s, bad, api.get_page_metadata(bad));

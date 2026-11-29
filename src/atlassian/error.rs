@@ -21,6 +21,22 @@ pub enum AtlassianError {
         body: String,
     },
 
+    /// A Confluence page changed after the version an update was based on, so
+    /// nothing was written.
+    #[error(
+        "Version conflict: page {page_id} changed after version {based_on}, which this write is \
+         based on{}. Nothing was written: read the page again and reapply your change",
+        current.map(|v| format!(" (it is now at version {v})")).unwrap_or_default()
+    )]
+    VersionConflict {
+        /// Page ID.
+        page_id: String,
+        /// Version the rejected update was based on.
+        based_on: u32,
+        /// The page's version, when known.
+        current: Option<u32>,
+    },
+
     /// A Confluence write/update/create returned HTTP 500 and the submitted ADF
     /// payload contains a known schema violation that is the likely cause.
     ///

@@ -96,6 +96,12 @@ fn confluence_write_error(status: u16, body: String, body_adf: &AdfDocument) -> 
     AtlassianError::ApiRequestFailed { status, body }.into()
 }
 
+/// Whether an update was rejected because its version number does not follow
+/// the page's current one.
+fn is_version_conflict(status: u16, body: &str) -> bool {
+    status == 409 && body.to_ascii_lowercase().contains("version")
+}
+
 /// The content types of the page tree, each with the v2 collection serving it.
 const TREE_COLLECTIONS: [(&str, &str); 6] = [
     ("page", "pages"),
@@ -202,6 +208,7 @@ impl AtlassianApi for ConfluenceApi {
         id: &'a str,
         body_adf: &'a ValidatedAdfDocument,
         title: Option<&'a str>,
+        base_version: Option<u32>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             // Fetch current page to get version number and title.
@@ -211,6 +218,15 @@ impl AtlassianApi for ConfluenceApi {
                 ContentMetadata::Jira { .. } => 1,
             };
             let current_title = current.title;
+
+            if let Some(based_on) = base_version.filter(|v| *v != current_version) {
+                return Err(AtlassianError::VersionConflict {
+                    page_id: id.to_string(),
+                    based_on,
+                    current: Some(current_version),
+                }
+                .into());
+            }
 
             let adf_json =
                 serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -253,6 +269,15 @@ impl AtlassianApi for ConfluenceApi {
                 let status = response.status().as_u16();
                 let body = response.text().await.unwrap_or_default();
                 debug!(status, body = %body, "Confluence update_content non-success");
+                // The page moved on between the read above and this request.
+                if is_version_conflict(status, &body) {
+                    return Err(AtlassianError::VersionConflict {
+                        page_id: id.to_string(),
+                        based_on: current_version,
+                        current: None,
+                    }
+                    .into());
+                }
                 return Err(confluence_write_error(status, body, body_adf));
             }
 
@@ -2824,8 +2849,90 @@ mod tests {
             .await;
 
         let adf = ValidatedAdfDocument::empty();
-        let result = api.update_content("12345", &adf, Some("New Title")).await;
+        let result = api
+            .update_content("12345", &adf, Some("New Title"), None)
+            .await;
         assert!(result.is_ok());
+    }
+
+    /// Sends an update of the mock page (at version 3) based on
+    /// `base_version`, answering any update with `response`.
+    async fn update_based_on(
+        base_version: Option<u32>,
+        response: wiremock::ResponseTemplate,
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        use crate::atlassian::api::AtlassianApi;
+
+        let (server, api) = setup_confluence_mock().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let result = api
+            .update_content("12345", &ValidatedAdfDocument::empty(), None, base_version)
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn update_content_follows_the_base_version() {
+        for base_version in [Some(3), None] {
+            let (result, sent) =
+                update_based_on(base_version, wiremock::ResponseTemplate::new(200)).await;
+            result.unwrap();
+            assert_eq!(sent[0]["version"]["number"], 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_content_from_a_stale_version_sends_nothing() {
+        let (result, sent) = update_based_on(Some(2), wiremock::ResponseTemplate::new(200)).await;
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AtlassianError>(),
+            Some(AtlassianError::VersionConflict {
+                based_on: 2,
+                current: Some(3),
+                ..
+            })
+        ));
+        assert!(error.to_string().contains("now at version 3"), "{error}");
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_content_reports_a_rejected_version_as_a_conflict() {
+        // The response Confluence gives when the page changed between the read
+        // and the update.
+        let (result, _) = update_based_on(
+            Some(3),
+            wiremock::ResponseTemplate::new(409).set_body_string(
+                r#"{"errors":[{"status":409,"code":"CONFLICT","title":"Version must be incremented when updating a page. Current Version: [4]. Provided version: [4]"}]}"#,
+            ),
+        )
+        .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.starts_with("Version conflict"), "{message}");
+        assert!(message.contains("changed after version 3"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn update_content_keeps_other_conflicts_as_api_errors() {
+        let (result, _) = update_based_on(
+            None,
+            wiremock::ResponseTemplate::new(409).set_body_string("something else"),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("HTTP 409"));
     }
 
     #[tokio::test]
@@ -2841,7 +2948,10 @@ mod tests {
             .await;
 
         let adf = ValidatedAdfDocument::empty();
-        let err = api.update_content("12345", &adf, None).await.unwrap_err();
+        let err = api
+            .update_content("12345", &adf, None, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -2860,7 +2970,10 @@ mod tests {
             .await;
 
         let adf = ValidatedAdfDocument::trust(adf_with_panel_expand());
-        let err = api.update_content("12345", &adf, None).await.unwrap_err();
+        let err = api
+            .update_content("12345", &adf, None, None)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("Confluence API returned HTTP 500 (Internal Server Error)"),
@@ -2895,7 +3008,10 @@ mod tests {
 
         // Empty (well-formed) document — no schema violations to surface.
         let adf = ValidatedAdfDocument::empty();
-        let err = api.update_content("12345", &adf, None).await.unwrap_err();
+        let err = api
+            .update_content("12345", &adf, None, None)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"), "missing status in: {msg}");
         assert!(

@@ -8,7 +8,7 @@ use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_write::{
-    check_target, plan_page_write, OnMismatch, PageContent, PageWritePlan,
+    check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
@@ -19,7 +19,8 @@ use crate::cli::atlassian::helpers::{
 ///
 /// With a JFM document, the body and title are written. The document is also
 /// compared with the page: one that describes another page, site or content
-/// type is refused, as is a changed `space_key`, `parent_id` or `status`.
+/// type is refused, as is a changed `space_key`, `parent_id` or `status`, or a
+/// `version` the page has moved on from.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678).
@@ -36,6 +37,11 @@ pub struct WriteCommand {
     /// applying only its title and body.
     #[arg(long)]
     pub allow_mismatch: bool,
+
+    /// Overwrites the page even when it has changed since the version the
+    /// document was read at.
+    #[arg(long)]
+    pub ignore_version: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -69,10 +75,17 @@ impl WriteCommand {
         } else {
             OnMismatch::Refuse(Some("pass --allow-mismatch"))
         };
+        let on_stale = if self.ignore_version {
+            OnStaleVersion::Overwrite
+        } else {
+            OnStaleVersion::Refuse(Some("pass --ignore-version"))
+        };
         check_target(&content, &self.id, None, on_mismatch)?;
 
         if self.dry_run {
-            return self.dry_run(&content, on_mismatch, make_client).await;
+            return self
+                .dry_run(&content, on_mismatch, on_stale, make_client)
+                .await;
         }
 
         // Validate before the first request is made.
@@ -83,7 +96,14 @@ impl WriteCommand {
         let (client, instance_url) = make_client()?;
         let api = ConfluenceApi::new(client);
         let current = api.get_content(&self.id).await?;
-        let plan = plan_page_write(&content, &self.id, &current, &instance_url, on_mismatch)?;
+        let plan = plan_page_write(
+            &content,
+            &self.id,
+            &current,
+            &instance_url,
+            on_mismatch,
+            on_stale,
+        )?;
 
         run_write(&self.id, &validated, &plan, self.force, &api).await
     }
@@ -93,6 +113,7 @@ impl WriteCommand {
         &self,
         content: &PageContent,
         on_mismatch: OnMismatch,
+        on_stale: OnStaleVersion,
         make_client: F,
     ) -> Result<()>
     where
@@ -101,8 +122,14 @@ impl WriteCommand {
         let title = match make_client() {
             Ok((client, instance_url)) => {
                 let current = ConfluenceApi::new(client).get_content(&self.id).await?;
-                let plan =
-                    plan_page_write(content, &self.id, &current, &instance_url, on_mismatch)?;
+                let plan = plan_page_write(
+                    content,
+                    &self.id,
+                    &current,
+                    &instance_url,
+                    on_mismatch,
+                    on_stale,
+                )?;
                 print_write_warnings(&plan.warnings);
                 plan.describe_title()
             }
@@ -134,7 +161,8 @@ async fn run_write(
         }
     }
 
-    api.update_content(id, adf, plan.title.as_deref()).await?;
+    api.update_content(id, adf, plan.title.as_deref(), plan.base_version)
+        .await?;
     println!("Updated {id} successfully.");
 
     Ok(())
@@ -154,6 +182,7 @@ mod tests {
             file: Some(file.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
             allow_mismatch: false,
+            ignore_version: false,
             force: true,
             dry_run: false,
         }
@@ -272,6 +301,34 @@ mod tests {
         .await;
         assert!(result.unwrap_err().to_string().contains("space_key"));
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_document_sends_nothing() {
+        let stale = DOCUMENT.replace("space_key: ENG", "space_key: ENG\nversion: 1");
+        for dry_run in [false, true] {
+            let (result, sent) = write(&stale, |cmd| cmd.dry_run = dry_run).await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("Version conflict"), "{message}");
+            assert!(message.contains("--ignore-version"), "{message}");
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_update_follows_the_documents_version() {
+        let current = DOCUMENT.replace("space_key: ENG", "space_key: ENG\nversion: 3");
+        let (result, sent) = write(&current, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent[0]["version"]["number"], 4);
+    }
+
+    #[tokio::test]
+    async fn ignore_version_overwrites_the_newer_page() {
+        let stale = DOCUMENT.replace("space_key: ENG", "space_key: ENG\nversion: 1");
+        let (result, sent) = write(&stale, |cmd| cmd.ignore_version = true).await;
+        result.unwrap();
+        assert_eq!(sent[0]["version"]["number"], 4);
     }
 
     #[tokio::test]
