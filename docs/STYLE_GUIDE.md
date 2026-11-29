@@ -105,9 +105,9 @@ fn open_repo() -> Result<Repository> {
 ```
 
 Reserve `thiserror` enums for domain boundaries where callers need to match on specific
-error variants. Currently the only custom error type is `ClaudeError` in
-`src/claude/error.rs`, which covers API-specific failure modes (key not found, rate limit,
-network error). These convert to `anyhow::Error` automatically via the blanket impl.
+error variants. The main one is `AtlassianError` in `src/atlassian/error.rs`, which covers
+API-specific failure modes (credentials not found, a failed request, a version conflict).
+These convert to `anyhow::Error` automatically via the blanket impl.
 
 Use `anyhow::bail!()` for early returns with an error message:
 
@@ -226,23 +226,22 @@ module in a file named after the module alongside a directory of the same name:
 
 ```
 src/
-├── claude.rs           # declares submodules, re-exports public types
-├── claude/
-│   ├── client.rs
-│   ├── error.rs
-│   ├── prompts.rs
-│   ├── ai.rs           # declares ai submodules
-│   ├── ai/
-│   │   ├── bedrock.rs
-│   │   ├── claude.rs
-│   │   └── openai.rs
-│   ├── context.rs      # declares context submodules
-│   └── context/
-│       ├── branch.rs
-│       ├── discovery.rs
-│       ├── files.rs
-│       └── patterns.rs
-├── core.rs             # no submodules, so just a single file
+├── utils.rs            # declares submodules, re-exports public types
+├── utils/
+│   ├── env.rs
+│   ├── http.rs
+│   ├── settings.rs
+│   ├── secret_env.rs   # declares secret_env submodules
+│   └── secret_env/
+│       └── ...
+├── cli.rs              # declares cli submodules
+├── cli/
+│   ├── atlassian.rs    # declares atlassian submodules
+│   ├── atlassian/
+│   │   ├── jira.rs
+│   │   └── confluence.rs
+│   └── confirm.rs
+├── resources.rs        # no submodules, so just a single file
 ├── lib.rs
 └── main.rs
 ```
@@ -255,10 +254,10 @@ Re-export key public types from each module root so consumers can import from th
 module:
 
 ```rust
-// src/git.rs
-pub use amendment::AmendmentHandler;
-pub use commit::{CommitAnalysis, CommitInfo};
-pub use repository::GitRepository;
+// src/mcp.rs
+pub use catalogue_cache::CatalogueCache;
+pub use error::tool_error;
+pub use server::JiraiyaServer;
 ```
 
 Only re-export types that appear in the module's public API signatures. Internal helpers,
@@ -330,7 +329,7 @@ Naming a new type, function, CLI command, environment variable, or YAML field.
 
 | Element           | Convention            | Examples                                      |
 |-------------------|-----------------------|-----------------------------------------------|
-| Structs / Enums   | PascalCase            | `CommitInfo`, `ClaudeError`, `WorkType`       |
+| Structs / Enums   | PascalCase            | `JiraIssue`, `AtlassianError`, `PageStatus`   |
 | Traits            | PascalCase (adj/verb) | `AiClient`, `Serialize`, `Display`            |
 | Functions/Methods | snake_case            | `from_git_commit()`, `analyze_commit()`       |
 | Type aliases      | PascalCase            | `Result<T>` (for crate-local aliases)         |
@@ -1122,18 +1121,18 @@ When splitting, apply the layout from STYLE-0004 and extract each distinct respo
 into its own submodule:
 
 ```
-# Before — one file with five unrelated command types
-src/cli/git.rs          # 3 700 lines, five commands + helpers
+# Before — one file with many unrelated command types
+src/cli/atlassian/jira.rs     # thousands of lines, every jira command + helpers
 
 # After — each command owns its module, shared code is explicit
-src/cli/
-├── git.rs              # re-exports, shared types
-└── git/
-    ├── view.rs         # ViewCommand
-    ├── twiddle.rs      # TwiddleCommand
-    ├── check.rs        # CheckCommand
-    ├── create_pr.rs    # CreatePrCommand
-    └── helpers.rs      # shared repo-view builder, guidance display
+src/cli/atlassian/
+├── jira.rs                   # subcommand enum, dispatch
+├── jira/
+│   ├── read.rs               # ReadCommand
+│   ├── write.rs              # WriteCommand
+│   ├── search.rs             # SearchCommand
+│   └── ...
+└── helpers.rs                # shared client and output helpers
 ```
 
 ### Motivation
