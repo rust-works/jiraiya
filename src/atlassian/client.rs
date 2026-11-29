@@ -311,12 +311,18 @@ fn map_schema_type(raw_type: Option<String>, raw_custom: Option<&str>) -> Option
 
 /// Whether a page of an endpoint paged by `startAt` and `total`, with no
 /// `isLast`, is the last one: it is empty, the total is reached, or, when no
-/// total is reported, it is short.
-fn is_last_counted_page(page_count: usize, fetched: usize, total: Option<u32>) -> bool {
+/// total is reported, it is shorter than the page size the server reports
+/// (`max_results`), or than the one asked for when it reports none.
+fn is_last_counted_page(
+    page_count: usize,
+    fetched: usize,
+    total: Option<u32>,
+    max_results: Option<u32>,
+) -> bool {
     page_count == 0
         || match total {
             Some(total) => fetched >= total as usize,
-            None => page_count < PAGE_SIZE as usize,
+            None => page_count < max_results.unwrap_or(PAGE_SIZE) as usize,
         }
 }
 
@@ -1935,50 +1941,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_createmeta_matches_the_issue_type_without_regard_to_case() {
+    async fn get_createmeta_matches_the_issue_type_name_exactly() {
+        // The old createmeta endpoint matched names case-sensitively, and the
+        // create sends the name as given, so `task` must not pass for `Task`.
         let server = wiremock::MockServer::start().await;
-        crate::test_support::mount_create_screen(
-            &server,
-            "PROJ",
-            "Task",
-            serde_json::json!({"summary": {"name": "Summary", "schema": {"type": "string"}}}),
-        )
-        .await;
-
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let meta = client.get_createmeta("PROJ", "task").await.unwrap();
-        assert!(meta.fields.contains_key("summary"));
-    }
-
-    #[tokio::test]
-    async fn get_createmeta_prefers_the_exact_issue_type_name() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/rest/api/3/issue/createmeta/PROJ/issuetypes",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "total": 2,
-                    "issueTypes": [{"id": "1", "name": "TASK"}, {"id": "2", "name": "Task"}]
-                })),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/rest/api/3/issue/createmeta/PROJ/issuetypes/2",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"total": 0, "fields": []})),
-            )
-            .expect(1)
-            .mount(&server)
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", serde_json::json!({}))
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        client.get_createmeta("PROJ", "Task").await.unwrap();
+        let err = client.get_createmeta("PROJ", "task").await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("\"task\" not found in project PROJ"),
+            "{message}"
+        );
+        assert!(message.contains("Task"), "{message}");
     }
 
     #[tokio::test]
@@ -2588,11 +2565,15 @@ mod tests {
 
     #[test]
     fn is_last_counted_page_cases() {
-        assert!(is_last_counted_page(0, 10, Some(20)));
-        assert!(is_last_counted_page(5, 20, Some(20)));
-        assert!(!is_last_counted_page(5, 10, Some(20)));
-        assert!(is_last_counted_page(5, 5, None));
-        assert!(!is_last_counted_page(PAGE_SIZE as usize, 100, None));
+        assert!(is_last_counted_page(0, 10, Some(20), None));
+        assert!(is_last_counted_page(5, 20, Some(20), None));
+        assert!(!is_last_counted_page(5, 10, Some(20), None));
+        assert!(is_last_counted_page(5, 5, None, None));
+        assert!(!is_last_counted_page(PAGE_SIZE as usize, 100, None, None));
+        // A server that pages by fewer than asked for, with no total, is
+        // paged on until a page falls short of its own page size.
+        assert!(!is_last_counted_page(50, 50, None, Some(50)));
+        assert!(is_last_counted_page(49, 99, None, Some(50)));
     }
 
     #[tokio::test]
@@ -8530,7 +8511,7 @@ impl AtlassianClient {
             .await?;
             let page_count = page.fields.len();
             fields.extend(page.fields.into_iter().map(|e| (e.field_id, e.field)));
-            if is_last_counted_page(page_count, fields.len(), page.total) {
+            if is_last_counted_page(page_count, fields.len(), page.total, page.max_results) {
                 break;
             }
         }
@@ -8538,7 +8519,8 @@ impl AtlassianClient {
     }
 
     /// The issue type of a project that a create names: the one whose name is
-    /// `issue_type`, else the one whose name differs from it only in case.
+    /// exactly `issue_type`, as the create itself sends it. Names are
+    /// case-sensitive, as they were on the deprecated createmeta endpoint.
     ///
     /// # Errors
     ///
@@ -8550,12 +8532,7 @@ impl AtlassianClient {
         issue_type: &str,
     ) -> Result<JiraIssueType> {
         let mut types = self.get_project_issue_types(project_key).await?;
-        let wanted = issue_type.to_lowercase();
-        let found = types
-            .iter()
-            .position(|t| t.name == issue_type)
-            .or_else(|| types.iter().position(|t| t.name.to_lowercase() == wanted));
-        if let Some(index) = found {
+        if let Some(index) = types.iter().position(|t| t.name == issue_type) {
             return Ok(types.swap_remove(index));
         }
         if types.is_empty() {
@@ -8599,7 +8576,7 @@ impl AtlassianClient {
                     .into_iter()
                     .map(JiraIssueTypeEntry::into_issue_type),
             );
-            if is_last_counted_page(page_count, types.len(), page.total) {
+            if is_last_counted_page(page_count, types.len(), page.total, page.max_results) {
                 break;
             }
         }
@@ -8737,7 +8714,9 @@ impl AtlassianClient {
             values.extend(page.values);
             let last = match page.is_last {
                 Some(is_last) => is_last || page_count == 0,
-                None => is_last_counted_page(page_count, values.len(), page.total),
+                None => {
+                    is_last_counted_page(page_count, values.len(), page.total, page.max_results)
+                }
             };
             if last {
                 break;

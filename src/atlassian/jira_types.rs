@@ -1176,6 +1176,8 @@ pub(crate) struct JiraCreateMetaIssueTypesPage {
     pub(crate) issue_types: Vec<JiraIssueTypeEntry>,
     #[serde(default)]
     pub(crate) total: Option<u32>,
+    #[serde(rename = "maxResults", default)]
+    pub(crate) max_results: Option<u32>,
 }
 
 /// An issue type as the createmeta, project and status endpoints return it.
@@ -1213,6 +1215,8 @@ pub(crate) struct JiraCreateMetaFieldsPage<T> {
     pub(crate) fields: Vec<JiraCreateMetaFieldEntry<T>>,
     #[serde(default)]
     pub(crate) total: Option<u32>,
+    #[serde(rename = "maxResults", default)]
+    pub(crate) max_results: Option<u32>,
 }
 
 /// One create-screen field: its ID beside the rest of its metadata.
@@ -1731,6 +1735,8 @@ pub(crate) struct JiraListValuesPage {
     pub(crate) is_last: Option<bool>,
     #[serde(default)]
     pub(crate) total: Option<u32>,
+    #[serde(rename = "maxResults", default)]
+    pub(crate) max_results: Option<u32>,
 }
 
 /// A priority or a resolution: both have the same shape.
