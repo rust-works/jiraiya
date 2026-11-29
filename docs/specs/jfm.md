@@ -96,18 +96,18 @@ a document's body and title to the page they target. The page is read first, and
 the rest of the frontmatter is checked against it, so that nothing is dropped
 silently.
 
-| Frontmatter | On write                                                                          |
-|-------------|-----------------------------------------------------------------------------------|
-| body        | Replaces the page body                                                            |
-| `title`     | Applied. An empty title is reported and the current one kept                      |
-| `page_id`   | Must name the target page, or be removed                                          |
-| `instance`  | Must name the target site when the document has a `page_id`; otherwise a warning |
-| `type`      | Must be `confluence`                                                              |
-| `space_key` | Must be the page's space: a write cannot move a page to another space             |
-| `parent_id` | Must be the page's parent. Move a page with `confluence move`                     |
-| `status`    | Must be the page's status                                                         |
-| `version`   | Must be the page's current version (see below)                                    |
-| any other   | Rejected                                                                          |
+| Frontmatter | On write                                                                              |
+|-------------|---------------------------------------------------------------------------------------|
+| body        | Replaces the page body                                                                |
+| `title`     | Applied. An empty title is reported and the current one kept                          |
+| `page_id`   | Must name the target page, or be removed                                              |
+| `instance`  | Must name the target site when the document has a `page_id`; otherwise a warning      |
+| `type`      | Must be `confluence`                                                                  |
+| `space_key` | Must be the page's space: a write cannot move a page to another space                 |
+| `parent_id` | Must be the page's parent. Move a page with `confluence move`                         |
+| `status`    | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
+| `version`   | Must be the page's current version (see below)                                        |
+| any other   | Rejected                                                                              |
 
 A key that is **omitted** is not checked. `instance` is compared by host and
 path, so a different scheme, letter case in the host, a trailing slash or a
@@ -119,6 +119,16 @@ target anyway, pass `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
 the title and body are then applied, with a warning; `confluence edit` has no
 such override. Confluence requires titles to be unique within a space, so change
 the `title` when copying a page within one.
+
+#### Drafts and Trashed Pages
+
+A draft is updated as a draft: a write never publishes it. A draft has only
+version 1 until it is published, so a change someone else made to a draft
+cannot be detected, and the write replaces it.
+
+A trashed or archived page is not written, and the command fails. Confluence
+would answer an update of a trashed page by restoring it and discarding the new
+title and body. Restore the page in Confluence first, then read it again.
 
 #### Version Conflicts
 
@@ -206,6 +216,9 @@ body and/or frontmatter, and send the whole document back as a create.
   `project`/`summary`/`issue_type`/`labels`/`custom_fields` (JIRA) or
   `space_key`/`title`/`parent_id` (Confluence) come from its frontmatter. Passing
   both `document` and `description`/`content` is an error.
+
+A Confluence page is published unless the frontmatter says `status: draft`,
+which creates a draft. Any other status, such as `trashed`, is an error.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an

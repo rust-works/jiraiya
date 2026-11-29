@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::custom_fields::{merge_set_field_overrides, resolve_custom_fields};
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
@@ -230,6 +231,8 @@ pub struct ResolvedConfluenceCreate {
     pub title: String,
     /// Optional parent page ID.
     pub parent_id: Option<String>,
+    /// Whether to publish the page or create it as a draft.
+    pub status: PageStatus,
     /// Validated ADF body.
     pub adf: ValidatedAdfDocument,
     /// Frontmatter values shadowed by an explicit override.
@@ -239,7 +242,9 @@ pub struct ResolvedConfluenceCreate {
 /// Resolves a JFM `document` plus explicit overrides into Confluence create fields.
 ///
 /// Expects the strict form `confluence_read` emits. Precedence is
-/// override → frontmatter.
+/// override → frontmatter. The frontmatter `status` decides between a
+/// published page (`current`, or none) and a `draft`; any other status is
+/// rejected.
 pub fn resolve_confluence_create(
     document: &str,
     override_space: Option<&str>,
@@ -253,6 +258,16 @@ pub fn resolve_confluence_create(
         JfmFrontmatter::Jira(_) => {
             anyhow::bail!("Cannot create a Confluence page from JIRA frontmatter");
         }
+    };
+
+    let status = match fm.status.as_deref().map(str::trim) {
+        None | Some("") => PageStatus::Current,
+        Some(wanted) => PageStatus::parse(wanted).ok_or_else(|| {
+            anyhow::anyhow!(
+                "A page cannot be created with `status: {wanted}`: use `current` or `draft`, or \
+                 remove the line"
+            )
+        })?,
     };
 
     let adf = markdown_to_validated_adf(&doc.body)?;
@@ -287,6 +302,7 @@ pub fn resolve_confluence_create(
         space_key,
         title,
         parent_id,
+        status,
         adf,
         shadowed,
     })
@@ -374,6 +390,32 @@ mod tests {
         assert_eq!(r.space_key, "ENG");
         assert_eq!(r.title, "Page");
         assert!(r.shadowed.is_empty());
+    }
+
+    #[test]
+    fn confluence_create_follows_the_frontmatter_status() {
+        for (line, expected) in [
+            ("", PageStatus::Current),
+            ("status: current\n", PageStatus::Current),
+            ("status: draft\n", PageStatus::Draft),
+            ("status: Draft\n", PageStatus::Draft),
+        ] {
+            let doc = CONF_DOC.replace("space_key: ENG\n", &format!("space_key: ENG\n{line}"));
+            let r = resolve_confluence_create(&doc, None, None, None).unwrap();
+            assert_eq!(r.status, expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn confluence_create_rejects_other_statuses() {
+        for status in ["trashed", "archived", "published"] {
+            let doc = CONF_DOC.replace(
+                "space_key: ENG\n",
+                &format!("space_key: ENG\nstatus: {status}\n"),
+            );
+            let err = resolve_confluence_create(&doc, None, None, None).unwrap_err();
+            assert!(err.to_string().contains(status), "{err}");
+        }
     }
 
     #[test]

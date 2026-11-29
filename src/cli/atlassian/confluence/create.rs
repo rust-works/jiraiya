@@ -6,11 +6,15 @@ use clap::Parser;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::create::resolve_confluence_create;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
 
 /// Creates a new Confluence page.
+///
+/// The page is published, unless the document's frontmatter says
+/// `status: draft`.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-").
@@ -43,6 +47,7 @@ struct CreateParams {
     space: String,
     title: String,
     parent_id: Option<String>,
+    status: PageStatus,
     adf: ValidatedAdfDocument,
 }
 
@@ -85,6 +90,7 @@ impl CreateCommand {
             space: resolved.space_key,
             title: resolved.title,
             parent_id: resolved.parent_id,
+            status: resolved.status,
             adf: resolved.adf,
         })
     }
@@ -110,6 +116,7 @@ impl CreateCommand {
             space,
             title,
             parent_id: self.parent.clone(),
+            status: PageStatus::Current,
             adf,
         })
     }
@@ -123,6 +130,7 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
             &params.title,
             &params.adf,
             params.parent_id.as_deref(),
+            params.status,
         )
         .await?;
 
@@ -138,6 +146,7 @@ fn print_create_dry_run(params: &CreateParams) -> Result<()> {
     if let Some(ref parent) = params.parent_id {
         println!("  Parent ID:  {parent}");
     }
+    println!("  Status:     {}", params.status.as_str());
     println!(
         "\nADF body:\n{}",
         serde_json::to_string_pretty(&params.adf).context("Failed to serialize ADF")?
@@ -371,6 +380,7 @@ mod tests {
             space: "ENG".to_string(),
             title: "Child Page".to_string(),
             parent_id: Some("11111".to_string()),
+            status: PageStatus::Draft,
             adf: ValidatedAdfDocument::empty(),
         };
         assert!(print_create_dry_run(&params).is_ok());
@@ -382,6 +392,7 @@ mod tests {
             space: "ENG".to_string(),
             title: "Root Page".to_string(),
             parent_id: None,
+            status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
         };
         assert!(print_create_dry_run(&params).is_ok());
@@ -411,6 +422,7 @@ mod tests {
             space: "ENG".to_string(),
             title: "New Page".to_string(),
             parent_id: None,
+            status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
         }
     }
@@ -440,6 +452,52 @@ mod tests {
                 .unwrap();
         let api = ConfluenceApi::new(client);
         assert!(run_create(&api, &sample_params()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_draft_document_creates_a_draft() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"status": "draft"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "54321"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        let content = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: P\nspace_key: ENG\nstatus: draft\n---\n\nBody\n";
+        fs::write(&file_path, content).unwrap();
+        let cmd = CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            space: None,
+            title: None,
+            parent: None,
+            dry_run: false,
+        };
+        let params = cmd.resolve_params().unwrap();
+
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        run_create(&ConfluenceApi::new(client), &params)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::PageStatus;
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
@@ -20,7 +21,8 @@ use crate::cli::atlassian::helpers::{
 /// With a JFM document, the body and title are written. The document is also
 /// compared with the page: one that describes another page, site or content
 /// type is refused, as is a changed `space_key`, `parent_id` or `status`, or a
-/// `version` the page has moved on from.
+/// `version` the page has moved on from. A draft stays a draft, and trashed or
+/// archived pages are not written.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678).
@@ -119,7 +121,7 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<(AtlassianClient, String)>,
     {
-        let title = match make_client() {
+        let (title, status) = match make_client() {
             Ok((client, instance_url)) => {
                 let current = ConfluenceApi::new(client).get_content(&self.id).await?;
                 let plan = plan_page_write(
@@ -131,16 +133,22 @@ impl WriteCommand {
                     on_stale,
                 )?;
                 print_write_warnings(&plan.warnings);
-                plan.describe_title()
+                (plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it
             // just cannot say how the page would change.
             Err(err) => {
                 eprintln!("warning: the page was not read ({err:#}); checking the input alone");
-                content.title().unwrap_or_default().to_string()
+                (content.title().unwrap_or_default().to_string(), None)
             }
         };
-        print_dry_run(&self.id, &content.adf, &title, content.source.as_deref())
+        print_dry_run(
+            &self.id,
+            &content.adf,
+            &title,
+            status.map(PageStatus::as_str),
+            content.source.as_deref(),
+        )
     }
 }
 
@@ -156,6 +164,7 @@ async fn run_write(
     if !force {
         println!("About to update {id}:");
         println!("  Title: {}", plan.describe_title());
+        println!("  Status: {}", plan.status.as_str());
         if !confirm_apply()? {
             return Ok(());
         }
@@ -188,8 +197,8 @@ mod tests {
         }
     }
 
-    /// A page `12345` titled "Old", accepting updates.
-    async fn mock_page() -> wiremock::MockServer {
+    /// A page `12345` titled "Old" in `status`, accepting updates.
+    async fn mock_page(status: &str, version: u32) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
@@ -197,9 +206,9 @@ mod tests {
                 serde_json::json!({
                     "id": "12345",
                     "title": "Old",
-                    "status": "current",
+                    "status": status,
                     "spaceId": "98765",
-                    "version": {"number": 3},
+                    "version": {"number": version},
                     "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
                 }),
             ))
@@ -221,13 +230,20 @@ mod tests {
         server
     }
 
-    /// Writes `document` through `command` against the mock page, returning the
-    /// result and the bodies of the updates sent.
+    /// Writes `document` through `command` against the current mock page at
+    /// version 3, returning the result and the bodies of the updates sent.
     async fn write(
         document: &str,
         adjust: impl FnOnce(&mut WriteCommand),
     ) -> (Result<()>, Vec<serde_json::Value>) {
-        let server = mock_page().await;
+        write_to(mock_page("current", 3).await, document, adjust).await
+    }
+
+    async fn write_to(
+        server: wiremock::MockServer,
+        document: &str,
+        adjust: impl FnOnce(&mut WriteCommand),
+    ) -> (Result<()>, Vec<serde_json::Value>) {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("page.md");
         fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
@@ -329,6 +345,33 @@ mod tests {
         let (result, sent) = write(&stale, |cmd| cmd.ignore_version = true).await;
         result.unwrap();
         assert_eq!(sent[0]["version"]["number"], 4);
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_updated_as_a_draft() {
+        let draft = DOCUMENT.replace(
+            "space_key: ENG",
+            "space_key: ENG\nstatus: draft\nversion: 1",
+        );
+        let (result, sent) = write_to(mock_page("draft", 1).await, &draft, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent[0]["status"], "draft");
+        assert_eq!(sent[0]["version"]["number"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_trashed_page_is_not_written() {
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_page("trashed", 3).await, DOCUMENT, |cmd| {
+                cmd.dry_run = dry_run;
+                cmd.ignore_version = true;
+                cmd.allow_mismatch = true;
+            })
+            .await;
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("is trashed"), "{message}");
+            assert!(sent.is_empty());
+        }
     }
 
     #[tokio::test]
