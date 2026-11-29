@@ -64,8 +64,8 @@ pub struct JiraReadParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraSearchParams {
     /// Raw JQL query string (e.g., `project = PROJ AND status = Open`). When
-    /// provided it is used verbatim and the convenience filters below are
-    /// ignored. Optional — supply either `jql` or at least one filter.
+    /// provided it is used verbatim, and the convenience filters below must
+    /// be left out. Optional — supply either `jql` or at least one filter.
     #[serde(default)]
     pub jql: Option<String>,
     /// Convenience filter: project key. ANDed with the other filters when
@@ -1313,7 +1313,7 @@ impl JiraiyaServer {
                        `project = PROJ AND status = Open ORDER BY created DESC`; dates are \
                        `YYYY-MM-DD`). Returns matching issues as YAML. Provide either a raw `jql` \
                        string, or the convenience filters `project` / `assignee` / `status` (ANDed \
-                       together) — at least one is required. `limit` defaults to 20; pass `0` for \
+                       together, and not combinable with `jql`) — one of the two is required. `limit` defaults to 20; pass `0` for \
                        unlimited. To list issues on a board or sprint instead, use \
                        `jira_board_issues` / `jira_sprint_issues`.")]
     pub async fn jira_search(
@@ -1333,6 +1333,7 @@ impl JiraiyaServer {
             params.assignee.as_deref(),
             params.status.as_deref(),
         )
+        .map_err(tool_error)?
         .ok_or_else(|| {
             tool_error(anyhow::anyhow!(
                 "Provide a raw `jql` query, or at least one filter (`project`, `assignee`, `status`)"

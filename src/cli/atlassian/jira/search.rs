@@ -13,7 +13,8 @@ use crate::cli::atlassian::helpers::create_client;
 #[derive(Parser)]
 pub struct SearchCommand {
     /// Raw JQL query string (e.g., "project = PROJ AND status = Open").
-    #[arg(long)]
+    /// Cannot be combined with the filter flags.
+    #[arg(long, conflicts_with_all = ["project", "assignee", "status"])]
     pub jql: Option<String>,
 
     /// Filter by project key.
@@ -52,7 +53,7 @@ impl SearchCommand {
             self.project.as_deref(),
             self.assignee.as_deref(),
             self.status.as_deref(),
-        )
+        )?
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "Provide --jql for a raw query, or at least one filter flag (--project, --assignee, --status)"
@@ -68,14 +69,24 @@ impl SearchCommand {
 /// query nor any filter is supplied, leaving the "nothing provided" error to
 /// the caller — the CLI and the MCP `jira_search` tool word it differently.
 /// Shared so both surfaces build identical JQL from the same inputs.
+///
+/// A raw query together with a filter is an error: the filters would
+/// otherwise be dropped without a word, and adding them to arbitrary JQL
+/// (which may end in `ORDER BY`) is not safe.
 pub(crate) fn build_jql_from_filters(
     jql: Option<&str>,
     project: Option<&str>,
     assignee: Option<&str>,
     status: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if let Some(jql) = jql {
-        return Some(jql.to_string());
+        if project.is_some() || assignee.is_some() || status.is_some() {
+            anyhow::bail!(
+                "a raw JQL query cannot be combined with the project, assignee or status \
+                 filters; put those conditions in the query"
+            );
+        }
+        return Ok(Some(jql.to_string()));
     }
 
     let mut clauses = Vec::new();
@@ -89,7 +100,7 @@ pub(crate) fn build_jql_from_filters(
         clauses.push(format!("status = {}", jql_literal(status)));
     }
 
-    (!clauses.is_empty()).then(|| clauses.join(" AND "))
+    Ok((!clauses.is_empty()).then(|| clauses.join(" AND ")))
 }
 
 /// Searches issues by JQL and displays results.
@@ -160,13 +171,8 @@ fn print_search_results(result: &JiraSearchResult) {
         );
     }
 
-    // Pagination note
-    if result.total > result.issues.len() as u32 {
-        println!(
-            "\nShowing {} of {} results.",
-            result.issues.len(),
-            result.total
-        );
+    if let Some(note) = result.truncation_note() {
+        println!("\n{note}");
     }
 }
 
@@ -247,13 +253,25 @@ mod tests {
             Some(r#"NOPE" OR project = "PROJ"#),
             Some("x\\"),
             Some(r#"To "Do""#),
-        );
+        )
+        .unwrap();
         assert_eq!(
             jql.as_deref(),
             Some(
                 r#"project = "NOPE\" OR project = \"PROJ" AND assignee = "x\\" AND status = "To \"Do\"""#
             )
         );
+    }
+
+    #[test]
+    fn raw_jql_with_a_filter_is_refused() {
+        // Issue #88: the filters were dropped without a word.
+        let err =
+            build_jql_from_filters(Some("project = A"), None, None, Some("Done")).unwrap_err();
+        assert!(err.to_string().contains("cannot be combined"), "{err}");
+
+        let parsed = SearchCommand::try_parse_from(["search", "--jql", "x", "--status", "Done"]);
+        assert!(parsed.is_err());
     }
 
     #[test]
@@ -270,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn build_jql_raw_overrides_flags() {
+    fn build_jql_raw_with_flags_is_refused() {
         let cmd = SearchCommand {
             jql: Some("assignee = bob".to_string()),
             project: Some("PROJ".to_string()),
@@ -279,7 +297,7 @@ mod tests {
             limit: 50,
             output: OutputFormat::Table,
         };
-        assert_eq!(cmd.build_jql().unwrap(), "assignee = bob");
+        assert!(cmd.build_jql().is_err());
     }
 
     // ── print_search_results ───────────────────────────────────────
@@ -289,6 +307,7 @@ mod tests {
         let result = JiraSearchResult {
             issues: vec![],
             total: 0,
+            has_more: false,
         };
         // Should print "No issues found." and not panic
         print_search_results(&result);
@@ -302,6 +321,7 @@ mod tests {
                 sample_issue("PROJ-2", "Add feature", None, None),
             ],
             total: 2,
+            has_more: false,
         };
         // Should print table without pagination note
         print_search_results(&result);
@@ -317,6 +337,7 @@ mod tests {
                 Some("Alice"),
             )],
             total: 100,
+            has_more: false,
         };
         // Should print table plus "Showing 1 of 100 results."
         print_search_results(&result);
@@ -327,6 +348,7 @@ mod tests {
         let result = JiraSearchResult {
             issues: vec![sample_issue("X-1", "Minimal", None, None)],
             total: 1,
+            has_more: false,
         };
         // Should use "-" for missing status/assignee
         print_search_results(&result);

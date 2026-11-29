@@ -351,6 +351,7 @@ mod tests {
         let result = JiraSearchResult {
             issues: vec![sample_issue("A-1"), sample_issue("A-2")],
             total: 2,
+            has_more: false,
         };
         let out = jsonl_string(&result);
         assert_eq!(out.lines().count(), 2);
@@ -410,6 +411,7 @@ mod tests {
         let list = ConfluenceSearchResults {
             results: vec![sample_confluence_result("r1")],
             total: 1,
+            has_more: false,
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 1);

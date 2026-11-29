@@ -119,7 +119,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Tool                   | Purpose                                                                                                                                                                 |
 |------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file` and custom fields.                                                                                                 |
-| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed).                                                                                  |
+| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both. `has_more` says the limit cut the results.                             |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                  |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                         |
 | `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                              |

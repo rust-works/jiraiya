@@ -259,17 +259,44 @@ pub struct JiraCreatedIssue {
     pub self_url: String,
 }
 
-/// Paginated result from a JQL search (`POST /rest/api/3/search/jql`).
-///
-/// `total` is the aggregate hit count across all pages; `issues` holds the
-/// hits returned by the helper (auto-paginated up to the caller's limit).
+/// Issues listed by a JQL search (`POST /rest/api/3/search/jql`) or a board
+/// or sprint listing, auto-paginated up to the caller's limit.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraSearchResult {
     /// Matching issues.
     pub issues: Vec<JiraIssue>,
 
-    /// Total number of matching issues (may exceed `issues.len()` if paginated).
+    /// How many issues match. For a search the limit cut short this is
+    /// Jira's approximate count of every match, and for a board or sprint
+    /// listing the count Jira reports; otherwise it is the number returned.
     pub total: u32,
+
+    /// Whether more issues match than were returned: the limit cut the
+    /// results short.
+    pub has_more: bool,
+}
+
+impl JiraSearchResult {
+    /// The line a table of these issues ends with when it does not show every
+    /// match, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        let shown = self.issues.len();
+        let total = self.total as usize;
+        if self.has_more && total > shown {
+            Some(format!(
+                "Showing {shown} of {total} issues. Raise --limit, or pass 0 for all, to see more."
+            ))
+        } else if self.has_more {
+            Some(format!(
+                "Showing the first {shown} issues; more match. Raise --limit, or pass 0 for all, to see more."
+            ))
+        } else if total > shown {
+            Some(format!("Showing {shown} of {total} issues."))
+        } else {
+            None
+        }
+    }
 }
 
 /// A single user hit from `GET /rest/api/3/user/search`.
@@ -1304,6 +1331,12 @@ pub(crate) struct AgileIssueListResponse {
     pub(crate) total: u32,
     #[serde(rename = "isLast", default)]
     pub(crate) is_last: bool,
+}
+
+/// Response of `POST /rest/api/3/search/approximate-count`.
+#[derive(Deserialize)]
+pub(crate) struct JiraApproximateCount {
+    pub(crate) count: u32,
 }
 
 #[derive(Deserialize)]

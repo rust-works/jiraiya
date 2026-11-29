@@ -32,7 +32,9 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
-everything. Searches do not say when more results exist than the limit.
+everything. When `jira search`, `jira board issues`, `jira sprint issues` or
+`confluence search` stops at the limit with more results left, the table ends
+with a line saying so, and YAML or JSON output has `has_more: true`.
 
 | Command                                                                             | Default `--limit` |
 |-------------------------------------------------------------------------------------|-------------------|
@@ -233,10 +235,13 @@ jiraiya jira search --assignee "Alice Smith" --limit 0 -o json
 ```
 
 `--project`, `--assignee` and `--status` are combined with `AND` and sent as
-literal values. `--jql` is sent as written, and when it is given the other
-filters are ignored. At least one of the four is required. The table shows key,
-status, assignee and summary. A search that reaches its limit does not say so,
-and the `total` in YAML or JSON output counts the issues returned.
+literal values. `--jql` is sent as written, and cannot be combined with them:
+put those conditions in the query. At least one of the four is required. The
+table shows key, status, assignee and summary. When the limit cuts the results
+short, `total` in YAML or JSON output is Jira's approximate count of every
+match, and the table says how many it shows of how many; otherwise `total` is
+the number of issues returned. For board and sprint listings `total` is the
+count Jira reports.
 
 ### Creating issues
 
