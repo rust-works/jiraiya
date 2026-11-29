@@ -88,6 +88,55 @@ pub fn try_parse_inline_directive(text: &str, pos: usize) -> Option<ParsedDirect
     })
 }
 
+/// Returns the index of the `]` that closes the `[` at the start of `text`.
+///
+/// Nested brackets are counted.  Brackets that are escaped with a backslash, or
+/// inside a code span, are text.
+pub(crate) fn find_closing_bracket(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'`' => {
+                i = code_span_end(bytes, i);
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns the index just past the code span opened by the backtick run at
+/// `start`, or just past the run itself when nothing closes it.
+fn code_span_end(bytes: &[u8], start: usize) -> usize {
+    let run = |from: usize| bytes[from..].iter().take_while(|&&b| b == b'`').count();
+    let opening = run(start);
+    let mut i = start + opening;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let closing = run(i);
+            i += closing;
+            if closing == opening {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    start + opening
+}
+
 /// Parses a leaf block directive `::name[content]{attrs}` from a full line.
 ///
 /// The line must start with `::` (exactly two colons, not three).
@@ -113,7 +162,9 @@ pub fn try_parse_leaf_directive(line: &str) -> Option<ParsedDirective> {
 
     // Optional content in [...]
     let content = if cursor < trimmed.len() && trimmed[cursor..].starts_with('[') {
-        let bracket_close = trimmed[cursor..].find(']')? + cursor;
+        // Content with an unmatched `[`, such as a URL, ends at the first `]`.
+        let rest = &trimmed[cursor..];
+        let bracket_close = find_closing_bracket(rest).or_else(|| rest.find(']'))? + cursor;
         let c = &trimmed[cursor + 1..bracket_close];
         cursor = bracket_close + 1;
         Some(c.to_string())

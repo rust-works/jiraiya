@@ -526,7 +526,8 @@ Used for standalone block-level elements:
 ```
 
 - Exactly two colons (not three)
-- Content in `[...]` is optional
+- Content in `[...]` is optional; brackets inside it are counted, and `\]` or a
+  bracket in a code span does not end it
 - Must occupy its own line
 
 ### Container Directives
@@ -836,23 +837,53 @@ direct inline content.
 ## Text Escaping for Round-Trip Safety
 
 Plain text that would be reinterpreted by the markdown parser on the return
-trip is escaped during ADF-to-markdown rendering. Each escape targets a
-specific ambiguity:
+trip is escaped during ADF-to-markdown rendering. A backslash before any
+character stands for that character, so you can write the same escapes by hand.
+Most are added only where the text would otherwise be read as markup:
+`#hashtag`, `[WIP]` and `a - b` are written as they are.
 
-| Pattern                | Escape                    | Prevents                                  |
-|------------------------|---------------------------|-------------------------------------------|
-| `*` in text            | `\*`                      | Spurious bold/italic                      |
-| `` ` `` in text        | `` \` ``                  | Spurious code spans                       |
-| `~~~` in text          | `\~\~\~`                  | Spurious code fences                      |
-| `~` in struck text     | `\~`                      | Early end of the strikethrough            |
-| `[` `]` in link text   | `\[` `\]`                 | Link syntax ambiguity                     |
-| `http://` `https://`   | `\http://`                | Auto-link / inlineCard detection          |
-| `:name:` in text       | `\:name:`                 | Emoji shortcode parsing                   |
-| Trailing double-spaces | `\ ` (escaped last space) | `hardBreak` misinterpretation             |
-| `\` in text            | `\\`                      | Silent backslash consumption              |
-| Literal newline in text| `\n` (two characters)     | Paragraph splitting                       |
-| `N. ` at line start    | `N\. `                    | Ordered list re-parsing (in continuations)|
-| `- ` at line start     | `\- `                     | Bullet list re-parsing (in continuations) |
+| Pattern                          | Escape                   | Prevents                          |
+|----------------------------------|--------------------------|-----------------------------------|
+| `*` in text                      | `\*`                     | Spurious bold/italic              |
+| `_` other than within a word     | `\_`                     | Spurious bold/italic              |
+| `` ` `` in text                  | `` \` ``                 | Spurious code spans               |
+| `~~` or `~~~`, `~` in struck text| `\~\~`                   | Strikethrough and code fences     |
+| `[` that would open a link/span  | `see \[docs](below)`     | Spurious links and spans          |
+| `[` `]` in link text             | `\[` `\]`                 | Link syntax ambiguity             |
+| `{` right after a directive      | `\{`                     | Taken for the directive's attrs   |
+| `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
+| `:name:`                         | `\:name:`                | Emoji shortcode parsing           |
+| `http://` `https://`             | `\http://`               | Auto-link / inlineCard detection  |
+| Trailing double-spaces           | `\ ` (last space)        | `hardBreak` misinterpretation     |
+| `\` in text                      | `\\`                     | Silent backslash consumption      |
+| Literal newline in text          | `\n` (two characters)    | Paragraph splitting               |
+
+At the start of a line, where the block parser would take the text for something
+else:
+
+| Line starts with                    | Escape             | Prevents                          |
+|-------------------------------------|--------------------|-----------------------------------|
+| `# ` to `###### `                   | `\# `              | Heading                           |
+| `>`                                 | `\>`               | Blockquote                        |
+| `---`                               | `\---`             | Horizontal rule                   |
+| `- `, `+ `                          | `\- `              | Bullet list                       |
+| `N. `                               | `N\. `             | Ordered list                      |
+| `[ ]`, `[x]` after a bullet         | `\[ ]`             | Task item                         |
+| `:::`                               | `\:::`             | Opening or closing a container    |
+| `::name`                            | `\::name`          | Leaf directive                    |
+| `![`                                | `\![`              | Image                             |
+| `\|` above a `\|---\|` line            | `\\|`               | Table                             |
+| `{align=…}` and other block attrs   | `\{`               | Attributes of the block above     |
+| Spaces or tabs                      | `\ `               | Lost or list-nesting indentation  |
+
+Only the first line of a paragraph can start a heading, quote, list or table, so
+the lines after a `hardBreak` are escaped only for what can interrupt them. A
+`{localId=…}` that is text at the end of a list item is written `\{localId=…}`.
+A paragraph of one line that starts with a space is written
+`::paragraph[ text]` instead.
+
+A text node that ends in a carriage return, or inline code that holds a line
+break, has no text form and is preserved as `:adf-unsupported[]{json="…"}`.
 
 Escaping is applied only outside code spans and fenced code blocks, where the
 markdown parser would otherwise reinterpret the content.
