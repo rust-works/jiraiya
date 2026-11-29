@@ -13,10 +13,10 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    derive_edit_actions, describe_keys, edit_request_body, issue_count, plan_bulk_transition,
-    resolve_issue_selection, run_bulk_create, transition_request_body, wait_for_bulk_task,
-    BulkCreateInput, BulkEditableField, BulkOperation, BulkTaskProgress, BulkTransitionGroup,
-    WAIT_INTERVAL, WAIT_TIMEOUT,
+    derive_edit_actions, describe_keys, edit_request_body, ensure_every_issue_grouped, issue_count,
+    parse_bulk_create_input, plan_bulk_transition, resolve_issue_selection, run_bulk_create,
+    transition_request_body, wait_for_bulk_task, BulkEditableField, BulkOperation,
+    BulkTaskProgress, BulkTransitionGroup, WAIT_INTERVAL, WAIT_TIMEOUT,
 };
 use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -278,9 +278,14 @@ impl TransitionCommand {
     ) -> Result<()> {
         let keys = self.selection.resolve(client).await?;
         let groups = client.bulk_transitions(&keys).await?;
+        ensure_every_issue_grouped(&keys, &groups)?;
         let plan = plan_bulk_transition(&self.transition, &groups)?;
-        let mut names: Vec<&str> = plan.iter().map(|p| p.transition_name.as_str()).collect();
-        names.dedup();
+        let mut names: Vec<&str> = Vec::new();
+        for p in &plan {
+            if !names.contains(&p.transition_name.as_str()) {
+                names.push(&p.transition_name);
+            }
+        }
         let submission = Submission {
             operation: BulkOperation::Transition,
             summary: format!(
@@ -627,8 +632,7 @@ impl CreateCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let batch: BulkCreateInput = serde_norway::from_str(input)
-            .context("Failed to parse the bulk create file as YAML or JSON")?;
+        let batch = parse_bulk_create_input(input)?;
         if batch.issues.is_empty() && batch.links.is_empty() {
             bail!("The file names no issues and no links to create");
         }
@@ -1246,7 +1250,7 @@ pub(crate) mod tests {
         assert!(result.unwrap_err().to_string().contains("no issues"));
         let (result, _) =
             run_out(async |r, w| cmd.run_with_io(None, "issues: 3", r, w).await).await;
-        assert!(result.unwrap_err().to_string().contains("Failed to parse"));
+        assert!(result.unwrap_err().to_string().contains("Failed to read"));
         let (result, _) = run_out(async |r, w| {
             cmd.run_with_io(
                 None,

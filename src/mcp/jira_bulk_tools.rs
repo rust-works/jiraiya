@@ -25,19 +25,23 @@ use super::error::tool_error;
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    derive_edit_actions, edit_request_body, move_request_body, plan_bulk_transition,
-    resolve_issue_selection, resolve_issue_type, transition_request_body, wait_for_bulk_task,
-    BulkOperation, BulkTaskProgress, WAIT_INTERVAL, WAIT_TIMEOUT,
+    check_move_parent, derive_edit_actions, edit_request_body, ensure_every_issue_grouped,
+    move_request_body, plan_bulk_transition, resolve_issue_selection, resolve_issue_type,
+    transition_request_body, wait_for_bulk_task, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
 };
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task: `None` returns at once.
 type Wait = Option<(Duration, Duration)>;
 
+/// How long a tool waits for its task: shorter than the CLI's ten minutes,
+/// since an MCP client gives up on a slow call and would lose the task ID.
+const MCP_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The wait a tool's `wait` flag asks for.
 const fn wait_policy(wait: bool) -> Wait {
     if wait {
-        Some((WAIT_INTERVAL, WAIT_TIMEOUT))
+        Some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT))
     } else {
         None
     }
@@ -63,10 +67,11 @@ struct SubmittedReport {
     issue_count: usize,
     /// The task ID, for `jira_bulk_status`.
     task_id: String,
-    /// The finished task, when `wait` was set.
+    /// The finished task, when `wait` was set and it finished.
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<BulkTaskProgress>,
-    /// Why the finished task did not succeed on every issue.
+    /// Why the task did not succeed on every issue, or why waiting for it
+    /// failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
 }
@@ -84,18 +89,31 @@ async fn submit_yaml(
         return dry_run_request_yaml("POST", operation.path().to_string(), Some(body));
     }
     let task = client.submit_bulk_operation(operation, &body).await?;
-    let progress = match wait {
+    // Once submitted, the task ID must reach the caller whatever happens while
+    // waiting, or a retry would apply the change twice.
+    let (progress, failure) = match wait {
         Some((interval, timeout)) => {
-            Some(wait_for_bulk_task(client, &task.task_id, interval, timeout).await?)
+            match wait_for_bulk_task(client, &task.task_id, interval, timeout).await {
+                Ok(progress) => {
+                    let failure = progress.failure();
+                    (Some(progress), failure)
+                }
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "The task was submitted, but waiting for it failed: {e:#}"
+                    )),
+                ),
+            }
         }
-        None => None,
+        None => (None, None),
     };
     let report = SubmittedReport {
         operation: operation.noun(),
         issue_count,
         task_id: task.task_id,
-        failure: progress.as_ref().and_then(BulkTaskProgress::failure),
         progress,
+        failure,
     };
     serde_norway::to_string(&report).context("Failed to serialize the bulk result as YAML")
 }
@@ -160,18 +178,27 @@ pub struct BulkTransitionParams {
     pub confirm: bool,
 }
 
-/// Parameters for the `jira_bulk_transition_list` and `jira_bulk_fields`
-/// tools.
+/// Parameters for the `jira_bulk_transition_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct BulkSelectionParams {
+pub struct BulkTransitionListParams {
     /// Issue keys (at most 1,000). Give `keys` or `jql`.
     #[serde(default)]
     pub keys: Vec<String>,
     /// JQL query selecting the issues instead of `keys`.
     #[serde(default)]
     pub jql: Option<String>,
-    /// `jira_bulk_fields` only: list just the fields whose name matches this
-    /// text.
+}
+
+/// Parameters for the `jira_bulk_fields` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BulkFieldsParams {
+    /// Issue keys (at most 1,000). Give `keys` or `jql`.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// JQL query selecting the issues instead of `keys`.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// List just the fields whose name matches this text.
     #[serde(default)]
     pub search: Option<String>,
 }
@@ -225,6 +252,7 @@ pub(crate) async fn move_yaml(
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let types = client.get_project_all_issue_types(&params.project).await?;
     let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
+    check_move_parent(issue_type, params.parent.as_deref())?;
     let body = move_request_body(
         &keys,
         &params.project,
@@ -251,6 +279,7 @@ pub(crate) async fn bulk_transition_yaml(
     require_confirm("transition issues", params.confirm, params.dry_run)?;
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let groups = client.bulk_transitions(&keys).await?;
+    ensure_every_issue_grouped(&keys, &groups)?;
     let plan = plan_bulk_transition(&params.transition, &groups)?;
     let body = transition_request_body(&plan, params.send_notification.unwrap_or(true));
     submit_yaml(
@@ -266,7 +295,7 @@ pub(crate) async fn bulk_transition_yaml(
 
 pub(crate) async fn bulk_transition_list_yaml(
     client: &AtlassianClient,
-    params: &BulkSelectionParams,
+    params: &BulkTransitionListParams,
 ) -> Result<String> {
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let groups = client.bulk_transitions(&keys).await?;
@@ -303,7 +332,7 @@ pub(crate) async fn bulk_edit_yaml(
 
 pub(crate) async fn bulk_fields_yaml(
     client: &AtlassianClient,
-    params: &BulkSelectionParams,
+    params: &BulkFieldsParams,
 ) -> Result<String> {
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let fields = client
@@ -336,7 +365,8 @@ impl JiraiyaServer {
                        lacks go to its initial status; subtasks follow their parent. Requires \
                        `confirm: true`; `dry_run: true` returns the request instead. Returns \
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
-                       `failure` when `wait: true`. `send_notification` defaults to true. \
+                       `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
+                       defaults to true. \
                        Mirrors `jiraiya jira move`."
     )]
     pub async fn jira_move(
@@ -362,7 +392,7 @@ impl JiraiyaServer {
                        `jira_bulk_transition_list`). Requires `confirm: true`; `dry_run: \
                        true` returns the request instead. Returns YAML {operation, \
                        issue_count, task_id}, plus `progress` and any `failure` when `wait: \
-                       true`. Mirrors `jiraiya jira bulk transition`."
+                       true` (it waits up to 60 s). Mirrors `jiraiya jira bulk transition`."
     )]
     pub async fn jira_bulk_transition(
         &self,
@@ -388,7 +418,7 @@ impl JiraiyaServer {
     )]
     pub async fn jira_bulk_transition_list(
         &self,
-        Parameters(params): Parameters<BulkSelectionParams>,
+        Parameters(params): Parameters<BulkTransitionListParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
@@ -409,7 +439,8 @@ impl JiraiyaServer {
                        multi-value options. `actions` (the field IDs to change) is derived from \
                        `edits` unless given. Requires `confirm: true`; `dry_run: true` returns \
                        the request instead. Returns YAML {operation, issue_count, task_id}, \
-                       plus `progress` and any `failure` when `wait: true`. Mirrors `jiraiya \
+                       plus `progress` and any `failure` when `wait: true` (it waits up to 60 \
+                       s). Mirrors `jiraiya \
                        jira bulk edit`."
     )]
     pub async fn jira_bulk_edit(
@@ -435,7 +466,7 @@ impl JiraiyaServer {
     )]
     pub async fn jira_bulk_fields(
         &self,
-        Parameters(params): Parameters<BulkSelectionParams>,
+        Parameters(params): Parameters<BulkFieldsParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
@@ -666,10 +697,9 @@ mod tests {
         assert!(!yaml.contains("progress"), "{yaml}");
         let list = bulk_transition_list_yaml(
             &client,
-            &BulkSelectionParams {
+            &BulkTransitionListParams {
                 keys: keys(&["P-1"]),
                 jql: None,
-                search: None,
             },
         )
         .await
@@ -735,7 +765,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let fields = bulk_fields_yaml(
             &client,
-            &BulkSelectionParams {
+            &BulkFieldsParams {
                 keys: keys(&["P-1"]),
                 jql: None,
                 search: Some("lab".to_string()),
@@ -753,10 +783,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_wait_still_returns_the_task_id() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/77"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = move_yaml(&client, &move_params(true, false), FAST)
+            .await
+            .unwrap();
+        assert!(yaml.contains("task_id: '77'"), "{yaml}");
+        assert!(
+            yaml.contains("failure: 'The task was submitted, but waiting for it failed"),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("progress:"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn transition_refuses_issues_jira_left_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "availableTransitions": [{"issues": ["P-1"], "transitions": [
+                    {"transitionId": 41, "transitionName": "Done"}]}],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = BulkTransitionParams {
+            keys: keys(&["P-1", "P-3"]),
+            jql: None,
+            transition: "Done".to_string(),
+            send_notification: None,
+            wait: false,
+            dry_run: true,
+            confirm: false,
+        };
+        let err = bulk_transition_yaml(&client, &params, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no bulk transition for 1 issue (P-3)"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn wait_policy_maps_the_flag() {
         assert_eq!(wait_policy(false), None);
-        assert_eq!(wait_policy(true), Some((WAIT_INTERVAL, WAIT_TIMEOUT)));
+        assert_eq!(wait_policy(true), Some((WAIT_INTERVAL, MCP_WAIT_TIMEOUT)));
     }
 
     #[tokio::test]
@@ -819,7 +908,7 @@ mod tests {
             .await;
         let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok");
         let server = JiraiyaServer::new();
-        let selection = || BulkSelectionParams {
+        let fields = || BulkFieldsParams {
             keys: keys(&["P-1"]),
             jql: None,
             search: None,
@@ -841,7 +930,10 @@ mod tests {
             .await
             .unwrap();
         server
-            .jira_bulk_transition_list(Parameters(selection()))
+            .jira_bulk_transition_list(Parameters(BulkTransitionListParams {
+                keys: keys(&["P-1"]),
+                jql: None,
+            }))
             .await
             .unwrap();
         server
@@ -857,10 +949,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        server
-            .jira_bulk_fields(Parameters(selection()))
-            .await
-            .unwrap();
+        server.jira_bulk_fields(Parameters(fields())).await.unwrap();
         server
             .jira_bulk_status(Parameters(BulkStatusParams {
                 task_id: "77".to_string(),

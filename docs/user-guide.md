@@ -362,7 +362,8 @@ jiraiya jira bulk create batch.yaml
   workflow lacks go to its initial status, and subtasks follow their parent.
   `--parent` is required for a subtask type.
 - `jira bulk transition` offers only transitions that need no field input;
-  `jira bulk transitions` lists them, one group per workflow.
+  `jira bulk transitions` lists them, one group per workflow. It refuses issues
+  Jira offers no bulk transition for, naming them.
 - `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object, as
   JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
   options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`). The fields to change are
