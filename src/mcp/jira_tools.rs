@@ -27,6 +27,7 @@ use super::error::tool_error;
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject};
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::utils::path::attachment_filename;
 
@@ -886,7 +887,14 @@ pub(crate) async fn link_remove_yaml(
     if dry_run {
         // A dry-run only previews the request, so it neither mutates nor
         // requires the destructive `confirm` guard.
-        return dry_run_request_yaml("DELETE", format!("/rest/api/3/issueLink/{link_id}"), None);
+        return dry_run_request_yaml(
+            "DELETE",
+            format!(
+                "/rest/api/3/issueLink/{}",
+                path_segment("link ID", link_id)?
+            ),
+            None,
+        );
     }
     if !confirm {
         return Err(anyhow!(
@@ -974,7 +982,10 @@ pub(crate) async fn link_remote_create_yaml(
         }
         return dry_run_request_yaml(
             "POST",
-            format!("/rest/api/3/issue/{key}/remotelink"),
+            format!(
+                "/rest/api/3/issue/{}/remotelink",
+                path_segment("issue key", key)?
+            ),
             Some(body),
         );
     }
@@ -995,7 +1006,11 @@ pub(crate) async fn link_remote_delete_yaml(
     if dry_run {
         return dry_run_request_yaml(
             "DELETE",
-            format!("/rest/api/3/issue/{key}/remotelink/{link_id}"),
+            format!(
+                "/rest/api/3/issue/{}/remotelink/{}",
+                path_segment("issue key", key)?,
+                path_segment("remote link ID", link_id)?
+            ),
             None,
         );
     }
@@ -1067,7 +1082,7 @@ pub(crate) async fn link_parent_yaml(
     if dry_run {
         return dry_run_request_yaml(
             "PUT",
-            format!("/rest/api/3/issue/{child}"),
+            format!("/rest/api/3/issue/{}", path_segment("issue key", child)?),
             Some(serde_json::json!({ "fields": { "parent": { "key": parent } } })),
         );
     }

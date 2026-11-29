@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::ConfluenceLabel;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -144,6 +144,9 @@ impl RemoveCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        for label in &self.labels {
+            check_label_name(label)?;
+        }
         let joined = self.labels.join(", ");
         let count = self.labels.len();
         let prompt = format!(
@@ -411,8 +414,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -439,9 +443,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         for label in &["draft", "old"] {
             wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-                .and(wiremock::matchers::path(format!(
-                    "/wiki/rest/api/content/12345/label/{label}"
-                )))
+                .and(wiremock::matchers::path(
+                    "/wiki/rest/api/content/12345/label",
+                ))
+                .and(wiremock::matchers::query_param("name", *label))
                 .respond_with(wiremock::ResponseTemplate::new(204))
                 .expect(1)
                 .mount(&server)
@@ -491,8 +496,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -581,8 +587,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
             .mount(&server)
             .await;
@@ -610,8 +617,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -660,8 +668,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)

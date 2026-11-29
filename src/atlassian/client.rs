@@ -44,6 +44,7 @@ use crate::atlassian::jira_types::{
     JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
     JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
 };
+use crate::atlassian::request_url::{path_segment, query_list, query_value};
 use crate::request_log;
 use crate::utils::http::{connect_timeout, read_timeout, retry_429};
 
@@ -6806,6 +6807,16 @@ impl AtlassianClient {
         response.json().await.context(context)
     }
 
+    /// `{instance}/rest/api/3/issue/{key}`, with the key encoded as one path
+    /// segment.
+    fn issue_url(&self, key: &str) -> Result<String> {
+        Ok(format!(
+            "{}/rest/api/3/issue/{}",
+            self.instance_url,
+            path_segment("issue key", key)?
+        ))
+    }
+
     /// Fetches a JIRA issue by key with only the standard fields.
     ///
     /// Thin shim over [`Self::get_issue_with_fields`] with
@@ -6840,7 +6851,7 @@ impl AtlassianClient {
             FieldSelection::All => "*all".to_string(),
         };
 
-        let base = format!("{}/rest/api/3/issue/{}", self.instance_url, key);
+        let base = self.issue_url(key)?;
         let url = reqwest::Url::parse_with_params(
             &base,
             &[
@@ -6903,7 +6914,7 @@ impl AtlassianClient {
         summary: Option<&str>,
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}", self.instance_url, key);
+        let url = self.issue_url(key)?;
 
         let mut fields = serde_json::Map::new();
         if let Some(adf) = description_adf {
@@ -6953,7 +6964,7 @@ impl AtlassianClient {
     /// issue's screen, so field names are unambiguous even when multiple
     /// custom fields share a display name globally.
     pub async fn get_editmeta(&self, key: &str) -> Result<EditMeta> {
-        let url = format!("{}/rest/api/3/issue/{}/editmeta", self.instance_url, key);
+        let url = format!("{}/editmeta", self.issue_url(key)?);
 
         let response = self
             .client
@@ -7197,6 +7208,7 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_comments = Vec::new();
         let mut start_at: u32 = 0;
+        let issue_url = self.issue_url(key)?;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_comments.len() as u32);
@@ -7206,8 +7218,7 @@ impl AtlassianClient {
             let page_size = remaining.min(PAGE_SIZE);
 
             let url = format!(
-                "{}/rest/api/3/issue/{}/comment?orderBy=created&maxResults={}&startAt={}",
-                self.instance_url, key, page_size, start_at
+                "{issue_url}/comment?orderBy=created&maxResults={page_size}&startAt={start_at}"
             );
 
             let response = self.get_json(&url).await?;
@@ -7246,7 +7257,7 @@ impl AtlassianClient {
 
     /// Adds a comment to a JIRA issue.
     pub async fn add_comment(&self, key: &str, body_adf: &ValidatedAdfDocument) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}/comment", self.instance_url, key);
+        let url = format!("{}/comment", self.issue_url(key)?);
 
         let body = serde_json::json!({
             "body": body_adf
@@ -7257,6 +7268,15 @@ impl AtlassianClient {
         Self::ensure_success(response).await?;
 
         Ok(())
+    }
+
+    /// The URL of one comment on an issue.
+    fn issue_comment_url(&self, key: &str, comment_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/comment/{}",
+            self.issue_url(key)?,
+            path_segment("comment ID", comment_id)?
+        ))
     }
 
     /// Updates an existing comment on a JIRA issue.
@@ -7272,10 +7292,7 @@ impl AtlassianClient {
         body_adf: &ValidatedAdfDocument,
         visibility: Option<&JiraVisibility>,
     ) -> Result<JiraComment> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}/comment/{}",
-            self.instance_url, key, comment_id
-        );
+        let url = self.issue_comment_url(key, comment_id)?;
 
         let mut body = serde_json::json!({ "body": body_adf });
         if let Some(v) = visibility {
@@ -7307,10 +7324,7 @@ impl AtlassianClient {
     ///
     /// Issues a `DELETE /rest/api/3/issue/{key}/comment/{id}` (204 on success).
     pub async fn delete_comment(&self, key: &str, comment_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}/comment/{}",
-            self.instance_url, key, comment_id
-        );
+        let url = self.issue_comment_url(key, comment_id)?;
 
         let response = self.delete(&url).await?;
 
@@ -7323,9 +7337,8 @@ impl AtlassianClient {
     pub async fn get_worklogs(&self, key: &str, limit: u32) -> Result<JiraWorklogList> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let url = format!(
-            "{}/rest/api/3/issue/{}/worklog?maxResults={}",
-            self.instance_url,
-            key,
+            "{}/worklog?maxResults={}",
+            self.issue_url(key)?,
             effective_limit.min(5000)
         );
 
@@ -7365,7 +7378,7 @@ impl AtlassianClient {
         started: Option<&str>,
         comment: Option<&str>,
     ) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}/worklog", self.instance_url, key);
+        let url = format!("{}/worklog", self.issue_url(key)?);
 
         let mut body = serde_json::json!({
             "timeSpent": time_spent,
@@ -7396,6 +7409,15 @@ impl AtlassianClient {
         Ok(())
     }
 
+    /// The URL of one worklog entry on an issue.
+    fn worklog_url(&self, key: &str, worklog_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/worklog/{}",
+            self.issue_url(key)?,
+            path_segment("worklog ID", worklog_id)?
+        ))
+    }
+
     /// Updates an existing worklog entry on a JIRA issue.
     ///
     /// Issues a `PUT /rest/api/3/issue/{key}/worklog/{id}` with only the fields
@@ -7409,10 +7431,7 @@ impl AtlassianClient {
         started: Option<&str>,
         comment: Option<&str>,
     ) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}/worklog/{}",
-            self.instance_url, key, worklog_id
-        );
+        let url = self.worklog_url(key, worklog_id)?;
 
         let mut body = serde_json::Map::new();
         if let Some(time_spent) = time_spent {
@@ -7457,10 +7476,7 @@ impl AtlassianClient {
     ///
     /// Issues a `DELETE /rest/api/3/issue/{key}/worklog/{id}` (204 on success).
     pub async fn delete_worklog(&self, key: &str, worklog_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}/worklog/{}",
-            self.instance_url, key, worklog_id
-        );
+        let url = self.worklog_url(key, worklog_id)?;
 
         let response = self.delete(&url).await?;
 
@@ -7484,7 +7500,7 @@ impl AtlassianClient {
 
     /// Lists available transitions for a JIRA issue.
     pub async fn get_transitions(&self, key: &str) -> Result<Vec<JiraTransition>> {
-        let url = format!("{}/rest/api/3/issue/{}/transitions", self.instance_url, key);
+        let url = format!("{}/transitions", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
@@ -7517,8 +7533,8 @@ impl AtlassianClient {
         std::collections::BTreeMap<String, EditMeta>,
     )> {
         let url = format!(
-            "{}/rest/api/3/issue/{}/transitions?expand=transitions.fields",
-            self.instance_url, key
+            "{}/transitions?expand=transitions.fields",
+            self.issue_url(key)?
         );
 
         let response = self.get_json(&url).await?;
@@ -7567,7 +7583,7 @@ impl AtlassianClient {
         fields: &std::collections::BTreeMap<String, serde_json::Value>,
         comment: Option<&ValidatedAdfDocument>,
     ) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}/transitions", self.instance_url, key);
+        let url = format!("{}/transitions", self.issue_url(key)?);
 
         let mut body = serde_json::json!({
             "transition": { "id": transition_id }
@@ -8002,10 +8018,10 @@ impl AtlassianClient {
                 self.instance_url, page_size, start_at
             );
             if let Some(proj) = project {
-                url.push_str(&format!("&projectKeyOrId={proj}"));
+                url.push_str(&format!("&projectKeyOrId={}", query_value(proj)));
             }
             if let Some(bt) = board_type {
-                url.push_str(&format!("&type={bt}"));
+                url.push_str(&format!("&type={}", query_list(bt.split(','))));
             }
 
             let response = self.get_json(&url).await?;
@@ -8133,7 +8149,7 @@ impl AtlassianClient {
                 self.instance_url, board_id, page_size, start_at
             );
             if let Some(s) = state {
-                url.push_str(&format!("&state={s}"));
+                url.push_str(&format!("&state={}", query_list(s.split(','))));
             }
 
             let response = self.get_json(&url).await?;
@@ -8373,7 +8389,8 @@ impl AtlassianClient {
     ) -> Result<JiraProjectVersionList> {
         let url = format!(
             "{}/rest/api/3/project/{}/versions",
-            self.instance_url, project_key
+            self.instance_url,
+            path_segment("project key", project_key)?
         );
 
         let response = self.get_json(&url).await?;
@@ -8461,6 +8478,15 @@ impl AtlassianClient {
         })
     }
 
+    /// The URL of one project version.
+    fn version_url(&self, version_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/rest/api/3/version/{}",
+            self.instance_url,
+            path_segment("version ID", version_id)?
+        ))
+    }
+
     /// Updates an existing project version — the shared backend for
     /// release / archive / rename / edit.
     ///
@@ -8482,7 +8508,7 @@ impl AtlassianClient {
         validate_iso_date(release_date, "release_date")?;
         validate_iso_date(start_date, "start_date")?;
 
-        let url = format!("{}/rest/api/3/version/{}", self.instance_url, version_id);
+        let url = self.version_url(version_id)?;
 
         let mut body = serde_json::Map::new();
         if let Some(n) = name {
@@ -8534,13 +8560,13 @@ impl AtlassianClient {
         move_fix_issues_to: Option<&str>,
         move_affected_issues_to: Option<&str>,
     ) -> Result<()> {
-        let mut url = format!("{}/rest/api/3/version/{}", self.instance_url, version_id);
+        let mut url = self.version_url(version_id)?;
         let mut params = Vec::new();
         if let Some(v) = move_fix_issues_to {
-            params.push(format!("moveFixIssuesTo={v}"));
+            params.push(format!("moveFixIssuesTo={}", query_value(v)));
         }
         if let Some(v) = move_affected_issues_to {
-            params.push(format!("moveAffectedIssuesTo={v}"));
+            params.push(format!("moveAffectedIssuesTo={}", query_value(v)));
         }
         if !params.is_empty() {
             url.push('?');
@@ -8560,7 +8586,8 @@ impl AtlassianClient {
     pub async fn get_project_components(&self, project_key: &str) -> Result<Vec<JiraComponent>> {
         let url = format!(
             "{}/rest/api/3/project/{}/components",
-            self.instance_url, project_key
+            self.instance_url,
+            path_segment("project key", project_key)?
         );
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraComponentEntry> = Self::parse_json(
@@ -8605,6 +8632,15 @@ impl AtlassianClient {
         })
     }
 
+    /// The URL of one project component.
+    fn component_url(&self, component_id: &str) -> Result<String> {
+        Ok(format!(
+            "{}/rest/api/3/component/{}",
+            self.instance_url,
+            path_segment("component ID", component_id)?
+        ))
+    }
+
     /// Updates a JIRA component's name and/or description.
     ///
     /// `PUT /rest/api/3/component/{id}` with only the `Some` fields.
@@ -8614,10 +8650,7 @@ impl AtlassianClient {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/component/{}",
-            self.instance_url, component_id
-        );
+        let url = self.component_url(component_id)?;
         let mut body = serde_json::Map::new();
         if let Some(n) = name {
             body.insert("name".to_string(), serde_json::Value::String(n.to_string()));
@@ -8644,13 +8677,10 @@ impl AtlassianClient {
         component_id: &str,
         move_issues_to: Option<&str>,
     ) -> Result<()> {
-        let mut url = format!(
-            "{}/rest/api/3/component/{}",
-            self.instance_url, component_id
-        );
+        let mut url = self.component_url(component_id)?;
         if let Some(target) = move_issues_to {
             url.push_str("?moveIssuesTo=");
-            url.push_str(target);
+            url.push_str(&query_value(target));
         }
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
@@ -8659,10 +8689,7 @@ impl AtlassianClient {
 
     /// Lists links on a JIRA issue.
     pub async fn get_issue_links(&self, key: &str) -> Result<Vec<JiraIssueLink>> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}?fields=issuelinks",
-            self.instance_url, key
-        );
+        let url = format!("{}?fields=issuelinks", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
@@ -8705,7 +8732,7 @@ impl AtlassianClient {
     /// Endpoint: `GET /rest/api/3/issue/{key}/remotelink` — returns a bare
     /// JSON array (not a wrapped `{ links: [...] }` envelope).
     pub async fn get_remote_issue_links(&self, key: &str) -> Result<Vec<JiraRemoteIssueLink>> {
-        let url = format!("{}/rest/api/3/issue/{}/remotelink", self.instance_url, key);
+        let url = format!("{}/remotelink", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
@@ -8760,7 +8787,7 @@ impl AtlassianClient {
         relationship: Option<&str>,
         global_id: Option<&str>,
     ) -> Result<String> {
-        let endpoint = format!("{}/rest/api/3/issue/{}/remotelink", self.instance_url, key);
+        let endpoint = format!("{}/remotelink", self.issue_url(key)?);
 
         let mut object = serde_json::Map::new();
         object.insert(
@@ -8819,8 +8846,9 @@ impl AtlassianClient {
     /// Issues `DELETE /rest/api/3/issue/{key}/remotelink/{linkId}`.
     pub async fn delete_remote_issue_link(&self, key: &str, link_id: &str) -> Result<()> {
         let url = format!(
-            "{}/rest/api/3/issue/{}/remotelink/{}",
-            self.instance_url, key, link_id
+            "{}/remotelink/{}",
+            self.issue_url(key)?,
+            path_segment("remote link ID", link_id)?
         );
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
@@ -8864,7 +8892,11 @@ impl AtlassianClient {
 
     /// Removes an issue link by ID.
     pub async fn remove_issue_link(&self, link_id: &str) -> Result<()> {
-        let url = format!("{}/rest/api/3/issueLink/{}", self.instance_url, link_id);
+        let url = format!(
+            "{}/rest/api/3/issueLink/{}",
+            self.instance_url,
+            path_segment("link ID", link_id)?
+        );
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
@@ -8874,7 +8906,7 @@ impl AtlassianClient {
     /// Sub-task to its Story, or any issue to a parent of a hierarchy-allowed
     /// type).
     pub async fn set_issue_parent(&self, issue_key: &str, parent_key: &str) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}", self.instance_url, issue_key);
+        let url = self.issue_url(issue_key)?;
         let body = serde_json::json!({"fields": {"parent": {"key": parent_key}}});
         let response = self.put_json(&url, &body).await?;
         Self::ensure_success(response).await?;
@@ -8902,7 +8934,7 @@ impl AtlassianClient {
         }
         let body = serde_json::json!({ "update": { "labels": ops } });
 
-        let url = format!("{}/rest/api/3/issue/{}", self.instance_url, key);
+        let url = self.issue_url(key)?;
         let response = self.put_json(&url, &body).await?;
         Self::ensure_success(response).await?;
         Ok(())
@@ -8910,7 +8942,7 @@ impl AtlassianClient {
 
     /// Resolves a JIRA issue key to its numeric ID.
     pub async fn get_issue_id(&self, key: &str) -> Result<String> {
-        let url = format!("{}/rest/api/3/issue/{}?fields=", self.instance_url, key);
+        let url = format!("{}?fields=", self.issue_url(key)?);
         let response = self.get_json(&url).await?;
         let resp: JiraIssueIdResponse = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -8929,7 +8961,8 @@ impl AtlassianClient {
         let issue_id = self.get_issue_id(key).await?;
         let url = format!(
             "{}/rest/dev-status/1.0/issue/summary?issueId={}",
-            self.instance_url, issue_id
+            self.instance_url,
+            query_value(&issue_id)
         );
         let response = self.get_json(&url).await?;
         let resp: DevStatusSummaryResponse = Self::parse_json(
@@ -9034,7 +9067,10 @@ impl AtlassianClient {
             for dt in &data_types {
                 let url = format!(
                     "{}/rest/dev-status/1.0/issue/detail?issueId={}&applicationType={}&dataType={}",
-                    self.instance_url, issue_id, app, dt
+                    self.instance_url,
+                    query_value(&issue_id),
+                    query_value(app),
+                    query_value(dt)
                 );
                 let response = self.get_json(&url).await?;
                 let resp: DevStatusResponse = Self::parse_json(
@@ -9101,10 +9137,7 @@ impl AtlassianClient {
 
     /// Gets attachment metadata for a JIRA issue.
     pub async fn get_attachments(&self, key: &str) -> Result<Vec<JiraAttachment>> {
-        let url = format!(
-            "{}/rest/api/3/issue/{}?fields=attachment",
-            self.instance_url, key
-        );
+        let url = format!("{}?fields=attachment", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
@@ -9136,6 +9169,8 @@ impl AtlassianClient {
         key: &str,
         files: &[PathBuf],
     ) -> Result<Vec<JiraAttachment>> {
+        let url = format!("{}/attachments", self.issue_url(key)?);
+
         let mut form = reqwest::multipart::Form::new();
         for file in files {
             let metadata = tokio::fs::metadata(file)
@@ -9162,8 +9197,6 @@ impl AtlassianClient {
             form = form.part("file", part);
         }
 
-        let url = format!("{}/rest/api/3/issue/{}/attachments", self.instance_url, key);
-
         let response = self
             .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])
             .await?;
@@ -9183,7 +9216,8 @@ impl AtlassianClient {
     pub async fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
         let url = format!(
             "{}/rest/api/3/attachment/{}",
-            self.instance_url, attachment_id
+            self.instance_url,
+            path_segment("attachment ID", attachment_id)?
         );
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
@@ -9195,6 +9229,7 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_entries = Vec::new();
         let mut start_at: u32 = 0;
+        let issue_url = self.issue_url(key)?;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_entries.len() as u32);
@@ -9203,10 +9238,7 @@ impl AtlassianClient {
             }
             let page_size = remaining.min(PAGE_SIZE);
 
-            let url = format!(
-                "{}/rest/api/3/issue/{}/changelog?maxResults={}&startAt={}",
-                self.instance_url, key, page_size, start_at
-            );
+            let url = format!("{issue_url}/changelog?maxResults={page_size}&startAt={start_at}");
 
             let response = self.get_json(&url).await?;
 
@@ -9278,7 +9310,8 @@ impl AtlassianClient {
     pub async fn get_field_contexts(&self, field_id: &str) -> Result<Vec<String>> {
         let url = format!(
             "{}/rest/api/3/field/{}/context",
-            self.instance_url, field_id
+            self.instance_url,
+            path_segment("field ID", field_id)?
         );
 
         let response = self.get_json(&url).await?;
@@ -9314,7 +9347,9 @@ impl AtlassianClient {
 
         let url = format!(
             "{}/rest/api/3/field/{}/context/{}/option",
-            self.instance_url, field_id, ctx
+            self.instance_url,
+            path_segment("field ID", field_id)?,
+            path_segment("context ID", &ctx)?
         );
 
         let response = self.get_json(&url).await?;
@@ -9387,7 +9422,7 @@ impl AtlassianClient {
 
     /// Deletes a JIRA issue.
     pub async fn delete_issue(&self, key: &str) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}", self.instance_url, key);
+        let url = self.issue_url(key)?;
 
         let response = self.delete(&url).await?;
 
@@ -9398,7 +9433,7 @@ impl AtlassianClient {
 
     /// Lists watchers on a JIRA issue.
     pub async fn get_watchers(&self, key: &str) -> Result<JiraWatcherList> {
-        let url = format!("{}/rest/api/3/issue/{}/watchers", self.instance_url, key);
+        let url = format!("{}/watchers", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
 
@@ -9427,7 +9462,7 @@ impl AtlassianClient {
 
     /// Adds a user as a watcher on a JIRA issue.
     pub async fn add_watcher(&self, key: &str, account_id: &str) -> Result<()> {
-        let url = format!("{}/rest/api/3/issue/{}/watchers", self.instance_url, key);
+        let url = format!("{}/watchers", self.issue_url(key)?);
 
         let body = serde_json::json!(account_id);
 
@@ -9441,8 +9476,9 @@ impl AtlassianClient {
     /// Removes a user from watchers on a JIRA issue.
     pub async fn remove_watcher(&self, key: &str, account_id: &str) -> Result<()> {
         let url = format!(
-            "{}/rest/api/3/issue/{}/watchers?accountId={}",
-            self.instance_url, key, account_id
+            "{}/watchers?accountId={}",
+            self.issue_url(key)?,
+            query_value(account_id)
         );
 
         let response = self.delete(&url).await?;

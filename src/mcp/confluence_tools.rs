@@ -21,7 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceSpacePage, MovePosition,
     PageSummaryPage,
@@ -29,6 +29,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::{content_item_to_document, JfmDocument, JfmFrontmatter};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
+use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
 };
@@ -1248,6 +1249,9 @@ pub async fn remove_labels_result(
         );
     }
 
+    for label in labels {
+        check_label_name(label)?;
+    }
     for label in labels {
         api.remove_label(id, label).await?;
     }
@@ -2651,7 +2655,7 @@ async fn run_confluence_write(
         );
         return dry_run_request_yaml(
             "PUT",
-            format!("/wiki/api/v2/pages/{id}"),
+            format!("/wiki/api/v2/pages/{}", path_segment("page ID", id)?),
             Some(serde_json::Value::Object(body)),
         );
     }
@@ -6087,9 +6091,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         for label in &["draft", "old"] {
             wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-                .and(wiremock::matchers::path(format!(
-                    "/wiki/rest/api/content/12345/label/{label}"
-                )))
+                .and(wiremock::matchers::path(
+                    "/wiki/rest/api/content/12345/label",
+                ))
+                .and(wiremock::matchers::query_param("name", *label))
                 .respond_with(wiremock::ResponseTemplate::new(204))
                 .expect(1)
                 .mount(&server)
@@ -6122,8 +6127,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/label/draft",
+                "/wiki/rest/api/content/12345/label",
             ))
+            .and(wiremock::matchers::query_param("name", "draft"))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
             .mount(&server)
             .await;

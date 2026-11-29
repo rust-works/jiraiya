@@ -24,6 +24,7 @@ use crate::atlassian::document::{issue_to_jfm_document, CustomFieldSection, JfmD
 use crate::atlassian::jira_types::{
     EditMeta, JiraCreatedIssue, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
+use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::create_client;
 
@@ -922,7 +923,7 @@ async fn run_jira_edit(
             .collect();
         return dry_run_request_yaml(
             "PUT",
-            format!("/rest/api/3/issue/{key}"),
+            format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
             Some(serde_json::json!({ "fields": body })),
         );
     }
@@ -1028,7 +1029,7 @@ async fn run_jira_write(
         }
         return dry_run_request_yaml(
             "PUT",
-            format!("/rest/api/3/issue/{key}"),
+            format!("/rest/api/3/issue/{}", path_segment("issue key", key)?),
             Some(serde_json::json!({ "fields": fields })),
         );
     }
