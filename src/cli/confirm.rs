@@ -1,8 +1,10 @@
-//! Shared confirmation and dry-run helper for destructive CLI commands.
+//! Shared confirmation and dry-run helper for destructive CLI commands, the
+//! guard of ADR-0027.
 //!
-//! Originally Atlassian-only (`src/cli/atlassian/confirm.rs`); promoted here
-//! (issue #1465) once a second, non-Atlassian command became a consumer of
-//! the same ADR-0027 guard. No behavior change.
+//! The Jira and Confluence commands use it. It sits at the CLI root, rather
+//! than under `src/cli/atlassian/` where ADR-0027 placed it, because omni-dev,
+//! which this code was taken from, promoted it there for a command outside
+//! Atlassian (omni-dev issue #1465).
 
 use std::io::{BufRead, Write};
 

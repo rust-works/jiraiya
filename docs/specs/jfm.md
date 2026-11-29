@@ -1301,14 +1301,19 @@ markdown parser would otherwise reinterpret the content.
 
 ## Authentication
 
-- **Method**: HTTP Basic Auth (base64-encoded `email:api_token`)
+- **Methods**:
+  - Atlassian Cloud: HTTP Basic Auth (base64-encoded `email:api_token`)
+  - Server and Data Center: a personal access token (PAT), sent as a Bearer
+    token
 - **Credential sources** (checked in order):
   1. Environment variables
-  2. `~/.jiraiya/settings.json` `env` map
+  2. `~/.jiraiya/settings.json` `env` map (of the active profile, if any)
 - **Required keys**:
   - `ATLASSIAN_INSTANCE_URL`
-  - `ATLASSIAN_EMAIL`
-  - `ATLASSIAN_API_TOKEN`
+  - Cloud: `ATLASSIAN_EMAIL` and `ATLASSIAN_API_TOKEN`
+  - Server and Data Center: `ATLASSIAN_PAT`, with no email
+- Configure only one of the two token kinds. `ATLASSIAN_API_TOKEN` and
+  `ATLASSIAN_PAT` also accept `_FILE` and `_COMMAND` forms
 - Same credentials serve both JIRA and Confluence (same Atlassian instance)
 
 ## Error Types
