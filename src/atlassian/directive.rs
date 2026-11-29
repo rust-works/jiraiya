@@ -50,24 +50,9 @@ pub fn try_parse_inline_directive(text: &str, pos: usize) -> Option<ParsedDirect
     if !after_name.starts_with('[') {
         return None;
     }
-    // Find matching ] by counting bracket depth (supports nested brackets
-    // such as :span[[text](url)]{attrs} for span-before-link ordering).
-    let mut depth: usize = 0;
-    let mut bracket_close = None;
-    for (j, ch) in after_name.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    bracket_close = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let bracket_close = bracket_close?;
+    // The matching ] allows for nested brackets, such as
+    // :span[[text](url)]{attrs} for span-before-link ordering.
+    let bracket_close = find_closing_bracket(after_name)?;
     let content = &after_name[1..bracket_close];
     let mut cursor = pos + name_end + bracket_close + 1;
 

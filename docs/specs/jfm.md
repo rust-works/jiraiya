@@ -581,6 +581,26 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
 - Content in `[...]` is **required**
 - Attributes in `{...}` are optional
 - Name must be alphabetic characters and hyphens
+- Brackets in the content are counted; one that is escaped, or inside a code
+  span, is text
+- The content of `:status`, `:mention`, `:placeholder`, `:date` and
+  `:extension` is text, not markdown. In it a backslash before `\`, `[`, `]` or
+  a backtick stands for that character, `\n` for a line break, and any other
+  backslash is itself. Brackets that pair up need no escape:
+  `:status[[A] B]{color=green}`, but `:status[A\] B]{color=green}`
+- The content of `:span` is markdown, and may hold several runs:
+  `:span[red and **bold**]{color=#ff0000}`
+- A card URL that the brackets cannot hold, one with an unmatched bracket, a
+  backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
+
+### Link Destinations
+
+The destination of a link or image runs to the `)` that matches its `(`, so
+paired parentheses need no escape: `[wiki](https://example.com/A_(b))`. As in
+CommonMark, a backslash before ASCII punctuation stands for that character:
+`[x](https://example.com/a\)b)`. ADF to JFM conversion adds one only where the
+character would otherwise end the destination or the formatting around the
+link.
 
 ### Leaf Block Directives
 
@@ -745,6 +765,8 @@ comment system. JFM preserves these marks for round-trip fidelity:
 - `annotation-type`: the annotation type, typically `inlineComment` (required)
 - Annotations can coexist with other marks (bold, italic, etc.):
   `[**bold comment**]{annotation-id="abc123" annotation-type=inlineComment}`
+- A bracket of the highlighted text that has no partner is escaped, as in any
+  bracketed or `:span` wrapper: `[item 12\] in the list]{annotation-id=...}`
 
 ## Table Rendering Modes
 
@@ -917,6 +939,7 @@ Most are added only where the text would otherwise be read as markup:
 | `~~` or `~~~`, `~` in struck text| `\~\~`                   | Strikethrough and code fences     |
 | `[` that would open a link/span  | `see \[docs](below)`     | Spurious links and spans          |
 | `[` `]` in link text             | `\[` `\]`                 | Link syntax ambiguity             |
+| Unpaired `[` `]` in a span       | `1\] item`               | Span or comment ending early      |
 | `{` right after a directive      | `\{`                     | Taken for the directive's attrs   |
 | `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
 | `:name:`                         | `\:name:`                | Emoji shortcode parsing           |

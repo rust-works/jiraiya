@@ -7,6 +7,7 @@
 //! with here, once a block's inline content is complete, by asking the parser
 //! itself whether it would read markup there.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::directive::{
-    is_container_close, try_parse_container_open, try_parse_leaf_directive,
+    find_closing_bracket, is_container_close, try_parse_container_open, try_parse_leaf_directive,
 };
 
 /// The attribute keys that make a `{…}` line apply to the block above it.
@@ -37,9 +38,25 @@ pub(super) struct InlineBuf {
     text: String,
     /// The byte ranges of `text` that hold document text.
     literals: Vec<Range<usize>>,
+    /// Whether the content is itself written between brackets.
+    in_brackets: bool,
 }
 
 impl InlineBuf {
+    /// A buffer for content that is written between brackets, where no bracket
+    /// of the text can be left bare and none in a destination can be unmatched.
+    pub(super) fn bracketed() -> Self {
+        Self {
+            in_brackets: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this buffer is for content written between brackets.
+    pub(super) fn is_bracketed(&self) -> bool {
+        self.in_brackets
+    }
+
     /// Appends JFM syntax, which is never escaped.
     pub(super) fn syntax(&mut self, syntax: &str) {
         self.text.push_str(syntax);
@@ -56,16 +73,7 @@ impl InlineBuf {
     /// Returns the rendered content, with any text escaped that its
     /// surroundings would turn into markup.
     pub(super) fn finish(self) -> String {
-        self.escape_in_context(false)
-    }
-
-    /// [`Self::finish`] for content that is itself written between brackets,
-    /// where no bracket of the text can be left bare.
-    pub(super) fn finish_in_brackets(self) -> String {
-        self.escape_in_context(true)
-    }
-
-    fn escape_in_context(self, in_brackets: bool) -> String {
+        let in_brackets = self.in_brackets;
         let mut literal = vec![false; self.text.len()];
         for range in self.literals {
             literal[range].fill(true);
@@ -253,4 +261,176 @@ fn guard_trailing_local_id(content: &mut String) {
             content.insert(brace, '\\');
         }
     }
+}
+
+// ── Brackets and destinations ───────────────────────────────────────
+
+/// Whether every `[` of `text` is closed by a `]` after it, and every `]`
+/// closes one.
+fn brackets_balance(text: &str) -> bool {
+    pairs_balance(text, '[', ']')
+}
+
+fn pairs_balance(text: &str, open: char, close: char) -> bool {
+    let mut depth: usize = 0;
+    for ch in text.chars() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            let Some(less) = depth.checked_sub(1) else {
+                return false;
+            };
+            depth = less;
+        }
+    }
+    depth == 0
+}
+
+/// Whether the brackets of text written inside a `[…]` wrapper have to be
+/// escaped: they would end the wrapper early, or make a link or span of their
+/// own inside it.
+pub(super) fn brackets_need_escape(text: &str) -> bool {
+    !brackets_balance(text) || text.contains("](") || text.contains("]{")
+}
+
+/// Whether `url` can be written as the content of `:card[…]` or `::embed[…]`
+/// and read back as it is.  When not, it goes in a `url` attribute.
+pub(super) fn url_safe_in_bracket_content(url: &str) -> bool {
+    !url.contains(['\n', '\r', '\\', '`'])
+        && brackets_balance(url)
+        && find_closing_bracket(&format!("[{url}]")) == Some(url.len() + 1)
+}
+
+/// Escapes the brackets and backticks inside the quoted attribute values of a
+/// directive that is written inside a `[…]` wrapper, so that the wrapper is not
+/// taken to end, or a code span to start, within a value.
+pub(super) fn shield_quoted_values(directive: &str) -> Cow<'_, str> {
+    if !directive.contains("=\"") {
+        return Cow::Borrowed(directive);
+    }
+    let mut out = String::with_capacity(directive.len());
+    let mut quoted = false;
+    let mut chars = directive.chars();
+    let mut previous = ' ';
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '\\' => {
+                    out.push(ch);
+                    out.extend(chars.next());
+                    continue;
+                }
+                '"' => quoted = false,
+                '[' | ']' | '`' => out.push('\\'),
+                _ => {}
+            }
+        } else if ch == '"' && previous == '=' {
+            quoted = true;
+        }
+        out.push(ch);
+        previous = ch;
+    }
+    Cow::Owned(out)
+}
+
+/// Escapes the content of a directive which takes it as text, such as
+/// `:status[…]`, so that [`unescape_directive_text`] gives `text` back.
+///
+/// Brackets that pair up are left as they are.
+pub(super) fn escape_directive_text(text: &str) -> String {
+    let escape_brackets = !brackets_balance(text);
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '[' | ']' if escape_brackets => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Resolves the escapes of [`escape_directive_text`].  A backslash before any
+/// other character is text, as it always has been.
+pub(super) fn unescape_directive_text(content: &str) -> Cow<'_, str> {
+    unescape(content, |ch| match ch {
+        '\\' | '`' | '[' | ']' => Some(ch),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        _ => None,
+    })
+}
+
+/// Writes the destination of a link or image so that
+/// [`unescape_destination`] gives `url` back.
+///
+/// `wrappers` are those already open around the link, and `in_brackets` says
+/// whether the whole line's content is between brackets: a character that would
+/// close one of them from inside the destination is escaped.  Anything else is
+/// written as it is.
+pub(super) fn link_destination(
+    url: &str,
+    wrappers: &[(String, String)],
+    in_brackets: bool,
+) -> String {
+    let inside = |open: &str| wrappers.iter().any(|(o, _)| o == open);
+    let parens = !pairs_balance(url, '(', ')');
+    let asterisks = inside("*") || (inside("**") && url.contains("**"));
+    let underscores = inside("_");
+    let tildes = inside("~~") && url.contains("~~");
+    let brackets = (in_brackets || inside("[") || inside(":span["))
+        && (url.contains('`') || !brackets_balance(url));
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        let escape = match ch {
+            '\\' => true,
+            '(' | ')' => parens,
+            '*' => asterisks,
+            '_' => underscores,
+            '~' => tildes,
+            '[' | ']' | '`' => brackets,
+            _ => false,
+        };
+        if escape {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Resolves the backslash escapes of a link destination: as in CommonMark, a
+/// backslash before ASCII punctuation stands for that character.
+pub(super) fn unescape_destination(destination: &str) -> Cow<'_, str> {
+    unescape(destination, |ch| ch.is_ascii_punctuation().then_some(ch))
+}
+
+/// Replaces each backslash and following character that `resolve` knows.
+fn unescape(text: &str, resolve: impl Fn(char) -> Option<char>) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let resolved = (ch == '\\')
+            .then(|| chars.peek().copied().and_then(&resolve))
+            .flatten();
+        match resolved {
+            Some(resolved) => {
+                out.push(resolved);
+                chars.next();
+            }
+            None => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }
