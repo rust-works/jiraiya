@@ -260,8 +260,9 @@ parameter without a document) are explicit: they must apply, and take precedence
 over the document.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
-which creates a draft (`confluence publish` publishes it later). The `historical` status of an older version publishes
-too. Any other status, such as `trashed`, is an error.
+which creates a draft (`confluence publish` publishes it later). The
+`historical` status of an older version publishes too. Any other status, such
+as `trashed`, is an error.
 
 A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would
 check before writing: a JIRA assignee is looked up and custom fields are resolved
