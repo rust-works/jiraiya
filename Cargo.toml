@@ -57,7 +57,7 @@ http = "1"
 shlex = "2.0"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["fs", "hostname", "resource", "signal", "user"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "hostname", "resource", "signal", "user"] }
 
 [features]
 mcp = ["dep:rmcp"]
