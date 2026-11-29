@@ -34,7 +34,7 @@ use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::{content_item_to_document, opens_frontmatter, strip_bom};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::confluence::comment::limit_comments;
+use crate::cli::atlassian::confluence::comment::{limit_comments, reply_notes};
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
 };
@@ -466,6 +466,26 @@ pub struct ConfluenceCommentRepliesParams {
     /// Maximum number of replies to return (0 = unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+/// Parameters for the `confluence_comment_reply` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceCommentReplyParams {
+    /// ID of the comment to reply to (from `confluence_comment_list` or
+    /// `confluence_comment_replies`).
+    pub comment_id: String,
+    /// `"footer"` or `"inline"`: the kind of the comment replied to. The v2
+    /// API uses separate endpoints.
+    pub kind: String,
+    /// Markdown content of the reply. Converted to ADF before posting; the
+    /// frontmatter of a whole JFM document is dropped. Mutually exclusive with
+    /// `content_path`; exactly one is required.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Filesystem path the server reads the reply from, instead of `content`.
+    /// Mutually exclusive with `content`.
+    #[serde(default)]
+    pub content_path: Option<String>,
 }
 
 /// Parameters for the `confluence_comment_audit` tool.
@@ -919,6 +939,23 @@ struct MutationResult<'a> {
     labels: &'a [String],
 }
 
+/// YAML response of the `confluence_comment_reply` tool.
+#[derive(Debug, Serialize)]
+struct CommentReplyResult<'a> {
+    ok: bool,
+    message: String,
+    /// The new comment's ID.
+    id: &'a str,
+    /// `footer` or `inline`.
+    kind: CommentKind,
+    /// The comment the reply was attached to: the thread's first comment when
+    /// the comment named was itself a reply.
+    parent_comment_id: &'a str,
+    /// Where the reply landed, when that needs saying.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
 // ── Helpers ─────────────────────────────────────────────────────────
 
 /// Parses a `format` param (`"jfm"`/`"adf"`, case-insensitive).
@@ -1303,6 +1340,32 @@ pub async fn add_inline_comment_result(
         ),
         id,
         labels: &[],
+    };
+    to_yaml(&result)
+}
+
+/// Replies to a footer or inline comment and returns the new comment's ID as
+/// YAML.
+///
+/// The markdown `content` is converted to ADF before posting.
+pub async fn reply_comment_result(
+    api: &ConfluenceApi,
+    comment_id: &str,
+    kind: CommentKind,
+    content: &str,
+) -> Result<String> {
+    let adf = body_to_validated_adf(content)?;
+    let reply = api.add_comment_reply(comment_id, kind, &adf).await?;
+    let result = CommentReplyResult {
+        ok: true,
+        message: format!(
+            "Added reply {} to {} comment {}.",
+            reply.id, reply.kind, reply.parent_id
+        ),
+        id: &reply.id,
+        kind: reply.kind,
+        parent_comment_id: &reply.parent_id,
+        notes: reply_notes(&reply, "`confluence_comment_reopen`"),
     };
     to_yaml(&result)
 }
@@ -2418,6 +2481,38 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let yaml = set_comment_resolved_result(&api, &params.comment_id, false)
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Replies to a Confluence footer or inline comment.
+    #[tool(
+        description = "Reply to a Confluence footer or inline comment (by `comment_id` from \
+                       `confluence_comment_list` or `confluence_comment_replies`). `kind` must \
+                       be \"footer\" or \"inline\", the kind of the comment replied to; a wrong \
+                       `kind` is refused before anything is posted. Supply the body as \
+                       `content` (inline) OR `content_path` (a filesystem path the server \
+                       reads) — not both. A footer reply to a reply nests under it; an inline \
+                       reply to a reply joins the thread's first comment. A reply to a resolved \
+                       inline thread leaves it resolved. Returns YAML with the new comment's `id` and the \
+                       `parent_comment_id` it was attached to. Mirrors \
+                       `jiraiya confluence comment reply`."
+    )]
+    pub async fn confluence_comment_reply(
+        &self,
+        Parameters(params): Parameters<ConfluenceCommentReplyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let content = require_content_input(
+            params.content.as_deref(),
+            params.content_path.as_deref(),
+            "content",
+        )
+        .map_err(tool_error)?;
+        let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
+        let (client, _url) = create_client().map_err(tool_error)?;
+        let api = ConfluenceApi::new(client);
+        let yaml = reply_comment_result(&api, &params.comment_id, kind, &content)
             .await
             .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -6020,6 +6115,7 @@ mod tests {
             "confluence_comment_add",
             "confluence_comment_add_inline",
             "confluence_comment_replies",
+            "confluence_comment_reply",
             "confluence_label_list",
             "confluence_label_add",
             "confluence_label_remove",
@@ -6727,6 +6823,111 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── reply_comment_result ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn reply_comment_result_reports_new_id_and_thread() {
+        let server = wiremock::MockServer::start().await;
+        // The comment named is itself an inline reply; Confluence attaches the
+        // new reply to the thread's first comment.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/r1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "r1", "parentCommentId": "c1", "version": {"number": 1}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "parentCommentId": "r1",
+                "body": {"representation": "atlas_doc_format"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "n1", "parentCommentId": "c1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = reply_comment_result(
+            &phase2d_mock_api(&server),
+            "r1",
+            CommentKind::Inline,
+            "Thanks **all**",
+        )
+        .await
+        .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
+        assert_eq!(parsed["id"].as_str(), Some("n1"));
+        assert_eq!(parsed["kind"].as_str(), Some("inline"));
+        assert_eq!(parsed["parent_comment_id"].as_str(), Some("c1"));
+        assert_eq!(
+            parsed["message"].as_str(),
+            Some("Added reply n1 to inline comment c1.")
+        );
+        let notes = parsed["notes"].as_sequence().unwrap();
+        assert_eq!(notes.len(), 1, "{yaml}");
+        assert!(notes[0]
+            .as_str()
+            .unwrap()
+            .contains("Comment r1 is a reply, so the reply joined the thread of comment c1"));
+    }
+
+    #[tokio::test]
+    async fn reply_comment_result_notes_a_resolved_thread() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/c1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "c1",
+                    "resolutionStatus": "resolved",
+                    "version": {"number": 2}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "n2", "parentCommentId": "c1"})),
+            )
+            .mount(&server)
+            .await;
+
+        let yaml =
+            reply_comment_result(&phase2d_mock_api(&server), "c1", CommentKind::Inline, "ok")
+                .await
+                .unwrap();
+        assert!(
+            yaml.contains("The thread stays resolved; `confluence_comment_reopen` on comment c1"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_comment_result_rejects_invalid_adf_before_any_request() {
+        // No mocks: any request would fail the test with a connection error
+        // message rather than the nesting one.
+        let server = wiremock::MockServer::start().await;
+        let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+        let err = reply_comment_result(
+            &phase2d_mock_api(&server),
+            "c1",
+            CommentKind::Footer,
+            bad_jfm,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── edit / delete / resolve comment ────────────────────────────

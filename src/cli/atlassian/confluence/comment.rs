@@ -8,7 +8,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment, InlineAnchor};
+use crate::atlassian::confluence_types::{
+    CommentKind, CommentReply, ConfluenceComment, InlineAnchor,
+};
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::inline_comment::{
     audit_inline_comments, reanchor_inline_comment, CommentDrift, DriftStatus, ReanchorOutcome,
@@ -37,6 +39,8 @@ pub enum CommentSubcommands {
     AddInline(AddInlineCommand),
     /// Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool).
     Replies(RepliesCommand),
+    /// Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool).
+    Reply(ReplyCommand),
     /// Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool).
     Audit(AuditCommand),
     /// Moves an inline comment's anchor to a new text run (mirrors the `confluence_comment_reanchor` MCP tool).
@@ -59,6 +63,7 @@ impl CommentCommand {
             CommentSubcommands::Add(cmd) => cmd.execute().await,
             CommentSubcommands::AddInline(cmd) => cmd.execute().await,
             CommentSubcommands::Replies(cmd) => cmd.execute().await,
+            CommentSubcommands::Reply(cmd) => cmd.execute().await,
             CommentSubcommands::Audit(cmd) => cmd.execute().await,
             CommentSubcommands::Reanchor(cmd) => cmd.execute().await,
             CommentSubcommands::Edit(cmd) => cmd.execute().await,
@@ -223,6 +228,47 @@ impl RepliesCommand {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         run_list_replies(&api, &self.id, self.kind.into(), self.limit, &self.output).await
+    }
+}
+
+/// Replies to a footer or inline comment.
+///
+/// Prints the new comment's ID, which `comment edit` and `comment delete`
+/// take. A footer reply to a reply nests under it, while an inline reply to a
+/// reply joins the thread's first comment. A reply to a resolved inline thread
+/// leaves it resolved.
+#[derive(Parser)]
+pub struct ReplyCommand {
+    /// ID of the comment to reply to (from `comment list` or `comment replies`).
+    pub comment_id: String,
+
+    /// Input file (reads from stdin if omitted or "-").
+    pub file: Option<String>,
+
+    /// Whether the comment is a footer or inline comment (the v2 API uses
+    /// separate endpoints).
+    #[arg(long, value_enum)]
+    pub kind: CommentKindArg,
+
+    /// Input format.
+    #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
+    pub format: ContentFormat,
+}
+
+impl ReplyCommand {
+    /// Reads input, converts to ADF, and posts the reply.
+    pub async fn execute(self) -> Result<()> {
+        let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        run_reply_comment(
+            &api,
+            &self.comment_id,
+            self.kind.into(),
+            &adf,
+            &mut io::stdout(),
+        )
+        .await
     }
 }
 
@@ -659,6 +705,53 @@ async fn run_add_inline_comment(
         anchor.match_count
     );
     Ok(())
+}
+
+/// Posts a reply to a comment and reports the new comment's ID.
+async fn run_reply_comment(
+    api: &ConfluenceApi,
+    comment_id: &str,
+    kind: CommentKind,
+    adf: &ValidatedAdfDocument,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let reply = api.add_comment_reply(comment_id, kind, adf).await?;
+    writeln!(writer, "{}", describe_reply(&reply))?;
+    Ok(())
+}
+
+/// What `comment reply` reports: the new comment's ID, the thread it joined
+/// when that is not the comment named, and a resolved thread that stays so.
+pub(crate) fn describe_reply(reply: &CommentReply) -> String {
+    let mut out = format!(
+        "Added reply {} to {} comment {}.",
+        reply.id, reply.kind, reply.parent_id
+    );
+    for note in reply_notes(reply, "`jiraiya confluence comment reopen`") {
+        out.push('\n');
+        out.push_str(&note);
+    }
+    out
+}
+
+/// Notes on where a reply landed: the thread an inline reply to a reply joined, and
+/// a resolved thread that the reply left resolved, which `reopen` (the
+/// surface's reopen command) reopens.
+pub(crate) fn reply_notes(reply: &CommentReply, reopen: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    if reply.parent_id != reply.requested_parent_id {
+        notes.push(format!(
+            "Comment {} is a reply, so the reply joined the thread of comment {}.",
+            reply.requested_parent_id, reply.parent_id
+        ));
+    }
+    if reply.parent_resolution_status.as_deref() == Some("resolved") {
+        notes.push(format!(
+            "The thread stays resolved; {reopen} on comment {} reopens it.",
+            reply.parent_id
+        ));
+    }
+    notes
 }
 
 /// Prints comments in a readable format.
@@ -2191,5 +2284,138 @@ mod tests {
         assert!(requests
             .iter()
             .any(|r| r.method == wiremock::http::Method::PUT));
+    }
+
+    // ── reply ──────────────────────────────────────────────────────
+
+    #[test]
+    fn reply_command_parses_kind_file_and_format() {
+        let cmd = ReplyCommand::try_parse_from([
+            "reply",
+            "555",
+            "note.json",
+            "--kind",
+            "inline",
+            "--format",
+            "adf",
+        ])
+        .unwrap();
+        assert_eq!(cmd.comment_id, "555");
+        assert_eq!(cmd.file.as_deref(), Some("note.json"));
+        assert_eq!(cmd.kind, CommentKindArg::Inline);
+        assert!(matches!(cmd.format, ContentFormat::Adf));
+    }
+
+    #[test]
+    fn reply_command_requires_kind() {
+        assert!(ReplyCommand::try_parse_from(["reply", "555"]).is_err());
+    }
+
+    fn sample_reply() -> CommentReply {
+        CommentReply {
+            id: "900".to_string(),
+            kind: CommentKind::Inline,
+            requested_parent_id: "555".to_string(),
+            parent_id: "555".to_string(),
+            parent_resolution_status: Some("open".to_string()),
+        }
+    }
+
+    #[test]
+    fn describe_reply_names_the_new_comment() {
+        assert_eq!(
+            describe_reply(&sample_reply()),
+            "Added reply 900 to inline comment 555."
+        );
+    }
+
+    #[test]
+    fn describe_reply_says_which_thread_a_reply_to_a_reply_joined() {
+        let reply = CommentReply {
+            requested_parent_id: "777".to_string(),
+            parent_resolution_status: None,
+            ..sample_reply()
+        };
+        assert_eq!(
+            describe_reply(&reply),
+            "Added reply 900 to inline comment 555.\n\
+             Comment 777 is a reply, so the reply joined the thread of comment 555."
+        );
+    }
+
+    #[test]
+    fn describe_reply_says_a_resolved_thread_stays_resolved() {
+        let reply = CommentReply {
+            parent_resolution_status: Some("resolved".to_string()),
+            ..sample_reply()
+        };
+        assert_eq!(
+            describe_reply(&reply),
+            "Added reply 900 to inline comment 555.\n\
+             The thread stays resolved; `jiraiya confluence comment reopen` on comment 555 \
+             reopens it."
+        );
+    }
+
+    #[tokio::test]
+    async fn run_reply_comment_posts_reply_and_prints_new_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "555", "version": {"number": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"parentCommentId": "555"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "900", "parentCommentId": "555"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        let adf = ValidatedAdfDocument::empty();
+        let mut output = Vec::new();
+        run_reply_comment(&api, "555", CommentKind::Footer, &adf, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added reply 900 to footer comment 555.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_reply_comment_wrong_kind_writes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/555"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        let adf = ValidatedAdfDocument::empty();
+        let mut output = Vec::new();
+        let err = run_reply_comment(&api, "555", CommentKind::Inline, &adf, &mut output)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No inline comment 555"), "{err}");
+        assert!(output.is_empty());
     }
 }

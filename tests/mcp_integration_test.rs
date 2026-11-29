@@ -1234,6 +1234,7 @@ async fn list_tools_includes_confluence_extensions() -> Result<()> {
         "confluence_children",
         "confluence_comment_list",
         "confluence_comment_add",
+        "confluence_comment_reply",
         "confluence_label_list",
         "confluence_label_add",
         "confluence_label_remove",
@@ -1309,6 +1310,28 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
     Mock::given(method("POST"))
         .and(path("/wiki/api/v2/footer-comments"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c9"})))
+        .mount(&server)
+        .await;
+
+    // `confluence_comment_reply`: the parent is read on the footer endpoint,
+    // then the reply is posted with `parentCommentId`.
+    Mock::given(method("GET"))
+        .and(path("/wiki/api/v2/footer-comments/c1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "c1", "version": {"number": 1}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wiki/api/v2/footer-comments"))
+        .and(wiremock::matchers::body_partial_json(
+            serde_json::json!({"parentCommentId": "c1"}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "c10", "parentCommentId": "c1"
+        })))
+        .with_priority(1)
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -1493,6 +1516,24 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         .await?;
     assert!(!comment_add_inline.is_error.unwrap_or(false));
     assert!(confluence_tool_text(&comment_add_inline).contains("Inline comment added"));
+
+    let comment_reply = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_reply").with_arguments(
+                serde_json::json!({"comment_id": "c1", "kind": "footer", "content": "Agreed"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert!(!comment_reply.is_error.unwrap_or(false));
+    let reply_text = confluence_tool_text(&comment_reply);
+    assert!(reply_text.contains("id: c10"), "{reply_text}");
+    assert!(
+        reply_text.contains("Added reply c10 to footer comment c1."),
+        "{reply_text}"
+    );
 
     let comment_replies = client
         .call_tool(

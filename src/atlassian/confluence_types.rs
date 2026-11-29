@@ -604,6 +604,43 @@ pub(crate) struct ConfluenceAddCommentRequest {
     pub(crate) body: ConfluenceUpdateBody,
 }
 
+/// Request body for a reply: `POST /wiki/api/v2/{footer|inline}-comments`
+/// with the parent comment instead of the page, and no inline-comment
+/// properties (those apply only to the comment that starts a thread).
+#[derive(Serialize)]
+pub(crate) struct ConfluenceAddCommentReplyRequest {
+    #[serde(rename = "parentCommentId")]
+    pub(crate) parent_comment_id: String,
+    pub(crate) body: ConfluenceUpdateBody,
+}
+
+/// The part of a create-comment response that a reply reads: the new ID.
+/// Its `parentCommentId` is not read: for a footer reply to a reply it names
+/// the thread's first comment, although Confluence nests the reply deeper.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceCreatedComment {
+    pub(crate) id: String,
+}
+
+/// A reply added to a Confluence comment thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentReply {
+    /// The new comment's ID.
+    pub id: String,
+    /// Whether the thread is footer or inline.
+    pub kind: CommentKind,
+    /// The comment the reply was sent to.
+    pub requested_parent_id: String,
+    /// The comment Confluence attached the reply to. An inline reply to a
+    /// reply is attached to the thread's first comment, so this can differ
+    /// from `requested_parent_id`; a footer reply nests under the comment
+    /// named.
+    pub parent_id: String,
+    /// The target's resolution status, e.g. `resolved`, when it starts an
+    /// inline thread. A reply leaves a resolved thread resolved.
+    pub parent_resolution_status: Option<String>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct ConfluenceAddInlineCommentRequest {
     #[serde(rename = "pageId")]
@@ -645,6 +682,9 @@ pub(crate) struct ConfluenceCommentDetail {
     /// Set on a reply.
     #[serde(rename = "parentCommentId", default)]
     pub(crate) parent_comment_id: Option<String>,
+    /// Set on an inline comment that starts a thread.
+    #[serde(rename = "resolutionStatus", default)]
+    pub(crate) resolution_status: Option<String>,
     #[serde(default)]
     pub(crate) version: Option<ConfluenceCommentVersion>,
     #[serde(default)]
