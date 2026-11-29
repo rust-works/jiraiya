@@ -545,7 +545,7 @@ fn check_unix_security(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::env::MapEnv;
 
@@ -1023,12 +1023,13 @@ mod tests {
 
     /// One production source file: its path relative to `src/` and its text
     /// with inline `#[cfg(test)] mod … { … }` blocks and comment lines removed.
-    struct Source {
-        rel: String,
-        code: String,
+    pub(crate) struct Source {
+        pub(crate) rel: String,
+        pub(crate) code: String,
     }
 
-    fn production_sources() -> Vec<Source> {
+    /// Every production source file, for guards over the source text.
+    pub(crate) fn production_sources() -> Vec<Source> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();

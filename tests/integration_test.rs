@@ -203,6 +203,89 @@ fn binary_stops_quietly_when_its_output_is_closed() {
     }
 }
 
+/// Every request of a command is logged, not just the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_reads_and_writes_are_logged() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "PROJ-1", "fields": {"summary": "Old"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("log.jsonl");
+    let document = dir.path().join("issue.md");
+    fs::write(
+        &document,
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: New\n---\n\nBody\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["jira", "read", "PROJ-1"],
+        vec![
+            "jira",
+            "write",
+            "PROJ-1",
+            document.to_str().unwrap(),
+            "--force",
+        ],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+            .args(&args)
+            .env("JIRAIYA_LOG_FILE", &log)
+            .env("HOME", dir.path())
+            .env("ATLASSIAN_EMAIL", "user@test.com")
+            .env("ATLASSIAN_API_TOKEN", "token")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .env_remove("ATLASSIAN_PAT")
+            .env_remove("JIRAIYA_INSTANCE")
+            .env_remove("JIRAIYA_PROFILE")
+            .output()
+            .expect("failed to run binary");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let requests: Vec<(String, u64)> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["kind"] == "http")
+        .map(|record| {
+            assert!(
+                record["url"].as_str().unwrap().contains("/issue/PROJ-1"),
+                "{record}"
+            );
+            (
+                record["method"].as_str().unwrap().to_string(),
+                record["status_code"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("GET".to_string(), 200),
+            ("GET".to_string(), 200),
+            ("PUT".to_string(), 204)
+        ]
+    );
+}
+
 #[test]
 fn binary_completions_unknown_shell_fails() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))

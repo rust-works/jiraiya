@@ -4,12 +4,13 @@
 //! writing issues. Most operations use Cloud APIs; auth probes also support self-hosted APIs.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use reqwest::{header::HeaderValue, Client};
+use reqwest::{header::HeaderValue, Client, Method, RequestBuilder};
 
 use tokio_util::io::ReaderStream;
 
@@ -48,7 +49,9 @@ use crate::atlassian::jira_types::{
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 use crate::request_log;
-use crate::utils::http::{connect_timeout, read_timeout, retry_429};
+use crate::utils::http::{
+    connect_timeout, read_timeout, retry_429, retry_429_rebuilt, RebuiltError,
+};
 
 /// Service used for an authentication probe.
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Default)]
@@ -244,13 +247,48 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
 ///
 /// Authenticates every request with the selected Basic or Bearer header.
 /// The precomputed, sensitive Authorization header is attached to all
-/// outbound calls. Requests time out after 30s and automatically retry up to
-/// three times on HTTP 429, honoring any `Retry-After` header.
+/// outbound calls. Every attempt is written to the request log, a connection or
+/// a stalled read times out, and an HTTP 429 is retried up to three times,
+/// honoring any `Retry-After` header.
+///
+/// Requests go out only through the transport methods (`get_json`, `post_json`,
+/// `put_json`, `delete`, `post_multipart` and `get_bytes`), which do all of
+/// this; a test fails if one is sent any other way.
 pub struct AtlassianClient {
     client: Client,
     instance_url: String,
     auth_header: HeaderValue,
     auth_mode: AuthMode,
+}
+
+/// The multipart form uploading `files` as JIRA attachments, streaming each.
+async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form> {
+    let mut form = reqwest::multipart::Form::new();
+    for file in files {
+        let metadata = tokio::fs::metadata(file)
+            .await
+            .with_context(|| format!("Failed to read file metadata for {}", file.display()))?;
+        let size = metadata.len();
+        let handle = tokio::fs::File::open(file)
+            .await
+            .with_context(|| format!("Failed to open {}", file.display()))?;
+
+        let filename = file
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                anyhow::anyhow!("File path has no filename component: {}", file.display())
+            })?;
+
+        let mime = mime_guess::from_path(file).first_or_octet_stream();
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
+        let part = reqwest::multipart::Part::stream_with_length(body, size)
+            .file_name(filename)
+            .mime_str(mime.essence_str())
+            .with_context(|| format!("Invalid MIME type for {}", file.display()))?;
+        form = form.part("file", part);
+    }
+    Ok(form)
 }
 
 /// Maps a raw `(schema.type, schema.custom)` pair from the JIRA field API into
@@ -7163,6 +7201,14 @@ impl AtlassianClient {
         request_log::record_http_result(service, method, url, started, result);
     }
 
+    /// A request for `url` carrying the credentials, for the transport methods
+    /// below to send.
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.client
+            .request(method, url)
+            .header("Authorization", &self.auth_header)
+    }
+
     /// Sends an authenticated GET request and returns the raw response.
     ///
     /// Shared transport method used by both JIRA and Confluence API
@@ -7170,9 +7216,7 @@ impl AtlassianClient {
     pub async fn get_json(&self, url: &str) -> Result<reqwest::Response> {
         retry_429(
             || {
-                self.client
-                    .get(url)
-                    .header("Authorization", &self.auth_header)
+                self.request(Method::GET, url)
                     .header("Accept", "application/json")
             },
             |started, result| self.log_request("GET", url, started, result),
@@ -7192,9 +7236,7 @@ impl AtlassianClient {
     ) -> Result<reqwest::Response> {
         retry_429(
             || {
-                self.client
-                    .put(url)
-                    .header("Authorization", &self.auth_header)
+                self.request(Method::PUT, url)
                     .header("Content-Type", "application/json")
                     .json(body)
             },
@@ -7212,9 +7254,7 @@ impl AtlassianClient {
     ) -> Result<reqwest::Response> {
         retry_429(
             || {
-                self.client
-                    .post(url)
-                    .header("Authorization", &self.auth_header)
+                self.request(Method::POST, url)
                     .header("Content-Type", "application/json")
                     .json(body)
             },
@@ -7240,11 +7280,7 @@ impl AtlassianClient {
     /// Sends an authenticated DELETE request and returns the raw response.
     pub async fn delete(&self, url: &str) -> Result<reqwest::Response> {
         retry_429(
-            || {
-                self.client
-                    .delete(url)
-                    .header("Authorization", &self.auth_header)
-            },
+            || self.request(Method::DELETE, url),
             |started, result| self.log_request("DELETE", url, started, result),
         )
         .await
@@ -7253,37 +7289,43 @@ impl AtlassianClient {
 
     /// Sends an authenticated POST request with a multipart body and returns the raw response.
     ///
-    /// Does not retry on 429: a streamed multipart body cannot be replayed. Callers
-    /// that need retry must rebuild the form and call again.
-    pub async fn post_multipart(
+    /// A streamed multipart body cannot be replayed, so `build_form` is called
+    /// for each attempt.
+    pub async fn post_multipart<F, Fut>(
         &self,
         url: &str,
-        form: reqwest::multipart::Form,
+        build_form: F,
         extra_headers: &[(&str, &str)],
-    ) -> Result<reqwest::Response> {
-        let mut req = self
-            .client
-            .post(url)
-            .header("Authorization", &self.auth_header)
-            .multipart(form);
-        for (name, value) in extra_headers {
-            req = req.header(*name, *value);
-        }
-        let started = Instant::now();
-        let result = req.send().await;
-        self.log_request("POST", url, started, &result);
-        result.context("Failed to send multipart POST request to Atlassian API")
+    ) -> Result<reqwest::Response>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<reqwest::multipart::Form>> + Send,
+    {
+        let build_form = &build_form;
+        retry_429_rebuilt(
+            move || async move {
+                let mut request = self
+                    .request(Method::POST, url)
+                    .multipart(build_form().await?);
+                for (name, value) in extra_headers {
+                    request = request.header(*name, *value);
+                }
+                Ok(request)
+            },
+            |started, result| self.log_request("POST", url, started, result),
+        )
+        .await
+        .map_err(|error| match error {
+            RebuiltError::Build(error) => error,
+            RebuiltError::Send(error) => anyhow::Error::new(error)
+                .context("Failed to send multipart POST request to Atlassian API"),
+        })
     }
 
     /// Internal: GET with custom Accept header and 429 retry.
     async fn get_json_raw_accept(&self, url: &str, accept: &str) -> Result<reqwest::Response> {
         retry_429(
-            || {
-                self.client
-                    .get(url)
-                    .header("Authorization", &self.auth_header)
-                    .header("Accept", accept)
-            },
+            || self.request(Method::GET, url).header("Accept", accept),
             |started, result| self.log_request("GET", url, started, result),
         )
         .await
@@ -7391,11 +7433,7 @@ impl AtlassianClient {
         .context("Failed to build JIRA issue URL")?;
 
         let response = self
-            .client
-            .get(url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
+            .get_json(url.as_str())
             .await
             .context("Failed to send request to JIRA API")?;
 
@@ -7508,12 +7546,7 @@ impl AtlassianClient {
         let body = serde_json::json!({ "fields": fields });
 
         let response = self
-            .client
-            .put(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
+            .put_json(&url, &body)
             .await
             .context("Failed to send update request to JIRA API")?;
 
@@ -7536,11 +7569,7 @@ impl AtlassianClient {
         let url = format!("{}/editmeta", self.issue_url(key)?);
 
         let response = self
-            .client
-            .get(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
+            .get_json(&url)
             .await
             .context("Failed to send editmeta request to JIRA API")?;
 
@@ -7663,11 +7692,7 @@ impl AtlassianClient {
         .context("Failed to build JIRA createmeta URL")?;
 
         let response = self
-            .client
-            .get(url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
+            .get_json(url.as_str())
             .await
             .context("Failed to send createmeta request to JIRA API")?;
 
@@ -7710,11 +7735,7 @@ impl AtlassianClient {
         .context("Failed to build JIRA createmeta URL")?;
 
         let response = self
-            .client
-            .get(url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
+            .get_json(url.as_str())
             .await
             .context("Failed to send createmeta request to JIRA API")?;
 
@@ -9754,8 +9775,7 @@ impl AtlassianClient {
     /// and the endpoint returns metadata for every created attachment.
     ///
     /// Sends `X-Atlassian-Token: no-check` (Atlassian's XSRF opt-out required
-    /// on this endpoint). Does not retry on 429: see
-    /// [`AtlassianClient::post_multipart`].
+    /// on this endpoint).
     pub async fn upload_attachments(
         &self,
         key: &str,
@@ -9763,34 +9783,12 @@ impl AtlassianClient {
     ) -> Result<Vec<JiraAttachment>> {
         let url = format!("{}/attachments", self.issue_url(key)?);
 
-        let mut form = reqwest::multipart::Form::new();
-        for file in files {
-            let metadata = tokio::fs::metadata(file)
-                .await
-                .with_context(|| format!("Failed to read file metadata for {}", file.display()))?;
-            let size = metadata.len();
-            let handle = tokio::fs::File::open(file)
-                .await
-                .with_context(|| format!("Failed to open {}", file.display()))?;
-
-            let filename = file
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("File path has no filename component: {}", file.display())
-                })?;
-
-            let mime = mime_guess::from_path(file).first_or_octet_stream();
-            let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
-            let part = reqwest::multipart::Part::stream_with_length(body, size)
-                .file_name(filename)
-                .mime_str(mime.essence_str())
-                .with_context(|| format!("Invalid MIME type for {}", file.display()))?;
-            form = form.part("file", part);
-        }
-
         let response = self
-            .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])
+            .post_multipart(
+                &url,
+                || attachments_form(files),
+                &[("X-Atlassian-Token", "no-check")],
+            )
             .await?;
 
         let entries: Vec<JiraAttachmentEntry> = Self::parse_json(
@@ -10115,11 +10113,7 @@ impl AtlassianClient {
         let url = format!("{}/rest/api/3/myself", self.instance_url);
 
         let response = self
-            .client
-            .get(&url)
-            .header("Authorization", &self.auth_header)
-            .header("Accept", "application/json")
-            .send()
+            .get_json(&url)
             .await
             .context("Failed to send request to JIRA API")?;
 
@@ -10205,7 +10199,11 @@ mod pat_tests {
             .status()
             .is_success());
         assert!(client
-            .post_multipart(&server.uri(), reqwest::multipart::Form::new(), &[])
+            .post_multipart(
+                &server.uri(),
+                || async { Ok(reqwest::multipart::Form::new()) },
+                &[]
+            )
             .await
             .unwrap()
             .status()
@@ -10405,6 +10403,213 @@ mod pat_tests {
                 .unwrap_err();
             assert!(!format!("{err:#}").contains("private-pat"));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod transport_tests {
+    use super::*;
+    use crate::utils::secret_env::tests::production_sources;
+    use std::collections::BTreeMap;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Where the one send of the REST client is.
+    const RETRY_LOOP: &str = "utils/http.rs";
+    /// Reads the npm registry from a development tool, not an Atlassian site.
+    const SCHEMA_DRIFT: &str = "atlassian/adf_schema/drift.rs";
+    /// Where the HTTP client is built and requests are made.
+    const CLIENT: &str = "atlassian/client.rs";
+
+    /// The ways `code`, the production source of `rel`, makes or sends an HTTP
+    /// request outside the shared transport.
+    fn bypasses(rel: &str, code: &str) -> Vec<String> {
+        if rel == SCHEMA_DRIFT {
+            return Vec::new();
+        }
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let sends = code.matches(".send()").count();
+        // `reqwest::Client::execute` takes the request; a command's `execute`
+        // takes nothing.
+        let executes = code
+            .match_indices(".execute(")
+            .filter(|(at, found)| !code[at + found.len()..].starts_with(')'))
+            .count();
+        let mut found = Vec::new();
+        let mut limit = |what: &str, count: usize, allowed: usize| {
+            if count > allowed {
+                found.push(format!("{rel}: {count} of `{what}`, {allowed} allowed"));
+            }
+        };
+        limit(".send()", sends, usize::from(rel == RETRY_LOOP));
+        limit(".execute(request)", executes, 0);
+        limit("reqwest::get(", code.matches("reqwest::get(").count(), 0);
+        limit(
+            "reqwest::Client::",
+            code.matches("reqwest::Client::").count(),
+            0,
+        );
+        limit(
+            "Client::builder()",
+            code.matches("Client::builder()").count(),
+            usize::from(rel == CLIENT),
+        );
+        if rel == CLIENT {
+            // `AtlassianClient::request` is the only user of the HTTP client.
+            limit("self.client", code.matches("self.client").count(), 1);
+        }
+        found
+    }
+
+    #[test]
+    fn requests_are_sent_only_through_the_shared_transport() {
+        let sources = production_sources();
+        for known in [RETRY_LOOP, SCHEMA_DRIFT, CLIENT] {
+            assert!(sources.iter().any(|s| s.rel == known), "{known} has moved");
+        }
+        let found: Vec<String> = sources
+            .iter()
+            .flat_map(|source| bypasses(&source.rel, &source.code))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "send requests with the transport methods of `AtlassianClient`, which log each \
+             attempt and retry on 429: {found:#?}"
+        );
+    }
+
+    #[test]
+    fn the_guard_recognises_a_bypass() {
+        for (rel, code) in [
+            (CLIENT, "self.client.get(url).send().await"),
+            (CLIENT, "self\n .client\n .get(a); self.client.put(b)"),
+            ("atlassian/jira_api.rs", "request\n.send()\n.await"),
+            ("atlassian/jira_api.rs", "http.execute(request).await"),
+            ("cli/atlassian/auth.rs", "reqwest::get(url).await"),
+            ("mcp/jira_tools.rs", "reqwest::Client::new()"),
+            ("mcp/jira_tools.rs", "Client::builder().build()"),
+            (RETRY_LOOP, "a.send(); b.send()"),
+        ] {
+            assert!(!bypasses(rel, code).is_empty(), "{rel}: {code}");
+        }
+        for (rel, code) in [
+            (CLIENT, "self.client.request(method, url)"),
+            ("cli.rs", "command.execute().await; channel.send(1)"),
+            (RETRY_LOOP, "request.send().await"),
+        ] {
+            assert_eq!(bypasses(rel, code), Vec::<String>::new(), "{code}");
+        }
+    }
+
+    /// Answers the first request to `route` with a 429 and the next with
+    /// `response`, expecting both.
+    async fn rate_limited_once(verb: &str, route: &str, response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(429).append_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    fn json(body: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    #[tokio::test]
+    async fn issue_reads_and_writes_retry_a_429() {
+        let server = rate_limited_once(
+            "GET",
+            "/rest/api/3/issue/P-1",
+            json(serde_json::json!({"key": "P-1", "fields": {"summary": "S"}})),
+        )
+        .await;
+        assert_eq!(client(&server).get_issue("P-1").await.unwrap().summary, "S");
+
+        let server =
+            rate_limited_once("PUT", "/rest/api/3/issue/P-1", ResponseTemplate::new(204)).await;
+        client(&server)
+            .update_issue_with_custom_fields("P-1", None, Some("S"), &BTreeMap::new())
+            .await
+            .unwrap();
+        let bodies: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json::<serde_json::Value>().unwrap())
+            .collect();
+        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(bodies[1], serde_json::json!({"fields": {"summary": "S"}}));
+    }
+
+    #[tokio::test]
+    async fn screen_and_identity_reads_retry_a_429() {
+        let server = rate_limited_once(
+            "GET",
+            "/rest/api/3/issue/P-1/editmeta",
+            json(serde_json::json!({"fields": {}})),
+        )
+        .await;
+        client(&server).get_editmeta("P-1").await.unwrap();
+
+        let screen = json(serde_json::json!({"projects": []}));
+        let server = rate_limited_once("GET", "/rest/api/3/issue/createmeta", screen.clone()).await;
+        client(&server).get_createmeta("P", "Task").await.unwrap();
+
+        let server = rate_limited_once("GET", "/rest/api/3/issue/createmeta", screen).await;
+        client(&server)
+            .get_project_create_meta("P", "Task")
+            .await
+            .unwrap();
+
+        let server = rate_limited_once(
+            "GET",
+            "/rest/api/3/myself",
+            json(serde_json::json!({"displayName": "A", "accountId": "a"})),
+        )
+        .await;
+        client(&server).get_myself().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_retries_a_429_with_the_whole_file() {
+        let server = rate_limited_once(
+            "POST",
+            "/rest/api/3/issue/P-1/attachments",
+            json(serde_json::json!([])),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "the content").unwrap();
+
+        client(&server)
+            .upload_attachments("P-1", &[file])
+            .await
+            .unwrap();
+
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.headers["x-atlassian-token"], "no-check");
+            assert!(request.headers.contains_key("authorization"));
+            let body = String::from_utf8_lossy(&request.body);
+            assert!(body.contains("the content"), "{body}");
         }
     }
 }

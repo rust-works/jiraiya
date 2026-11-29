@@ -1804,8 +1804,6 @@ impl ConfluenceApi {
     /// Streams the file body — the file is never fully buffered in memory.
     /// Sends `X-Atlassian-Token: no-check` (Atlassian convention for
     /// state-changing multipart endpoints).
-    ///
-    /// Does not retry on 429: see [`AtlassianClient::post_multipart`].
     pub async fn upload_attachment(
         &self,
         page_id: &str,
@@ -1824,9 +1822,10 @@ impl ConfluenceApi {
             None => local_file_name(file_path)?,
         };
         let name = storable_attachment_name(&requested)?;
-        // Built before the check, so an unreadable file is reported without a
-        // request.
-        let form = attachment_form(file_path, &name, comment, minor_edit).await?;
+        let form = || attachment_form(file_path, &name, comment, minor_edit);
+        // Opened once before the check, so an unreadable file is reported
+        // without a request.
+        form().await?;
         self.ensure_attachment_name_unused(page_id, &name).await?;
 
         let response = self
@@ -1906,7 +1905,7 @@ impl ConfluenceApi {
         )
         .await?;
 
-        let form = attachment_form(file_path, &name, comment, minor_edit).await?;
+        let form = || attachment_form(file_path, &name, comment, minor_edit);
         let response = self
             .client
             .post_multipart(&url, form, &[("X-Atlassian-Token", "no-check")])

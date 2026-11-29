@@ -8,9 +8,10 @@
 //! Consolidating the previously per-verb loops also unified the
 //! `X-RateLimit-Reset` awareness (#1152).
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
-use reqwest::{Response, ResponseBuilderExt as _};
+use reqwest::{RequestBuilder, Response, ResponseBuilderExt as _};
 
 /// Default timeout for just the connect phase (TCP + TLS handshake) of a
 /// REST client request. Overridable via
@@ -97,10 +98,40 @@ const DEFAULT_RETRY_DELAY_SECS: u64 = 2;
 /// never emits anything else worth retrying.
 pub(crate) async fn retry_429<B, L>(build: B, log: L) -> reqwest::Result<Response>
 where
-    B: Fn() -> reqwest::RequestBuilder,
-    L: Fn(Instant, &reqwest::Result<Response>),
+    B: Fn() -> reqwest::RequestBuilder + Send + Sync,
+    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
 {
     retry_if(build, log, |status, _body| status == 429).await
+}
+
+/// Why a request made afresh for each attempt got no response.
+#[derive(Debug)]
+pub(crate) enum RebuiltError {
+    /// The request could not be built, so that attempt was not sent.
+    Build(anyhow::Error),
+    /// Sending it, or reading the response, failed.
+    Send(reqwest::Error),
+}
+
+impl From<reqwest::Error> for RebuiltError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Send(error)
+    }
+}
+
+/// [`retry_429`] for a request that has to be made afresh, asynchronously, for
+/// each attempt, as a multipart body streamed from a file does.
+pub(crate) async fn retry_429_rebuilt<B, F, L>(build: B, log: L) -> Result<Response, RebuiltError>
+where
+    B: Fn() -> F + Send + Sync,
+    F: Future<Output = anyhow::Result<RequestBuilder>> + Send,
+    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+{
+    let build = || {
+        let request = build();
+        async { request.await.map_err(RebuiltError::Build) }
+    };
+    retry_loop(build, log, |status, _body| status == 429).await
 }
 
 /// Drives an HTTP request through a retry loop with a caller-supplied
@@ -127,14 +158,33 @@ pub(crate) async fn retry_if<B, L, P>(
     is_retryable: P,
 ) -> reqwest::Result<Response>
 where
-    B: Fn() -> reqwest::RequestBuilder,
-    L: Fn(Instant, &reqwest::Result<Response>),
-    P: Fn(u16, &[u8]) -> bool,
+    B: Fn() -> reqwest::RequestBuilder + Send + Sync,
+    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+    P: Fn(u16, &[u8]) -> bool + Send + Sync,
+{
+    retry_loop(
+        || std::future::ready(Ok::<_, reqwest::Error>(build())),
+        log,
+        is_retryable,
+    )
+    .await
+}
+
+/// The loop behind [`retry_if`] and [`retry_429_rebuilt`], and the one place a
+/// REST request is sent.
+async fn retry_loop<B, F, E, L, P>(build: B, log: L, is_retryable: P) -> Result<Response, E>
+where
+    B: Fn() -> F + Send + Sync,
+    F: Future<Output = Result<RequestBuilder, E>> + Send,
+    E: From<reqwest::Error>,
+    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+    P: Fn(u16, &[u8]) -> bool + Send + Sync,
 {
     let mut attempt = 0;
     loop {
+        let request = build().await?;
         let started = Instant::now();
-        let result = build().send().await;
+        let result = request.send().await;
         log(started, &result);
         let response = result?;
         if response.status().is_success() {
