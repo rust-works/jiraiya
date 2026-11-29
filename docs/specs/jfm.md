@@ -52,6 +52,27 @@ version: 7
 Page body content here.
 ```
 
+### Confluence Blog Post
+
+A blog post's document is a Confluence document that says
+`content_type: blogpost`. It has no `parent_id`, as a blog post has no parent
+page, and its `page_id` holds the blog post's ID.
+
+```markdown
+---
+type: confluence
+content_type: blogpost
+instance: https://myorg.atlassian.net
+page_id: "67890"
+title: Release notes
+space_key: ENG
+status: current
+version: 2
+---
+
+Blog post body here.
+```
+
 ### JIRA Frontmatter Fields
 
 | Field        | Required | Description                                                               |
@@ -70,16 +91,17 @@ Page body content here.
 
 ### Confluence Frontmatter Fields
 
-| Field       | Required | Description                                           |
-|-------------|----------|-------------------------------------------------------|
-| `type`      | Yes      | Always `"confluence"`                                 |
-| `instance`  | Yes      | Atlassian instance URL (informational; see note)      |
-| `page_id`   | No       | Confluence page ID. Absent when creating a new page.  |
-| `title`     | Yes      | Page title                                            |
-| `space_key` | Yes      | Space key (e.g., `ENG`)                               |
-| `status`    | No       | Page status (`"current"` or `"draft"`)                |
-| `version`   | No       | Version the page was read at (for optimistic locking) |
-| `parent_id` | No       | Parent page ID                                        |
+| Field          | Required | Description                                                               |
+|----------------|----------|---------------------------------------------------------------------------|
+| `type`         | Yes      | Always `"confluence"`                                                     |
+| `content_type` | No       | `"blogpost"` for a blog post's document; omitted (or `"page"`) for a page |
+| `instance`     | Yes      | Atlassian instance URL (informational; see note)                          |
+| `page_id`      | No       | Page or blog post ID. Absent when creating new content.                   |
+| `title`        | Yes      | Page title                                                                |
+| `space_key`    | Yes      | Space key (e.g., `ENG`)                                                   |
+| `status`       | No       | Page status (`"current"` or `"draft"`)                                    |
+| `version`      | No       | Version the page was read at (for optimistic locking)                     |
+| `parent_id`    | No       | Parent page ID. A blog post has none.                                     |
 
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
@@ -94,30 +116,36 @@ Page body content here.
 ### Writing a Confluence Document Back
 
 `confluence write`, `confluence edit` and the `confluence_write` MCP tool write
-a document's body and title to the page they target. The page is read first, and
+a document's body and title to the page they target; `confluence blog write` and
+`confluence_blog_write` do the same for a blog post. The page is read first, and
 the rest of the frontmatter is checked against it, so that nothing is dropped
 silently.
 
-| Frontmatter | On write                                                                              |
-|-------------|---------------------------------------------------------------------------------------|
-| body        | Replaces the page body                                                                |
-| `title`     | Applied. An empty title is reported and the current one kept                          |
-| `page_id`   | Must name the target page, or be removed                                              |
-| `instance`  | Must name the target site when the document has a `page_id`; otherwise a warning      |
-| `type`      | Must be `confluence`                                                                  |
-| `space_key` | Must be the page's space. Move a page to another space with `confluence move`         |
-| `parent_id` | Must be the page's parent. Move a page with `confluence move`                         |
-| `status`    | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
-| `version`   | Must be the page's current version (see below)                                        |
-| any other   | Rejected                                                                              |
+| Frontmatter    | On write                                                                              |
+|----------------|---------------------------------------------------------------------------------------|
+| body           | Replaces the page body                                                                |
+| `title`        | Applied. An empty title is reported and the current one kept                          |
+| `page_id`      | Must name the target page, or be removed                                              |
+| `instance`     | Must name the target site when the document has a `page_id`; otherwise a warning      |
+| `type`         | Must be `confluence`                                                                  |
+| `content_type` | Must match the target: `blogpost` only for a blog post (see below)                    |
+| `space_key`    | Must be the page's space. Move a page to another space with `confluence move`         |
+| `parent_id`    | Must be the page's parent. Move a page with `confluence move`                         |
+| `status`       | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
+| `version`      | Must be the page's current version (see below)                                        |
+| any other      | Rejected                                                                              |
 
 A key that is **omitted** is not checked. `instance` is compared by host and
 path, so a different scheme, letter case in the host, a trailing slash or a
 trailing `/wiki` does not matter.
 
 A document that describes another page, site or content type (`page_id`,
-`instance` or `type` differs) is refused. To copy its title and body onto the
-target anyway, pass `--allow-mismatch` (`allow_mismatch: true` over MCP). Only
+`instance`, `type` or `content_type` differs) is refused. A document with
+`content_type: blogpost` is a blog post's; one without it that has a `page_id`
+is a page's, so a page's document is not written to a blog post, nor a blog
+post's to a page. A document with neither a `page_id` nor a `content_type` may
+be written to either. To copy its title and body onto the target anyway, pass
+`--allow-mismatch` (`allow_mismatch: true` over MCP). Only
 the title and body are then applied, with a warning; `confluence edit` has no
 such override. Confluence requires titles to be unique within a space, so change
 the `title` when copying a page within one.
@@ -275,6 +303,13 @@ A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The
 `historical` status of an older version publishes too. Any other status, such
 as `trashed`, is an error.
+
+A blog post is created the same way with `jiraiya confluence blog create` or the
+`confluence_blog_create` tool. As on a write, a blog post's document
+(`content_type: blogpost`) does not make a page, and a page's document (one with
+a `page_id` and no `content_type: blogpost`) does not make a blog post; remove
+the line that differs to create one from the other. A blog post has no parent
+page, so a document with a `parent_id` does not make one either.
 
 A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would
 check before writing: a JIRA assignee is looked up and custom fields are resolved
