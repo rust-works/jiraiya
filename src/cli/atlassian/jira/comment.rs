@@ -301,20 +301,29 @@ async fn run_edit_comment(
 
 /// Prints comments in a readable format.
 fn print_comments(comments: &[JiraComment]) {
+    print!("{}", render_comments(comments));
+}
+
+/// Renders comments for display. Each header leads with the comment ID, which
+/// `comment edit` takes.
+fn render_comments(comments: &[JiraComment]) -> String {
     if comments.is_empty() {
-        println!("No comments.");
-        return;
+        return "No comments.\n".to_string();
     }
 
-    for (i, comment) in comments.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
-
-        let timestamp = format_timestamp(&comment.created);
-        println!("--- {} | {} ---", comment.author, timestamp);
-        println!("{}", format_comment_body(&comment.body_adf));
-    }
+    let blocks: Vec<String> = comments
+        .iter()
+        .map(|comment| {
+            format!(
+                "--- ID {} | {} | {} ---\n{}\n",
+                comment.id,
+                comment.author,
+                format_timestamp(&comment.created),
+                format_comment_body(&comment.body_adf)
+            )
+        })
+        .collect();
+    blocks.join("\n")
 }
 
 /// Formats a comment body for display.
@@ -405,6 +414,20 @@ mod tests {
             sample_comment("2", "Bob", None),
         ];
         print_comments(&comments);
+    }
+
+    #[test]
+    fn rendered_comments_show_their_ids() {
+        let comments = vec![
+            sample_comment("10001", "Alice", None),
+            sample_comment("10002", "Bob", None),
+        ];
+        assert_eq!(
+            render_comments(&comments),
+            "--- ID 10001 | Alice | 2026-04-01T10:30:00 ---\n[empty]\n\n\
+             --- ID 10002 | Bob | 2026-04-01T10:30:00 ---\n[empty]\n"
+        );
+        assert_eq!(render_comments(&[]), "No comments.\n");
     }
 
     // ── format_comment_body ─────────────────────────────────────────
