@@ -535,8 +535,17 @@ async fn apply_page_edit(
         OnMismatch::Refuse(None),
         OnStaleVersion::Refuse(None),
     )?;
-    let validated =
-        ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?;
+    // An untouched body is sent back as it was read: converting it again could
+    // only lose detail.
+    let shown = content_item_to_document(original, instance_url)?.render()?;
+    let shown = JfmDocument::parse(&shown)?;
+    let untouched = content.source.as_deref().map(str::trim_end) == Some(shown.body.trim_end());
+    let validated = match &original.body_adf {
+        Some(adf) if untouched => ValidatedAdfDocument::try_new(
+            serde_json::from_value(adf.clone()).context("Failed to parse ADF description")?,
+        )?,
+        _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
+    };
 
     print_write_warnings(&plan.warnings);
     api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
@@ -725,6 +734,7 @@ mod tests {
         content: ContentItem,
         update_called: std::sync::Mutex<bool>,
         update_base_version: std::sync::Mutex<Option<u32>>,
+        update_body: std::sync::Mutex<Option<serde_json::Value>>,
     }
 
     impl MockApi {
@@ -744,6 +754,7 @@ mod tests {
                 },
                 update_called: std::sync::Mutex::new(false),
                 update_base_version: std::sync::Mutex::new(None),
+                update_body: std::sync::Mutex::new(None),
             }
         }
 
@@ -762,6 +773,7 @@ mod tests {
                 },
                 update_called: std::sync::Mutex::new(false),
                 update_base_version: std::sync::Mutex::new(None),
+                update_body: std::sync::Mutex::new(None),
             }
         }
 
@@ -782,10 +794,11 @@ mod tests {
         fn update_content<'a>(
             &'a self,
             _id: &'a str,
-            _body_adf: &'a ValidatedAdfDocument,
+            body_adf: &'a ValidatedAdfDocument,
             _title: Option<&'a str>,
             base_version: Option<u32>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            *self.update_body.lock().unwrap() = serde_json::to_value(body_adf).ok();
             *self.update_called.lock().unwrap() = true;
             *self.update_base_version.lock().unwrap() = base_version;
             Box::pin(async { Ok(()) })
@@ -1715,6 +1728,27 @@ mod tests {
         let changed = original.replace(from, to);
         let result = apply_page_edit("12345", &api, SITE, &api.content, &changed).await;
         (result, api.was_update_called())
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_of_only_the_title_sends_the_body_as_read() {
+        // An attribute that conversion to JFM and back does not carry.
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "attrs": {"futureAttr": true},
+                "content": [{"type": "text", "text": "body"}]}]});
+        let api = MockApi::confluence_page(Some(body.clone()));
+        let (result, _) =
+            drive_page_edit(&api, "e\na\n", &[("title: Test Page", "title: Renamed")]).await;
+        result.unwrap();
+        assert_eq!(api.update_body.lock().unwrap().as_ref(), Some(&body));
+
+        let api = MockApi::confluence_page(Some(body.clone()));
+        let (result, _) = drive_page_edit(&api, "e\na\n", &[("\nbody", "\nchanged")]).await;
+        result.unwrap();
+        assert_eq!(
+            api.update_body.lock().unwrap().as_ref().unwrap()["content"][0]["content"][0]["text"],
+            "changed"
+        );
     }
 
     #[tokio::test]

@@ -1536,7 +1536,7 @@ fn blocks_with(v: &str) -> Vec<AdfNode> {
         json!({"type": "panel", "attrs": {"panelType": "custom", "panelIcon": v, "panelColor": v},
             "content": [p()]}),
         json!({"type": "expand", "attrs": {"title": v}, "content": [p()]}),
-        json!({"type": "expand", "attrs": {"title": v}, "localId": v, "parameters": params,
+        json!({"type": "expand", "attrs": {"title": v, "localId": v}, "parameters": params,
             "content": [p()]}),
         json!({"type": "extension", "attrs": extension}),
         json!({"type": "bodiedExtension", "attrs": extension, "content": [p()]}),
@@ -1576,6 +1576,96 @@ fn blocks_with(v: &str) -> Vec<AdfNode> {
         json!({"type": "heading", "attrs": {"level": 2, "localId": v},
             "content": [{"type": "text", "text": "x"}]}),
         json!({"type": "paragraph", "attrs": {"localId": v}}),
+        json!({"type": "paragraph", "attrs": {"localId": v},
+            "marks": [{"type": "alignment", "attrs": {"align": v}},
+                {"type": "fontSize", "attrs": {"fontSize": v}}],
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "paragraph", "marks": [{"type": "indentation", "attrs": {"level": 2}}],
+            "content": [{"type": "text", "text": "x"}, {"type": "hardBreak"}]}),
+        json!({"type": "paragraph", "marks": [{"type": "fontSize", "attrs": {"fontSize": v}}]}),
+        // Marks and attributes that nothing but JSON can hold.
+        json!({"type": "paragraph", "marks": [{"type": "future", "attrs": {"a": v}}],
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "panel", "attrs": {"panelType": "custom", "future": v}, "content": [p()]}),
+        json!({"type": "codeBlock", "attrs": {"future": v},
+            "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "extension", "attrs": {"extensionType": "a", "extensionKey": v},
+            "marks": [{"type": "fragment", "attrs": {"localId": v}}]}),
+        // Attributes and marks of media, tables, code, panels and layouts.
+        json!({"type": "panel", "attrs": {"panelType": "custom", "panelIcon": v,
+            "panelIconId": v, "panelIconText": v, "panelColor": v, "localId": v},
+            "content": [p()]}),
+        json!({"type": "codeBlock", "attrs": {"language": "rust", "wrap": true,
+            "hideLineNumbers": false, "uniqueId": v, "localId": v},
+            "marks": [{"type": "breakout", "attrs": {"mode": v, "width": 900.0}}],
+            "content": [{"type": "text", "text": "{wrap=true}"}]}),
+        json!({"type": "extension", "attrs": {"extensionType": v, "extensionKey": v, "text": v}}),
+        json!({"type": "layoutSection", "attrs": {"localId": v},
+            "marks": [{"type": "breakout", "attrs": {"mode": v}}], "content": [
+            {"type": "layoutColumn", "attrs": {"width": 33.33, "valign": v, "localId": v},
+                "content": [p()]},
+            {"type": "layoutColumn", "attrs": {"width": 66, "valign": "bottom"},
+                "content": [p()]}]}),
+        json!({"type": "mediaSingle", "attrs": {"layout": v, "width": 200, "widthType": "pixel",
+            "localId": v}, "marks": [{"type": "link", "attrs": {"href": v}}], "content": [
+            {"type": "media", "attrs": {"type": "external", "url": "https://example.com/a.png",
+                "width": 32, "height": 16.5, "alt": v, "localId": v},
+                "marks": [{"type": "annotation", "attrs": {"id": v, "annotationType": v}},
+                    {"type": "link", "attrs": {"href": v}},
+                    {"type": "annotation", "attrs": {"id": "b", "annotationType": v}},
+                    {"type": "border", "attrs": {"color": v, "size": 2.0}}]},
+            {"type": "caption"}]}),
+        json!({"type": "mediaSingle", "attrs": {"layout": v}, "content": [
+            {"type": "media", "attrs": {"type": "file", "id": v, "collection": v,
+                "width": 10.5, "height": 20},
+                "marks": [{"type": "link", "attrs": {"href": v}},
+                    {"type": "annotation", "attrs": {"id": v, "annotationType": v}}]}]}),
+        json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+            {"type": "media", "attrs": {"type": "link", "id": v, "collection": v}}]}),
+        json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+            {"type": "media", "attrs": {"type": "file", "id": v, "collection": v},
+                "marks": [{"type": "link", "attrs": {"href": v, "title": v}}]}]}),
+        json!({"type": "table", "attrs": {"displayMode": v, "width": 760.0, "localId": v},
+            "marks": [{"type": "fragment", "attrs": {"localId": v, "name": v}}], "content": [
+            {"type": "tableRow", "content": [
+                {"type": "tableHeader", "attrs": {"valign": v}, "content": [p()]},
+                {"type": "tableHeader", "content": [{"type": "paragraph",
+                    "marks": [{"type": "alignment", "attrs": {"align": "end"}}],
+                    "content": [{"type": "text", "text": "h"}]}]}]},
+            {"type": "tableRow", "attrs": {"localId": v}, "content": [
+                {"type": "tableCell", "attrs": {"valign": v, "localId": v, "colspan": 1.0},
+                    "content": [{"type": "paragraph",
+                        "marks": [{"type": "alignment", "attrs": {"align": "end"}}],
+                        "content": [{"type": "text", "text": "r"}]}]},
+                {"type": "tableCell", "content": [p()]}]}]}),
+        json!({"type": "table", "attrs": {"displayMode": "fixed"},
+            "marks": [{"type": "fragment", "attrs": {"localId": v}}], "content": [
+            {"type": "tableRow", "content": [
+                {"type": "tableHeader", "content": [p()]},
+                {"type": "tableHeader", "attrs": {"localId": v}, "content": [p()]}]},
+            {"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [p()]},
+                {"type": "tableCell", "content": [{"type": "paragraph",
+                    "marks": [{"type": "alignment", "attrs": {"align": "center"}}],
+                    "content": [{"type": "text", "text": "c"}]}]}]}]}),
+        // A first row that is not all headers.
+        json!({"type": "table", "content": [
+            {"type": "tableRow", "content": [
+                {"type": "tableHeader", "content": [p()]},
+                {"type": "tableCell", "attrs": {"background": v}, "content": [p()]}]},
+            {"type": "tableRow", "content": [{"type": "tableCell", "content": [p()]}]}]}),
+        // A list item whose first paragraph has marks.
+        json!({"type": "bulletList", "content": [
+            {"type": "listItem", "attrs": {"localId": v}, "content": [
+                {"type": "paragraph", "attrs": {"localId": v},
+                    "marks": [{"type": "fontSize", "attrs": {"fontSize": v}}],
+                    "content": [{"type": "text", "text": "x"}, {"type": "hardBreak"}]},
+                {"type": "bulletList", "content": [
+                    {"type": "listItem", "content": [p()]}]}]},
+            {"type": "listItem", "content": [
+                {"type": "paragraph", "marks": [{"type": "alignment", "attrs": {"align": v}}],
+                    "content": [{"type": "text", "text": "x"}, {"type": "hardBreak"}]},
+                p()]}]}),
         json!({"type": "paragraph", "content": [{"type": "text", "text": "x"}],
             "marks": [{"type": "alignment", "attrs": {"align": v}}]}),
         json!({"type": "codeBlock", "attrs": {"localId": v},
@@ -1605,6 +1695,18 @@ fn inline_nodes_with(v: &str) -> Vec<AdfNode> {
             "localId": v}}),
         json!({"type": "date", "attrs": {"timestamp": v, "localId": v}}),
         json!({"type": "placeholder", "attrs": {"text": v}}),
+        json!({"type": "placeholder", "attrs": {"text": v, "localId": v}}),
+        json!({"type": "status", "attrs": {"text": v, "color": v}}),
+        json!({"type": "status", "attrs": {"text": v, "color": v},
+            "marks": [{"type": "link", "attrs": {"href": v}}]}),
+        json!({"type": "mediaInline", "attrs": {"type": v, "id": v, "collection": v,
+            "occurrenceKey": v, "width": 10.5, "height": 20, "data": {"a": v}}}),
+        json!({"type": "mediaInline", "attrs": {"type": "file", "id": v, "collection": v},
+            "marks": [{"type": "link", "attrs": {"href": v}},
+                {"type": "border", "attrs": {"color": v, "size": 1}}]}),
+        json!({"type": "mediaInline", "attrs": {"id": v, "future": v}}),
+        json!({"type": "hardBreak",
+            "marks": [{"type": "annotation", "attrs": {"id": v, "annotationType": v}}]}),
         json!({"type": "emoji", "attrs": {"shortName": v, "id": v, "text": v, "localId": v}}),
         json!({"type": "emoji", "attrs": {"shortName": format!(":{v}:")}}),
         json!({"type": "inlineCard", "attrs": {"url": v, "localId": v}}),
@@ -1674,16 +1776,6 @@ fn block_attribute_values_survive() {
     for v in VALUES {
         for block in blocks_with(v) {
             for (name, place) in block_contexts() {
-                // Attributes on the line below a list item's first paragraph
-                // are read as the list's.  A pipe table cell holds only the
-                // alignments its separator row can say.
-                let attributed_paragraph = block.node_type == "paragraph"
-                    && (block.attrs.is_some() || block.marks.is_some());
-                if name.contains("list item") && attributed_paragraph
-                    || name == "table cell" && block.marks.is_some()
-                {
-                    continue;
-                }
                 let doc = document(place(block.clone()));
                 if validate_nesting(&doc) {
                     report.check(&format!("{name} {v:?}"), &doc);
@@ -1780,7 +1872,7 @@ fn empty_attribute_values_survive() {
         report.check("block", &document(vec![node(block)]));
     }
     let inline = [
-        json!({"type": "status", "attrs": {"text": "", "color": "", "localId": ""}}),
+        json!({"type": "status", "attrs": {"text": "", "color": ""}}),
         json!({"type": "mention", "attrs": {"id": "", "text": "", "userType": "",
             "accessLevel": ""}}),
     ];

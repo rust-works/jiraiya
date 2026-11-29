@@ -79,20 +79,11 @@ const HEADING_INLINE_MARKS: &[&str] = &[
 /// `codeBlock` text accepts no marks — code blocks are literal text.
 const CODE_BLOCK_INLINE_MARKS: &[&str] = &[];
 
-/// `caption` — narrower than std (no `code`, no `annotation`).
-const CAPTION_INLINE_MARKS: &[&str] = &[
-    "backgroundColor",
-    "em",
-    "link",
-    "strike",
-    "strong",
-    "subsup",
-    "textColor",
-    "underline",
-];
+/// The marks of `mediaInline_node` that text may not have.
+const MEDIA_INLINE_MARKS: &[&str] = &["border", "dataConsumer"];
 
 /// Block-level marks per block node type.
-const PARAGRAPH_BLOCK_MARKS: &[&str] = &["alignment", "indentation"];
+const PARAGRAPH_BLOCK_MARKS: &[&str] = &["alignment", "fontSize", "indentation"];
 const HEADING_BLOCK_MARKS: &[&str] = &["alignment", "indentation"];
 const TABLE_CELL_BLOCK_MARKS: &[&str] = &["backgroundColor", "border"];
 const TABLE_HEADER_BLOCK_MARKS: &[&str] = &["backgroundColor", "border"];
@@ -146,7 +137,9 @@ fn marks_may_coexist(a: &str, b: &str) -> bool {
 }
 
 const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
-    ("caption", CAPTION_INLINE_MARKS),
+    // `caption` takes the same formatted and code text as a paragraph;
+    // Confluence puts an inline comment's `annotation` there.
+    ("caption", STD_INLINE_MARKS),
     ("codeBlock", CODE_BLOCK_INLINE_MARKS),
     ("decisionItem", STD_INLINE_MARKS),
     ("heading", HEADING_INLINE_MARKS),
@@ -219,6 +212,7 @@ fn is_unsupported_mark(mark_type: &str) -> bool {
 const ENUM_SUBSUP_TYPE: &[&str] = &["sub", "sup"];
 const ENUM_ALIGNMENT_ALIGN: &[&str] = &["start", "end", "center", "right", "left"];
 const ENUM_BREAKOUT_MODE: &[&str] = &["wide", "full-width"];
+const ENUM_FONT_SIZE: &[&str] = &["small"];
 
 type MarkAttrEntry = (&'static str, AttrSchema);
 
@@ -277,6 +271,17 @@ const MARK_ATTR_ENTRIES: &[MarkAttrEntry] = &[
     ("code", AttrSchema { fields: &[] }),
     // em — marks/em.ts (no attrs)
     ("em", AttrSchema { fields: &[] }),
+    // fontSize — definitions/fontSize_mark
+    (
+        "fontSize",
+        AttrSchema {
+            fields: &[(
+                "fontSize",
+                AttrType::Enum(ENUM_FONT_SIZE),
+                AttrPresence::Required,
+            )],
+        },
+    ),
     // indentation — marks/indentation.ts
     (
         "indentation",
@@ -396,8 +401,11 @@ pub fn validate_marks(
             continue;
         }
 
+        // The marks `mediaInline` takes besides those of the text around it.
+        let own_mark = node_type == "mediaInline" && MEDIA_INLINE_MARKS.contains(&mark_type);
+
         if let Some(allowed) = allowed {
-            if !allowed.contains(&mark_type) {
+            if !allowed.contains(&mark_type) && !own_mark {
                 out.push(AdfSchemaViolation::DisallowedMark {
                     mark_type: mark_type.to_string(),
                     parent_type: if is_inline_node(node_type) {
@@ -675,6 +683,56 @@ mod tests {
             vec![AdfNode::text("x")],
         );
         assert!(run_block(node).is_empty());
+    }
+
+    #[test]
+    fn paragraph_block_allows_a_small_font_size_only() {
+        let sized = |size: &str| {
+            paragraph_with_marks(
+                vec![mark(
+                    "fontSize",
+                    Some(serde_json::json!({"fontSize": size})),
+                )],
+                vec![AdfNode::text("x")],
+            )
+        };
+        assert!(run_block(sized("small")).is_empty());
+        assert!(matches!(
+            run_block(sized("huge")).as_slice(),
+            [AdfSchemaViolation::InvalidMarkAttr { .. }]
+        ));
+    }
+
+    #[test]
+    fn media_inline_takes_its_own_marks() {
+        let media = |mark_type: &str| {
+            let mut node = AdfNode::media_inline(serde_json::json!({"id": "i", "collection": "c"}));
+            node.marks = Some(vec![mark(
+                mark_type,
+                Some(serde_json::json!({"color": "#ff0000", "size": 1, "sources": ["s"]})),
+            )]);
+            node
+        };
+        for mark_type in MEDIA_INLINE_MARKS {
+            assert!(run_inline("paragraph", media(mark_type)).is_empty());
+        }
+        let mut text = AdfNode::text("x");
+        text.marks = media("border").marks;
+        assert!(!run_inline("paragraph", text).is_empty());
+    }
+
+    #[test]
+    fn caption_text_takes_comments_and_code() {
+        for (mark_type, attrs) in [
+            (
+                "annotation",
+                Some(serde_json::json!({"id": "c-1", "annotationType": "inlineComment"})),
+            ),
+            ("code", None),
+        ] {
+            let node = text_with_marks("hi", vec![mark(mark_type, attrs)]);
+            assert!(run_inline("caption", node).is_empty(), "{mark_type}");
+        }
     }
 
     #[test]
