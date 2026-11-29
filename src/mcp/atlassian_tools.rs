@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::convert::{adf_to_markdown_with_options, markdown_to_adf, RenderOptions};
+use crate::atlassian::document::markdown_body;
 
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -70,7 +71,7 @@ impl JiraiyaServer {
 fn run_convert(params: &AtlassianConvertParams) -> Result<String> {
     match params.direction.as_str() {
         "to-adf" => {
-            let doc = markdown_to_adf(&params.content)?;
+            let doc = markdown_to_adf(&markdown_body(&params.content)?)?;
             let compact = params.compact.unwrap_or(false);
             if compact {
                 serde_json::to_string(&doc).context("Failed to serialize ADF JSON")
@@ -106,6 +107,22 @@ mod tests {
         assert!(out.contains("\"type\""));
         // Pretty-printed JSON contains newlines
         assert!(out.contains('\n'));
+    }
+
+    #[test]
+    fn to_adf_drops_a_documents_frontmatter_but_keeps_a_leading_rule() {
+        let convert = |content: &str| {
+            run_convert(&AtlassianConvertParams {
+                content: content.to_string(),
+                direction: "to-adf".to_string(),
+                compact: Some(true),
+                strip_local_ids: None,
+            })
+            .unwrap()
+        };
+        let document = "---\r\ntype: jira\r\nkey: PROJ-1\r\n---\r\n\r\nBody\r\n";
+        assert_eq!(convert(document), convert("Body\n"));
+        assert!(convert("---\n\nBody\n").contains(r#""type":"rule""#));
     }
 
     #[test]

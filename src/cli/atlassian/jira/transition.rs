@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use crate::atlassian::adf_validated::markdown_to_validated_adf;
+use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_types::{EditMeta, JiraTransition};
@@ -152,7 +152,7 @@ async fn run_execute_transition(
     // body when the screen accepts a comment, else post it separately after.
     let comment_adf = comment
         .filter(|s| !s.is_empty())
-        .map(markdown_to_validated_adf)
+        .map(body_to_validated_adf)
         .transpose()?;
     let in_body_comment = comment_adf.as_ref().filter(|_| resolved.comment_on_screen);
 

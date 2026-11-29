@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::adf_schema::{validate_document, AdfSchemaViolation};
 use crate::atlassian::convert::markdown_to_adf;
+use crate::atlassian::document::markdown_body;
 
 /// A 1-based position in the original JFM markdown source.
 ///
@@ -470,6 +471,13 @@ pub fn markdown_to_validated_adf(source: &str) -> anyhow::Result<ValidatedAdfDoc
         doc,
         Some(source),
     )?)
+}
+
+/// Like [`markdown_to_validated_adf`], for a surface that takes a body alone
+/// (a comment or a description): a whole JFM document loses its frontmatter
+/// first, instead of having it sent as text.
+pub fn body_to_validated_adf(input: &str) -> anyhow::Result<ValidatedAdfDocument> {
+    markdown_to_validated_adf(&markdown_body(input)?)
 }
 
 /// An [`AdfDocument`] that has passed nesting validation against the

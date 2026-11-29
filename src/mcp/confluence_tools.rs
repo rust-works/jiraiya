@@ -18,7 +18,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
@@ -30,7 +30,7 @@ use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
 use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
-use crate::atlassian::document::content_item_to_document;
+use crate::atlassian::document::{content_item_to_document, opens_frontmatter, strip_bom};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::download::{
@@ -367,8 +367,9 @@ pub struct ConfluenceCommentListParams {
 pub struct ConfluenceCommentAddParams {
     /// Confluence page ID.
     pub id: String,
-    /// Markdown content of the comment body. Converted to ADF before posting.
-    /// Mutually exclusive with `content_path`; exactly one is required.
+    /// Markdown content of the comment body. Converted to ADF before posting;
+    /// the frontmatter of a whole JFM document is dropped. Mutually exclusive
+    /// with `content_path`; exactly one is required.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the comment body from, instead of
@@ -383,8 +384,9 @@ pub struct ConfluenceCommentAddParams {
 pub struct ConfluenceCommentAddInlineParams {
     /// Confluence page ID.
     pub id: String,
-    /// Markdown content of the comment body. Converted to ADF before posting.
-    /// Mutually exclusive with `content_path`; exactly one is required.
+    /// Markdown content of the comment body. Converted to ADF before posting;
+    /// the frontmatter of a whole JFM document is dropped. Mutually exclusive
+    /// with `content_path`; exactly one is required.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the comment body from, instead of
@@ -448,8 +450,9 @@ pub struct ConfluenceCommentEditParams {
     pub comment_id: String,
     /// `"footer"` or `"inline"` — the v2 API uses separate endpoints.
     pub kind: String,
-    /// New markdown body. Converted to ADF. Mutually exclusive with
-    /// `content_path`; exactly one is required.
+    /// New markdown body. Converted to ADF; the frontmatter of a whole JFM
+    /// document is dropped. Mutually exclusive with `content_path`; exactly one
+    /// is required.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the new body from, instead of
@@ -809,13 +812,13 @@ fn render_content_item(
 
 /// Parses `content` into the body to write, with its frontmatter if any.
 ///
-/// JFM input with frontmatter is a document, checked against the page it is
-/// written to. Input without frontmatter is raw markdown: the caller already
-/// names the page, so frontmatter is not required.
+/// JFM input that opens with a `---` line is a document, checked against the
+/// page it is written to. Other input is raw markdown: the caller already names
+/// the page, so frontmatter is not required.
 fn parse_page_content(content: &str, format: ContentFormat) -> Result<PageContent> {
     match format {
-        ContentFormat::Jfm if content.starts_with("---\n") => PageContent::from_document(content),
-        ContentFormat::Jfm => PageContent::from_markdown(content),
+        ContentFormat::Jfm if opens_frontmatter(content) => PageContent::from_document(content),
+        ContentFormat::Jfm => PageContent::from_markdown(strip_bom(content)),
         ContentFormat::Adf => PageContent::from_adf_json(content),
     }
 }
@@ -1115,7 +1118,7 @@ pub async fn list_comment_replies_yaml(
 ///
 /// The markdown `content` is converted to ADF before posting.
 pub async fn add_comment_result(api: &ConfluenceApi, id: &str, content: &str) -> Result<String> {
-    let adf = markdown_to_validated_adf(content)?;
+    let adf = body_to_validated_adf(content)?;
     api.add_page_comment(id, &adf).await?;
 
     let result = MutationResult {
@@ -1138,7 +1141,7 @@ pub async fn add_inline_comment_result(
     anchor_text: &str,
     match_index_1based: Option<usize>,
 ) -> Result<String> {
-    let adf = markdown_to_validated_adf(content)?;
+    let adf = body_to_validated_adf(content)?;
     let anchor = api
         .resolve_anchor(id, anchor_text, match_index_1based)
         .await?;
@@ -1171,7 +1174,7 @@ pub async fn edit_comment_result(
     kind: CommentKind,
     content: &str,
 ) -> Result<String> {
-    let adf = markdown_to_validated_adf(content)?;
+    let adf = body_to_validated_adf(content)?;
     api.update_page_comment(comment_id, kind, &adf).await?;
     let result = MutationResult {
         ok: true,
@@ -1634,8 +1637,9 @@ impl JiraiyaServer {
                        path the server reads) — not both. Prefer `content_path` when the body is \
                        already on disk: emitting a large body inline is slow, and pages routinely \
                        exceed that threshold; the inline form is fine for short bodies. \
-                       A document with frontmatter is checked against the page: its title and \
-                       body are written, one describing another page, site or content type is \
+                       JFM content that opens with a `---` line (after any byte-order mark or \
+                       blank lines) is a document with frontmatter, checked against the page: its \
+                       title and body are written, one describing another page, site or content type is \
                        refused (`allow_mismatch: true` writes its title and body anyway), and \
                        a changed `space_key`, `parent_id` or `status` is an error (move pages \
                        with `confluence_move`). \
@@ -2666,7 +2670,7 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
 
     let format = parse_format(params.format.as_deref())?;
     let adf = match format {
-        ContentFormat::Jfm => markdown_to_validated_adf(content)?,
+        ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
 
@@ -4090,6 +4094,136 @@ mod tests {
             assert!(message.contains("`page_id` is 999"), "{message}");
             assert!(message.contains("allow_mismatch"), "{message}");
             assert!(sent.is_empty());
+        }
+    }
+
+    /// A document saved with CRLF line endings, a byte-order mark or a leading
+    /// blank line is still a document, so it gets the same page checks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_reads_a_resaved_document_as_a_document() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mock_page(&server, "12345").await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let own = format!("---\n{OWN_PAGE}\n---\n\nBody\n").replace("INSTANCE", &server.uri());
+        let other = own.replace("'12345'", "'999'");
+        let resaved = |doc: &str| {
+            let crlf = doc.replace('\n', "\r\n");
+            [format!("\u{feff}{doc}"), format!("\n{doc}"), crlf]
+        };
+
+        for content in resaved(&other) {
+            let err =
+                run_confluence_write("12345", &content, ContentFormat::Jfm, false, false, false)
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("`page_id` is 999"), "{err}");
+        }
+        for content in resaved(&own) {
+            run_confluence_write("12345", &content, ContentFormat::Jfm, false, false, false)
+                .await
+                .unwrap();
+        }
+
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 3);
+        for update in sent {
+            assert_eq!(update["title"], "New Title");
+            assert_eq!(sent_adf(&update), paragraph_adf("Body"));
+        }
+    }
+
+    /// The ADF a request carries under `body.value`, without the `localId`s.
+    fn sent_adf(request: &serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(request["body"]["value"].as_str().unwrap()).unwrap()
+    }
+
+    fn paragraph_adf(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]
+        })
+    }
+
+    #[test]
+    fn parse_page_content_drops_a_bom_from_raw_markdown() {
+        let content = parse_page_content("\u{feff}# Hello", ContentFormat::Jfm).unwrap();
+        assert!(content.frontmatter.is_none());
+        assert_eq!(content.adf.content[0].node_type, "heading");
+    }
+
+    #[tokio::test]
+    async fn comment_tools_send_a_documents_body_without_its_frontmatter() {
+        let server = wiremock::MockServer::start().await;
+        mock_page_with_anchor(&server, "12345", "the anchored phrase").await;
+        for endpoint in [
+            "/wiki/api/v2/footer-comments",
+            "/wiki/api/v2/inline-comments",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "c9"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/c9"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": "{}"}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/c9"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c9"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let document = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: T\nspace_key: ENG\n---\n\nBody\n";
+        let api = phase2d_mock_api(&server);
+        add_comment_result(&api, "12345", document).await.unwrap();
+        add_inline_comment_result(&api, "12345", document, "the anchored phrase", None)
+            .await
+            .unwrap();
+        edit_comment_result(&api, "c9", CommentKind::Footer, document)
+            .await
+            .unwrap();
+
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 3);
+        for request in sent {
+            assert_eq!(sent_adf(&request), paragraph_adf("Body"), "{request}");
         }
     }
 
