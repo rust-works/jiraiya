@@ -397,11 +397,12 @@ pub struct ConfluenceCommentAddInlineParams {
     /// exclusive with `content`.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Exact text on the page that the comment should anchor to.
+    /// Exact text on the page that the comment should anchor to. Text from
+    /// neighbouring blocks is joined with nothing between.
     pub anchor_text: String,
     /// 1-based occurrence to anchor to when `anchor_text` appears more than
-    /// once on the page. Required for ambiguous anchors; rejected if out of
-    /// range.
+    /// once on the page, not counting code blocks, which cannot hold comments.
+    /// Required for ambiguous anchors; rejected if out of range.
     #[serde(default)]
     pub match_index: Option<usize>,
 }

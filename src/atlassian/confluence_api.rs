@@ -70,6 +70,7 @@ use crate::atlassian::confluence_types::{
     PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
 
@@ -1373,7 +1374,9 @@ impl ConfluenceApi {
     }
 
     /// Resolves an inline-comment anchor by counting `anchor_text` occurrences
-    /// in the live page body.
+    /// in the live page body the way Confluence does: outside code blocks,
+    /// across block boundaries with nothing between, and including matches that
+    /// overlap.
     ///
     /// `match_index_1based` is what the user typed (1-based) and is `None` if
     /// they omitted the flag. The returned [`InlineAnchor`] is ready to hand to
@@ -1381,7 +1384,7 @@ impl ConfluenceApi {
     ///
     /// # Errors
     ///
-    /// - The anchor text does not appear on the page.
+    /// - The anchor text does not appear on the page, or only in a code block.
     /// - The text appears more than once and no `--match-index` was supplied.
     /// - The supplied `--match-index` is outside `1..=match_count`.
     pub async fn resolve_anchor(
@@ -1392,16 +1395,19 @@ impl ConfluenceApi {
     ) -> Result<InlineAnchor> {
         let page = self.get_content(page_id).await?;
 
-        let plain = match &page.body_adf {
-            Some(adf_value) => {
-                let adf: AdfDocument = serde_json::from_value(adf_value.clone())
-                    .context("Failed to parse page ADF for anchor resolution")?;
-                crate::atlassian::convert::adf_to_plain_text(&adf)
-            }
-            None => String::new(),
+        let adf: AdfDocument = match page.body_adf {
+            Some(value) => serde_json::from_value(value)
+                .context("Failed to parse page ADF for anchor resolution")?,
+            None => AdfDocument::new(),
         };
 
-        let match_count = count_non_overlapping(&plain, anchor_text);
+        let match_count = count_occurrences(&selectable_text(&adf), anchor_text);
+        if match_count == 0 && code_block_contains(&adf, anchor_text) {
+            anyhow::bail!(
+                "anchor text {anchor_text:?} appears only in a code block on page {page_id}; \
+                 Confluence cannot attach an inline comment to code"
+            );
+        }
         resolve_anchor_indices(anchor_text, match_count, match_index_1based, page_id)
     }
 
@@ -2133,7 +2139,7 @@ fn percent_decode(s: &str) -> String {
 /// - Numeric (`"5"`) — that exact version; must be present in `versions`.
 /// - ISO 8601 date or timestamp — the most recent version created at or before
 ///   it. Detected when the input contains `-` or `T`; see
-///   [`parse_version_date`] for how one without a time or offset is read.
+///   `parse_version_date` for how one without a time or offset is read.
 ///
 /// `relative_to` anchors `"previous"` and `"v-N"`. Pass the resolved `to`
 /// version when resolving `from`, so `previous` always means "one before
@@ -2214,22 +2220,6 @@ fn offset_from(anchor: u32, offset: u32, versions: &[PageVersion]) -> Result<u32
     Ok(target)
 }
 
-/// Counts non-overlapping occurrences of `needle` in `haystack`.
-///
-/// An empty `needle` returns 0 so anchor resolution rejects it as "not found".
-fn count_non_overlapping(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let mut count = 0;
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        count += 1;
-        start += pos + needle.len();
-    }
-    count
-}
-
 /// Picks an [`InlineAnchor`] match index given the live page's match count
 /// and the user's 1-based `--match-index` (if any).
 ///
@@ -2245,7 +2235,8 @@ fn resolve_anchor_indices(
     if match_count == 0 {
         anyhow::bail!(
             "anchor text {anchor_text:?} not found on page {page_id}; \
-             cannot create inline comment"
+             cannot create inline comment. Text in code blocks does not count, and text from \
+             neighbouring blocks is joined with nothing between"
         );
     }
     let index = if let Some(i) = match_index_1based {
@@ -2308,36 +2299,94 @@ mod tests {
         assert_eq!(CommentKind::Inline.to_string(), "inline");
     }
 
-    // ── count_non_overlapping ──────────────────────────────────────
-
-    #[test]
-    fn count_non_overlapping_no_matches() {
-        assert_eq!(count_non_overlapping("hello world", "foo"), 0);
-    }
-
-    #[test]
-    fn count_non_overlapping_single_match() {
-        assert_eq!(count_non_overlapping("hello world", "world"), 1);
-    }
-
-    #[test]
-    fn count_non_overlapping_multiple_matches() {
-        assert_eq!(count_non_overlapping("foo bar foo baz foo", "foo"), 3);
-    }
-
-    #[test]
-    fn count_non_overlapping_is_non_overlapping() {
-        // "aa" in "aaaa" should be 2, not 3.
-        assert_eq!(count_non_overlapping("aaaa", "aa"), 2);
-    }
-
-    #[test]
-    fn count_non_overlapping_empty_needle_is_zero() {
-        // Anchor resolution must treat an empty anchor as "not found".
-        assert_eq!(count_non_overlapping("anything", ""), 0);
-    }
-
     // ── resolve_anchor_indices ─────────────────────────────────────
+
+    /// Mounts page `12345` holding `content`, and its space.
+    async fn mock_anchor_page(content: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        let adf = serde_json::json!({"version": 1, "type": "doc", "content": content});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "T", "status": "current", "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": adf.to_string()}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A paragraph, a code block and a paragraph that all say `apple`.
+    fn prose_around_code() -> serde_json::Value {
+        let block = |kind: &str, text: &str| serde_json::json!({"type": kind, "content": [{"type": "text", "text": text}]});
+        serde_json::json!([
+            block("paragraph", "apple one."),
+            block("codeBlock", "let apple = only_here;"),
+            block("paragraph", "apple two"),
+        ])
+    }
+
+    async fn resolve(
+        server: &wiremock::MockServer,
+        text: &str,
+        match_index: Option<usize>,
+    ) -> Result<InlineAnchor> {
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        ConfluenceApi::new(client)
+            .resolve_anchor("12345", text, match_index)
+            .await
+    }
+
+    #[tokio::test]
+    async fn inline_comment_counts_matches_outside_code_blocks_only() {
+        let server = mock_anchor_page(prose_around_code()).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "inlineCommentProperties": {
+                    "textSelection": "apple",
+                    "textSelectionMatchCount": 2,
+                    "textSelectionMatchIndex": 1
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let anchor = resolve(&server, "apple", Some(2)).await.unwrap();
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let adf = crate::atlassian::adf_validated::markdown_to_validated_adf("c").unwrap();
+        ConfluenceApi::new(client)
+            .add_inline_page_comment("12345", &adf, &anchor)
+            .await
+            .unwrap();
+
+        let err = resolve(&server, "only_here", None).await.unwrap_err();
+        assert!(err.to_string().contains("only in a code block"), "{err}");
+    }
+
+    /// Confluence puts nothing between blocks.
+    #[tokio::test]
+    async fn inline_comment_matches_run_across_blocks_without_a_separator() {
+        let server = mock_anchor_page(prose_around_code()).await;
+        let anchor = resolve(&server, "one.apple", None).await.unwrap();
+        assert_eq!((anchor.match_count, anchor.match_index), (1, 0));
+
+        let err = resolve(&server, "one. apple", None).await.unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
 
     #[test]
     fn resolve_anchor_indices_not_found_errors() {

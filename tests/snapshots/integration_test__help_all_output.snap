@@ -318,7 +318,7 @@ Arguments:
 Options:
       --format <FORMAT>            Input format [default: jfm] [possible values: jfm, adf]
       --anchor-text <ANCHOR_TEXT>  Exact text on the page that the comment should anchor to
-      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page. Required for ambiguous anchors; rejected if out of range
+      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page, not counting code blocks, which cannot hold comments. Required for ambiguous anchors; rejected if out of range
   -h, --help                       Print help (see more with '--help')
 
 

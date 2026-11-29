@@ -33,7 +33,6 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceComment;
-use crate::atlassian::convert::adf_to_plain_text;
 
 // ── Drift classification ────────────────────────────────────────────
 
@@ -79,12 +78,13 @@ pub struct CommentDrift {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_anchored_text: Option<String>,
     /// A suggested new anchor for a drifted/lost comment: the original
-    /// selection, when it still appears verbatim in the current page text.
+    /// selection, when [`reanchor_inline_comment`] can still find it.
     /// `None` when it no longer appears (low confidence — a human should pick).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_new_anchor: Option<String>,
-    /// How many times `suggested_new_anchor` appears in the current page text
-    /// (so the caller can pass a match index to [`reanchor_inline_comment`]).
+    /// How many occurrences of `suggested_new_anchor` the comment can be moved
+    /// to (so the caller can pass a match index to
+    /// [`reanchor_inline_comment`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_match_count: Option<usize>,
 }
@@ -122,7 +122,6 @@ pub async fn audit_inline_comments(
     page_id: &str,
 ) -> Result<Vec<CommentDrift>> {
     let (doc, _) = fetch_page_adf(api, page_id).await?;
-    let plain = adf_to_plain_text(&doc);
     let comments = api.get_page_inline_comments(page_id).await?;
     let mut originals = original_selections(api, page_id, &comments).await?;
 
@@ -140,7 +139,7 @@ pub async fn audit_inline_comments(
         let (suggested_new_anchor, suggested_match_count) = match status {
             DriftStatus::Ok | DriftStatus::Torn => (None, None),
             DriftStatus::MarkLost | DriftStatus::Drifted => {
-                let count = count_non_overlapping(&plain, &original);
+                let count = count_anchor_occurrences(&doc, &original);
                 if !original.is_empty() && count > 0 {
                     (Some(original.clone()), Some(count))
                 } else {
@@ -472,7 +471,8 @@ struct ApplyState {
 /// formatting (e.g. `the **bold** word`) is matched within its inline container
 /// and the covered runs are split at the match boundaries and re-marked. A
 /// selection that crosses a non-text inline node or a block boundary is not
-/// matched (it is not a contiguous run) and yields a "not found" error.
+/// matched (it is not a contiguous run) and yields a "not found" error. So is
+/// text in a code block, which cannot bear the mark.
 ///
 /// `match_index` (1-based) selects which occurrence to annotate; `None` requires
 /// the anchor to be unique.
@@ -490,7 +490,8 @@ fn apply_annotation(
     if total == 0 {
         bail!(
             "anchor text {anchor_text:?} was not found as a contiguous run of text on the page; \
-             it may span a formatting or block boundary — choose a phrase that appears intact"
+             it may span a formatting or block boundary, or be in a code block, which cannot \
+             hold a comment — choose a phrase that appears intact"
         );
     }
 
@@ -523,7 +524,7 @@ fn apply_annotation(
 }
 
 fn apply_in_node(node: &mut AdfNode, state: &mut ApplyState) {
-    if state.applied {
+    if state.applied || is_code_block(node) {
         return;
     }
     if let Some(content) = &mut node.content {
@@ -578,17 +579,13 @@ fn flush_span(span: &mut Vec<AdfNode>, state: &mut ApplyState, out: &mut Vec<Adf
 
     // Count occurrences in document order until we reach the target.
     let mut target_range: Option<(usize, usize)> = None;
-    let mut search_from = 0;
-    while let Some(pos) = combined[search_from..].find(&state.anchor) {
-        let match_start = search_from + pos;
-        let match_end = match_start + state.anchor.len();
+    for match_start in match_starts(&combined, &state.anchor) {
         state.current += 1;
         if state.current == state.target {
-            target_range = Some((match_start, match_end));
+            target_range = Some((match_start, match_start + state.anchor.len()));
             state.applied = true;
             break;
         }
-        search_from = match_end;
     }
 
     match target_range {
@@ -664,24 +661,72 @@ fn count_in_children(children: &[AdfNode], anchor: &str, total: &mut usize) {
             span.push_str(child.text.as_deref().unwrap_or(""));
         } else {
             if !span.is_empty() {
-                *total += count_non_overlapping(&span, anchor);
+                *total += count_occurrences(&span, anchor);
                 span.clear();
             }
             count_in_children_of(child, anchor, total);
         }
     }
     if !span.is_empty() {
-        *total += count_non_overlapping(&span, anchor);
+        *total += count_occurrences(&span, anchor);
     }
 }
 
 fn count_in_children_of(node: &AdfNode, anchor: &str, total: &mut usize) {
-    if let Some(content) = &node.content {
+    if let Some(content) = node.content.as_ref().filter(|_| !is_code_block(node)) {
         count_in_children(content, anchor, total);
     }
 }
 
+// ── Selecting text for a new comment ────────────────────────────────
+
+/// The text Confluence searches for the selection of a new inline comment:
+/// every text node outside code blocks, in document order, with nothing in
+/// between, so that a selection can run from one block into the next. What a
+/// node says only in its attributes (a status, a mention, an expand's title) is
+/// no part of it. Confluence refuses a comment whose count of matches differs
+/// from its own.
+pub(crate) fn selectable_text(doc: &AdfDocument) -> String {
+    let mut text = String::new();
+    for node in &doc.content {
+        collect_selectable_text(node, &mut text);
+    }
+    text
+}
+
+fn collect_selectable_text(node: &AdfNode, out: &mut String) {
+    if is_code_block(node) {
+        return;
+    }
+    if is_text_node(node) {
+        out.push_str(node.text.as_deref().unwrap_or_default());
+    }
+    for child in node.content.iter().flatten() {
+        collect_selectable_text(child, out);
+    }
+}
+
+/// Whether `needle` appears in one of the document's code blocks.
+pub(crate) fn code_block_contains(doc: &AdfDocument, needle: &str) -> bool {
+    fn contains(node: &AdfNode, needle: &str) -> bool {
+        let children = node.content.iter().flatten();
+        if is_code_block(node) {
+            let code: String = children.filter_map(|c| c.text.as_deref()).collect();
+            return code.contains(needle);
+        }
+        node.content
+            .iter()
+            .flatten()
+            .any(|child| contains(child, needle))
+    }
+    doc.content.iter().any(|node| contains(node, needle))
+}
+
 // ── Small predicates / string utilities ─────────────────────────────
+
+fn is_code_block(node: &AdfNode) -> bool {
+    node.node_type == "codeBlock"
+}
 
 fn is_text_node(node: &AdfNode) -> bool {
     node.node_type == "text" && node.text.is_some()
@@ -711,18 +756,20 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Counts non-overlapping occurrences of `needle` in `haystack`.
-fn count_non_overlapping(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let mut count = 0;
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        count += 1;
-        start += pos + needle.len();
-    }
-    count
+/// The byte offsets at which `needle` starts in `haystack`, including matches
+/// that overlap (`aa` is in `aaa` twice), as Confluence counts them. An empty
+/// needle matches nowhere.
+fn match_starts<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .char_indices()
+        .map(|(start, _)| start)
+        .filter(move |&start| !needle.is_empty() && haystack[start..].starts_with(needle))
+}
+
+/// Counts the occurrences of `needle` in `haystack`, as [`match_starts`] finds
+/// them.
+pub(crate) fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    match_starts(haystack, needle).count()
 }
 
 #[cfg(test)]
@@ -1612,8 +1659,60 @@ mod tests {
     }
 
     #[test]
-    fn count_non_overlapping_empty_needle_is_zero() {
-        assert_eq!(count_non_overlapping("abc", ""), 0);
+    fn count_occurrences_includes_overlapping_matches() {
+        assert_eq!(count_occurrences("aaaa", "aa"), 3);
+        assert_eq!(count_occurrences("one two one", "one"), 2);
+        assert_eq!(count_occurrences("\u{e9}\u{e9}\u{e9}", "\u{e9}\u{e9}"), 2);
+        assert_eq!(count_occurrences("abc", "abcd"), 0);
+        assert_eq!(count_occurrences("abc", ""), 0);
+    }
+
+    #[test]
+    fn selectable_text_is_all_text_outside_code_blocks() {
+        let d: AdfDocument = serde_json::from_value(serde_json::json!({
+            "version": 1, "type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "a "},
+                    {"type": "status", "attrs": {"text": "S", "color": "blue"}},
+                    {"type": "text", "text": " b", "marks": [{"type": "code"}]},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "c"}
+                ]},
+                {"type": "codeBlock", "content": [{"type": "text", "text": "code"}]},
+                {"type": "expand", "attrs": {"title": "T"}, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "d"}]},
+                    {"type": "codeBlock", "content": [{"type": "text", "text": "nested"}]}
+                ]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "e"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(selectable_text(&d), "a  bcde");
+        assert!(code_block_contains(&d, "nest"));
+        assert!(!code_block_contains(&d, "a "));
+    }
+
+    #[test]
+    fn apply_annotation_skips_code_blocks_and_counts_overlaps() {
+        let mut d = doc(vec![vec![AdfNode::text("aaa")]]);
+        d.content.insert(0, AdfNode::code_block(None, "aa in code"));
+        assert_eq!(count_anchor_occurrences(&d, "aa"), 2);
+        apply_annotation(&mut d, "aa", Some(2), "aaa-id").unwrap();
+
+        assert!(collect_runs_in(&d.content[0], "aaa-id").is_empty());
+        let runs = d.content[1].content.as_ref().unwrap();
+        assert_eq!(runs[0].text.as_deref(), Some("a"));
+        assert_eq!(runs[1].text.as_deref(), Some("aa"));
+        assert!(has_annotation(&runs[1], "aaa-id"));
+
+        let err = apply_annotation(&mut d, "in code", None, "x").unwrap_err();
+        assert!(err.to_string().contains("code block"), "{err}");
+    }
+
+    fn collect_runs_in(node: &AdfNode, marker: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_runs_in_node(node, marker, &mut out);
+        out
     }
 
     #[test]
