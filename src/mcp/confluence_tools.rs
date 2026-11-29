@@ -1985,7 +1985,7 @@ impl JiraiyaServer {
                        returns every comment; the default is 25, and a leading YAML \
                        comment says when some are left out. Each comment has its \
                        original `author` and `created` time, its `version`, \
-                       `updated`/`updated_by` once changed, and Confluence's \
+                       `updated`/`updated_by` once edited, and Confluence's \
                        `resolution_status`. Inline comments include their \
                        `inline_marker_ref` and `inline_original_selection` (the \
                        highlight as Confluence stores it, which it can rewrite on a \

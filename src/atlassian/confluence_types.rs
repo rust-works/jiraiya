@@ -509,8 +509,8 @@ pub struct ConfluenceComment {
     /// Current version number, which an edit can be made conditional on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
-    /// When the comment was last changed (its body, or whether it is
-    /// resolved). `None` for a comment that never was.
+    /// When the latest version was made, for a comment edited since it was
+    /// written. Resolving a comment does not make a new version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
     /// Account ID of whoever made that change.
