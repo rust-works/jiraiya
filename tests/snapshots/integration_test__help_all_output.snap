@@ -219,7 +219,7 @@ Arguments:
 
 Options:
       --filename <FILENAME>  Renames the attachment. Without it the attachment keeps its current name
-      --comment <COMMENT>    Optional version comment recorded with the new version
+      --comment <COMMENT>    Comment recorded with the new version, shown as the attachment's description. Without it the current one is kept; `""` clears it
       --minor-edit           Marks the new version as a minor edit
   -h, --help                 Print help
 

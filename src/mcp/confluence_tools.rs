@@ -21,10 +21,10 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{check_label_name, ConfluenceApi};
+use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
-    MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
+    CopiedPage, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -585,7 +585,8 @@ pub struct ConfluenceAttachmentUpdateParams {
     /// attachment on the page is refused.
     #[serde(default)]
     pub filename: Option<String>,
-    /// Optional version comment recorded with the new version.
+    /// Comment recorded with the new version, shown as the attachment's
+    /// description. Without it the current one is kept; `""` clears it.
     #[serde(default)]
     pub comment: Option<String>,
     /// Marks the new version as a minor edit. Defaults to false.
@@ -1295,12 +1296,12 @@ pub async fn add_labels_result(api: &ConfluenceApi, id: &str, labels: &[String])
         anyhow::bail!("`labels` must contain at least one label");
     }
 
-    api.add_labels(id, labels).await?;
+    let added = api.add_labels(id, labels).await?;
     let result = MutationResult {
         ok: true,
-        message: format!("Added {} label(s) to page {id}.", labels.len()),
+        message: format!("Added {} label(s) to page {id}.", added.len()),
         id,
-        labels,
+        labels: &added,
     };
     to_yaml(&result)
 }
@@ -1321,20 +1322,39 @@ pub async fn remove_labels_result(
         );
     }
 
-    for label in labels {
-        check_label_name(label)?;
-    }
-    for label in labels {
-        api.remove_label(id, label).await?;
-    }
+    let removed = api.remove_labels(id, labels).await?;
 
     let result = MutationResult {
         ok: true,
-        message: format!("Removed {} label(s) from page {id}.", labels.len()),
+        message: format!("Removed {} label(s) from page {id}.", removed.len()),
         id,
-        labels,
+        labels: &removed,
     };
     to_yaml(&result)
+}
+
+/// Copies a page and returns YAML naming the new one, with the title it got.
+async fn copy_result(
+    api: &ConfluenceApi,
+    page_id: &str,
+    parent_id: &str,
+    title: &str,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct CopyResult<'a> {
+        #[serde(flatten)]
+        copy: CopiedPage,
+        /// Present when Confluence changed the title.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requested_title: Option<&'a str>,
+    }
+
+    let copy = api.copy_page(page_id, parent_id, title).await?;
+    let changed = copy.title.as_deref().is_some_and(|stored| stored != title);
+    to_yaml(&CopyResult {
+        copy,
+        requested_title: changed.then_some(title),
+    })
 }
 
 /// Builds the YAML output for the `confluence_user_search` tool.
@@ -1758,7 +1778,9 @@ impl JiraiyaServer {
         description = "Copy a single Confluence page under a destination parent page \
                        (`parent_id`), giving the copy `title`. Carries the source page's \
                        attachments, labels, and properties (not its restrictions). Single-page \
-                       copy only. Returns YAML with the new page id. Mirrors `jiraiya \
+                       copy only. Returns YAML with the new page's id and title; if \
+                       Confluence changed the title, as it does one already taken, \
+                       `requested_title` is the one asked for. Mirrors `jiraiya \
                        confluence copy`."
     )]
     pub async fn confluence_copy(
@@ -1768,10 +1790,7 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            let new_id = api
-                .copy_page(&params.page_id, &params.parent_id, &params.title)
-                .await?;
-            to_yaml(&serde_json::json!({ "id": new_id }))
+            copy_result(&api, &params.page_id, &params.parent_id, &params.title).await
         })
         .await
         .map_err(tool_error)?;
@@ -6780,6 +6799,33 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn copy_result_names_the_requested_title_only_when_it_changed() {
+        for (stored, changed) in [("Report", false), ("Report (2)", true)] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "2", "title": stored})),
+                )
+                .mount(&server)
+                .await;
+
+            let yaml = copy_result(&phase2d_mock_api(&server), "1", "3", "Report")
+                .await
+                .unwrap();
+
+            let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+            assert_eq!(value["id"].as_str(), Some("2"), "{yaml}");
+            assert_eq!(value["title"].as_str(), Some(stored), "{yaml}");
+            assert_eq!(
+                value["requested_title"].as_str().is_some(),
+                changed,
+                "{yaml}"
+            );
+        }
     }
 
     // ── search_users_yaml ──────────────────────────────────────────

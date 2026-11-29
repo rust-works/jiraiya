@@ -67,7 +67,8 @@ pub struct UpdateCommand {
     #[arg(long)]
     pub filename: Option<String>,
 
-    /// Optional version comment recorded with the new version.
+    /// Comment recorded with the new version, shown as the attachment's
+    /// description. Without it the current one is kept; `""` clears it.
     #[arg(long)]
     pub comment: Option<String>,
 

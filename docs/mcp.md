@@ -247,6 +247,22 @@ names without regard to case, so a name the page already has, in any case, is
 refused before anything is sent: `confluence_attachment_update` adds a version.
 The CLI's `confluence attachment upload` and `update` behave the same way.
 
+### Labels, copies, moves and attachment versions
+
+These behave as the CLI does:
+
+- `confluence_label_add` returns the labels as Confluence stores them
+  (lowercased), and refuses a name with a space or a comma, which Confluence
+  would split into several labels.
+- `confluence_label_remove` tries every label. If any cannot be removed, the
+  error says which were removed and which were not.
+- `confluence_copy` returns the title of the new page. Confluence renames a
+  copy whose title is taken, and `requested_title` then gives the one asked for.
+- `confluence_move` succeeds once the page has moved: if the new position cannot
+  be read back, the result carries a `warning` instead of those fields.
+- `confluence_attachment_update` keeps the attachment's comment (shown as its
+  description) unless `comment` is given; an empty one clears it.
+
 ### `dry_run: true`
 
 These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
