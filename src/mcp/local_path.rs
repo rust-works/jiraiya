@@ -7,10 +7,12 @@
 //! directory. The result is absolute, so a message that names it tells the
 //! assistant exactly which file was meant.
 //!
-//! Used by `output_file` on read tools ([`super::output_file`]) and by the
-//! `*_path` body parameters on write tools ([`super::content_input`]). The
-//! attachment upload and download paths (`file_path`, `file_paths`,
-//! `output_path`, `output_dir`) do not use it yet: they are taken as given.
+//! Every MCP parameter that names a local file or directory goes through it:
+//! `output_file` on read tools ([`super::output_file`]), the `*_path` body
+//! parameters on write tools ([`super::content_input`]), and the attachment
+//! upload and download paths (`file_paths` and `output_dir` in
+//! [`super::jira_tools`]; `file_path`, `output_path` and `output_dir` in
+//! [`super::confluence_tools`]).
 
 use std::path::{Path, PathBuf};
 

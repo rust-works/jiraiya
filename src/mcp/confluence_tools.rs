@@ -54,6 +54,7 @@ use crate::utils::path::attachment_filename;
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
+use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
 
@@ -402,8 +403,10 @@ pub struct ConfluenceDownloadParams {
     /// Space key to download from — every top-level page becomes a root.
     #[serde(default)]
     pub space: Option<String>,
-    /// Target directory for downloaded files. Defaults to a fresh temp
-    /// directory, which is left in place; the summary reports the path used.
+    /// Target directory for downloaded files. A leading `~` names the home
+    /// directory and a relative path resolves against the server's working
+    /// directory. Defaults to a fresh temp directory, which is left in place;
+    /// the summary reports the absolute path used.
     #[serde(default)]
     pub output_dir: Option<String>,
     /// Only download pages whose title contains this substring (case-insensitive).
@@ -731,8 +734,9 @@ pub struct ConfluenceUserGetParams {
 pub struct ConfluenceAttachmentUploadParams {
     /// Confluence page ID to attach the file to.
     pub page_id: String,
-    /// Local filesystem path to the file to upload. Streamed from disk
-    /// (never fully buffered in memory).
+    /// Local filesystem path to the file to upload. A leading `~` names the
+    /// home directory and a relative path resolves against the server's
+    /// working directory. Streamed from disk (never fully buffered in memory).
     pub file_path: String,
     /// Override the filename used in Confluence (defaults to the local
     /// basename). A name the page already has, in any case, is refused: use
@@ -754,8 +758,10 @@ pub struct ConfluenceAttachmentUpdateParams {
     pub page_id: String,
     /// Attachment ID to update (from `confluence_attachment_list`).
     pub attachment_id: String,
-    /// Local filesystem path whose contents become the new version. Streamed
-    /// from disk (never fully buffered in memory).
+    /// Local filesystem path whose contents become the new version. A leading
+    /// `~` names the home directory and a relative path resolves against the
+    /// server's working directory. Streamed from disk (never fully buffered in
+    /// memory).
     pub file_path: String,
     /// Renames the attachment. Without it the attachment keeps its current
     /// name, whatever the local file is called. A name already used by another
@@ -790,10 +796,12 @@ pub struct ConfluenceAttachmentListParams {
 pub struct ConfluenceAttachmentDownloadParams {
     /// Attachment ID (from `confluence_attachment_list`).
     pub attachment_id: String,
-    /// Destination path on the MCP server's filesystem. If omitted, the file
-    /// is written to a fresh temp directory whose path is returned in the
-    /// result so the assistant can read it via the filesystem tool. If this
-    /// names an existing directory, the file is written inside it under the
+    /// Destination path on the MCP server's filesystem. A leading `~` names
+    /// the home directory and a relative path resolves against the server's
+    /// working directory. If omitted, the file is written to a fresh temp
+    /// directory. The result gives the absolute path written, so the
+    /// assistant can read it via the filesystem tool. If this names an
+    /// existing directory, the file is written inside it under the
     /// attachment's filename.
     #[serde(default)]
     pub output_path: Option<String>,
@@ -1161,11 +1169,12 @@ fn build_download_summary(
     serde_norway::to_string(&summary).context("Failed to serialize download summary")
 }
 
-/// Resolves the download output directory, creating a temp directory when
+/// Resolves the download output directory to an absolute path with
+/// [`resolve_local_path`] and creates it, or creates a temp directory when
 /// omitted. That directory holds the result, so it is never removed.
 fn resolve_output_dir(requested: Option<String>) -> Result<PathBuf> {
     if let Some(raw) = requested {
-        let path = PathBuf::from(raw);
+        let path = resolve_local_path(&raw, "output_dir")?;
         std::fs::create_dir_all(&path)
             .with_context(|| format!("Failed to create output dir {}", path.display()))?;
         Ok(path)
@@ -1732,6 +1741,9 @@ pub async fn get_users_yaml(client: &AtlassianClient, account_ids: &[String]) ->
 }
 
 /// Uploads a file as an attachment and returns YAML for the resulting attachment.
+///
+/// `file_path` is resolved with [`resolve_local_path`], so a file that cannot
+/// be read is reported by its absolute path.
 pub async fn upload_attachment_result(
     api: &ConfluenceApi,
     page_id: &str,
@@ -1740,14 +1752,16 @@ pub async fn upload_attachment_result(
     comment: Option<&str>,
     minor_edit: bool,
 ) -> Result<String> {
-    let path = std::path::Path::new(file_path);
+    let path = resolve_local_path(file_path, "file_path")?;
     let attachment = api
-        .upload_attachment(page_id, path, filename, comment, minor_edit)
+        .upload_attachment(page_id, &path, filename, comment, minor_edit)
         .await?;
     to_yaml(&attachment)
 }
 
 /// Uploads a new binary version of an existing attachment and returns YAML.
+///
+/// `file_path` is resolved as for [`upload_attachment_result`].
 #[allow(clippy::too_many_arguments)]
 pub async fn update_attachment_result(
     api: &ConfluenceApi,
@@ -1758,9 +1772,9 @@ pub async fn update_attachment_result(
     comment: Option<&str>,
     minor_edit: bool,
 ) -> Result<String> {
-    let path = std::path::Path::new(file_path);
+    let path = resolve_local_path(file_path, "file_path")?;
     let attachment = api
-        .update_attachment(page_id, attachment_id, path, filename, comment, minor_edit)
+        .update_attachment(page_id, attachment_id, &path, filename, comment, minor_edit)
         .await?;
     to_yaml(&attachment)
 }
@@ -1900,8 +1914,9 @@ pub async fn download_attachment_yaml(
 /// Resolves the destination path for a single downloaded attachment.
 ///
 /// With no `output_path`, a fresh temp directory is created and the
-/// attachment's title is written inside it. An `output_path` that names an
-/// existing directory is joined with the title; otherwise it is used verbatim.
+/// attachment's title is written inside it. An `output_path` is first resolved
+/// to an absolute path with [`resolve_local_path`]; one that names an existing
+/// directory is joined with the title, otherwise it is used as the file.
 /// The title is remote-controlled, so it is sanitized to its final path
 /// component (falling back to the attachment ID) before joining.
 fn resolve_attachment_path(
@@ -1910,7 +1925,7 @@ fn resolve_attachment_path(
     attachment_id: &str,
 ) -> Result<PathBuf> {
     if let Some(p) = output_path {
-        let path = PathBuf::from(p);
+        let path = resolve_local_path(p, "output_path")?;
         if path.is_dir() {
             Ok(path.join(attachment_filename(title, attachment_id)))
         } else {
@@ -3035,7 +3050,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Upload a local file as an attachment to a Confluence page. \
                        `file_path` is a path on the MCP server's filesystem (the file is \
-                       streamed from disk, never fully buffered). Optional `filename` \
+                       streamed from disk, never fully buffered): a leading `~` names the home \
+                       directory and a relative path resolves against the server's working \
+                       directory. Optional `filename` \
                        overrides the stored name; `comment` is recorded as a version note; \
                        `minor_edit` (default false) marks the upload as minor. \
                        Fails without uploading if the page already has an attachment with \
@@ -3067,7 +3084,8 @@ impl JiraiyaServer {
         description = "Upload a new binary version of an EXISTING Confluence attachment (by \
                        `page_id` + `attachment_id` from `confluence_attachment_list`), bumping \
                        its version instead of creating a second attachment. `file_path` is a path \
-                       on the MCP server's filesystem (streamed from disk). The attachment keeps \
+                       on the MCP server's filesystem (streamed from disk), resolved as for \
+                       `confluence_attachment_upload`. The attachment keeps \
                        its name unless `filename` renames it. Fails without uploading if the \
                        attachment is not on `page_id`, or another attachment there has its current \
                        or new name. \
@@ -3122,10 +3140,11 @@ impl JiraiyaServer {
     /// Downloads an attachment binary by ID to disk.
     #[tool(
         description = "Download a Confluence attachment by ID to disk. Returns YAML \
-                       metadata (id, title, media_type, bytes, on-disk path). If \
+                       metadata (id, title, media_type, bytes, absolute on-disk path). A \
+                       leading `~` in `output_path` names the home directory and a relative \
+                       path resolves against the server's working directory. If \
                        `output_path` is omitted, the file is written to a fresh temp \
-                       directory whose path is in the result; the assistant can then \
-                       read it via the filesystem tool. Fails without downloading if the \
+                       directory; the assistant can then read it via the filesystem tool. Fails without downloading if the \
                        destination file exists, unless `overwrite` is true. Mirrors \
                        `jiraiya confluence attachment download`."
     )]
@@ -6584,6 +6603,213 @@ mod tests {
     fn resolve_attachment_path_explicit_file_used_verbatim() {
         let path = resolve_attachment_path(Some("/tmp/foo/bar.bin"), "x.txt", "att-1").unwrap();
         assert_eq!(path, PathBuf::from("/tmp/foo/bar.bin"));
+    }
+
+    #[test]
+    fn resolve_attachment_path_resolves_a_relative_path_against_the_working_directory() {
+        let path = resolve_attachment_path(Some("no-such-dir/out.bin"), "x.txt", "att-1").unwrap();
+        assert_eq!(
+            path,
+            std::env::current_dir().unwrap().join("no-such-dir/out.bin")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_attachment_path_expands_a_leading_tilde() {
+        let home = crate::test_support::HomeGuard::new();
+        let resolve = |path| resolve_attachment_path(Some(path), "x.txt", "att-1").unwrap();
+        assert_eq!(resolve("~/out.bin"), home.path().join("out.bin"));
+        // `~` alone names the home directory, which exists, so the title is
+        // joined to it.
+        assert_eq!(resolve("~"), home.path().join("x.txt"));
+    }
+
+    #[test]
+    fn resolve_attachment_path_names_the_parameter_of_an_invalid_path() {
+        let error = resolve_attachment_path(Some(""), "x.txt", "att-1").unwrap_err();
+        assert!(error.to_string().contains("Invalid output_path"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_output_dir_creates_a_tilde_path_under_the_home_directory() {
+        let home = crate::test_support::HomeGuard::new();
+        let path = resolve_output_dir(Some("~/pages".to_string())).unwrap();
+        assert_eq!(path, home.path().join("pages"));
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn resolve_output_dir_names_the_parameter_of_an_invalid_path() {
+        let error = resolve_output_dir(Some(String::new())).unwrap_err();
+        assert!(error.to_string().contains("Invalid output_dir"), "{error}");
+    }
+
+    /// Mounts attachment `att-1`, `diagram.png`, and its bytes `PNGDATA`.
+    async fn mount_diagram_attachment(srv: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/attachments/att-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1",
+                    "title": "diagram.png",
+                    "mediaType": "image/png",
+                    "downloadLink": "/download/attachments/12345/diagram.png"
+                })),
+            )
+            .mount(srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/download/attachments/12345/diagram.png",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"PNGDATA".to_vec()))
+            .mount(srv)
+            .await;
+    }
+
+    /// A `~` `output_path` writes under the home directory, reports the
+    /// absolute path, and still refuses to replace the file without
+    /// `overwrite`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn download_attachment_yaml_expands_a_tilde_output_path() {
+        let home = crate::test_support::HomeGuard::new();
+        let srv = wiremock::MockServer::start().await;
+        mount_diagram_attachment(&srv).await;
+        let api = ConfluenceApi::new(AtlassianClient::new(&srv.uri(), "u@t.com", "tok").unwrap());
+        let expected = home.path().join("out.png");
+
+        let yaml = download_attachment_yaml(&api, "att-1", Some("~/out.png"), false)
+            .await
+            .unwrap();
+        let result: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(result["path"].as_str(), expected.to_str());
+        assert_eq!(std::fs::read(&expected).unwrap(), b"PNGDATA");
+
+        std::fs::write(&expected, b"mine").unwrap();
+        let error = download_attachment_yaml(&api, "att-1", Some("~/out.png"), false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&expected.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&expected).unwrap(), b"mine");
+
+        download_attachment_yaml(&api, "att-1", Some("~/out.png"), true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&expected).unwrap(), b"PNGDATA");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_attachment_result_reads_a_tilde_path_from_the_home_directory() {
+        let home = crate::test_support::HomeGuard::new();
+        std::fs::write(home.path().join("x.txt"), b"from home").unwrap();
+        let srv = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_attachments(&srv, "12345", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/child/attachment",
+            ))
+            .and(wiremock::matchers::body_string_contains("from home"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "att-1", "title": "x.txt", "version": {"number": 1}}]
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let yaml = upload_attachment_result(
+            &phase2d_mock_api(&srv),
+            "12345",
+            "~/x.txt",
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("att-1"), "{yaml}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_attachment_result_reports_a_missing_tilde_file_by_its_absolute_path() {
+        let home = crate::test_support::HomeGuard::new();
+        let srv = wiremock::MockServer::start().await;
+
+        let error = upload_attachment_result(
+            &phase2d_mock_api(&srv),
+            "12345",
+            "~/missing.txt",
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        let expected = home.path().join("missing.txt");
+        assert!(
+            error.to_string().contains(&expected.display().to_string()),
+            "{error}"
+        );
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_and_update_name_the_parameter_of_an_invalid_path() {
+        let srv = wiremock::MockServer::start().await;
+        let api = phase2d_mock_api(&srv);
+        let upload = upload_attachment_result(&api, "12345", "", None, None, false)
+            .await
+            .unwrap_err();
+        let update = update_attachment_result(&api, "12345", "att-1", "", None, None, false)
+            .await
+            .unwrap_err();
+        for error in [upload, update] {
+            assert!(error.to_string().contains("Invalid file_path"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_attachment_result_reads_a_tilde_path_from_the_home_directory() {
+        let home = crate::test_support::HomeGuard::new();
+        std::fs::write(home.path().join("x.txt"), b"new from home").unwrap();
+        let srv = wiremock::MockServer::start().await;
+        crate::test_support::mount_attachment_on_page(&srv, "att-1", "12345", "x.txt").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/child/attachment/att-1/data",
+            ))
+            .and(wiremock::matchers::body_string_contains("new from home"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "att-1", "title": "x.txt", "version": {"number": 2}
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+
+        let yaml = update_attachment_result(
+            &phase2d_mock_api(&srv),
+            "12345",
+            "att-1",
+            "~/x.txt",
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("att-1"), "{yaml}");
     }
 
     #[test]
@@ -10178,6 +10404,65 @@ mod tests {
         let page = dir.join(summary["pages"][0]["path"].as_str().unwrap());
         assert!(page.is_file(), "{yaml}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A `~` `output_dir` downloads under the home directory, the summary
+    /// reports the absolute directory, and a second download still backs up
+    /// the files it replaces by default.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_download_expands_a_tilde_output_dir_and_keeps_backups() {
+        let home = crate::test_support::HomeGuard::new();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Root", "status": "current", "spaceId": "1"
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/wiki/api/v2/pages/12345/direct-children",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+        )
+        .mount(&srv)
+        .await;
+        wiremock::Mock::given(wiremock::matchers::path("/wiki/api/v2/spaces/1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+        let download = || {
+            server.confluence_download(Parameters(ConfluenceDownloadParams {
+                id: Some("12345".to_string()),
+                space: None,
+                output_dir: Some("~/pages".to_string()),
+                title_filter: None,
+                concurrency: None,
+                max_depth: None,
+                format: None,
+                include_attachments: None,
+                on_conflict: None,
+            }))
+        };
+
+        let result = download().await.unwrap();
+        let summary: serde_norway::Value = serde_norway::from_str(&text_content(&result)).unwrap();
+        let dir = home.path().join("pages");
+        assert_eq!(summary["output_dir"].as_str(), dir.to_str());
+        let page = dir.join(summary["pages"][0]["path"].as_str().unwrap());
+        assert!(page.is_file(), "{summary:?}");
+        assert!(!dir.join(".backups").exists());
+
+        download().await.unwrap();
+        assert!(dir.join(".backups").is_dir());
     }
 
     #[tokio::test(flavor = "current_thread")]
