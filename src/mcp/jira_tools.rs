@@ -348,13 +348,11 @@ pub(crate) async fn board_list_yaml(
     board_type: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let types = board_types(board_type)?;
     let view = if let Some(project) = project {
-        let types = (!types.is_empty()).then(|| types.join(","));
-        client
-            .get_boards(Some(project), types.as_deref(), limit)
-            .await?
+        // `get_boards` reads the types as `board_types` does.
+        client.get_boards(Some(project), board_type, limit).await?
     } else {
+        let types = board_types(board_type)?;
         let cached = cache.boards(client).await?;
         let effective_limit = if limit == 0 {
             usize::MAX
