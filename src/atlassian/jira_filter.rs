@@ -9,6 +9,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_filter_share::{
@@ -395,15 +396,31 @@ impl AtlassianClient {
     /// Adds the filter to the caller's favourites (`PUT
     /// /rest/api/3/filter/{id}/favourite`) or removes it (`DELETE`), and
     /// returns the filter.
+    ///
+    /// Server and Data Center do not set `favourite` through the filter
+    /// itself: their reference points to `PUT` and `DELETE
+    /// /rest/api/1.0/filters/{id}/favourite`, whose answer it does not
+    /// document. That answer is not read; the filter is read again with
+    /// [`Self::get_filter`].
     pub async fn set_filter_favourite(
         &self,
         filter_id: &str,
         favourite: bool,
     ) -> Result<JiraFilter> {
-        self.require_jira_cloud(
-            "Adding or removing a favourite Jira filter",
-            ServerDcGap::CloudOnly,
-        )?;
+        if self.auth_mode() == AuthMode::Bearer {
+            let url = format!(
+                "{}/rest/api/1.0/filters/{}/favourite",
+                self.instance_url(),
+                path_segment("filter ID", filter_id)?
+            );
+            let response = if favourite {
+                self.put_json(&url, &serde_json::json!({})).await?
+            } else {
+                self.delete(&url).await?
+            };
+            Self::ensure_success(response).await?;
+            return self.get_filter(filter_id).await;
+        }
         let url = format!("{}/favourite", self.filter_url(filter_id)?);
         let response = if favourite {
             self.put_json(&url, &serde_json::json!({})).await?
@@ -1035,5 +1052,121 @@ mod tests {
             .await
             .unwrap();
         assert!(!filter.favourite);
+    }
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A filter as `GET /rest/api/2/filter/{id}` returns it on Server and
+    /// Data Center: an owner with a user name and no account ID.
+    fn server_filter_json(id: &str, favourite: bool) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://jira.example.com/rest/api/2/filter/{id}"),
+            "id": id,
+            "name": "All Open Bugs",
+            "description": "Lists all open bugs",
+            "owner": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred F. User"},
+            "jql": "type = Bug and resolution is empty",
+            "viewUrl": format!("https://jira.example.com/issues/?filter={id}"),
+            "favourite": favourite,
+            "sharePermissions": [],
+            "editable": true
+        })
+    }
+
+    /// Server/Data Center favourite a filter through the 1.0 endpoint, whose
+    /// answer is not read, then read the filter back from v2.
+    async fn server_favourite(verb: &str, favourite: bool) {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path("/rest/api/1.0/filters/10000/favourite"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not a filter"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/filter/10000"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(server_filter_json("10000", favourite)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let filter = pat(&server)
+            .set_filter_favourite("10000", favourite)
+            .await
+            .unwrap();
+        assert_eq!(filter.id, "10000");
+        assert_eq!(filter.name, "All Open Bugs");
+        assert_eq!(filter.favourite, favourite);
+        assert_eq!(filter.owner.as_deref(), Some("Fred F. User"));
+        assert_eq!(filter.owner_account_id, None);
+
+        let requests = server.received_requests().await.unwrap();
+        let sent: Vec<String> = requests
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                format!("{verb} /rest/api/1.0/filters/10000/favourite"),
+                "GET /rest/api/2/filter/10000".to_string()
+            ]
+        );
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer pat")
+        );
+    }
+
+    #[tokio::test]
+    async fn server_dc_favourites_through_the_1_0_endpoint() {
+        server_favourite("PUT", true).await;
+    }
+
+    #[tokio::test]
+    async fn server_dc_unfavourites_through_the_1_0_endpoint() {
+        server_favourite("DELETE", false).await;
+    }
+
+    #[tokio::test]
+    async fn server_dc_favourite_failure_reads_nothing_back() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/1.0/filters/10000/favourite"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("No filter 10000"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server)
+            .set_filter_favourite("10000", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn server_dc_favourite_rejects_a_filter_id_with_a_slash() {
+        let server = MockServer::start().await;
+        let err = pat(&server)
+            .set_filter_favourite("1/2", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("filter ID"), "{err:#}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -397,6 +397,35 @@ mod tests {
     // ── run_changelog (wiremock) ─────────────────────────────────────
 
     #[tokio::test]
+    async fn run_changelog_reads_the_expanded_history_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/2/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("expand", "changelog"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {"summary": "A test issue"},
+                    "changelog": {"startAt": 0, "maxResults": 1, "total": 1, "histories": [{
+                        "id": "100",
+                        "author": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred"},
+                        "created": "2026-04-01T10:00:00.000+0000",
+                        "items": [{"field": "status", "fromString": "Open", "toString": "Done"}]
+                    }]}
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = crate::test_support::pat_client(&server.uri());
+        let keys = vec!["PROJ-1".to_string()];
+        for output in [OutputFormat::Table, OutputFormat::Json] {
+            run_changelog(&client, &keys, 50, &output).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn run_changelog_single_key() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))

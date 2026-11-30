@@ -8807,6 +8807,70 @@ mod tests {
         assert!(err.to_string().contains("500"));
     }
 
+    #[tokio::test]
+    async fn changelog_yaml_reads_the_expanded_history_on_server_dc() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/PROJ-1"))
+            .and(query_param("fields", "summary"))
+            .and(query_param("expand", "changelog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {"summary": "A test issue"},
+                "changelog": {"startAt": 0, "maxResults": 1, "total": 1, "histories": [{
+                    "id": "1",
+                    "author": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred"},
+                    "created": "2026-04-21T00:00:00.000+0000",
+                    "items": [{"field": "status", "fromString": "Open", "toString": "In Progress"}]
+                }]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let yaml = changelog_yaml(&client, "PROJ-1", 50).await.unwrap();
+        // Server/Data Center users have no account ID.
+        assert!(
+            yaml.contains("author: Fred\n  author_account_id: null\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("In Progress"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn create_screen_tools_read_the_v2_values_on_server_dc() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/createmeta/PROJ/issuetypes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 50, "total": 1, "isLast": true,
+                "values": [{"id": "3", "name": "Task", "subtask": false}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/createmeta/PROJ/issuetypes/3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 50, "total": 1, "isLast": true,
+                "values": [{
+                    "fieldId": "summary", "name": "Summary", "required": true,
+                    "schema": {"type": "string", "system": "summary"}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        let yaml = project_issue_types_yaml(&client, "PROJ").await.unwrap();
+        assert!(yaml.contains("name: Task"), "{yaml}");
+        let yaml = project_create_meta_yaml(&client, "PROJ", "Task")
+            .await
+            .unwrap();
+        assert!(yaml.contains("field_id: summary"), "{yaml}");
+        assert!(yaml.contains("required: true"), "{yaml}");
+    }
+
     // ── delete ─────────────────────────────────────────────────────
 
     fn parent_issue() -> serde_json::Value {

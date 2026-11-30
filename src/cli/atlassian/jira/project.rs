@@ -899,6 +899,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_issue_types_and_create_meta_read_the_v2_values_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/createmeta/PROJ/issuetypes",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0, "maxResults": 50, "total": 1, "isLast": true,
+                    "values": [{"id": "3", "name": "Task", "subtask": false}]
+                })),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/createmeta/PROJ/issuetypes/3",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "startAt": 0, "maxResults": 50, "total": 1, "isLast": true,
+                    "values": [{
+                        "fieldId": "summary", "name": "Summary", "required": true,
+                        "schema": {"type": "string", "system": "summary"}
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::test_support::pat_client(&server.uri());
+        run_issue_types(&client, "PROJ", &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_issue_types(&client, "PROJ", &OutputFormat::Yaml)
+            .await
+            .unwrap();
+        run_create_meta(&client, "PROJ", "Task", &OutputFormat::Table)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn run_statuses_table_and_json() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))

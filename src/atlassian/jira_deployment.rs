@@ -30,8 +30,6 @@ pub enum ServerDcGap {
     CloudOnly,
     /// The endpoint is served, but only Jira Cloud lets it change the field.
     CloudOnlyField,
-    /// Server/Data Center serve the endpoint but answer in another shape.
-    ResponseShape,
     /// Users are named by Cloud account ID, which Server/Data Center do not
     /// have.
     AccountIds,
@@ -48,9 +46,6 @@ impl ServerDcGap {
             Self::CloudOnly => "it uses an endpoint that only Jira Cloud serves",
             Self::CloudOnlyField => {
                 "it changes a field that only Jira Cloud lets an issue edit set"
-            }
-            Self::ResponseShape => {
-                "Server and Data Center answer it in a shape jiraiya does not read yet"
             }
             Self::AccountIds => {
                 "it names users by account ID, and Server and Data Center name them by user \
@@ -280,10 +275,6 @@ mod tests {
             (
                 ServerDcGap::CloudOnlyField,
                 "only Jira Cloud lets an issue edit set",
-            ),
-            (
-                ServerDcGap::ResponseShape,
-                "in a shape jiraiya does not read",
             ),
             (ServerDcGap::AccountIds, "by account ID"),
         ] {
@@ -533,6 +524,18 @@ mod tests {
             |c| c.get_project_all_issue_types("PROJ"),
             "GET",
             "project/PROJ"
+        );
+        routes!(
+            s,
+            |c| c.get_project_issue_types("PROJ"),
+            "GET",
+            "issue/createmeta/PROJ/issuetypes?startAt=0&maxResults=100"
+        );
+        routes!(
+            s,
+            |c| c.get_project_create_meta("PROJ", "Task"),
+            "GET",
+            "issue/createmeta/PROJ/issuetypes?startAt=0&maxResults=100"
         );
         routes!(s, |c| c.get_fields(), "GET", "field");
         routes!(
@@ -788,7 +791,6 @@ mod tests {
         let gap = ServerDcGap::CloudOnly;
         let keys = ["PROJ-1".to_string()];
 
-        refused!(s, |c| c.get_changelog("PROJ-1", 1), gap);
         refused!(s, |c| c.get_priorities(Some("PROJ")), gap);
         refused!(s, |c| c.get_field_contexts("customfield_10010"), gap);
         refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
@@ -809,7 +811,6 @@ mod tests {
             ),
             gap
         );
-        refused!(s, |c| c.set_filter_favourite("300", true), gap);
         refused!(
             s,
             |c| c.submit_bulk_operation(BulkOperation::Watch, &serde_json::json!({})),
@@ -833,11 +834,6 @@ mod tests {
         let gap = ServerDcGap::CloudOnlyField;
         refused!(s, |c| c.set_issue_parent("PROJ-1", "PROJ-2"), gap);
         refused!(s, |c| c.remove_issue_parent("PROJ-1"), gap);
-
-        let gap = ServerDcGap::ResponseShape;
-        refused!(s, |c| c.get_project_issue_types("PROJ"), gap);
-        refused!(s, |c| c.get_project_create_meta("PROJ", "Task"), gap);
-        refused!(s, |c| c.get_createmeta("PROJ", "Task"), gap);
     }
 
     #[tokio::test]
