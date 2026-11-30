@@ -55,7 +55,7 @@ pub struct MoveCommand {
     pub position: MovePosition,
 
     /// Allow a target in another space, which moves the page to that space
-    /// and changes its permissions and URL.
+    /// and changes its permissions, URL and search scope.
     #[arg(long)]
     pub allow_cross_space: bool,
 }
