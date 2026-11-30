@@ -355,7 +355,15 @@ turned off group-level comment visibility.
 ```bash
 jiraiya jira delete PROJ-123 --dry-run
 jiraiya jira delete PROJ-123             # asks first
+jiraiya jira delete PROJ-123 --delete-subtasks
 ```
+
+Jira refuses to delete an issue that has sub-tasks unless they are deleted with
+it, which `--delete-subtasks` asks for. The question and the dry run name the
+sub-tasks that would go with the issue. Without the flag, an issue with
+sub-tasks stops the command (and its dry run) with an error that names them,
+before anything is deleted. `--force` on its own does not read the issue first,
+so there Jira's refusal is reported with a hint to pass `--delete-subtasks`.
 
 ### Moving issues and bulk changes
 

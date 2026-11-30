@@ -347,7 +347,10 @@ which act on up to 1,000 issues, require it too, except for a dry run.
 
 Without it they return an error such as ``Refusing to delete PROJ-1: pass
 `confirm: true` to authorise this irreversible operation.`` This guards
-against accidental destruction during exploratory calls. See
+against accidental destruction during exploratory calls. When credentials are
+configured, `jira_delete`'s refusal also reads the issue and names its
+sub-tasks: Jira refuses to delete an issue with sub-tasks unless
+`delete_subtasks: true` is passed as well, and that deletes them with it. See
 [ADR-0027](adrs/adr-0027.md) for the CLI counterpart (`--force` and
 `--dry-run`).
 
