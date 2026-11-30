@@ -7,7 +7,9 @@ use std::io::{self, Read, Write};
 use anyhow::{anyhow, Context, Result};
 
 use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::adf_validated::{validate_with_source, ValidatedAdfDocument};
+use crate::atlassian::adf_validated::{
+    fill_missing_local_ids, validate_with_source, ValidatedAdfDocument,
+};
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
@@ -177,14 +179,19 @@ pub fn print_dry_run(
     print_adf_and_validation(adf, source)
 }
 
-/// Prints `adf` and its validation result, failing on any violation.
+/// Prints `adf` as a write would send it, and its validation result, failing
+/// on any violation.
 fn print_adf_and_validation(adf: &AdfDocument, source: Option<&str>) -> Result<()> {
+    // A write fills in any missing task or decision `localId`
+    // (issue rust-works/jiraiya#312).
+    let mut adf = adf.clone();
+    fill_missing_local_ids(&mut adf);
     println!(
         "\nADF output:\n{}",
-        serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
+        serde_json::to_string_pretty(&adf).context("Failed to serialize ADF")?
     );
 
-    match validate_with_source(adf, source) {
+    match validate_with_source(&adf, source) {
         Ok(()) => {
             println!("\nValidation: OK");
             Ok(())

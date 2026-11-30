@@ -429,6 +429,50 @@ async fn headers_and_bodies_are_logged_when_asked_and_never_the_token() {
     assert_eq!(write["response_body"], "");
 }
 
+/// A dry run shows the task ids a raw-ADF write fills in, as the write sends
+/// them (rust-works/jiraiya#312), without credentials or a request.
+#[test]
+fn binary_adf_dry_run_shows_the_task_ids_a_write_fills_in() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("issue.json");
+    fs::write(
+        &input,
+        r#"{"version":1,"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"state":"TODO","localId":null},"content":[{"type":"text","text":"t"}]}]}]}"#,
+    )
+    .unwrap();
+    let mut command = jiraiya_unlogged();
+    command
+        .args(["jira", "write", "PROJ-1", "--format", "adf", "--dry-run"])
+        .arg(&input)
+        .env("HOME", dir.path());
+    for var in [
+        "ATLASSIAN_EMAIL",
+        "ATLASSIAN_API_TOKEN",
+        "ATLASSIAN_INSTANCE_URL",
+        "ATLASSIAN_PAT",
+        "JIRAIYA_INSTANCE",
+        "JIRAIYA_PROFILE",
+    ] {
+        command.env_remove(var);
+    }
+    let output = command.output().expect("failed to run binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let json = stdout
+        .split("ADF output:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\nValidation: OK").next())
+        .unwrap_or_else(|| panic!("no ADF output in: {stdout}"));
+    let adf: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        adf["content"][0],
+        serde_json::json!({"type": "taskList", "attrs": {"localId": ""}, "content": [
+            {"type": "taskItem", "attrs": {"state": "TODO", "localId": ""},
+             "content": [{"type": "text", "text": "t"}]},
+        ]})
+    );
+}
+
 /// An unusable instance URL is refused, naming the fix, before any request is
 /// sent: no scheme, a browser address on a Cloud site, and `http://` (#154).
 #[test]
