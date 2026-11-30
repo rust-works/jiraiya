@@ -140,6 +140,9 @@ impl ListCommand {
 }
 
 /// Adds a footer comment to a Confluence page.
+///
+/// Prints the new comment's ID, which `comment reply`, `comment edit` and
+/// `comment delete` take.
 #[derive(Parser)]
 pub struct AddCommand {
     /// Confluence page ID.
@@ -160,11 +163,14 @@ impl AddCommand {
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_add_comment(&api, &self.id, &adf).await
+        run_add_comment(&api, &self.id, &adf, &mut io::stdout()).await
     }
 }
 
 /// Adds an inline (anchored) comment to a Confluence page.
+///
+/// Prints the new comment's ID, which `comment reply`, `comment edit`,
+/// `comment delete`, `comment resolve` and `comment reopen` take.
 #[derive(Parser)]
 pub struct AddInlineCommand {
     /// Confluence page ID.
@@ -198,11 +204,16 @@ impl AddInlineCommand {
         let anchor = api
             .resolve_anchor(&self.id, &self.anchor_text, self.match_index)
             .await?;
-        run_add_inline_comment(&api, &self.id, &adf, &anchor).await
+        run_add_inline_comment(&api, &self.id, &adf, &anchor, &mut io::stdout()).await
     }
 }
 
 /// Lists the replies of a comment.
+///
+/// A footer reply to a reply nests under it, so the replies of a footer
+/// comment are listed at every depth, each followed by its own replies and
+/// naming the comment it answers. An inline reply always joins the thread's
+/// first comment, so an inline thread has one level.
 #[derive(Parser)]
 pub struct RepliesCommand {
     /// Comment ID.
@@ -212,6 +223,11 @@ pub struct RepliesCommand {
     /// requires this to pick the right endpoint).
     #[arg(long, value_enum)]
     pub kind: CommentKindArg,
+
+    /// Levels of footer replies to list (0 = every level, 1 = direct replies
+    /// only). Each level below the first costs a request per reply.
+    #[arg(long, default_value_t = 0)]
+    pub max_depth: u32,
 
     /// Maximum number of replies to display, 0 for unlimited (default: 25).
     #[arg(long, default_value_t = 25)]
@@ -227,7 +243,15 @@ impl RepliesCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_list_replies(&api, &self.id, self.kind.into(), self.limit, &self.output).await
+        run_list_replies(
+            &api,
+            &self.id,
+            self.kind.into(),
+            self.max_depth,
+            self.limit,
+            &self.output,
+        )
+        .await
     }
 }
 
@@ -671,40 +695,69 @@ fn print_limited_comments(
     Ok(())
 }
 
-/// Fetches and displays the replies of a single comment.
+/// Fetches and displays the replies of a single comment, `max_depth` levels
+/// deep (0 for all).
 async fn run_list_replies(
     api: &ConfluenceApi,
     comment_id: &str,
     kind: CommentKind,
+    max_depth: u32,
     limit: usize,
     output: &OutputFormat,
 ) -> Result<()> {
-    let replies = api.get_comment_replies(comment_id, kind).await?;
+    let replies = api
+        .get_comment_reply_tree(comment_id, kind, max_depth)
+        .await?;
     print_limited_comments(replies, limit, output)
 }
 
-/// Posts a footer comment to a page.
-async fn run_add_comment(api: &ConfluenceApi, id: &str, adf: &ValidatedAdfDocument) -> Result<()> {
-    api.add_page_comment(id, adf).await?;
-    println!("Comment added to page {id}.");
+/// Posts a footer comment to a page and reports the new comment's ID.
+async fn run_add_comment(
+    api: &ConfluenceApi,
+    id: &str,
+    adf: &ValidatedAdfDocument,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let comment_id = api.add_page_comment(id, adf).await?;
+    writeln!(writer, "{}", describe_added_comment(&comment_id, id))?;
     Ok(())
 }
 
-/// Posts an inline comment to a page.
+/// Posts an inline comment to a page and reports the new comment's ID.
 async fn run_add_inline_comment(
     api: &ConfluenceApi,
     id: &str,
     adf: &ValidatedAdfDocument,
     anchor: &InlineAnchor,
+    writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    api.add_inline_page_comment(id, adf, anchor).await?;
-    println!(
-        "Inline comment added to page {id} anchored to {:?} (occurrence {} of {}).",
+    let comment_id = api.add_inline_page_comment(id, adf, anchor).await?;
+    writeln!(
+        writer,
+        "{}",
+        describe_added_inline_comment(&comment_id, id, anchor)
+    )?;
+    Ok(())
+}
+
+/// What `comment add` reports: the new footer comment's ID.
+pub(crate) fn describe_added_comment(comment_id: &str, page_id: &str) -> String {
+    format!("Added footer comment {comment_id} to page {page_id}.")
+}
+
+/// What `comment add-inline` reports: the new inline comment's ID and the
+/// text it is anchored to.
+pub(crate) fn describe_added_inline_comment(
+    comment_id: &str,
+    page_id: &str,
+    anchor: &InlineAnchor,
+) -> String {
+    format!(
+        "Added inline comment {comment_id} to page {page_id}, anchored to {:?} (occurrence {} of {}).",
         anchor.text,
         anchor.match_index + 1,
         anchor.match_count
-    );
-    Ok(())
+    )
 }
 
 /// Posts a reply to a comment and reports the new comment's ID.
@@ -751,6 +804,13 @@ pub(crate) fn reply_notes(reply: &CommentReply, reopen: &str) -> Vec<String> {
             reply.parent_id
         ));
     }
+    if reply.thread_status_unknown {
+        notes.push(format!(
+            "Comment {} could not be read, so whether the thread is resolved is unknown; \
+             a reply leaves a resolved thread resolved, and {reopen} on comment {} reopens it.",
+            reply.parent_id, reply.parent_id
+        ));
+    }
     notes
 }
 
@@ -760,7 +820,8 @@ fn print_comments(comments: &[ConfluenceComment]) {
 }
 
 /// Renders comments for display. Each header leads with the comment ID, which
-/// the edit, delete, resolve and replies commands take.
+/// the edit, delete, resolve and replies commands take, and a reply's ends
+/// with the comment it answers.
 fn render_comments(comments: &[ConfluenceComment]) -> String {
     if comments.is_empty() {
         return "No comments.\n".to_string();
@@ -781,6 +842,9 @@ fn render_comments(comments: &[ConfluenceComment]) -> String {
             }
             if let Some(updated) = &comment.updated {
                 header = format!("{header} | updated {}", format_timestamp(updated));
+            }
+            if let Some(parent) = &comment.parent_comment_id {
+                header = format!("{header} | reply to {parent}");
             }
             format!(
                 "--- {header} ---\n{}\n",
@@ -843,6 +907,7 @@ mod tests {
             resolution_status: None,
             inline_marker_ref: None,
             inline_original_selection: None,
+            parent_comment_id: None,
         }
     }
 
@@ -863,6 +928,7 @@ mod tests {
             resolution_status: None,
             inline_marker_ref: Some("marker-1".to_string()),
             inline_original_selection: Some("original highlighted text".to_string()),
+            parent_comment_id: None,
         }
     }
 
@@ -1120,6 +1186,7 @@ mod tests {
             command: CommentSubcommands::Replies(RepliesCommand {
                 id: "abc".to_string(),
                 kind: CommentKindArg::Inline,
+                max_depth: 0,
                 limit: 25,
                 output: OutputFormat::Table,
             }),
@@ -1566,11 +1633,16 @@ mod tests {
             .await;
 
         let api = mock_api(&server);
-        assert!(
-            run_list_replies(&api, "abc", CommentKind::Inline, 25, &OutputFormat::Table,)
-                .await
-                .is_ok()
-        );
+        assert!(run_list_replies(
+            &api,
+            "abc",
+            CommentKind::Inline,
+            0,
+            25,
+            &OutputFormat::Table
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
@@ -1587,7 +1659,14 @@ mod tests {
 
         let api = mock_api(&server);
         let adf = ValidatedAdfDocument::empty();
-        assert!(run_add_comment(&api, "12345", &adf).await.is_ok());
+        let mut output = Vec::new();
+        run_add_comment(&api, "12345", &adf, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added footer comment 200 to page 12345.\n"
+        );
     }
 
     #[tokio::test]
@@ -1601,8 +1680,12 @@ mod tests {
 
         let api = mock_api(&server);
         let adf = ValidatedAdfDocument::empty();
-        let err = run_add_comment(&api, "12345", &adf).await.unwrap_err();
+        let mut output = Vec::new();
+        let err = run_add_comment(&api, "12345", &adf, &mut output)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("403"));
+        assert!(output.is_empty());
     }
 
     #[tokio::test]
@@ -1621,12 +1704,17 @@ mod tests {
         let adf = ValidatedAdfDocument::empty();
         let anchor = InlineAnchor {
             text: "phrase".to_string(),
-            match_index: 0,
-            match_count: 1,
+            match_index: 1,
+            match_count: 2,
         };
-        assert!(run_add_inline_comment(&api, "12345", &adf, &anchor)
+        let mut output = Vec::new();
+        run_add_inline_comment(&api, "12345", &adf, &anchor, &mut output)
             .await
-            .is_ok());
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added inline comment 300 to page 12345, anchored to \"phrase\" (occurrence 2 of 2).\n"
+        );
     }
 
     // ── *Command::execute (env-mutex serialised) ───────────────────
@@ -1839,6 +1927,7 @@ mod tests {
         let cmd = RepliesCommand {
             id: "abc".to_string(),
             kind: CommentKindArg::Inline,
+            max_depth: 0,
             limit: 25,
             output: OutputFormat::Yaml,
         };
@@ -1868,6 +1957,7 @@ mod tests {
             command: CommentSubcommands::Replies(RepliesCommand {
                 id: "abc".to_string(),
                 kind: CommentKindArg::Inline,
+                max_depth: 0,
                 limit: 25,
                 output: OutputFormat::Json,
             }),
@@ -2318,6 +2408,7 @@ mod tests {
             requested_parent_id: "555".to_string(),
             parent_id: "555".to_string(),
             thread_resolution_status: Some("open".to_string()),
+            thread_status_unknown: false,
         }
     }
 
@@ -2355,6 +2446,78 @@ mod tests {
              The thread stays resolved; `jiraiya confluence comment reopen` on comment 555 \
              reopens it."
         );
+    }
+
+    #[test]
+    fn describe_reply_says_when_the_thread_status_is_unknown() {
+        let reply = CommentReply {
+            requested_parent_id: "777".to_string(),
+            thread_resolution_status: None,
+            thread_status_unknown: true,
+            ..sample_reply()
+        };
+        assert_eq!(
+            describe_reply(&reply),
+            "Added reply 900 to inline comment 555.\n\
+             Comment 777 is a reply, so the reply joined the thread of comment 555.\n\
+             Comment 555 could not be read, so whether the thread is resolved is unknown; \
+             a reply leaves a resolved thread resolved, and \
+             `jiraiya confluence comment reopen` on comment 555 reopens it."
+        );
+    }
+
+    #[test]
+    fn render_comments_names_the_comment_a_reply_answers() {
+        let mut reply = sample_comment("901", "alice", None);
+        reply.parent_comment_id = Some("900".to_string());
+        let out = render_comments(&[reply]);
+        assert!(
+            out.starts_with("--- ID 901 | alice | 2026-04-01T10:30:00 | footer | reply to 900 ---"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn replies_command_max_depth_defaults_to_every_level() {
+        let cmd = RepliesCommand::try_parse_from(["replies", "555", "--kind", "footer"]).unwrap();
+        assert_eq!(cmd.max_depth, 0);
+        let cmd = RepliesCommand::try_parse_from([
+            "replies",
+            "555",
+            "--kind",
+            "footer",
+            "--max-depth",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(cmd.max_depth, 1);
+    }
+
+    #[tokio::test]
+    async fn run_list_replies_walks_a_nested_footer_thread() {
+        let server = wiremock::MockServer::start().await;
+        for (parent, children) in [
+            ("555", serde_json::json!([{"id": "r1"}])),
+            ("r1", serde_json::json!([{"id": "r2"}])),
+            ("r2", serde_json::json!([])),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/footer-comments/{parent}/children"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": children})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let api = mock_api(&server);
+        run_list_replies(&api, "555", CommentKind::Footer, 0, 0, &OutputFormat::Json)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

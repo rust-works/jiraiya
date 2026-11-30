@@ -844,10 +844,18 @@ jiraiya confluence comment reopen 555
 
 - `list` shows each comment's ID, kind and resolution status. `edit`, `delete`,
   `replies` and `reply` need the `--kind`.
-- `reply` prints the new comment's ID. It refuses a comment that is not of the
-  `--kind` given before posting anything. A footer reply to a reply nests
-  under it, while an inline reply to a reply joins the thread's first comment.
-  A reply to a resolved inline thread leaves it resolved; `reopen` reopens it.
+- `add`, `add-inline` and `reply` print the new comment's ID.
+- `replies` lists the replies of a footer comment at every depth, each followed
+  by its own replies, and names the comment each reply answers.
+  `--max-depth 1` lists direct replies only; each deeper level costs a request
+  per reply. Inline replies all join the thread's first comment, so an inline
+  thread has one level.
+- `reply` refuses a comment that is not of the `--kind` given before posting
+  anything. A footer reply to a reply nests under it, while an inline reply to
+  a reply joins the thread's first comment. A reply to a resolved inline thread
+  leaves it resolved; `reopen` reopens it. When the thread's first comment
+  cannot be read, the reply is still posted and the output says the thread's
+  status is unknown.
 - `add-inline` anchors to exact text on the page. If the text appears more than
   once, choose with `--match-index` (counting from 1). Text in code blocks does
   not count.

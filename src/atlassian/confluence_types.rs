@@ -582,6 +582,11 @@ pub struct ConfluenceComment {
     /// only falls back to this. `None` for footer comments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_original_selection: Option<String>,
+    /// For a reply: the comment it answers. Set when replies are listed,
+    /// from the comment whose replies were asked for; `None` for a comment
+    /// listed on its page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_comment_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -645,7 +650,7 @@ pub(crate) struct ConfluenceAddCommentReplyRequest {
     pub(crate) body: ConfluenceUpdateBody,
 }
 
-/// The part of a create-comment response that a reply reads: the new ID.
+/// The part of a create-comment response that is read: the new comment's ID.
 /// Its `parentCommentId` is not read: for a footer reply to a reply it names
 /// the thread's first comment, although Confluence nests the reply deeper.
 #[derive(Deserialize)]
@@ -671,6 +676,10 @@ pub struct CommentReply {
     /// joined; `None` for a footer reply. A reply leaves a resolved thread
     /// resolved.
     pub thread_resolution_status: Option<String>,
+    /// Whether the status of the inline thread the reply joined could not be
+    /// read, in which case `thread_resolution_status` is `None` without the
+    /// thread being known to be open.
+    pub thread_status_unknown: bool,
 }
 
 #[derive(Serialize)]
