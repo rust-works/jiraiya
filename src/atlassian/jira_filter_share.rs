@@ -37,6 +37,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::{JiraUserId, ServerDcGap};
 use crate::atlassian::jira_types::string_or_number;
@@ -589,7 +590,10 @@ impl<'a> ShareResolver<'a> {
                 ResolvedShare::GroupId(id.clone())
             }
             FilterShareSpec::User(user) => match self.client.jira_user_id() {
-                JiraUserId::AccountId => ResolvedShare::User(user.clone()),
+                JiraUserId::AccountId => {
+                    require_account_id("The user to share with", user)?;
+                    ResolvedShare::User(user.clone())
+                }
                 JiraUserId::UserName => {
                     ResolvedShare::UserKey(self.client.jira_user_key(user).await?)
                 }
@@ -1383,8 +1387,8 @@ pub(crate) mod tests {
                 serde_json::json!({"type": "group", "groupId": "g-1"}),
             ),
             (
-                FilterShareSpec::User("acc-1".to_string()),
-                serde_json::json!({"type": "user", "accountId": "acc-1"}),
+                FilterShareSpec::User("0000000000000000000acc01".to_string()),
+                serde_json::json!({"type": "user", "accountId": "0000000000000000000acc01"}),
             ),
             (
                 FilterShareSpec::Authenticated,
@@ -1999,7 +2003,7 @@ pub(crate) mod tests {
                 },
                 FilterShareSpec::Group("devs".to_string()),
                 FilterShareSpec::GroupId("g-1".to_string()),
-                FilterShareSpec::User("acc-1".to_string()),
+                FilterShareSpec::User("0000000000000000000acc01".to_string()),
                 FilterShareSpec::Authenticated,
                 FilterShareSpec::Global,
             ])
@@ -2016,7 +2020,7 @@ pub(crate) mod tests {
                 }),
                 serde_json::json!({"type": "group", "group": {"name": "devs"}}),
                 serde_json::json!({"type": "group", "group": {"groupId": "g-1"}}),
-                serde_json::json!({"type": "user", "user": {"accountId": "acc-1"}}),
+                serde_json::json!({"type": "user", "user": {"accountId": "0000000000000000000acc01"}}),
                 serde_json::json!({"type": "authenticated"}),
                 serde_json::json!({"type": "global"}),
             ]

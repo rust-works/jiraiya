@@ -198,6 +198,11 @@ impl UserAssignableCommand {
 }
 
 async fn run_assignable(client: &AtlassianClient, cmd: &UserAssignableCommand) -> Result<()> {
+    if let Some(id) = cmd.account_id.as_deref().map(str::trim) {
+        if !id.is_empty() {
+            client.require_account_id("--account-id", id)?;
+        }
+    }
     let result = client
         .search_assignable_jira_users(
             &cmd.scope(),
@@ -604,7 +609,10 @@ mod tests {
                 "/rest/api/3/user/assignable/multiProjectSearch",
             ))
             .and(wiremock::matchers::query_param("projectKeys", "ONE,TWO"))
-            .and(wiremock::matchers::query_param("accountId", "abc123"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000abc123",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
             .expect(1)
             .mount(&server)
@@ -614,9 +622,26 @@ mod tests {
             AssignableScope::Projects(vec!["ONE".to_string(), "TWO".to_string()]),
             OutputFormat::Json,
         );
-        cmd.account_id = Some("abc123".to_string());
+        cmd.account_id = Some("000000000000000000abc123".to_string());
 
         run_assignable(&client, &cmd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_assignable_refuses_an_account_id_that_is_not_one() {
+        let server = wiremock::MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let mut cmd = assignable_cmd(
+            AssignableScope::Issue("PROJ-1".to_string()),
+            OutputFormat::Table,
+        );
+        cmd.account_id = Some("carol2".to_string());
+        let err = run_assignable(&client, &cmd).await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("--account-id \"carol2\" is not an account ID: "),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -709,7 +734,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/3/user"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "abc123",
+                    "accountId": "000000000000000000abc123",
                     "displayName": "Alice Smith",
                     "active": true,
                     "accountType": "atlassian"
@@ -718,7 +743,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let ids = vec!["abc123".to_string()];
+        let ids = vec!["000000000000000000abc123".to_string()];
         assert!(run_get(&client, &ids, &OutputFormat::Table).await.is_ok());
     }
 
@@ -731,7 +756,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let ids = vec!["missing".to_string()];
+        let ids = vec!["00000000000000000000dead".to_string()];
         assert!(run_get(&client, &ids, &OutputFormat::Json).await.is_ok());
     }
 
@@ -740,10 +765,13 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/user"))
-            .and(wiremock::matchers::query_param("accountId", "good"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000600d",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "good",
+                    "accountId": "00000000000000000000600d",
                     "displayName": "Good User",
                     "active": true
                 })),
@@ -752,12 +780,18 @@ mod tests {
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/user"))
-            .and(wiremock::matchers::query_param("accountId", "bad"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "00000000000000000000bad0",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let ids = vec!["good".to_string(), "bad".to_string()];
+        let ids = vec![
+            "00000000000000000000600d".to_string(),
+            "00000000000000000000bad0".to_string(),
+        ];
         assert!(run_get(&client, &ids, &OutputFormat::Yaml).await.is_ok());
     }
 
@@ -769,7 +803,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/3/user"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "abc123",
+                    "accountId": "000000000000000000abc123",
                     "displayName": "Alice",
                     "active": true,
                     "accountType": "atlassian"
@@ -780,7 +814,7 @@ mod tests {
         let _env = EnvGuard::set(&server.uri());
 
         let cmd = UserGetCommand {
-            account_id: vec!["abc123".to_string()],
+            account_id: vec!["000000000000000000abc123".to_string()],
             output: OutputFormat::Json,
         };
         cmd.execute().await.unwrap();
@@ -799,7 +833,7 @@ mod tests {
 
         let cmd = UserCommand {
             command: UserSubcommands::Get(UserGetCommand {
-                account_id: vec!["missing".to_string()],
+                account_id: vec!["00000000000000000000dead".to_string()],
                 output: OutputFormat::Yaml,
             }),
         };

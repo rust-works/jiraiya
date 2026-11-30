@@ -382,7 +382,10 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        page_args(Some("acc-1")).run_status().await.unwrap();
+        page_args(Some("0000000000000000000acc01"))
+            .run_status()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -393,7 +396,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         // Routed through the parent so the `Add` dispatch arm is covered too.
         WatcherCommand {
-            command: WatcherSubcommands::Add(page_args(Some("acc-1"))),
+            command: WatcherSubcommands::Add(page_args(Some("0000000000000000000acc01"))),
         }
         .execute()
         .await

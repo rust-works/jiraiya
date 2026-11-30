@@ -1430,6 +1430,11 @@ async fn run_jira_user_assignable(
     if given(&params.query) && given(&params.account_id) {
         anyhow::bail!("Give `query` or `account_id`, not both");
     }
+    if let Some(id) = params.account_id.as_deref().map(str::trim) {
+        if !id.is_empty() {
+            client.require_account_id("`account_id`", id)?;
+        }
+    }
     let result = client
         .search_assignable_jira_users(
             &scope,
@@ -4347,7 +4352,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "fields": {"labels": ["param"], "assignee": {"accountId": "abc"}}
+                "fields": {"labels": ["param"], "assignee": {"accountId": "000000000000000000000abc"}}
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -4365,7 +4370,7 @@ mod tests {
             "PROJ-1",
             Some(content),
             ReadFormat::Jfm,
-            Some("abc"),
+            Some("000000000000000000000abc"),
             None,
             Some(&extras),
             false,
@@ -4559,7 +4564,7 @@ mod tests {
             .and(body_json(serde_json::json!({
                 "fields": {
                     "description": {"version": 1, "type": "doc", "content": []},
-                    "assignee": {"accountId": "abc123"}
+                    "assignee": {"accountId": "000000000000000000abc123"}
                 }
             })))
             .respond_with(ResponseTemplate::new(204))
@@ -4573,7 +4578,7 @@ mod tests {
             "PROJ-1",
             Some(""),
             ReadFormat::Jfm,
-            Some("abc123"),
+            Some("000000000000000000abc123"),
             None,
             None,
             false,
@@ -4644,7 +4649,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
-                "fields": {"reporter": {"accountId": "rep123"}}
+                "fields": {"reporter": {"accountId": "000000000000000000ae0123"}}
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -4658,7 +4663,7 @@ mod tests {
             None,
             ReadFormat::Jfm,
             None,
-            Some("rep123"),
+            Some("000000000000000000ae0123"),
             None,
             false,
         )
@@ -7773,10 +7778,10 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/user/assignable/multiProjectSearch"))
             .and(query_param("projectKeys", "ONE,TWO"))
-            .and(query_param("accountId", "abc123"))
+            .and(query_param("accountId", "000000000000000000abc123"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"accountId": "abc123", "displayName": "Alice", "active": true},
-                {"accountId": "def456", "displayName": "Bob", "active": true}
+                {"accountId": "000000000000000000abc123", "displayName": "Alice", "active": true},
+                {"accountId": "000000000000000000def456", "displayName": "Bob", "active": true}
             ])))
             .expect(1)
             .mount(&server)
@@ -7786,7 +7791,7 @@ mod tests {
         let params = JiraUserAssignableParams {
             projects: Some(vec!["ONE".to_string(), "TWO".to_string()]),
             query: Some(" ".to_string()),
-            account_id: Some("abc123".to_string()),
+            account_id: Some("000000000000000000abc123".to_string()),
             limit: Some(1),
             ..assignable_params()
         };
@@ -7794,6 +7799,26 @@ mod tests {
         let yaml = run_jira_user_assignable(&client, &params).await.unwrap();
 
         assert!(yaml.contains("count: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_user_assignable_refuses_an_account_id_that_is_not_one() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let params = JiraUserAssignableParams {
+            key: Some("PROJ-1".to_string()),
+            account_id: Some(" Alice Smith ".to_string()),
+            ..assignable_params()
+        };
+        let err = run_jira_user_assignable(&client, &params)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("`account_id` \"Alice Smith\" is not an account ID: "),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -7855,9 +7880,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/user"))
-            .and(query_param("accountId", "abc123"))
+            .and(query_param("accountId", "000000000000000000abc123"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "accountId": "abc123",
+                "accountId": "000000000000000000abc123",
                 "displayName": "Alice Smith",
                 "active": true,
                 "accountType": "atlassian"
@@ -7865,9 +7890,9 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let ids = vec!["abc123".to_string()];
+        let ids = vec!["000000000000000000abc123".to_string()];
         let yaml = run_jira_user_get(&client, &ids).await.unwrap();
-        assert!(yaml.contains("account_id: abc123"));
+        assert!(yaml.contains("account_id: 000000000000000000abc123"));
         assert!(yaml.contains("display_name: Alice Smith"));
         assert!(yaml.contains("active: true"));
     }
@@ -7881,9 +7906,9 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let ids = vec!["missing".to_string()];
+        let ids = vec!["00000000000000000000dead".to_string()];
         let yaml = run_jira_user_get(&client, &ids).await.unwrap();
-        assert!(yaml.contains("account_id: missing"));
+        assert!(yaml.contains("account_id: 00000000000000000000dead"));
         assert!(yaml.contains("error:"));
     }
 
@@ -7894,7 +7919,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/user"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "accountId": "abc123",
+                "accountId": "000000000000000000abc123",
                 "displayName": "Alice",
                 "active": true,
                 "accountType": "atlassian"
@@ -7906,7 +7931,7 @@ mod tests {
         let srv = make_server();
         let result = srv
             .jira_user_get(Parameters(JiraUserGetParams {
-                account_ids: vec!["abc123".to_string()],
+                account_ids: vec!["000000000000000000abc123".to_string()],
             }))
             .await
             .unwrap();

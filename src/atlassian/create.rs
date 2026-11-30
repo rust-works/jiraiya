@@ -1080,6 +1080,7 @@ fn reject_adf_json(body: &str) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::account_id::ACCOUNT_ID_FORMS;
 
     const JIRA_DOC: &str =
         "---\ntype: jira\ninstance: https://org.atlassian.net\nkey: PROJ-123\nsummary: Title\n---\n\nBody\n";
@@ -1781,8 +1782,11 @@ mod tests {
         let err = resolve("reporter_account_id: Bob Example\n").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "`reporter_account_id` \"Bob Example\" is not an account ID. Find the account ID \
-             with `jira user search` (MCP: `jira_user_search`)"
+            format!(
+                "`reporter_account_id` \"Bob Example\" is not an account ID \
+                 ({ACCOUNT_ID_FORMS}). Find the account ID with `jira user search` (MCP: \
+                 `jira_user_search`)"
+            )
         );
     }
 

@@ -4,6 +4,7 @@
 //! and Atlassian Document Format (ADF), plus Atlassian Cloud REST API clients
 //! for JIRA and Confluence.
 
+pub(crate) mod account_id;
 pub mod adf;
 pub mod adf_attr_schema;
 pub mod adf_hints;

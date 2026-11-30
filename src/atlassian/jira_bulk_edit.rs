@@ -21,7 +21,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::{
-    list_elements, number_from_text, parse_set_field, rich_text_scalar_to_api_value,
+    account_id_of, list_elements, number_from_text, parse_set_field, rich_text_scalar_to_api_value,
+    user_list_elements,
 };
 use crate::atlassian::jira_bulk::BulkEditableField;
 
@@ -406,15 +407,17 @@ fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
                 "richText": {"adfValue": rich_text_scalar_to_api_value(value, &field.name, id)?},
             }),
         ),
+        // A user is given by account ID, as `jira write` takes it: never
+        // looked up by name, and checked before anything is sent.
         Kind::User => Slot::List(
             "singleSelectClearableUserPickerFields",
-            serde_json::json!({"fieldId": id, "user": {"accountId": as_text()?}}),
+            serde_json::json!({"fieldId": id, "user": {"accountId": account_id_of(value, &field.name)?}}),
         ),
         Kind::Users => {
-            let users: Vec<_> = list_elements(value, &field.name)?
-                .into_iter()
-                .map(|account| serde_json::json!({"accountId": account}))
-                .collect();
+            let users = user_list_elements(value)
+                .iter()
+                .map(|user| Ok(serde_json::json!({"accountId": account_id_of(user, &field.name)?})))
+                .collect::<Result<Vec<_>>>()?;
             Slot::List(
                 "multipleSelectClearableUserPickerFields",
                 serde_json::json!({"fieldId": id, "users": users}),
@@ -950,8 +953,11 @@ mod tests {
     #[test]
     fn users_groups_estimates_and_colours() {
         let (input, _) = build(&[
-            set("Assignee", "abc123"),
-            set("Reviewers", "a1, b2"),
+            set("Assignee", "000000000000000000abc123"),
+            set(
+                "Reviewers",
+                "0000000000000000000000a1, 0000000000000000000000b2",
+            ),
             set("Owning group", "devs"),
             set("Groups", "[devs, ops]"),
             set("Original estimate", "2h"),
@@ -963,9 +969,9 @@ mod tests {
             input,
             serde_json::json!({
                 "singleSelectClearableUserPickerFields": [
-                    {"fieldId": "assignee", "user": {"accountId": "abc123"}}],
+                    {"fieldId": "assignee", "user": {"accountId": "000000000000000000abc123"}}],
                 "multipleSelectClearableUserPickerFields": [{"fieldId": "customfield_11",
-                    "users": [{"accountId": "a1"}, {"accountId": "b2"}]}],
+                    "users": [{"accountId": "0000000000000000000000a1"}, {"accountId": "0000000000000000000000b2"}]}],
                 "singleGroupPickerFields": [
                     {"fieldId": "customfield_12", "group": {"groupName": "devs"}}],
                 "multipleGroupPickerFields": [{"fieldId": "customfield_13",
@@ -1004,6 +1010,53 @@ mod tests {
             format!("{e:#}").contains("the reporter cannot be cleared"),
             "{e:#}"
         );
+    }
+
+    #[test]
+    fn users_are_given_by_account_id_and_checked() {
+        const ALICE: &str = "123456:00000000-0000-0000-0000-00000000000a";
+        const BOB: &str = "0123456789abcdef01234567";
+        // As `jira read` writes a user, and as Jira's own key.
+        let (input, _) = build(&[
+            set(
+                "Assignee",
+                &format!("{{name: Alice, account_id: '{ALICE}'}}"),
+            ),
+            set("Reviewers", &format!("[{{accountId: {BOB}}}, {ALICE}]")),
+        ])
+        .unwrap();
+        assert_eq!(
+            input["singleSelectClearableUserPickerFields"],
+            serde_json::json!([{"fieldId": "assignee", "user": {"accountId": ALICE}}])
+        );
+        assert_eq!(
+            input["multipleSelectClearableUserPickerFields"],
+            serde_json::json!([{"fieldId": "customfield_11",
+                "users": [{"accountId": BOB}, {"accountId": ALICE}]}])
+        );
+        // A display name, or text no account ID has, is refused with the field
+        // named (issue #384).
+        for (name, value, given) in [
+            ("Assignee", "Alice Smith", "Alice Smith"),
+            ("Assignee", "-1", "-1"),
+            ("Reviewers", "R2-D2", "R2-D2"),
+            ("Reviewers", &format!("{ALICE}, carol2"), "carol2"),
+        ] {
+            let err = err(&[set(name, value)]);
+            let id = if name == "Assignee" {
+                "assignee"
+            } else {
+                "customfield_11"
+            };
+            assert!(
+                err.starts_with(&format!(
+                    "Cannot set field \"{name}\" ({id}) in a bulk edit: user field '{name}': \
+                     {given:?} is not an account ID ("
+                )),
+                "{err}"
+            );
+        }
+        assert!(err(&[set("Assignee", "{name: Alice}")]).contains("the user has no `account_id`"));
     }
 
     #[test]

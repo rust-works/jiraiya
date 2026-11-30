@@ -7573,7 +7573,7 @@ mod tests {
             .and(wiremock::matchers::path("/wiki/rest/api/user"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "abc",
+                    "accountId": "000000000000000000000abc",
                     "accountType": "atlassian",
                     "displayName": "Alice"
                 })),
@@ -7585,7 +7585,7 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_user_get(Parameters(ConfluenceUserGetParams {
-                account_ids: vec!["abc".to_string()],
+                account_ids: vec!["000000000000000000000abc".to_string()],
             }))
             .await
             .unwrap();
@@ -11254,22 +11254,25 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/rest/api/user"))
-            .and(wiremock::matchers::query_param("accountId", "abc"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000000abc",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "accountId": "abc",
+                    "accountId": "000000000000000000000abc",
                     "accountType": "atlassian",
                     "displayName": "Alice"
                 })),
             )
             .mount(&server)
             .await;
-        let ids = vec!["abc".to_string()];
+        let ids = vec!["000000000000000000000abc".to_string()];
         let yaml = get_users_yaml(&phase2d_mock_client(&server.uri()), &ids)
             .await
             .unwrap();
         assert!(yaml.contains("Alice"));
-        assert!(yaml.contains("abc"));
+        assert!(yaml.contains("000000000000000000000abc"));
     }
 
     #[tokio::test]
@@ -11280,11 +11283,11 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
             .mount(&server)
             .await;
-        let ids = vec!["missing".to_string()];
+        let ids = vec!["00000000000000000000dead".to_string()];
         let yaml = get_users_yaml(&phase2d_mock_client(&server.uri()), &ids)
             .await
             .unwrap();
-        assert!(yaml.contains("account_id: missing"));
+        assert!(yaml.contains("account_id: 00000000000000000000dead"));
         assert!(yaml.contains("error:"));
     }
 
@@ -12424,7 +12427,7 @@ mod tests {
         let result = make_server()
             .confluence_watcher_add(Parameters(ConfluenceWatchParams {
                 content_id: Some("12345".to_string()),
-                account_id: Some("acc-1".to_string()),
+                account_id: Some("0000000000000000000acc01".to_string()),
                 ..ConfluenceWatchParams::default()
             }))
             .await
@@ -12667,7 +12670,7 @@ mod tests {
             .confluence_restriction_grant(Parameters(ConfluenceRestrictionSubjectParams {
                 content_id: "12345".to_string(),
                 operation: "update".to_string(),
-                account_id: Some("acc-1".to_string()),
+                account_id: Some("0000000000000000000acc01".to_string()),
                 group: None,
             }))
             .await

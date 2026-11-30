@@ -1029,7 +1029,12 @@ mod tests {
             "user/assignable/search"
         );
         routes_path!(s, |c| c.get_jira_user("abc"), "GET", "user");
-        routes_path!(s, |c| c.get_jira_users(&["abc".to_string()]), "GET", "user");
+        routes_path!(
+            s,
+            |c| c.get_jira_users(&["0123456789abcdef01234567".to_string()]),
+            "GET",
+            "user"
+        );
         routes_path!(
             s,
             |c| c.get_watchers("PROJ-1"),

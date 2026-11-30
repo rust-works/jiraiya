@@ -403,7 +403,9 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
             ))
-            .and(wiremock::matchers::body_json(serde_json::json!("abc123")))
+            .and(wiremock::matchers::body_json(serde_json::json!(
+                "000000000000000000abc123"
+            )))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -411,12 +413,12 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let mut out = Vec::new();
-        run_add(&client, "PROJ-1", "abc123", &mut out)
+        run_add(&client, "PROJ-1", "000000000000000000abc123", &mut out)
             .await
             .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Added watcher abc123 to PROJ-1.\n"
+            "Added watcher 000000000000000000abc123 to PROJ-1.\n"
         );
     }
 
@@ -425,17 +427,17 @@ mod tests {
     #[tokio::test]
     async fn run_add_already_watching_sends_nothing() {
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc123"]).await;
+        mount_watchers(&server, &["000000000000000000abc123"]).await;
         forbid_write(&server, "POST").await;
 
         let client = mock_client(&server.uri());
         let mut out = Vec::new();
-        run_add(&client, "PROJ-1", "abc123", &mut out)
+        run_add(&client, "PROJ-1", "000000000000000000abc123", &mut out)
             .await
             .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "abc123 is already watching PROJ-1; nothing was added.\n"
+            "000000000000000000abc123 is already watching PROJ-1; nothing was added.\n"
         );
     }
 
@@ -460,12 +462,12 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let mut out = Vec::new();
-        let err = run_add(&client, "PROJ-1", "someone@example.com", &mut out)
+        let err = run_add(&client, "PROJ-1", "00000000000000000000dead", &mut out)
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("Jira found no user with the account ID `someone@example.com`"),
+            err.contains("Jira found no user with the account ID `00000000000000000000dead`"),
             "{err}"
         );
         assert!(err.contains("jira user search"), "{err}");
@@ -486,16 +488,21 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_add(&client, "PROJ-1", "abc123", &mut Vec::new())
-            .await
-            .unwrap_err();
+        let err = run_add(
+            &client,
+            "PROJ-1",
+            "000000000000000000abc123",
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
     #[tokio::test]
     async fn run_add_propagates_a_failed_print() {
         use crate::test_support::failing_io::FailingWriter;
-        for watching in [&["abc123"][..], &[]] {
+        for watching in [&["000000000000000000abc123"][..], &[]] {
             let server = wiremock::MockServer::start().await;
             mount_watchers(&server, watching).await;
             wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -503,9 +510,14 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = mock_client(&server.uri());
-            let err = run_add(&client, "PROJ-1", "abc123", &mut FailingWriter)
-                .await
-                .unwrap_err();
+            let err = run_add(
+                &client,
+                "PROJ-1",
+                "000000000000000000abc123",
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
             assert!(err.to_string().contains("simulated write failure"));
         }
     }
@@ -525,7 +537,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         AddCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
         }
         .execute()
         .await
@@ -586,12 +598,15 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_force_calls_api() {
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
             ))
-            .and(wiremock::matchers::query_param("accountId", "abc"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000000abc",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -600,7 +615,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: true,
             dry_run: false,
         };
@@ -610,7 +625,7 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Removed watcher abc from PROJ-1."));
+        assert!(out.contains("Removed watcher 000000000000000000000abc from PROJ-1."));
     }
 
     #[tokio::test]
@@ -638,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_prompt_yes_calls_api() {
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
@@ -651,7 +666,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: false,
             dry_run: false,
         };
@@ -661,8 +676,8 @@ mod tests {
             .await
             .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Remove watcher abc from PROJ-1?"));
-        assert!(out.contains("Removed watcher abc from PROJ-1."));
+        assert!(out.contains("Remove watcher 000000000000000000000abc from PROJ-1?"));
+        assert!(out.contains("Removed watcher 000000000000000000000abc from PROJ-1."));
     }
 
     #[tokio::test]
@@ -690,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn remove_execute_force_propagates_api_error() {
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         mount_user_lookup(&server, 200).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
@@ -703,7 +718,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: true,
             dry_run: false,
         };
@@ -721,7 +736,7 @@ mod tests {
     async fn remove_execute_force_propagates_writeln_error() {
         use crate::test_support::failing_io::FailingWriter;
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
@@ -732,7 +747,7 @@ mod tests {
         let client = mock_client(&server.uri());
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: true,
             dry_run: false,
         };
@@ -772,7 +787,7 @@ mod tests {
     async fn remove_execute_drives_create_client_and_calls_api() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
-        mount_watchers(&server, &["abc"]).await;
+        mount_watchers(&server, &["000000000000000000000abc"]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
@@ -785,7 +800,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let cmd = RemoveCommand {
             key: "PROJ-1".to_string(),
-            user: "abc".to_string(),
+            user: "000000000000000000000abc".to_string(),
             force: true,
             dry_run: false,
         };
@@ -820,8 +835,13 @@ mod tests {
         mount_user_lookup(&server, 200).await;
         forbid_write(&server, "DELETE").await;
 
-        let out = run_force_remove(&server, "abc").await.unwrap();
-        assert_eq!(out, "abc is not watching PROJ-1; nothing was removed.\n");
+        let out = run_force_remove(&server, "000000000000000000000abc")
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            "000000000000000000000abc is not watching PROJ-1; nothing was removed.\n"
+        );
     }
 
     /// Jira answers the removal of an unknown account with a 401 that reads
@@ -834,12 +854,12 @@ mod tests {
         mount_user_lookup(&server, 404).await;
         forbid_write(&server, "DELETE").await;
 
-        let err = run_force_remove(&server, "not-an-account")
+        let err = run_force_remove(&server, "00000000000000000000dead")
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("Jira found no user with the account ID `not-an-account`"),
+            err.contains("Jira found no user with the account ID `00000000000000000000dead`"),
             "{err}"
         );
         assert!(!err.contains("credentials"), "{err}");
@@ -877,13 +897,21 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/watchers",
             ))
-            .and(wiremock::matchers::query_param("accountId", "abc"))
+            .and(wiremock::matchers::query_param(
+                "accountId",
+                "000000000000000000000abc",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
-        let out = run_force_remove(&server, "abc").await.unwrap();
-        assert_eq!(out, "Removed watcher abc from PROJ-1.\n");
+        let out = run_force_remove(&server, "000000000000000000000abc")
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            "Removed watcher 000000000000000000000abc from PROJ-1.\n"
+        );
 
         server.reset().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -905,10 +933,12 @@ mod tests {
             .mount(&server)
             .await;
         mount_user_lookup(&server, 404).await;
-        let err = run_force_remove(&server, "nope").await.unwrap_err();
+        let err = run_force_remove(&server, "00000000000000000000dead")
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
-                .contains("Jira found no user with the account ID `nope`"),
+                .contains("Jira found no user with the account ID `00000000000000000000dead`"),
             "{err}"
         );
     }
@@ -921,7 +951,7 @@ mod tests {
         mount_user_lookup(&server, 200).await;
         let client = mock_client(&server.uri());
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
-        let err = force_remove("abc")
+        let err = force_remove("000000000000000000000abc")
             .execute_with_io(&client, &mut input, &mut FailingWriter)
             .await
             .unwrap_err();

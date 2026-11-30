@@ -245,7 +245,9 @@ pub struct BulkEditParams {
     /// `[a, b]` and replace what the issues have; priorities, issue types and
     /// select options are named or given by ID, components and versions by ID
     /// (or by name when `jira_bulk_fields` lists them as `options`);
-    /// rich-text fields take JFM. An empty value (or `[]`) clears a labels,
+    /// rich-text fields take JFM; user fields (the assignee, the reporter,
+    /// user pickers) take account IDs, never display names. An empty value
+    /// (or `[]`) clears a labels,
     /// components, versions, multi-select, number, date or user field (not
     /// the reporter). Use these (with `add_fields` and `remove_fields`) or
     /// `edits`.
@@ -1311,6 +1313,30 @@ mod tests {
         params.confirm = false;
         let preview = bulk_edit_yaml(&client, &params, None).await.unwrap();
         assert!(preview.contains("clearableNumberFields"), "{preview}");
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_a_user_that_is_not_an_account_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [{"id": "assignee", "name": "Assignee", "type": "assignee"}],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = field_edit_params(&[("Assignee", "Alice Smith")], &[]);
+        let err = format!(
+            "{:#}",
+            bulk_edit_yaml(&client, &params, None).await.unwrap_err()
+        );
+        assert!(
+            err.contains("user field 'Assignee': \"Alice Smith\" is not an account ID ("),
+            "{err}"
+        );
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() == "GET"), "{sent:?}");
     }
 
     #[tokio::test]

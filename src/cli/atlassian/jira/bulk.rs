@@ -440,7 +440,9 @@ pub struct EditCommand {
     /// replace what the issues have; priorities, issue types and select
     /// options are named or given by ID, components and versions by ID (or
     /// by name when `jira bulk fields -o yaml` lists them); rich-text fields
-    /// take JFM markdown. An empty VALUE (or `[]`) clears a labels,
+    /// take JFM markdown; user fields (the assignee, the reporter, user
+    /// pickers) take account IDs, never display names. An empty VALUE (or
+    /// `[]`) clears a labels,
     /// components, versions, multi-select, number, date or user field (not
     /// the reporter).
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
@@ -1502,6 +1504,77 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(out.is_empty(), "{out}");
+    }
+
+    /// Mounts the bulk-editable fields of `P-1` and `P-2`: the assignee and a
+    /// multi-user picker.
+    async fn mount_user_fields(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "assignee", "name": "Assignee", "type": "assignee"},
+                    {"id": "customfield_11", "name": "Reviewers", "type":
+                     "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker"},
+                ],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn edit_sends_users_by_account_id() {
+        const ALICE: &str = "123456:00000000-0000-0000-0000-00000000000a";
+        const BOB: &str = "0123456789abcdef01234567";
+        let server = MockServer::start().await;
+        mount_user_fields(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {
+                    "singleSelectClearableUserPickerFields": [
+                        {"fieldId": "assignee", "user": {"accountId": ALICE}}],
+                    "multipleSelectClearableUserPickerFields": [{"fieldId": "customfield_11",
+                        "users": [{"accountId": ALICE}, {"accountId": BOB}]}],
+                },
+                "selectedActions": ["assignee", "customfield_11"],
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "78"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let assignee = format!("Assignee={ALICE}");
+        let reviewers = format!("Reviewers={ALICE}, {BOB}");
+        let cmd = set_field_cmd(&[assignee.as_str(), reviewers.as_str()], &[], forced());
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("Submitted bulk edit task 78."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_refuses_a_user_that_is_not_an_account_id_before_the_prompt() {
+        let server = MockServer::start().await;
+        mount_user_fields(&server).await;
+        let client = mock_client(&server.uri());
+        for value in [
+            "Assignee=Alice Smith",
+            "Reviewers=0123456789abcdef01234567, carol2",
+        ] {
+            let cmd = set_field_cmd(&[value], &[], BulkWriteArgs::default());
+            let (result, out) =
+                run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("is not an account ID ("), "{value}: {err}");
+            assert!(out.is_empty(), "{out}");
+        }
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() == "GET"), "{sent:?}");
     }
 
     #[tokio::test]
