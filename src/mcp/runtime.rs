@@ -7,6 +7,7 @@
 use std::io::Write;
 
 use anyhow::Result;
+use clap::Parser;
 use rmcp::{
     service::{RunningService, ServiceExt},
     RoleServer,
@@ -15,6 +16,49 @@ use tracing_subscriber::EnvFilter;
 
 use super::JiraiyaServer;
 use crate::utils::env::{EnvSource, SystemEnv};
+
+/// Text shown after the options in `jiraiya-mcp --help`: what the server
+/// reads instead of command-line arguments.
+const MCP_AFTER_HELP: &str = "\
+The server takes no arguments: an MCP client starts it and speaks the protocol
+over stdin and stdout. Run without arguments, it waits for an `initialize`
+request. Logs go to stderr.
+
+Environment:
+  ATLASSIAN_INSTANCE_URL, ATLASSIAN_EMAIL, ATLASSIAN_API_TOKEN, ATLASSIAN_PAT
+                     Credentials, as for the jiraiya CLI; they override the
+                     ones saved in settings.json. The tokens also accept a
+                     <NAME>_FILE or <NAME>_COMMAND companion
+  JIRAIYA_PROFILE    Named profile from settings.json to read credentials from
+  JIRAIYA_INSTANCE   Atlassian site to send requests to, overriding the
+                     credentials' instance URL
+  RUST_LOG           Tracing filter for the stderr log (default: settings
+                     mcp.log_level, otherwise warn)
+
+Settings:
+  ~/.jiraiya/settings.json holds the saved credentials and profiles (see
+  `jiraiya auth login`) and, in its `mcp` section, log_level and
+  max_response_bytes.
+
+Set the variables in the `env` block of the MCP client configuration.";
+
+/// Command line of the `jiraiya-mcp` binary.
+///
+/// The server has no options of its own (it is configured through the
+/// environment and `settings.json`), so this only provides `--help` and
+/// `--version` and rejects any other argument, rather than silently ignoring
+/// it and starting the stdio server (#157).
+#[derive(Debug, Parser)]
+#[command(
+    name = "jiraiya-mcp",
+    about = "MCP server for Jira and Confluence, speaking the Model Context Protocol over stdio.",
+    long_about = None,
+    after_help = MCP_AFTER_HELP
+)]
+// As for `jiraiya`: `-V` shows the bare crate version, `--version` adds git
+// provenance.
+#[command(version = crate::VERSION, long_version = crate::build_info::long_version())]
+pub struct McpArgs {}
 
 /// Resolves the tracing filter directive for the MCP server, honouring the
 /// precedence `RUST_LOG` (process env) > `settings.mcp.log_level` > `"warn"`
@@ -194,6 +238,77 @@ mod tests {
     fn resolve_log_directive_defaults_to_warn() {
         let env = MapEnv::new();
         assert_eq!(resolve_log_directive(&env, None), "warn");
+    }
+
+    #[test]
+    fn mcp_args_command_is_well_formed() {
+        use clap::CommandFactory;
+        McpArgs::command().debug_assert();
+    }
+
+    #[test]
+    fn mcp_args_accepts_no_arguments() {
+        // With no arguments the binary goes on to serve, as before #157.
+        assert!(McpArgs::try_parse_from(["jiraiya-mcp"]).is_ok());
+    }
+
+    #[test]
+    fn mcp_args_long_version_carries_provenance() {
+        let err = McpArgs::try_parse_from(["jiraiya-mcp", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string().trim_end(),
+            format!("jiraiya-mcp {}", crate::build_info::long_version())
+        );
+    }
+
+    #[test]
+    fn mcp_args_short_version_is_the_crate_version() {
+        let err = McpArgs::try_parse_from(["jiraiya-mcp", "-V"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string().trim_end(),
+            format!("jiraiya-mcp {}", crate::VERSION)
+        );
+    }
+
+    #[test]
+    fn mcp_args_help_describes_environment_and_settings() {
+        for flag in ["--help", "-h"] {
+            let err = McpArgs::try_parse_from(["jiraiya-mcp", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+            let help = err.to_string();
+            for needle in [
+                "Usage: jiraiya-mcp",
+                "Model Context Protocol over stdio",
+                "JIRAIYA_PROFILE",
+                "JIRAIYA_INSTANCE",
+                "RUST_LOG",
+                "ATLASSIAN_API_TOKEN",
+                "~/.jiraiya/settings.json",
+                "--version",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "{flag}: missing {needle:?} in {help}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_args_rejects_unknown_flag() {
+        // The typo from #157: a CLI flag passed to the server instead of the
+        // `JIRAIYA_PROFILE` variable.
+        let err = McpArgs::try_parse_from(["jiraiya-mcp", "--profile", "work"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn mcp_args_rejects_positional_argument() {
+        let err = McpArgs::try_parse_from(["jiraiya-mcp", "serve"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

@@ -5,15 +5,22 @@
 //!
 //! All non-trivial logic lives in `jiraiya::mcp::runtime` so it can be
 //! exercised by library tests; this binary is intentionally a thin shim.
+//! The command line is parsed first, so `--help`, `--version` and a usage
+//! error print and exit without starting the server (#157).
 
 use std::process;
 
+use clap::Parser;
 use jiraiya::mcp;
+use jiraiya::mcp::runtime::McpArgs;
 use jiraiya::utils::settings::Settings;
 use rmcp::transport::stdio;
 
 #[tokio::main]
 async fn main() {
+    // Exits on `--help`/`--version` (status 0) or an unexpected argument
+    // (status 2) before settings or tracing are touched.
+    let McpArgs {} = McpArgs::parse();
     // MCP defaults from `settings.json` (issue #620): the log level seeds the
     // tracing filter's fallback, but `RUST_LOG` still wins when set.
     let mcp_settings = Settings::load_mcp();
