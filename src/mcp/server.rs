@@ -177,9 +177,24 @@ mod tests {
     /// `initialize` fallback, so a client asking for a newer revision with no
     /// handshake was answered with the oldest one.
     #[test]
-    fn server_info_prefers_the_latest_protocol_version() {
-        let info = JiraiyaServer::new().get_info();
-        assert_eq!(info.protocol_version, ProtocolVersion::LATEST);
+    fn initialize_without_a_handshake_version_falls_back_to_the_newest() {
+        let server = JiraiyaServer::new();
+        for requested in [
+            ProtocolVersion::V_2026_07_28,
+            serde_json::from_value(serde_json::json!("2099-01-01")).unwrap(),
+        ] {
+            let request = rmcp::model::InitializeRequestParams::new(
+                rmcp::model::ClientCapabilities::default(),
+                Implementation::new("test", "0.0.0"),
+            )
+            .with_protocol_version(requested.clone());
+            let result = server.negotiate_initialize(&request).unwrap();
+            assert_eq!(
+                result.protocol_version,
+                ProtocolVersion::LATEST_WITH_INITIALIZE,
+                "requested {requested}"
+            );
+        }
     }
 
     /// Every tool that deletes, removes or revokes takes a `confirm` boolean
