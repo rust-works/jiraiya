@@ -1553,6 +1553,10 @@ The reference exemplar is [`LinkCreateParams`](../src/mcp/jira_tools.rs)
 5. **Mutating/destructive affordances.** State any `dry_run`, `confirm`, or
    preflight behaviour and its default (e.g. "Set `dry_run = true` to return
    the would-be request without sending it"; "Requires `confirm: true`").
+   Give the `#[tool(...)]` an `annotations(...)` with a `title` and all four
+   hints ([docs/mcp.md](mcp.md#annotations)); `every_tool_is_annotated` in
+   `src/mcp/server.rs` fails a tool without them, and a delete or `confirm`
+   tool that is not `destructive_hint = true`.
 
 **Per-parameter doc comment:**
 
