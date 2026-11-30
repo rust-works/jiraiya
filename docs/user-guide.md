@@ -476,7 +476,10 @@ jiraiya jira sprint update --sprint-id 10 --state active
 jiraiya jira sprint delete --sprint-id 10
 ```
 
-`sprint update` changes only the fields you give.
+`sprint update` changes only the fields you give. Jira changes only the name and
+goal of a closed sprint and ignores the rest, so on a closed sprint `sprint
+update` refuses `--state`, `--start-date` and `--end-date` without sending
+anything.
 
 ### Links
 
@@ -500,7 +503,9 @@ jiraiya jira link remote delete PROJ-123 --link-id 10010
 ```
 
 `remote create` also takes `--summary` and `--global-id`; reusing a global ID
-updates that link instead of adding another.
+updates that link instead of adding another, and says `Updated remote link`
+rather than `Added remote link`. An update replaces every field of the link: a
+`--summary` or `--relationship` it does not give again is removed.
 
 ### Labels, components and versions
 
@@ -543,6 +548,11 @@ jiraiya jira worklog add PROJ-123 --time-spent 1d --started "2027-01-04T09:00:00
 jiraiya jira worklog edit PROJ-123 10010 --time-spent 3h
 jiraiya jira worklog delete PROJ-123 10010
 ```
+
+For watchers, `--user` takes an account ID, not a name or email address:
+`jira user search` finds one, and an account ID Jira does not know is reported
+as such. Adding a user who already watches the issue, or removing one who does
+not, changes nothing and says so.
 
 `worklog edit` changes only the values you give.
 
