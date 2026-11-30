@@ -51,6 +51,19 @@ pub(crate) fn query_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String
         .join(",")
 }
 
+/// The items of a list typed by a person, ready for [`query_list`]: each
+/// trimmed, and the empty ones dropped. Split a comma-separated value first
+/// (`list_items(value.split(','))`), so `"scrum, kanban,"` gives
+/// `["scrum", "kanban"]`. An empty result means the list names nothing, and
+/// the caller should then send no parameter at all.
+pub(crate) fn list_items<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    items
+        .into_iter()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 /// Resolves a Confluence `_links.next` value to the URL of the next page.
 ///
 /// The v1 API reports it relative to the `/wiki` context
@@ -185,6 +198,17 @@ mod tests {
     fn query_list_keeps_separators_and_encodes_items() {
         assert_eq!(query_list(["A", "B&x=1", "C,D"]), "A,B%26x%3D1,C%2CD");
         assert_eq!(query_list(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn list_items_trims_and_drops_empty_items() {
+        assert_eq!(
+            list_items(" scrum , kanban,,simple ".split(',')),
+            ["scrum", "kanban", "simple"]
+        );
+        assert_eq!(list_items(["a b ", " ", ""]), ["a b"]);
+        assert!(list_items(" , ,".split(',')).is_empty());
+        assert!(list_items(std::iter::empty()).is_empty());
     }
 }
 

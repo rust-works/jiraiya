@@ -1704,7 +1704,7 @@ Usage: list [OPTIONS]
 
 Options:
       --project <PROJECT>  Filter by project key or ID
-      --type <TYPE>        Filter by board type (scrum or kanban)
+      --type <TYPE>        Filter by board type: `scrum`, `kanban` or `simple`, or a comma-separated list (e.g. `scrum,kanban`)
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help               Print help (see more with '--help')
@@ -2974,7 +2974,7 @@ Usage: list [OPTIONS] --board-id <BOARD_ID>
 
 Options:
       --board-id <BOARD_ID>  Board ID
-      --state <STATE>        Filter by sprint state (active, future, closed)
+      --state <STATE>        Filter by sprint state: `active`, `future` or `closed`, or a comma-separated list (e.g. `active,future`)
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')

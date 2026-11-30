@@ -101,7 +101,9 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::error::{summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
-use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
+use crate::atlassian::request_url::{
+    confluence_next_url, list_items, path_segment, query_list, query_value,
+};
 
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;
@@ -738,6 +740,11 @@ impl ConfluenceApi {
 
     /// Resolves a space key to a space ID via the Confluence API.
     pub async fn resolve_space_id(&self, space_key: &str) -> Result<String> {
+        // `list_spaces` drops a blank key, and an unfiltered list would
+        // resolve to whichever space came first.
+        if space_key.trim().is_empty() {
+            anyhow::bail!("Space key must not be empty");
+        }
         let page = self.list_spaces(&[space_key], None, None, None, 1).await?;
 
         page.results
@@ -749,8 +756,9 @@ impl ConfluenceApi {
 
     /// Lists Confluence spaces (one page at a time).
     ///
-    /// Optional filters: `keys` (matches any of the given space keys; joined as
-    /// a single comma-separated query parameter), `type` (one of `"global"`,
+    /// Optional filters: `keys` (matches any of the given space keys, each
+    /// trimmed and the blank ones dropped; joined as a single comma-separated
+    /// query parameter), `type` (one of `"global"`,
     /// `"personal"`, `"collaboration"`, `"knowledge_base"`), `status` (one of
     /// `"current"`, `"archived"`). One page of up to `limit` spaces is
     /// returned: pass [`ConfluenceSpacePage::next_cursor`] back as `cursor` to
@@ -768,9 +776,10 @@ impl ConfluenceApi {
             self.client.instance_url(),
             page_limit(limit)
         );
+        let keys = list_items(keys.iter().copied());
         if !keys.is_empty() {
             url.push_str("&keys=");
-            url.push_str(&query_list(keys.iter().copied()));
+            url.push_str(&query_list(keys));
         }
         if let Some(t) = type_ {
             url.push_str("&type=");
@@ -6153,6 +6162,50 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let err = api.resolve_space_id("ENG").await.unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn resolve_space_id_rejects_a_blank_key_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        for key in ["", "  "] {
+            let err = api.resolve_space_id(key).await.unwrap_err();
+            assert_eq!(err.to_string(), "Space key must not be empty");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_spaces_trims_keys_and_drops_blank_ones() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG,DEV"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param_is_missing("keys"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        api.list_spaces(&["ENG", " DEV ", ""], None, None, None, 25)
+            .await
+            .unwrap();
+        api.list_spaces(&[" "], None, None, None, 25).await.unwrap();
     }
 
     #[tokio::test]
