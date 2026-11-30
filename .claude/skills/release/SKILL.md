@@ -189,7 +189,7 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     ```
     Expect `jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`, `jiraiya-macos-arm64.tar.gz` and `jiraiya-windows.zip`, each holding `jiraiya` and `jiraiya-mcp`, and `SHA256SUMS` listing the four.
 
-    The workflow runs `check-version`, then the four `build-release` legs, then `publish-release`, then `publish-crates`, each only if everything before it succeeded. The legs hand their archives over as workflow artifacts, and `publish-release` creates the release with all of them at once (`gh release create` makes a draft, uploads, then publishes). So a failed leg means **no release and no crate**, not a partial release. After a transient failure (runner outage, network) `gh run rerun <run_id> --failed` re-runs the failed jobs and everything after them. If `publish-release` itself died part-way, delete the leftover draft (`gh release list` shows it as `Draft`; `gh release delete vX.Y.Z --yes`, without `--cleanup-tag`, which would delete the tag too) before re-running. A defect in the code or the workflow needs a patch release, because a re-run uses the tag's commit. Do not continue without every asset.
+    The workflow runs `check-version`, then the four `build-release` legs alongside `check-crate` (`cargo publish --locked --dry-run`), then `publish-release`, then `publish-crates`, each only if everything before it succeeded. The legs hand their archives over as workflow artifacts, and `publish-release` creates the release with all of them at once (`gh release create` makes a draft, uploads, then publishes). So a failed leg or crate check means **no release and no crate**, not a partial release. After a transient failure (runner outage, network) `gh run rerun <run_id> --failed` re-runs the failed jobs and everything after them; a re-run of `publish-release` first deletes any draft for the tag that an earlier attempt left behind. A defect in the code or the workflow needs a patch release, because a re-run uses the tag's commit. Do not continue without every asset.
 
 22. **Verify crates.io Publication**
     ```bash
@@ -241,7 +241,7 @@ Pushing a `v*` tag triggers:
 | Workflow      | Purpose                                                                        |
 |---------------|--------------------------------------------------------------------------------|
 | `ci.yml`      | Tests, linting, Windows build (Coverage skips on tags)                         |
-| `release.yml` | Tag check, binaries, then the GitHub release, then crates.io (each gates next) |
+| `release.yml` | Tag and crate checks, binaries, then the GitHub release, then crates.io        |
 
 ## Important Notes
 
