@@ -275,10 +275,18 @@ impl std::fmt::Display for AdfValidationError {
                     out.push_str(&format!("invalid ADF mark — {v}.\n"));
                     out.push_str("hint: remove or correct the offending mark before retrying.");
                 }
-                AdfSchemaViolation::ForbiddenMarkCombination { .. } => {
+                AdfSchemaViolation::ForbiddenMarkCombination { inline_index, .. } => {
                     out.push_str(&format!("invalid ADF mark combination — {v}.\n"));
+                    out.push_str(if inline_index.is_some() {
+                        "hint: ADF does not allow these marks on the same text — the `code` (monospace) mark only combines with a link; split the run so each piece carries a single style (e.g. drop the backticks or the surrounding bold/italic)."
+                    } else {
+                        "hint: a paragraph or heading takes an alignment or an indentation, not both; keep one."
+                    });
+                }
+                AdfSchemaViolation::RepeatedMark { .. } => {
+                    out.push_str(&format!("invalid ADF mark — {v}.\n"));
                     out.push_str(
-                        "hint: ADF does not allow these marks on the same text — the `code` (monospace) mark only combines with a link; split the run so each piece carries a single style (e.g. drop the backticks or the surrounding bold/italic).",
+                        "hint: keep one mark of each type (only `annotation` may repeat): Confluence and Jira each keep just one of them, and not the same one.",
                     );
                 }
             }
@@ -763,6 +771,47 @@ mod tests {
             "got: {msg}"
         );
         assert!(msg.contains("hint:"), "got: {msg}");
+    }
+
+    #[test]
+    fn error_display_for_block_mark_combination() {
+        let err = AdfValidationError::new(vec![AdfSchemaViolation::ForbiddenMarkCombination {
+            mark_type: "alignment".to_string(),
+            conflicts_with: "indentation".to_string(),
+            parent_type: "heading".to_string(),
+            inline_index: None,
+            path: vec![0],
+        }]);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "'alignment' mark cannot be combined with 'indentation' mark on one 'heading'"
+            ),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("hint: a paragraph or heading takes an alignment or an indentation"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn error_display_for_repeated_mark() {
+        let err = AdfValidationError::new(vec![AdfSchemaViolation::RepeatedMark {
+            mark_type: "link".to_string(),
+            parent_type: "paragraph".to_string(),
+            inline_index: Some(1),
+            path: vec![0, 1],
+        }]);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("'link' mark appears more than once on one inline node in 'paragraph'"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("hint: keep one mark of each type"),
+            "got: {msg}"
+        );
     }
 
     #[test]

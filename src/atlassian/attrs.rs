@@ -1,6 +1,6 @@
 //! Pandoc-style `{key=value}` attribute parser for JFM directives.
 //!
-//! Parses attribute blocks like `{type=info}`, `{color="bright red"}`,
+//! Parses attribute blocks like `{type=info}`, `{title="Release notes"}`,
 //! `{underline}`, and `{bg=#DEEBFF colspan=2}`.
 
 use std::collections::BTreeMap;

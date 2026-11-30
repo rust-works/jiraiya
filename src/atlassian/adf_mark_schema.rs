@@ -71,6 +71,10 @@ const PARAGRAPH_BLOCK_MARKS: &[&str] = &["alignment", "fontSize", "indentation"]
 const HEADING_BLOCK_MARKS: &[&str] = &["alignment", "indentation"];
 const TABLE_CELL_BLOCK_MARKS: &[&str] = &["backgroundColor", "border"];
 const TABLE_HEADER_BLOCK_MARKS: &[&str] = &["backgroundColor", "border"];
+/// A block that takes no marks at all.
+const NO_BLOCK_MARKS: &[&str] = &[];
+/// A block whose only mark is `breakout` (a wide or full-width block).
+const BREAKOUT_BLOCK_MARKS: &[&str] = &["breakout"];
 
 // -----------------------------------------------------------------------------
 // Inline-mark combination groups (issue #1047)
@@ -134,12 +138,86 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("taskItem", STD_INLINE_MARKS),
 ];
 
+/// The marks each block node may carry, wherever it is. Sorted
+/// alphabetically. A block with no entry is not checked.
+///
+/// Each was written to a Confluence page and a Jira issue and read back
+/// (issue rust-works/jiraiya#181). Both kept `breakout` on a code block, an
+/// expand and a layout section. Confluence dropped every other mark on these
+/// blocks, `alignment` and `indentation` included, and for a list also
+/// appended a junk
+/// `__confluenceADFMigrationUnsupportedContentInternalExtension__` block to
+/// the page; Jira refused each with an opaque 400 `INVALID_INPUT`.
+/// [`BLOCK_MARKS_REFUSED_UNDER`] narrows these lists under some parents.
 const BLOCK_MARKS_ENTRIES: &[(&str, &[&str])] = &[
+    ("blockquote", NO_BLOCK_MARKS),
+    ("bulletList", NO_BLOCK_MARKS),
+    ("codeBlock", BREAKOUT_BLOCK_MARKS),
+    ("decisionList", NO_BLOCK_MARKS),
+    ("expand", BREAKOUT_BLOCK_MARKS),
     ("heading", HEADING_BLOCK_MARKS),
+    ("layoutSection", BREAKOUT_BLOCK_MARKS),
+    ("nestedExpand", NO_BLOCK_MARKS),
+    ("orderedList", NO_BLOCK_MARKS),
+    ("panel", NO_BLOCK_MARKS),
     ("paragraph", PARAGRAPH_BLOCK_MARKS),
+    ("rule", NO_BLOCK_MARKS),
     ("tableCell", TABLE_CELL_BLOCK_MARKS),
     ("tableHeader", TABLE_HEADER_BLOCK_MARKS),
+    ("taskList", NO_BLOCK_MARKS),
 ];
+
+/// Containers whose paragraphs and headings take no `alignment` or
+/// `indentation` (`paragraph_with_no_marks_node` in `full.json`).
+const UNALIGNED_PARENTS: &[&str] = &[
+    "blockquote",
+    "bodiedExtension",
+    "expand",
+    "listItem",
+    "nestedExpand",
+    "panel",
+];
+
+/// Containers whose code blocks take no `breakout`. A code block in a
+/// `blockquote` or a `panel` is not one: Confluence stores the mark there,
+/// though `full.json` allows it only at the top level.
+const NO_CODE_BREAKOUT_PARENTS: &[&str] = &[
+    "bodiedExtension",
+    "expand",
+    "layoutColumn",
+    "listItem",
+    "nestedExpand",
+    "tableCell",
+];
+
+/// `(node, parents, marks)`: marks that `node` takes elsewhere (see
+/// [`BLOCK_MARKS_ENTRIES`]) but loses under any of `parents`.
+///
+/// Each was written to a Confluence page and a Jira issue and read back:
+/// Confluence dropped the mark (a bodied macro holding an aligned paragraph
+/// came back as a `legacy-content` extension) and Jira refused the document
+/// with a 400 (issue rust-works/jiraiya#181). Parents that were not probed are
+/// not listed, so they stay permissive.
+const BLOCK_MARKS_REFUSED_UNDER: &[(&str, &[&str], &[&str])] = &[
+    ("codeBlock", NO_CODE_BREAKOUT_PARENTS, &["breakout"]),
+    ("expand", &["layoutColumn"], &["breakout"]),
+    ("heading", UNALIGNED_PARENTS, &["alignment", "indentation"]),
+    (
+        "paragraph",
+        UNALIGNED_PARENTS,
+        &["alignment", "indentation"],
+    ),
+    ("paragraph", &["tableCell", "tableHeader"], &["indentation"]),
+];
+
+/// Whether `node_type` loses `mark_type` under `parent_type`.
+fn refused_under(node_type: &str, parent_type: &str, mark_type: &str) -> bool {
+    BLOCK_MARKS_REFUSED_UNDER
+        .iter()
+        .any(|(node, parents, marks)| {
+            *node == node_type && parents.contains(&parent_type) && marks.contains(&mark_type)
+        })
+}
 
 static INLINE_MARKS: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
     LazyLock::new(|| INLINE_MARKS_ENTRIES.iter().copied().collect());
@@ -257,11 +335,14 @@ const MARK_ATTR_ENTRIES: &[MarkAttrEntry] = &[
         },
     ),
     // backgroundColor — marks/backgroundColor.ts
-    // upstream: { color: hex string } (must look like #RRGGBB or #RRGGBBAA)
+    // upstream: { color: ^#[0-9a-fA-F]{6}$ }. Confluence drops the mark for
+    // a colour it cannot read and rewrites `red` or `#f00` as `#ff0000`; Jira
+    // refuses every other form (issue rust-works/jiraiya#184). Both only ever
+    // store `#rrggbb`.
     (
         "backgroundColor",
         AttrSchema {
-            fields: &[("color", AttrType::String, AttrPresence::Required)],
+            fields: &[("color", AttrType::HexColor, AttrPresence::Required)],
         },
     ),
     // border — marks/border.ts
@@ -345,11 +426,11 @@ const MARK_ATTR_ENTRIES: &[MarkAttrEntry] = &[
         },
     ),
     // textColor — marks/textColor.ts
-    // upstream: { color: hex string }
+    // upstream: { color: ^#[0-9a-fA-F]{6}$ }, as for backgroundColor.
     (
         "textColor",
         AttrSchema {
-            fields: &[("color", AttrType::String, AttrPresence::Required)],
+            fields: &[("color", AttrType::HexColor, AttrPresence::Required)],
         },
     ),
     // underline — marks/underline.ts (no attrs)
@@ -447,6 +528,15 @@ pub fn validate_marks(
                 continue;
             }
         }
+        if !inline && refused_under(node_type, parent_type, mark_type) {
+            out.push(AdfSchemaViolation::DisallowedMark {
+                mark_type: mark_type.to_string(),
+                parent_type: format!("{node_type} inside {parent_type}"),
+                inline_index: None,
+                path: path.to_vec(),
+            });
+            continue;
+        }
 
         if let Some(schema) = mark_attr_schema(mark_type) {
             validate_mark_attrs_against(
@@ -460,11 +550,75 @@ pub fn validate_marks(
         }
     }
 
+    check_repeated_marks(context, marks, inline, path, out);
+
     // Cross-mark combination check (issue #1047). Only text marks are
     // partitioned into mutually-exclusive groups; the other inline nodes'
     // own lists and block marks have no such constraint.
     if is_text {
         check_inline_mark_combination(parent_type, marks, path, out);
+    } else if !inline {
+        check_block_mark_combination(node_type, marks, path, out);
+    }
+}
+
+/// Marks that may appear more than once on one node: inline comments, which
+/// overlap, and the round-trip wrappers.
+fn may_repeat(mark_type: &str) -> bool {
+    mark_type == "annotation" || is_unsupported_mark(mark_type)
+}
+
+/// Emits a [`AdfSchemaViolation::RepeatedMark`] for the first mark type that
+/// `marks` holds twice, other than those that [`may_repeat`].
+///
+/// Neither product keeps both: Confluence keeps the last `subsup`, `link` or
+/// colour, Jira the first, and Confluence answers a paragraph with two
+/// `alignment` marks with a 500 (issue rust-works/jiraiya#184).
+fn check_repeated_marks(
+    context: &str,
+    marks: &[crate::atlassian::adf::AdfMark],
+    inline: bool,
+    path: &[usize],
+    out: &mut Vec<AdfSchemaViolation>,
+) {
+    let repeated = marks.iter().enumerate().find(|(i, mark)| {
+        !may_repeat(&mark.mark_type)
+            && marks[..*i]
+                .iter()
+                .any(|earlier| earlier.mark_type == mark.mark_type)
+    });
+    if let Some((_, mark)) = repeated {
+        out.push(AdfSchemaViolation::RepeatedMark {
+            mark_type: mark.mark_type.clone(),
+            parent_type: context.to_string(),
+            inline_index: inline.then(|| *path.last().unwrap_or(&0)),
+            path: path.to_vec(),
+        });
+    }
+}
+
+/// Emits a [`AdfSchemaViolation::ForbiddenMarkCombination`] for a block that
+/// carries both `alignment` and `indentation`.
+///
+/// `full.json` gives a paragraph or heading one or the other
+/// (`paragraph_with_alignment_node`, `paragraph_with_indentation_node`, ...).
+/// Confluence answers both with a 500 and Jira with a 400 (issue
+/// rust-works/jiraiya#181).
+fn check_block_mark_combination(
+    node_type: &str,
+    marks: &[crate::atlassian::adf::AdfMark],
+    path: &[usize],
+    out: &mut Vec<AdfSchemaViolation>,
+) {
+    let has = |mark_type: &str| marks.iter().any(|m| m.mark_type == mark_type);
+    if has("alignment") && has("indentation") {
+        out.push(AdfSchemaViolation::ForbiddenMarkCombination {
+            mark_type: "alignment".to_string(),
+            conflicts_with: "indentation".to_string(),
+            parent_type: node_type.to_string(),
+            inline_index: None,
+            path: path.to_vec(),
+        });
     }
 }
 
@@ -1278,5 +1432,287 @@ mod tests {
         assert!(v
             .iter()
             .any(|v| matches!(v, AdfSchemaViolation::InvalidMarkAttr { .. })));
+    }
+
+    // ---- Block marks by node and parent (issue rust-works/jiraiya#181) ----
+
+    fn align() -> AdfMark {
+        AdfMark::alignment("center")
+    }
+
+    fn indent() -> AdfMark {
+        AdfMark::indentation(2)
+    }
+
+    fn breakout() -> AdfMark {
+        AdfMark::breakout("wide", None)
+    }
+
+    /// A block of `node_type` carrying `marks`.
+    fn block(node_type: &str, marks: Vec<AdfMark>) -> AdfNode {
+        let mut node = paragraph_with_marks(marks, vec![]);
+        node.node_type = node_type.to_string();
+        node
+    }
+
+    /// The (mark, context) of each `DisallowedMark` in `violations`.
+    fn disallowed(violations: &[AdfSchemaViolation]) -> Vec<(&str, &str)> {
+        violations
+            .iter()
+            .filter_map(|v| match v {
+                AdfSchemaViolation::DisallowedMark {
+                    mark_type,
+                    parent_type,
+                    inline_index,
+                    ..
+                } => {
+                    assert_eq!(*inline_index, None);
+                    Some((mark_type.as_str(), parent_type.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_block_under(parent: &str, node: AdfNode) -> Vec<AdfSchemaViolation> {
+        let mut out = Vec::new();
+        validate_marks(parent, &node, &[0_usize, 0], &mut out);
+        out
+    }
+
+    #[test]
+    fn lists_quotes_rules_and_panels_take_no_marks() {
+        for node_type in [
+            "blockquote",
+            "bulletList",
+            "decisionList",
+            "nestedExpand",
+            "orderedList",
+            "panel",
+            "rule",
+            "taskList",
+        ] {
+            for m in [align(), indent(), breakout()] {
+                let mark_type = m.mark_type.clone();
+                let v = run_block(block(node_type, vec![m]));
+                assert_eq!(
+                    disallowed(&v),
+                    vec![(mark_type.as_str(), node_type)],
+                    "{mark_type} on {node_type}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_blocks_take_breakout_only() {
+        for node_type in ["codeBlock", "expand", "layoutSection"] {
+            assert!(run_block(block(node_type, vec![breakout()])).is_empty());
+            for m in [align(), indent()] {
+                let mark_type = m.mark_type.clone();
+                let v = run_block(block(node_type, vec![m]));
+                assert_eq!(disallowed(&v), vec![(mark_type.as_str(), node_type)]);
+            }
+        }
+    }
+
+    #[test]
+    fn code_block_breakout_depends_on_the_parent() {
+        // Confluence keeps it in a quote or a panel.
+        for parent in ["doc", "blockquote", "panel"] {
+            assert!(
+                run_block_under(parent, block("codeBlock", vec![breakout()])).is_empty(),
+                "{parent}"
+            );
+        }
+        for parent in NO_CODE_BREAKOUT_PARENTS {
+            let v = run_block_under(parent, block("codeBlock", vec![breakout()]));
+            assert_eq!(
+                disallowed(&v),
+                vec![("breakout", format!("codeBlock inside {parent}").as_str())]
+            );
+        }
+        let v = run_block_under("layoutColumn", block("expand", vec![breakout()]));
+        assert_eq!(
+            disallowed(&v),
+            vec![("breakout", "expand inside layoutColumn")]
+        );
+    }
+
+    #[test]
+    fn paragraph_and_heading_marks_depend_on_the_parent() {
+        for parent in ["doc", "layoutColumn"] {
+            for node_type in ["paragraph", "heading"] {
+                for m in [align(), indent()] {
+                    assert!(
+                        run_block_under(parent, block(node_type, vec![m])).is_empty(),
+                        "{node_type} in {parent}"
+                    );
+                }
+            }
+        }
+        for parent in UNALIGNED_PARENTS {
+            for node_type in ["paragraph", "heading"] {
+                for m in [align(), indent()] {
+                    let mark_type = m.mark_type.clone();
+                    let v = run_block_under(parent, block(node_type, vec![m]));
+                    let context = format!("{node_type} inside {parent}");
+                    assert_eq!(disallowed(&v), vec![(mark_type.as_str(), context.as_str())]);
+                }
+            }
+            // A small font size is kept everywhere.
+            let small = mark("fontSize", Some(serde_json::json!({"fontSize": "small"})));
+            assert!(run_block_under(parent, block("paragraph", vec![small])).is_empty());
+        }
+        for parent in ["tableCell", "tableHeader"] {
+            assert!(run_block_under(parent, block("paragraph", vec![align()])).is_empty());
+            assert!(run_block_under(parent, block("heading", vec![indent()])).is_empty());
+            let v = run_block_under(parent, block("paragraph", vec![indent()]));
+            let context = format!("paragraph inside {parent}");
+            assert_eq!(disallowed(&v), vec![("indentation", context.as_str())]);
+        }
+    }
+
+    #[test]
+    fn unprobed_parents_stay_permissive() {
+        for parent in ["bodiedSyncBlock", "futureContainer"] {
+            assert!(run_block_under(parent, block("paragraph", vec![align()])).is_empty());
+            assert!(run_block_under(parent, block("codeBlock", vec![breakout()])).is_empty());
+        }
+    }
+
+    #[test]
+    fn alignment_and_indentation_do_not_combine() {
+        for node_type in ["paragraph", "heading"] {
+            let v = run_block(block(node_type, vec![align(), indent()]));
+            assert_eq!(
+                v,
+                vec![AdfSchemaViolation::ForbiddenMarkCombination {
+                    mark_type: "alignment".to_string(),
+                    conflicts_with: "indentation".to_string(),
+                    parent_type: node_type.to_string(),
+                    inline_index: None,
+                    path: vec![0],
+                }]
+            );
+            assert!(v[0].to_string().contains(&format!("on one '{node_type}'")));
+        }
+    }
+
+    // ---- Repeated marks (issue rust-works/jiraiya#184) -------------------
+
+    #[test]
+    fn a_repeated_text_mark_is_refused() {
+        let node = text_with_marks(
+            "x",
+            vec![
+                mark("subsup", Some(serde_json::json!({"type": "sub"}))),
+                mark("subsup", Some(serde_json::json!({"type": "sup"}))),
+            ],
+        );
+        let v = run_inline("paragraph", node);
+        assert_eq!(
+            v,
+            vec![AdfSchemaViolation::RepeatedMark {
+                mark_type: "subsup".to_string(),
+                parent_type: "paragraph".to_string(),
+                inline_index: Some(0),
+                path: vec![0],
+            }]
+        );
+        assert!(v[0]
+            .to_string()
+            .contains("more than once on one inline node"));
+    }
+
+    #[test]
+    fn only_the_first_repeated_mark_is_reported() {
+        let node = text_with_marks(
+            "x",
+            vec![
+                mark("em", None),
+                mark("strong", None),
+                mark("strong", None),
+                mark("em", None),
+            ],
+        );
+        let v = run_inline("paragraph", node);
+        assert!(
+            matches!(&v[..], [AdfSchemaViolation::RepeatedMark { mark_type, .. }] if mark_type == "strong"),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_block_mark_is_refused() {
+        let v = run_block(block("paragraph", vec![align(), AdfMark::alignment("end")]));
+        assert_eq!(
+            v,
+            vec![AdfSchemaViolation::RepeatedMark {
+                mark_type: "alignment".to_string(),
+                parent_type: "paragraph".to_string(),
+                inline_index: None,
+                path: vec![0],
+            }]
+        );
+        assert!(v[0].to_string().contains("more than once on one block"));
+    }
+
+    #[test]
+    fn annotations_and_wrappers_may_repeat() {
+        let comment = |id: &str| {
+            mark(
+                "annotation",
+                Some(serde_json::json!({"id": id, "annotationType": "inlineComment"})),
+            )
+        };
+        let node = text_with_marks(
+            "x",
+            vec![
+                comment("c-1"),
+                comment("c-2"),
+                mark("unsupportedMark", None),
+                mark("unsupportedMark", None),
+            ],
+        );
+        assert!(run_inline("paragraph", node).is_empty());
+    }
+
+    // ---- Colours (issue rust-works/jiraiya#184) ---------------------------
+
+    #[test]
+    fn colours_must_be_six_hex_digits() {
+        for mark_type in ["textColor", "backgroundColor"] {
+            for ok in ["#ff0000", "#FF00aa"] {
+                let node = text_with_marks(
+                    "x",
+                    vec![mark(mark_type, Some(serde_json::json!({"color": ok})))],
+                );
+                assert!(run_inline("paragraph", node).is_empty(), "{ok}");
+            }
+            for bad in [
+                "red",
+                "#f00",
+                "#ff00",
+                "#ff000080",
+                "ff0000",
+                "rgb(255, 0, 0)",
+                "",
+            ] {
+                let node = text_with_marks(
+                    "x",
+                    vec![mark(mark_type, Some(serde_json::json!({"color": bad})))],
+                );
+                let v = run_inline("paragraph", node);
+                assert!(
+                    matches!(
+                        &v[..],
+                        [AdfSchemaViolation::InvalidMarkAttr { attr_name, problem: crate::atlassian::adf_attr_schema::AttrProblem::BadFormat { reason }, .. }]
+                            if attr_name == "color" && reason.contains("#rrggbb")
+                    ),
+                    "{mark_type} {bad:?}: {v:?}"
+                );
+            }
+        }
     }
 }

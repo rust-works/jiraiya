@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_links::{check_control_characters, link_warnings, LinkWrite};
+use crate::atlassian::confluence_links::{check_attributes, link_warnings, LinkWrite};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -135,8 +135,7 @@ pub struct PageContent {
     pub frontmatter: Option<JfmFrontmatter>,
 
     /// Converted body. Not yet validated against the ADF schema, but free of
-    /// the control characters Confluence refuses (see
-    /// [`check_control_characters`]).
+    /// the attributes Confluence refuses (see [`check_attributes`]).
     pub adf: AdfDocument,
 
     /// Markdown the body was converted from, for validation diagnostics.
@@ -173,7 +172,7 @@ impl PageContent {
         }
 
         let adf = markdown_to_adf(&document.body)?;
-        check_control_characters(&adf)?;
+        check_attributes(&adf)?;
         Ok(Self {
             frontmatter: Some(document.frontmatter),
             adf,
@@ -185,7 +184,7 @@ impl PageContent {
     /// Converts markdown that carries no frontmatter.
     pub fn from_markdown(markdown: &str) -> Result<Self> {
         let adf = markdown_to_adf(markdown)?;
-        check_control_characters(&adf)?;
+        check_attributes(&adf)?;
         Ok(Self {
             frontmatter: None,
             adf,
@@ -197,7 +196,7 @@ impl PageContent {
     /// Parses an ADF JSON body.
     pub fn from_adf_json(json: &str) -> Result<Self> {
         let adf = AdfDocument::from_json_str(json)?;
-        check_control_characters(&adf)?;
+        check_attributes(&adf)?;
         Ok(Self {
             frontmatter: None,
             adf,

@@ -100,6 +100,12 @@ pub enum AttrType {
     Bool,
     /// Any JSON string (no further validation).
     String,
+    /// A JSON string that is not empty.
+    NonEmptyString,
+    /// A colour written `#` and six hex digits, in either case (the
+    /// `^#[0-9a-fA-F]{6}$` pattern of `textColor_mark` and
+    /// `backgroundColor_mark`).
+    HexColor,
     /// A string that parses as an absolute URL.
     Url,
     /// A JSON object (any shape).
@@ -287,11 +293,19 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // date — definitions/date_node
-    // upstream: { timestamp: string } (epoch-ms as a string, e.g. "1690000000000")
+    // upstream: { timestamp: string, minLength 1 } (epoch-ms as a string,
+    // e.g. "1690000000000"). Confluence drops a date with an empty timestamp
+    // and Jira refuses it (issue rust-works/jiraiya#184). Only Confluence
+    // needs the digits: Jira stores any other string, so
+    // `confluence_links::check_dates` checks them.
     (
         "date",
         AttrSchema {
-            fields: &[("timestamp", AttrType::String, AttrPresence::Required)],
+            fields: &[(
+                "timestamp",
+                AttrType::NonEmptyString,
+                AttrPresence::Required,
+            )],
         },
     ),
     // decisionItem — definitions/decisionItem_node
@@ -423,6 +437,8 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // media — definitions/media_node
+    // A `file` or `link` media also needs `id` and `collection`; see
+    // [`validate_media_ids`].
     (
         "media",
         AttrSchema {
@@ -432,7 +448,7 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
                     AttrType::Enum(ENUM_MEDIA_TYPE),
                     AttrPresence::Required,
                 ),
-                ("id", AttrType::String, AttrPresence::Optional),
+                ("id", AttrType::NonEmptyString, AttrPresence::Optional),
                 ("collection", AttrType::String, AttrPresence::Optional),
                 ("url", AttrType::String, AttrPresence::Optional),
                 ("alt", AttrType::String, AttrPresence::Optional),
@@ -479,12 +495,40 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
             ],
         },
     ),
+    // mediaInline — definitions/mediaInline_node
+    // upstream: { type?, id (minLength 1), collection, ... }. `id` and
+    // `collection` are optional here because an `external` one has neither;
+    // [`validate_media_ids`] requires them on the others.
+    (
+        "mediaInline",
+        AttrSchema {
+            fields: &[
+                ("id", AttrType::NonEmptyString, AttrPresence::Optional),
+                ("collection", AttrType::String, AttrPresence::Optional),
+                ("alt", AttrType::String, AttrPresence::Optional),
+                ("occurrenceKey", AttrType::String, AttrPresence::Optional),
+                (
+                    "width",
+                    AttrType::NumRange(0.0, f64::MAX),
+                    AttrPresence::Optional,
+                ),
+                (
+                    "height",
+                    AttrType::NumRange(0.0, f64::MAX),
+                    AttrPresence::Optional,
+                ),
+            ],
+        },
+    ),
     // mention — definitions/mention_node
+    // An empty `id` is not refused by either product, but Confluence stores
+    // the mention as `@Unlicensed user` and Jira as `@unknown` (issue
+    // rust-works/jiraiya#184).
     (
         "mention",
         AttrSchema {
             fields: &[
-                ("id", AttrType::String, AttrPresence::Required),
+                ("id", AttrType::NonEmptyString, AttrPresence::Required),
                 ("text", AttrType::String, AttrPresence::Optional),
                 (
                     "userType",
@@ -638,6 +682,7 @@ pub fn validate_attrs(
         return;
     };
     validate_card_source(node_type, attrs, path, out);
+    validate_media_ids(node_type, attrs, path, out);
 
     // Treat `Some(Null)` and missing object both as "absent".
     let attr_obj = match attrs {
@@ -740,6 +785,42 @@ fn validate_card_source(
     }
 }
 
+/// Reports a `media` of type `file` or `link`, or a `mediaInline` of any type
+/// but `external`, without the `id` and `collection` that name its file.
+///
+/// Confluence stores such a node as `id=UNKNOWN_MEDIA_ID`, or refuses a `link`
+/// one with a 400, and Jira refuses each (issue rust-works/jiraiya#184). Both
+/// return `collection`, empty in Jira, on every file they store, so a node
+/// read from either always has it.
+fn validate_media_ids(
+    node_type: &str,
+    attrs: Option<&Value>,
+    path: &[usize],
+    out: &mut Vec<AdfSchemaViolation>,
+) {
+    let media_type = attrs.and_then(|a| a.get("type")).and_then(Value::as_str);
+    let names_a_file = match node_type {
+        "media" => matches!(media_type, Some("file" | "link")),
+        "mediaInline" => media_type != Some("external"),
+        _ => false,
+    };
+    if !names_a_file {
+        return;
+    }
+    for attr_name in ["id", "collection"] {
+        if attrs
+            .and_then(|a| a.get(attr_name))
+            .is_none_or(Value::is_null)
+        {
+            out.push(AdfSchemaViolation::MissingAttr {
+                node_type: node_type.to_string(),
+                attr_name: attr_name.to_string(),
+                path: path.to_vec(),
+            });
+        }
+    }
+}
+
 /// Resolves a possibly sibling-conditional [`AttrType`] into a concrete one,
 /// using the node's full attribute map to pick the branch.
 ///
@@ -761,6 +842,12 @@ fn resolve_attr_type(ty: &AttrType, attrs: Option<&serde_json::Map<String, Value
         }
         other => other.clone(),
     }
+}
+
+/// Whether `s` is `#` and six hex digits, in either case.
+#[must_use]
+pub fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 /// Validates a single value against an [`AttrType`].
@@ -785,14 +872,7 @@ pub fn check_value(ty: &AttrType, value: &Value) -> Option<AttrProblem> {
             None => Some(AttrProblem::WrongType { expected: "string" }),
         },
         AttrType::StatusColor => match value.as_str() {
-            Some(s)
-                if ENUM_STATUS_COLOR.contains(&s)
-                    || (s.len() == 7
-                        && s.starts_with('#')
-                        && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)) =>
-            {
-                None
-            }
+            Some(s) if ENUM_STATUS_COLOR.contains(&s) || is_hex_color(s) => None,
             Some(_) => Some(AttrProblem::BadFormat {
                 reason: "expected a named status color or #RRGGBB",
             }),
@@ -829,6 +909,21 @@ pub fn check_value(ty: &AttrType, value: &Value) -> Option<AttrProblem> {
         },
         AttrType::String => match value.as_str() {
             Some(_) => None,
+            None => Some(AttrProblem::WrongType { expected: "string" }),
+        },
+        AttrType::NonEmptyString => match value.as_str() {
+            Some("") => Some(AttrProblem::BadFormat {
+                reason: "must not be empty",
+            }),
+            Some(_) => None,
+            None => Some(AttrProblem::WrongType { expected: "string" }),
+        },
+        AttrType::HexColor => match value.as_str() {
+            Some(s) if is_hex_color(s) => None,
+            Some(_) => Some(AttrProblem::BadFormat {
+                reason: "a colour must be `#rrggbb` (six hex digits), such as `#ff0000`; \
+                         named colours, `#rgb` and `rgb()` are not accepted",
+            }),
             None => Some(AttrProblem::WrongType { expected: "string" }),
         },
         AttrType::Url => match value.as_str() {
@@ -1392,5 +1487,127 @@ mod tests {
         assert!(check_value(&ty, &json!("x")).is_none());
         assert!(check_value(&ty, &json!({"k": "v"})).is_none());
         assert!(check_value(&ty, &json!([1, 2, 3])).is_none());
+    }
+
+    // ---- Required ids and values (issue rust-works/jiraiya#184) ----------
+
+    /// The (attribute, problem) of each violation in `v`.
+    fn problems(v: &[AdfSchemaViolation]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|v| match v {
+                AdfSchemaViolation::MissingAttr { attr_name, .. } => {
+                    (attr_name.clone(), "missing".to_string())
+                }
+                AdfSchemaViolation::InvalidAttr {
+                    attr_name, problem, ..
+                } => (attr_name.clone(), problem.to_string()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    fn pair(attr: &str, problem: &str) -> (String, String) {
+        (attr.to_string(), problem.to_string())
+    }
+
+    #[test]
+    fn date_timestamp_must_not_be_empty() {
+        assert!(run("date", json!({"timestamp": "1767225600000"})).is_empty());
+        // Jira stores any other string, so only Confluence checks the digits.
+        assert!(run("date", json!({"timestamp": "2026-13-45"})).is_empty());
+        assert_eq!(
+            problems(&run("date", json!({"timestamp": ""}))),
+            vec![pair("timestamp", "must not be empty")]
+        );
+    }
+
+    #[test]
+    fn mention_id_must_not_be_empty() {
+        assert!(run("mention", json!({"id": "abc"})).is_empty());
+        // Confluence stores a blank id as sent.
+        assert!(run("mention", json!({"id": " "})).is_empty());
+        assert_eq!(
+            problems(&run("mention", json!({"id": ""}))),
+            vec![pair("id", "must not be empty")]
+        );
+        assert_eq!(
+            problems(&run("mention", json!({"id": 7}))),
+            vec![pair("id", "value has wrong type (expected string)")]
+        );
+    }
+
+    #[test]
+    fn file_media_needs_id_and_collection() {
+        for media_type in ["file", "link"] {
+            assert!(run(
+                "media",
+                json!({"type": media_type, "id": "a", "collection": ""})
+            )
+            .is_empty());
+            assert_eq!(
+                problems(&run("media", json!({"type": media_type}))),
+                vec![pair("id", "missing"), pair("collection", "missing")],
+                "{media_type}"
+            );
+            assert_eq!(
+                problems(&run(
+                    "media",
+                    json!({"type": media_type, "id": "", "collection": null})
+                )),
+                vec![
+                    pair("collection", "missing"),
+                    pair("id", "must not be empty")
+                ],
+                "{media_type}"
+            );
+        }
+        assert!(run(
+            "media",
+            json!({"type": "external", "url": "https://example.com/a.png"})
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn inline_media_needs_id_and_collection_unless_external() {
+        for attrs in [
+            json!({"type": "file", "id": "a", "collection": "c"}),
+            // Confluence returns its inline media with no `type`.
+            json!({"id": "a", "collection": ""}),
+            json!({"type": "external", "url": "https://example.com/a.pdf"}),
+        ] {
+            assert!(run("mediaInline", attrs.clone()).is_empty(), "{attrs}");
+        }
+        for attrs in [json!({"type": "file"}), json!({"type": "image"}), json!({})] {
+            assert_eq!(
+                problems(&run("mediaInline", attrs.clone())),
+                vec![pair("id", "missing"), pair("collection", "missing")],
+                "{attrs}"
+            );
+        }
+        assert_eq!(
+            problems(&run_no_attrs("mediaInline")),
+            vec![pair("id", "missing"), pair("collection", "missing")]
+        );
+        assert_eq!(
+            problems(&run("mediaInline", json!({"id": "", "collection": ""}))),
+            vec![pair("id", "must not be empty")]
+        );
+    }
+
+    #[test]
+    fn check_value_hex_color_arms() {
+        assert_eq!(check_value(&AttrType::HexColor, &json!("#00FFaa")), None);
+        assert!(matches!(
+            check_value(&AttrType::HexColor, &json!("#0fa")),
+            Some(AttrProblem::BadFormat { reason }) if reason.contains("`#rrggbb`")
+        ));
+        assert_eq!(
+            check_value(&AttrType::HexColor, &json!(255)),
+            Some(AttrProblem::WrongType { expected: "string" })
+        );
+        assert!(is_hex_color("#abcdef"));
+        assert!(!is_hex_color("#abcdeg"));
+        assert!(!is_hex_color("abcdef1"));
     }
 }

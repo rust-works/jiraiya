@@ -389,7 +389,10 @@ fn format_diagnosis(diagnosis: &AdfSchemaViolation, hint: Option<&str>) -> Strin
             conflicts_with,
             ..
         } => format!(
-            "Diagnosis: the submitted ADF combines the `{mark_type}` and `{conflicts_with}` marks on one text run, which ADF does not allow."
+            "Diagnosis: the submitted ADF combines the `{mark_type}` and `{conflicts_with}` marks on one node, which ADF does not allow."
+        ),
+        AdfSchemaViolation::RepeatedMark { mark_type, .. } => format!(
+            "Diagnosis: the submitted ADF carries the `{mark_type}` mark more than once on one node."
         ),
     };
     let mut out = format!("{header}\n{diag_line}");
@@ -855,6 +858,25 @@ mod tests {
         assert!(msg.contains("`strong`"), "got: {msg}");
         assert!(msg.contains("`code`"), "got: {msg}");
         assert!(msg.contains("does not allow"), "got: {msg}");
+    }
+
+    #[test]
+    fn api_request_failed_with_diagnosis_display_for_repeated_mark() {
+        let err = AtlassianError::ApiRequestFailedWithDiagnosis {
+            body: String::new(),
+            diagnosis: AdfSchemaViolation::RepeatedMark {
+                mark_type: "alignment".to_string(),
+                parent_type: "paragraph".to_string(),
+                inline_index: None,
+                path: vec![0],
+            },
+            hint: None,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("carries the `alignment` mark more than once on one node"),
+            "got: {msg}"
+        );
     }
 
     #[test]

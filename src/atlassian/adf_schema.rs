@@ -298,6 +298,24 @@ pub enum AdfSchemaViolation {
         /// Index path from the document root to the node whose marks conflict.
         path: Vec<usize>,
     },
+
+    /// A node carries two marks of one type (other than `annotation`).
+    ///
+    /// Neither product keeps both: given two `subsup`, `link` or colour
+    /// marks, Confluence keeps the last and Jira the first, and Confluence
+    /// answers a paragraph with two `alignment` marks with a 500 (issue
+    /// rust-works/jiraiya#184).
+    RepeatedMark {
+        /// The repeated mark type.
+        mark_type: String,
+        /// The context of the marks, as in [`Self::DisallowedMark`].
+        parent_type: String,
+        /// For an inline node, its position within its parent. `None` for a
+        /// block.
+        inline_index: Option<usize>,
+        /// Index path from the document root to the node.
+        path: Vec<usize>,
+    },
 }
 
 impl AdfSchemaViolation {
@@ -315,7 +333,8 @@ impl AdfSchemaViolation {
             | Self::InvalidAttr { path, .. }
             | Self::DisallowedMark { path, .. }
             | Self::InvalidMarkAttr { path, .. }
-            | Self::ForbiddenMarkCombination { path, .. } => path,
+            | Self::ForbiddenMarkCombination { path, .. }
+            | Self::RepeatedMark { path, .. } => path,
         }
     }
 }
@@ -386,11 +405,36 @@ impl std::fmt::Display for AdfSchemaViolation {
             Self::ForbiddenMarkCombination {
                 mark_type,
                 conflicts_with,
+                parent_type,
+                inline_index,
                 ..
-            } => write!(
-                f,
-                "ADF schema violation at /{path_str}: '{mark_type}' mark cannot be combined with '{conflicts_with}' mark on the same text",
-            ),
+            } => {
+                let on = if inline_index.is_some() {
+                    "the same text".to_string()
+                } else {
+                    format!("one '{parent_type}'")
+                };
+                write!(
+                    f,
+                    "ADF schema violation at /{path_str}: '{mark_type}' mark cannot be combined with '{conflicts_with}' mark on {on}",
+                )
+            }
+            Self::RepeatedMark {
+                mark_type,
+                parent_type,
+                inline_index,
+                ..
+            } => {
+                let on = if inline_index.is_some() {
+                    "one inline node"
+                } else {
+                    "one block"
+                };
+                write!(
+                    f,
+                    "ADF schema violation at /{path_str}: '{mark_type}' mark appears more than once on {on} in '{parent_type}'",
+                )
+            }
         }
     }
 }
@@ -1297,7 +1341,7 @@ mod tests {
     fn media() -> AdfNode {
         with_attrs(
             leaf("media"),
-            serde_json::json!({"type": "file", "id": "x"}),
+            serde_json::json!({"type": "file", "id": "x", "collection": ""}),
         )
     }
 
