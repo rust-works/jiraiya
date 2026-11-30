@@ -1030,12 +1030,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_with_flags_counts_the_jql_they_build() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"jql": "project = \"PROJ\""}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 4})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        SearchCommand::try_parse_from(["search", "--project", "PROJ", "--count"])
+            .unwrap()
+            .execute_with(|| Ok((mock_client(&uri), uri.clone())))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn execute_checks_the_flags_before_the_client() {
         let cmd = SearchCommand::try_parse_from(["search"]).unwrap();
-        let err = cmd
-            .execute_with(|| panic!("the client is not needed"))
-            .await
-            .unwrap_err();
+        let err = cmd.execute_with(|| unreachable!()).await.unwrap_err();
         assert!(err.to_string().contains("--filter for a saved filter"));
     }
 }

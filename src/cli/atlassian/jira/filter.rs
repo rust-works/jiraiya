@@ -519,10 +519,10 @@ mod tests {
 
     #[test]
     fn list_defaults_to_fifty() {
-        let FilterSubcommands::List(cmd) = parse(&["list"]).unwrap().command else {
-            panic!("expected list");
-        };
-        assert_eq!(cmd.limit, 50);
+        assert!(matches!(
+            parse(&["list"]).unwrap().command,
+            FilterSubcommands::List(ListCommand { limit: 50, .. })
+        ));
     }
 
     #[test]
@@ -569,6 +569,13 @@ mod tests {
     }
 
     #[test]
+    fn print_filter_propagates_every_write_failure() {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        let filter = sample_filter();
+        assert_every_write_failure_propagates(|out| print_filter(&filter, out));
+    }
+
+    #[test]
     fn print_filter_skips_absent_fields() {
         let filter = JiraFilter {
             id: "1".to_string(),
@@ -603,13 +610,11 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let FilterSubcommands::List(cmd) = parse(&["list", "--name", "bugs", "--owner", "acc-1"])
+        parse(&["list", "--name", "bugs", "--owner", "acc-1"])
             .unwrap()
-            .command
-        else {
-            panic!("expected list");
-        };
-        cmd.execute_with(client_for(&server)).await.unwrap();
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
