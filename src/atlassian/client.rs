@@ -20417,6 +20417,23 @@ mod server_dc_user_tests {
         assert_eq!(json["name"], "ghost");
     }
 
+    /// Rejected credentials fail the whole batch, as on Cloud.
+    #[tokio::test]
+    async fn user_get_fails_the_batch_on_rejected_credentials() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/user"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let err = pat(&server)
+            .get_jira_users(&["fred".to_string()])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+    }
+
     /// The query of each assignable-user request, with `startAt`.
     async fn assignable_starts(server: &MockServer) -> Vec<String> {
         server
