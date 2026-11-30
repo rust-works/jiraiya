@@ -625,9 +625,13 @@ mod tests {
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
     }
 
-    /// A blog post `777` titled "Old" at version 2, accepting updates.
-    async fn mock_blog_post() -> wiremock::MockServer {
+    /// A blog post `777` titled "Old" at version 2, published on 2026-11-30,
+    /// accepting updates, in a space where the blog posts that hold the title
+    /// looked up are `holders`.
+    async fn mock_blog_post_among(holders: serde_json::Value) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(&server, "98765", holders).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
@@ -637,7 +641,8 @@ mod tests {
                     "status": "current",
                     "spaceId": "98765",
                     "version": {"number": 2},
-                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}}
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}},
+                    "_links": {"webui": "/spaces/ENG/blog/2026/11/30/777/Old"}
                 }),
             ))
             .mount(&server)
@@ -661,12 +666,23 @@ mod tests {
     /// Writes `document` to blog post `777`, returning the result and the
     /// method and path of every write sent.
     async fn write_blog_post(document: &str) -> (Result<()>, Vec<(String, serde_json::Value)>) {
-        let server = mock_blog_post().await;
+        write_blog_post_among(document, serde_json::json!([]), false).await
+    }
+
+    /// [`write_blog_post`] among blog posts `holders` of the title, with
+    /// `dry_run`.
+    async fn write_blog_post_among(
+        document: &str,
+        holders: serde_json::Value,
+        dry_run: bool,
+    ) -> (Result<()>, Vec<(String, serde_json::Value)>) {
+        let server = mock_blog_post_among(holders).await;
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("post.md");
         fs::write(&file_path, document.replace("INSTANCE", &server.uri())).unwrap();
         let mut cmd = command(&file_path);
         cmd.id = "777".to_string();
+        cmd.dry_run = dry_run;
         let result = cmd
             .dispatch(ConfluenceContentType::BlogPost, || {
                 let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
@@ -703,6 +719,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Post body"));
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_not_renamed_to_a_title_held_on_its_date() {
+        let holders = serde_json::json!([
+            crate::test_support::dated_blog_post("554", "new title", "2026/11/29"),
+            crate::test_support::dated_blog_post("555", "NEW TITLE", "2026/11/30"),
+        ]);
+        for dry_run in [true, false] {
+            let (result, sent) =
+                write_blog_post_among(BLOG_DOCUMENT, holders.clone(), dry_run).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(
+                    "The title \"New Title\" is taken in space ENG on 2026-11-30: blog post 555"
+                ),
+                "{message}"
+            );
+            assert!(sent.is_empty());
+        }
+        // A title held only on another date is free.
+        let (result, sent) = write_blog_post_among(
+            BLOG_DOCUMENT,
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "554",
+                "New Title",
+                "2026/11/29"
+            )]),
+            false,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
     }
 
     #[tokio::test]

@@ -37,7 +37,8 @@ pub struct RestoreCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be restored without restoring it. Reads the page.
+    /// Prints what would be restored without restoring it. Reads the page,
+    /// and for a restore from the trash looks its title up in the space.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -129,9 +130,16 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Page 12345 is `status` at version 4.
+    /// Page 12345 is `status` at version 4, titled Plan, a title no other
+    /// page holds.
     async fn setup(status: &str) -> (MockServer, ConfluenceApi) {
+        setup_with(status, serde_json::json!([])).await
+    }
+
+    /// [`setup`], with the pages of the space that hold the title `holders`.
+    async fn setup_with(status: &str, holders: serde_json::Value) -> (MockServer, ConfluenceApi) {
         let server = MockServer::start().await;
+        crate::test_support::mount_space_title_holders(&server, "1", holders).await;
         Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/12345"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -209,6 +217,30 @@ mod tests {
         assert!(out.starts_with("Restore page 12345 (Plan) from the trash? [y/N] "));
         assert!(out.contains("Cancelled."));
         assert!(sent(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_title_was_taken_is_refused_even_in_a_dry_run() {
+        for dry_run in [true, false] {
+            let (server, api) = setup_with(
+                "trashed",
+                serde_json::json!([{"id": "555", "title": "Plan", "status": "archived"}]),
+            )
+            .await;
+            let mut cmd = command(None);
+            cmd.dry_run = dry_run;
+            let (result, out) = run(&api, cmd, b"").await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "Page 12345 was not restored from the trash: its title \"Plan\" is taken in \
+                     space ENG: archived page 555"
+                ),
+                "{error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(sent(&server, "PUT").await.is_empty());
+        }
     }
 
     #[tokio::test]

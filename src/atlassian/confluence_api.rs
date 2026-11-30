@@ -18,6 +18,7 @@ use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
+use crate::atlassian::blog_date;
 use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::atlassian::confluence_task::{
     date_bound_millis, BoundEnd, ConfluenceTask, ConfluenceTaskEntry, TaskFilter, TaskPage,
@@ -26,6 +27,7 @@ use crate::atlassian::confluence_task::{
 use crate::atlassian::confluence_types::{
     check_page_title,
     parse_version_date,
+    AtlassianUserTimeZone,
     BlogPostSummary,
     BlogPostSummaryPage,
     ChildPage,
@@ -54,6 +56,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
+    ConfluenceDatedBlogPost,
     ConfluenceGroup,
     ConfluenceGroupPickerResponse,
     ConfluenceGroupSearchResults,
@@ -71,6 +74,7 @@ use crate::atlassian::confluence_types::{
     ConfluenceSpacePagesSummaryResponse,
     ConfluenceSpaceResponse,
     ConfluenceSpacesResponse,
+    ConfluenceSystemInfo,
     ConfluenceUpdateBody,
     ConfluenceUpdateCommentRequest,
     ConfluenceUpdateRequest,
@@ -225,16 +229,41 @@ fn is_version_conflict(status: u16, body: &str) -> bool {
     status == 409 && body.to_ascii_lowercase().contains("version")
 }
 
-/// The error for `title`, which `holder` already has in space `space_key`.
-fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
+/// Why a title `holder` has in space `space_key` cannot be taken, completing
+/// "the title ...".
+fn held_by(space_key: &str, holder: &PageSummary) -> String {
     let archived = if holder.status == "archived" {
         "archived "
     } else {
         ""
     };
+    format!(
+        "is taken in space {space_key}: {archived}page {} is titled {:?}, and Confluence allows \
+         one page per title in a space, ignoring case",
+        holder.id, holder.title
+    )
+}
+
+/// The error for `title`, which `holder` already has in space `space_key`.
+fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
     anyhow::anyhow!(
-        "The title {title:?} is taken in space {space_key}: {archived}page {} is titled {:?}, and \
-         Confluence allows one page per title in a space, ignoring case. Choose another title",
+        "The title {title:?} {}. Choose another title",
+        held_by(space_key, holder)
+    )
+}
+
+/// The error for blog post `title`, which blog post `holder` of the same
+/// publication `date` already has in space `space_key`.
+fn blog_title_taken(
+    title: &str,
+    space_key: &str,
+    date: jiff::civil::Date,
+    holder: &ConfluenceDatedBlogPost,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "The title {title:?} is taken in space {space_key} on {date}: blog post {} of that date \
+         is titled {:?}, and Confluence allows one blog post per title a day in a space, \
+         ignoring case. Choose another title",
         holder.id,
         holder.title
     )
@@ -319,6 +348,18 @@ pub fn ensure_discardable(
              discarded"
         ),
     }
+}
+
+/// What [`ConfluenceApi::check_new_content`] found: the space, and any check
+/// it could not make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewContentCheck {
+    /// The ID of the space the content would be created in.
+    pub space_id: String,
+    /// Why the title was not checked against the space, when it was not: a
+    /// blog post whose publication date cannot be told. A dry run reports it
+    /// as a warning, as the real create may still be refused.
+    pub unchecked: Option<String>,
 }
 
 /// What deleting a page or blog post does, decided by its status before
@@ -950,7 +991,8 @@ impl ConfluenceApi {
     ) -> Result<String> {
         let space_id = self
             .check_new_content(content_type, space_key, title, parent_id, status)
-            .await?;
+            .await?
+            .space_id;
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -994,14 +1036,15 @@ impl ConfluenceApi {
     }
 
     /// Makes every check a create of a page or blog post makes before sending
-    /// it, and returns the ID of the space: the title's length, the space, and
-    /// for a page the title against the pages of the space and the parent. The
-    /// create dry runs use it to reject the same input.
+    /// it: the title's length, the space, the title against the content of
+    /// the space, and a page's parent. The create dry runs use it to reject
+    /// the same input.
     ///
-    /// A draft does not hold its title, so only a published page is checked
-    /// against the titles of the space. A blog post's title is checked only
-    /// for its length: Confluence compares it with the blog posts of the same
-    /// date, which is not looked up here.
+    /// A draft does not hold its title, so only published content is checked
+    /// against the titles of the space: a page against the current and
+    /// archived pages, and a blog post against the blog posts of the date it
+    /// would be published on. When that date cannot be told, the blog post's
+    /// title is not checked, and [`NewContentCheck::unchecked`] says why.
     pub async fn check_new_content(
         &self,
         content_type: ConfluenceContentType,
@@ -1009,28 +1052,165 @@ impl ConfluenceApi {
         title: &str,
         parent_id: Option<&str>,
         status: PageStatus,
-    ) -> Result<String> {
+    ) -> Result<NewContentCheck> {
         if content_type == ConfluenceContentType::BlogPost && parent_id.is_some() {
             anyhow::bail!("A blog post has no parent page: create it without a parent");
         }
         check_page_title(title)?;
         let space_id = self.resolve_space_id(space_key).await?;
-        if content_type == ConfluenceContentType::Page && status == PageStatus::Current {
-            if let Some(holder) = self.title_holder(&space_id, title, None).await? {
-                return Err(title_taken(title, space_key, &holder));
+        let mut unchecked = None;
+        if status == PageStatus::Current {
+            match content_type {
+                ConfluenceContentType::Page => {
+                    if let Some(holder) = self.title_holder(&space_id, title, None).await? {
+                        return Err(title_taken(title, space_key, &holder));
+                    }
+                }
+                ConfluenceContentType::BlogPost => {
+                    match self.new_blog_post_date(blog_date::now()).await {
+                        Ok(date) => {
+                            if let Some(holder) =
+                                self.blog_title_holder(&space_id, title, date, None).await?
+                            {
+                                return Err(blog_title_taken(title, space_key, date, &holder));
+                            }
+                        }
+                        Err(reason) => {
+                            debug!(%reason, "The blog post's title was not checked");
+                            unchecked = Some(format!(
+                                "the title was not checked against the blog posts of space \
+                                 {space_key}: {reason}. Confluence refuses a title another blog \
+                                 post of the same date holds"
+                            ));
+                        }
+                    }
+                }
             }
         }
         if let Some(parent_id) = parent_id {
             self.check_parent(parent_id, space_key, &space_id).await?;
         }
-        Ok(space_id)
+        Ok(NewContentCheck {
+            space_id,
+            unchecked,
+        })
+    }
+
+    /// The date a blog post published at `now` would carry, or why it cannot
+    /// be told (see [`blog_date::publication_date`]). Confluence dates it in
+    /// the site's time zone; the user's zone, when their profile names one,
+    /// must give the same date.
+    async fn new_blog_post_date(&self, now: jiff::Timestamp) -> Result<jiff::civil::Date, String> {
+        let site = self
+            .site_time_zone()
+            .await
+            .map_err(|err| format!("the site's time zone could not be read ({err:#})"))?;
+        let mut zones = vec![site];
+        zones.extend(self.user_time_zone().await);
+        blog_date::publication_date(now, &zones)
+    }
+
+    /// The site's default time zone, from its system information.
+    async fn site_time_zone(&self) -> Result<jiff::tz::TimeZone> {
+        let url = format!(
+            "{}/wiki/rest/api/settings/systemInfo",
+            self.client.instance_url()
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to read the Confluence system information")?;
+        let info: ConfluenceSystemInfo = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse the Confluence system information",
+        )
+        .await?;
+        let name = info
+            .default_time_zone
+            .filter(|name| !name.trim().is_empty())
+            .context("Confluence named no default time zone")?;
+        jiff::tz::TimeZone::get(name.trim())
+            .with_context(|| format!("the time zone {name:?} is not known here"))
+    }
+
+    /// The user's time zone, when their profile names one known here. Read
+    /// from the platform's user profile; any failure leaves it unknown.
+    async fn user_time_zone(&self) -> Option<jiff::tz::TimeZone> {
+        let url = format!("{}/rest/api/3/myself", self.client.instance_url());
+        let read = async {
+            let response = self.client.get_json(&url).await?;
+            let user: AtlassianUserTimeZone = AtlassianClient::parse_json(
+                AtlassianClient::ensure_success(response).await?,
+                "Failed to parse the user profile",
+            )
+            .await?;
+            let name = user
+                .time_zone
+                .context("The user profile names no time zone")?;
+            jiff::tz::TimeZone::get(name.trim())
+                .with_context(|| format!("the time zone {name:?} is not known here"))
+        };
+        read.await
+            .inspect_err(|err| debug!(error = %err, "The user's time zone is not known"))
+            .ok()
+    }
+
+    /// The current blog post of space `space_id`, other than `except`,
+    /// published on `date`, that holds `title`.
+    ///
+    /// Confluence keeps one title a day to a space among its blog posts,
+    /// comparing them without case and trailing space; drafts and trashed
+    /// blog posts hold none. Its title filter ignores case but not space, so
+    /// the title is trimmed first.
+    async fn blog_title_holder(
+        &self,
+        space_id: &str,
+        title: &str,
+        date: jiff::civil::Date,
+        except: Option<&str>,
+    ) -> Result<Option<ConfluenceDatedBlogPost>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let url = format!(
+            "{}/wiki/api/v2/spaces/{}/blogposts?title={}&status=current&limit=250",
+            self.client.instance_url(),
+            path_segment("space ID", space_id)?,
+            query_value(title)
+        );
+        let posts: Vec<ConfluenceDatedBlogPost> = self
+            .drain_listing(url, "Confluence blog posts with the title")
+            .await?;
+        Ok(posts
+            .into_iter()
+            .find(|post| Some(post.id.as_str()) != except && post.date() == Some(date)))
+    }
+
+    /// The publication date of blog post `id`, from its web link, or `None`
+    /// when the link carries none.
+    async fn blog_post_date(&self, id: &str) -> Result<Option<jiff::civil::Date>> {
+        let url = self.content_v2_url(ConfluenceContentType::BlogPost, id)?;
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence blog post")?;
+        let post: ConfluenceDatedBlogPost = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence blog post response",
+        )
+        .await?;
+        Ok(post.date())
     }
 
     /// Fails when writing `title` to `page_id`, as `current` stands, would be
-    /// refused for the title: one that is too long, or, for a page, one
-    /// another page of the space holds. Reads the site only when a published
-    /// page's title changes. A blog post's title is checked only for its
-    /// length (see [`Self::check_new_content`]).
+    /// refused for the title: one that is too long, or one another page of
+    /// the space holds, or for a blog post, another blog post of the space
+    /// published the same date. Reads the site only when published content's
+    /// title changes. A renamed blog post keeps its date, which its web link
+    /// gives (see [`Self::check_new_content`]).
     pub async fn check_title_change(
         &self,
         content_type: ConfluenceContentType,
@@ -1042,24 +1222,62 @@ impl ConfluenceApi {
             return Ok(());
         };
         check_page_title(title)?;
-        if content_type != ConfluenceContentType::Page {
-            return Ok(());
-        }
         let ContentMetadata::Confluence {
             space_key, status, ..
         } = &current.metadata
         else {
             return Ok(());
         };
-        // A draft may take a title that another page holds.
+        // A draft may take a title that other content holds.
         if status.as_deref().and_then(PageStatus::parse) == Some(PageStatus::Draft) {
             return Ok(());
         }
         let space_id = self.resolve_space_id(space_key).await?;
-        match self.title_holder(&space_id, title, Some(page_id)).await? {
-            Some(holder) => Err(title_taken(title, space_key, &holder)),
-            None => Ok(()),
+        match content_type {
+            ConfluenceContentType::Page => {
+                match self.title_holder(&space_id, title, Some(page_id)).await? {
+                    Some(holder) => Err(title_taken(title, space_key, &holder)),
+                    None => Ok(()),
+                }
+            }
+            ConfluenceContentType::BlogPost => {
+                let Some(date) = self.blog_post_date(page_id).await? else {
+                    debug!(
+                        page_id,
+                        "The blog post's link carries no date; title not checked"
+                    );
+                    return Ok(());
+                };
+                match self
+                    .blog_title_holder(&space_id, title, date, Some(page_id))
+                    .await?
+                {
+                    Some(holder) => Err(blog_title_taken(title, space_key, date, &holder)),
+                    None => Ok(()),
+                }
+            }
         }
+    }
+
+    /// Fails when the title of page `id`, in space `space_id`, is held by
+    /// another current or archived page, so that making it current would be
+    /// refused. `refusal` begins the error, e.g. "Page 1 was not published".
+    async fn check_title_free(
+        &self,
+        id: &str,
+        space_id: &str,
+        title: &str,
+        refusal: &str,
+        remedy: &str,
+    ) -> Result<()> {
+        let Some(holder) = self.title_holder(space_id, title, Some(id)).await? else {
+            return Ok(());
+        };
+        let space_key = self.resolve_space_key(space_id).await?;
+        anyhow::bail!(
+            "{refusal}: its title {title:?} {}. {remedy}",
+            held_by(&space_key, &holder)
+        )
     }
 
     /// The page of space `space_id`, other than `except`, that holds `title`.
@@ -2025,7 +2243,9 @@ impl ConfluenceApi {
     /// step with changes made through the API: it can hold an older title or
     /// body, or text garbled by merging a published change into it, and
     /// publishing it would silently replace the page with that. A trashed or
-    /// archived page is refused too.
+    /// archived page is refused too, and so is a draft whose title another
+    /// current or archived page of the space holds: Confluence would refuse
+    /// to publish it.
     pub async fn plan_publish(&self, id: &str) -> Result<PageUpdate> {
         let draft = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
         match draft.status.as_str() {
@@ -2045,6 +2265,14 @@ impl ConfluenceApi {
                 .into())
             }
         }
+        self.check_title_free(
+            id,
+            &draft.space_id,
+            &draft.title,
+            &format!("Page {id} was not published"),
+            "Give the draft a free title first (a write keeps it a draft)",
+        )
+        .await?;
         let body = draft
             .body
             .and_then(|body| body.atlas_doc_format)
@@ -2062,7 +2290,9 @@ impl ConfluenceApi {
     }
 
     /// Plans restoring page `id` from the trash. Any page that is not in the
-    /// trash is refused.
+    /// trash is refused, and so is one whose title another current or archived
+    /// page of the space has taken since: Confluence would refuse the restore,
+    /// with an error that does not mention the title.
     ///
     /// The page returns as it was, at its old version: Confluence changes only
     /// its status, and ignores the title and body that the update must carry.
@@ -2074,6 +2304,14 @@ impl ConfluenceApi {
                 page.status
             );
         }
+        self.check_title_free(
+            id,
+            &page.space_id,
+            &page.title,
+            &format!("Page {id} was not restored from the trash"),
+            "Rename that page first, or move it to another space",
+        )
+        .await?;
         let current_version = page.version.as_ref().map_or(1, |v| v.number);
         let version = current_version.saturating_add(1);
         let body = page
@@ -7663,7 +7901,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(space_id, "98765");
+        assert_eq!(space_id.space_id, "98765");
+        assert_eq!(space_id.unchecked, None);
         assert_eq!(
             requested(&server).await,
             [
@@ -7949,21 +8188,221 @@ mod tests {
         .unwrap();
     }
 
+    /// 2026-11-30 at noon UTC: the publication date of a blog post created
+    /// now on a site whose time zone is UTC.
+    fn noon() -> blog_date::FixedNow {
+        blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap())
+    }
+
+    /// Creates a published blog post titled `title` in space ENG (ID 98765)
+    /// as far as [`ConfluenceApi::check_new_content`] goes.
+    async fn check_new_blog_post(api: &ConfluenceApi, title: &str) -> Result<NewContentCheck> {
+        api.check_new_content(
+            ConfluenceContentType::BlogPost,
+            "ENG",
+            title,
+            None,
+            PageStatus::Current,
+        )
+        .await
+    }
+
     #[tokio::test]
-    async fn check_new_content_checks_only_the_length_of_a_blog_posts_title() {
+    async fn check_new_content_refuses_a_title_a_blog_post_of_the_same_date_holds() {
+        let _now = noon();
         let (server, api) = mock_api().await;
-        crate::test_support::mount_title_lookup(
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(
             &server,
             "98765",
-            serde_json::json!([{"id": "555", "title": "Taken", "status": "current"}]),
+            serde_json::json!([
+                crate::test_support::dated_blog_post("554", "taken", "2026/11/29"),
+                crate::test_support::dated_blog_post("555", "taken", "2026/11/30"),
+            ]),
         )
         .await;
+
+        let error = check_new_blog_post(&api, " Taken ").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The title \" Taken \" is taken in space ENG on 2026-11-30: blog post 555 of that \
+             date is titled \"taken\", and Confluence allows one blog post per title a day in a \
+             space, ignoring case. Choose another title"
+        );
+        assert_eq!(
+            requested(&server).await,
+            [
+                "GET /wiki/api/v2/spaces?limit=1&keys=ENG",
+                "GET /wiki/rest/api/settings/systemInfo",
+                "GET /rest/api/3/myself",
+                "GET /wiki/api/v2/spaces/98765/blogposts?title=Taken&status=current&limit=250",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_lets_a_blog_post_take_a_title_held_on_another_date() {
+        let _now = noon();
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([
+                crate::test_support::dated_blog_post("554", "Taken", "2026/11/29"),
+                {"id": "556", "title": "Taken", "status": "current"},
+            ]),
+        )
+        .await;
+        let check = check_new_blog_post(&api, "Taken").await.unwrap();
+        assert_eq!(
+            check,
+            NewContentCheck {
+                space_id: "98765".to_string(),
+                unchecked: None
+            }
+        );
+        // A blank title is not looked up.
+        check_new_blog_post(&api, "  ").await.unwrap();
+        assert_eq!(
+            requested(&server)
+                .await
+                .iter()
+                .filter(|r| r.contains("blogposts"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_dates_a_blog_post_in_the_sites_and_the_users_zones() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "555",
+                "T",
+                "2026/11/25"
+            )]),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"timeZone": "Australia/Sydney"})),
+            )
+            .mount(&server)
+            .await;
+
+        // 03:00 UTC is 14:00 in Sydney: the same date in both zones.
+        {
+            let _now = blog_date::fix_now("2026-11-25T03:00:00Z".parse().unwrap());
+            let error = check_new_blog_post(&api, "T").await.unwrap_err();
+            assert!(error.to_string().contains("on 2026-11-25"), "{error}");
+        }
+        // 20:00 UTC is the next morning in Sydney: the date is not known.
+        let _now = blog_date::fix_now("2026-11-25T20:00:00Z".parse().unwrap());
+        let unchecked = check_new_blog_post(&api, "T")
+            .await
+            .unwrap()
+            .unchecked
+            .unwrap();
+        assert!(
+            unchecked.starts_with(
+                "the title was not checked against the blog posts of space ENG: it is 2026-11-25 \
+                 in UTC but 2026-11-26 in Australia/Sydney"
+            ),
+            "{unchecked}"
+        );
+        assert!(unchecked.ends_with("another blog post of the same date holds"));
+    }
+
+    #[tokio::test]
+    async fn check_new_content_reports_a_blog_post_title_it_could_not_check() {
+        let _now = noon();
+        for (status, info, reason) in [
+            (404, serde_json::json!({}), "could not be read"),
+            (200, serde_json::json!({}), "named no default time zone"),
+            (
+                200,
+                serde_json::json!({"defaultTimeZone": " "}),
+                "named no default time zone",
+            ),
+            (
+                200,
+                serde_json::json!({"defaultTimeZone": "Mars/Olympus"}),
+                "\"Mars/Olympus\" is not known here",
+            ),
+        ] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/wiki/rest/api/settings/systemInfo",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(info))
+                .mount(&server)
+                .await;
+
+            let check = check_new_blog_post(&api, "Taken").await.unwrap();
+            let unchecked = check.unchecked.unwrap();
+            assert!(
+                unchecked.contains("the site's time zone could not be read"),
+                "{unchecked}"
+            );
+            assert!(unchecked.contains(reason), "{unchecked}");
+            assert!(
+                !requested(&server)
+                    .await
+                    .iter()
+                    .any(|r| r.contains("blogposts")),
+                "the blog posts were looked up"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_ignores_a_user_zone_it_does_not_know() {
+        let _now = noon();
+        for profile in [
+            serde_json::json!({}),
+            serde_json::json!({"timeZone": "Mars/Olympus"}),
+        ] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_blog_title_lookup(
+                &server,
+                "98765",
+                serde_json::json!([crate::test_support::dated_blog_post(
+                    "555",
+                    "T",
+                    "2026/11/30"
+                )]),
+            )
+            .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/3/myself"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(profile))
+                .mount(&server)
+                .await;
+            let error = check_new_blog_post(&api, "T").await.unwrap_err();
+            assert!(error.to_string().contains("blog post 555"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_of_a_draft_blog_post_checks_only_the_length() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         api.check_new_content(
             ConfluenceContentType::BlogPost,
             "ENG",
             "Taken",
             None,
-            PageStatus::Current,
+            PageStatus::Draft,
         )
         .await
         .unwrap();
@@ -8002,23 +8441,138 @@ mod tests {
         assert!(requested(&server).await.is_empty());
     }
 
+    /// Blog post 777 titled "Release notes" in space ENG, with `status`.
+    fn blog_post_item(status: &str) -> ContentItem {
+        ContentItem {
+            id: "777".to_string(),
+            title: "Release notes".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::BlogPost,
+                space_key: "ENG".to_string(),
+                status: Some(status.to_string()),
+                version: Some(2),
+                parent_id: None,
+            },
+        }
+    }
+
+    /// Mocks the read of blog post 777, published on 2026-11-30 (or with no
+    /// date in its link when `webui` is `None`), and the space lookup.
+    async fn mount_blog_post_777(server: &wiremock::MockServer, webui: Option<&str>) {
+        crate::test_support::mount_title_lookup(server, "98765", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "title": "Release notes", "_links": {"webui": webui}}),
+            ))
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
-    async fn check_title_change_of_a_blog_post_checks_only_the_length() {
+    async fn check_title_change_of_a_blog_post_compares_the_posts_of_its_date() {
         let (server, api) = mock_api().await;
-        let post = page_item("current");
+        mount_blog_post_777(
+            &server,
+            Some("/spaces/ENG/blog/2026/11/25/777/Release+notes"),
+        )
+        .await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([
+                crate::test_support::dated_blog_post("777", "other", "2026/11/25"),
+                crate::test_support::dated_blog_post("554", "other", "2026/11/30"),
+                crate::test_support::dated_blog_post("555", "other", "2026/11/25"),
+            ]),
+        )
+        .await;
+
+        let error = api
+            .check_title_change(
+                ConfluenceContentType::BlogPost,
+                "777",
+                &blog_post_item("current"),
+                Some("Other"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "The title \"Other\" is taken in space ENG on 2026-11-25: blog post 555"
+            ),
+            "{error}"
+        );
+        // The post's own date needs no time zone.
+        assert_eq!(
+            requested(&server).await,
+            [
+                "GET /wiki/api/v2/spaces?limit=1&keys=ENG",
+                "GET /wiki/api/v2/blogposts/777",
+                "GET /wiki/api/v2/spaces/98765/blogposts?title=Other&status=current&limit=250",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_blog_post_allows_a_title_held_on_another_date() {
+        let (server, api) = mock_api().await;
+        mount_blog_post_777(
+            &server,
+            Some("/spaces/ENG/blog/2026/11/25/777/Release+notes"),
+        )
+        .await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "554",
+                "Other",
+                "2026/11/30"
+            )]),
+        )
+        .await;
         api.check_title_change(
             ConfluenceContentType::BlogPost,
-            "12345",
-            &post,
+            "777",
+            &blog_post_item("current"),
             Some("Other"),
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_blog_post_without_a_dated_link_is_not_looked_up() {
+        let (server, api) = mock_api().await;
+        mount_blog_post_777(&server, None).await;
+        api.check_title_change(
+            ConfluenceContentType::BlogPost,
+            "777",
+            &blog_post_item("current"),
+            Some("Other"),
+        )
+        .await
+        .unwrap();
+        assert!(!requested(&server)
+            .await
+            .iter()
+            .any(|r| r.contains("title=")));
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_draft_blog_post_checks_only_the_length() {
+        let (server, api) = mock_api().await;
+        let post = blog_post_item("draft");
+        api.check_title_change(ConfluenceContentType::BlogPost, "777", &post, Some("Other"))
+            .await
+            .unwrap();
         assert!(requested(&server).await.is_empty());
         let error = api
             .check_title_change(
                 ConfluenceContentType::BlogPost,
-                "12345",
+                "777",
                 &post,
                 Some(&"x".repeat(256)),
             )
@@ -12965,6 +13519,9 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(page))
                 .mount(&server)
                 .await;
+            // No other page holds the title.
+            crate::test_support::mount_space_title_holders(&server, "98765", serde_json::json!([]))
+                .await;
             let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
             (server, ConfluenceApi::new(client))
         }
@@ -12995,10 +13552,15 @@ mod tests {
             assert_eq!((update.title.as_str(), update.version), ("Draft", 1));
             api.send_page_update(&update).await.unwrap();
 
-            // The draft is read once, without `get-draft`.
+            // The draft is read once, without `get-draft`, and its title is
+            // looked up among the current and archived pages of its space.
             let reads = sent(&server, "GET").await;
-            assert_eq!(reads.len(), 1);
+            assert_eq!(reads.len(), 2);
             assert_eq!(reads[0].url.query(), Some("body-format=atlas_doc_format"));
+            assert_eq!(
+                format!("{}?{}", reads[1].url.path(), reads[1].url.query().unwrap()),
+                "/wiki/api/v2/spaces/98765/pages?title=Draft&status=current,archived"
+            );
             let body: serde_json::Value = sent(&server, "PUT").await[0].body_json().unwrap();
             assert_eq!(
                 body,
@@ -13010,6 +13572,101 @@ mod tests {
                     "version": {"number": 1, "message": null}
                 })
             );
+        }
+
+        /// A server whose page 12345 is `status`, titled "Plan", and whose
+        /// page 555 (with `holder_status`) holds the title "plan".
+        async fn server_with_title_held(
+            status: &str,
+            holder_status: &str,
+        ) -> (MockServer, ConfluenceApi) {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(
+                    status,
+                    2,
+                    "Plan",
+                    Some(&adf("body")),
+                )))
+                .mount(&server)
+                .await;
+            crate::test_support::mount_space_title_holders(
+                &server,
+                "98765",
+                serde_json::json!([
+                    {"id": "12345", "title": "Plan", "status": status},
+                    {"id": "555", "title": "plan", "status": holder_status}
+                ]),
+            )
+            .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            (server, ConfluenceApi::new(client))
+        }
+
+        #[tokio::test]
+        async fn a_draft_whose_title_another_page_holds_is_not_published() {
+            for holder_status in ["current", "archived"] {
+                let (server, api) = server_with_title_held("draft", holder_status).await;
+                let error = api.plan_publish("12345").await.unwrap_err().to_string();
+                assert!(
+                    error.starts_with(
+                        "Page 12345 was not published: its title \"Plan\" is taken in space ENG"
+                    ),
+                    "{error}"
+                );
+                assert!(error.contains("page 555 is titled \"plan\""), "{error}");
+                assert_eq!(
+                    error.contains("archived page 555"),
+                    holder_status == "archived",
+                    "{error}"
+                );
+                assert!(
+                    error.contains("Give the draft a free title first"),
+                    "{error}"
+                );
+                assert!(sent(&server, "PUT").await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_trashed_page_whose_title_was_taken_is_not_restored() {
+            let (server, api) = server_with_title_held("trashed", "current").await;
+            let error = api
+                .plan_trash_restore("12345")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "Page 12345 was not restored from the trash: its title \"Plan\" is taken in \
+                     space ENG: page 555"
+                ),
+                "{error}"
+            );
+            assert!(error.contains("Rename that page first"), "{error}");
+            assert!(sent(&server, "PUT").await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_title_lookup_failure_stops_the_publish() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(
+                    "draft",
+                    1,
+                    "Plan",
+                    Some(&adf("body")),
+                )))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let error = ConfluenceApi::new(client)
+                .plan_publish("12345")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("HTTP 404"), "{error}");
         }
 
         #[tokio::test]
@@ -13724,10 +14381,6 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
-            .and(wiremock::matchers::query_param(
-                "body-format",
-                "atlas_doc_format",
-            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": "777",
@@ -13737,11 +14390,14 @@ mod tests {
                     "version": {"number": 2},
                     "body": {"atlas_doc_format": {
                         "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
-                    }}
+                    }},
+                    "_links": {"webui": "/spaces/ENG/blog/2026/11/30/777/Release+notes"}
                 })),
             )
             .mount(&server)
             .await;
+        // No other blog post of the space holds a title it is renamed to.
+        crate::test_support::mount_blog_title_lookup(&server, "98765", serde_json::json!([])).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
             .respond_with(

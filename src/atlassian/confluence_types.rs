@@ -552,6 +552,48 @@ pub struct BlogPostSummaryPage {
     pub next_cursor: Option<String>,
 }
 
+/// A blog post as a v2 listing by title, or a read, gives it: its web link
+/// carries its publication date, which Confluence compares titles within.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceDatedBlogPost {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceWebLinks>,
+}
+
+impl ConfluenceDatedBlogPost {
+    /// The publication date in the post's web link, if it has one.
+    pub(crate) fn date(&self) -> Option<jiff::civil::Date> {
+        self.links
+            .as_ref()
+            .and_then(|links| links.webui.as_deref())
+            .and_then(crate::atlassian::blog_date::link_date)
+    }
+}
+
+/// The `_links` of v2 content, for its web link.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceWebLinks {
+    #[serde(default)]
+    pub(crate) webui: Option<String>,
+}
+
+/// `GET /wiki/rest/api/settings/systemInfo`, for the site's time zone.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSystemInfo {
+    #[serde(rename = "defaultTimeZone", default)]
+    pub(crate) default_time_zone: Option<String>,
+}
+
+/// `GET /rest/api/3/myself`, for the user's time zone.
+#[derive(Deserialize)]
+pub(crate) struct AtlassianUserTimeZone {
+    #[serde(rename = "timeZone", default)]
+    pub(crate) time_zone: Option<String>,
+}
+
 /// An entry of a v2 blog post listing.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceBlogPostEntry {

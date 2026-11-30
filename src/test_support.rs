@@ -84,6 +84,79 @@ pub(crate) async fn mount_title_lookup(
         .await;
 }
 
+/// Mocks the title lookup a publish or a restore from the trash makes in
+/// space `space_id`, whose key is `ENG`: the pages that hold the title are
+/// `holders`.
+pub(crate) async fn mount_space_title_holders(
+    server: &wiremock::MockServer,
+    space_id: &str,
+    holders: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{space_id}/pages"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "results": holders })),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{space_id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": space_id, "key": "ENG"})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Mocks the reads a blog post's title check makes: the site's time zone is
+/// `UTC`, the profile names none, and the blog posts of space `space_id` that
+/// hold the title are `holders` (each with its `_links.webui`).
+pub(crate) async fn mount_blog_title_lookup(
+    server: &wiremock::MockServer,
+    space_id: &str,
+    holders: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(
+            "/wiki/rest/api/settings/systemInfo",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"defaultTimeZone": "UTC"})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{space_id}/blogposts"
+        )))
+        .and(wiremock::matchers::query_param("status", "current"))
+        .and(wiremock::matchers::query_param("limit", "250"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "results": holders })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// A blog post `id` titled `title`, published on `date` (`YYYY/MM/DD`), as a
+/// v2 listing gives it.
+pub(crate) fn dated_blog_post(id: &str, title: &str, date: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "title": title,
+        "status": "current",
+        "_links": {"webui": format!("/spaces/ENG/blog/{date}/{id}/x")},
+    })
+}
+
 /// Mocks the v1 read of `parent_id`, the parent of a new page: its `status`,
 /// and its space, `space_key` with ID `space_id` (a number, as v1 sends it).
 pub(crate) async fn mount_parent(

@@ -207,17 +207,19 @@ where
     let space_id = match make_client() {
         Ok(client) => {
             check_site(params, &client)?;
-            Some(
-                ConfluenceApi::new(client)
-                    .check_new_content(
-                        params.content_type,
-                        &params.space,
-                        &params.title,
-                        params.parent_id.as_deref(),
-                        params.status,
-                    )
-                    .await?,
-            )
+            let check = ConfluenceApi::new(client)
+                .check_new_content(
+                    params.content_type,
+                    &params.space,
+                    &params.title,
+                    params.parent_id.as_deref(),
+                    params.status,
+                )
+                .await?;
+            if let Some(unchecked) = check.unchecked {
+                eprintln!("warning: {unchecked}");
+            }
+            Some(check.space_id)
         }
         // The input can still be checked offline.
         Err(err) => {
@@ -952,6 +954,88 @@ mod tests {
         assert_eq!(sent[0].1["title"], "Launch");
         assert_eq!(sent[0].1["status"], "draft");
         assert!(sent[0].1.get("parentId").is_none());
+    }
+
+    /// Creates (or with `dry_run` previews) the published blog post "Launch"
+    /// in space ENG at noon UTC on 2026-11-30, on a site in UTC whose blog
+    /// posts that hold the title are `holders`, or whose time zone cannot be
+    /// read when `holders` is `None`. Returns the result and the writes sent.
+    async fn create_dated_blog_post(
+        holders: Option<serde_json::Value>,
+        dry_run: bool,
+    ) -> (Result<()>, Vec<String>) {
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        if let Some(holders) = holders {
+            crate::test_support::mount_blog_title_lookup(&server, "98765", holders).await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "888"})),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, mut cmd) = blog_command(
+            "---\ntype: confluence\ncontent_type: blogpost\ninstance: https://org.atlassian.net\ntitle: Launch\nspace_key: ENG\n---\n\nPost body\n",
+        );
+        cmd.dry_run = dry_run;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        let result = cmd
+            .dispatch_as(ConfluenceContentType::BlogPost, move || Ok(client))
+            .await;
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_title_held_the_same_day_is_refused_even_in_a_dry_run() {
+        let holders = serde_json::json!([crate::test_support::dated_blog_post(
+            "555",
+            "launch",
+            "2026/11/30"
+        )]);
+        for dry_run in [true, false] {
+            let (result, sent) = create_dated_blog_post(Some(holders.clone()), dry_run).await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "The title \"Launch\" is taken in space ENG on 2026-11-30: blog post 555"
+                ),
+                "{error}"
+            );
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_title_held_another_day_or_unchecked_is_created() {
+        let holders = serde_json::json!([crate::test_support::dated_blog_post(
+            "555",
+            "Launch",
+            "2026/11/29"
+        )]);
+        let (result, sent) = create_dated_blog_post(Some(holders), false).await;
+        result.unwrap();
+        assert_eq!(sent, ["POST /wiki/api/v2/blogposts"]);
+        // Without the site's time zone, the dry run warns and the create is
+        // left to Confluence.
+        let (result, sent) = create_dated_blog_post(None, true).await;
+        result.unwrap();
+        assert!(sent.is_empty(), "{sent:?}");
+        let (result, sent) = create_dated_blog_post(None, false).await;
+        result.unwrap();
+        assert_eq!(sent, ["POST /wiki/api/v2/blogposts"]);
     }
 
     #[tokio::test]

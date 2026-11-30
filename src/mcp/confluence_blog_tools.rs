@@ -311,8 +311,10 @@ impl JiraiyaServer {
                        site is created with a warning. `content` is the body alone: one that \
                        opens with frontmatter is refused. The body/document also accept a path form \
                        (`content_path`/`document_path`). The blog post is published unless the \
-                       document says `status: draft`. Set `dry_run: true` to validate, look up the \
-                       space and return the request that would be sent without creating it. \
+                       document says `status: draft`. A space holds one blog post per title a \
+                       day, so a published blog post's title is looked up among the blog posts \
+                       of the day. Set `dry_run: true` to validate, make the same checks and \
+                       return the request that would be sent without creating it. \
                        Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`."
     )]
     pub async fn confluence_blog_create(
@@ -888,5 +890,139 @@ mod tests {
             .filter(|s| !s.starts_with("GET "))
             .collect();
         assert_eq!(sent, ["DELETE /wiki/api/v2/blogposts/777?draft=true"]);
+    }
+
+    /// Mounts, ahead of [`mock_site`]'s mocks, a site in UTC whose blog posts
+    /// holding the title looked up are `holders`, and blog post 777 published
+    /// on 2026-11-30.
+    async fn mount_dated_holders(server: &wiremock::MockServer, holders: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/settings/systemInfo",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"defaultTimeZone": "UTC"})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/spaces/98765/blogposts",
+            ))
+            .and(wiremock::matchers::query_param("limit", "250"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": holders })),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": ADF}},
+                    "_links": {"webui": "/spaces/ENG/blog/2026/11/30/777/Release+notes"}
+                })),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Whether `server` received a write.
+    async fn wrote(server: &wiremock::MockServer) -> bool {
+        received(server)
+            .await
+            .iter()
+            .any(|(r, _)| !r.starts_with("GET"))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_refuses_a_title_held_the_same_day_even_in_a_dry_run() {
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let (server, _guard, _home) = mock_site().await;
+        mount_dated_holders(
+            &server,
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "555",
+                "LAUNCH",
+                "2026/11/30"
+            )]),
+        )
+        .await;
+        for dry_run in [true, false] {
+            let mut params = create(None);
+            params.dry_run = dry_run;
+            let err = JiraiyaServer::new()
+                .confluence_blog_create(Parameters(params))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains(
+                    "The title \"Launch\" is taken in space ENG on 2026-11-30: blog post 555"
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(!wrote(&server).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_create_dry_run_warns_when_it_cannot_check_the_title() {
+        // The mock site does not serve its time zone.
+        let (server, _guard, _home) = mock_site().await;
+        let mut params = create(None);
+        params.dry_run = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with(
+                "warning: the title was not checked against the blog posts of space ENG: the \
+                 site's time zone could not be read"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("path: /wiki/api/v2/blogposts"), "{text}");
+        assert!(!wrote(&server).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_refuses_a_rename_to_a_title_held_on_the_posts_date() {
+        let (server, _guard, _home) = mock_site().await;
+        mount_dated_holders(
+            &server,
+            serde_json::json!([
+                crate::test_support::dated_blog_post("554", "Other", "2026/11/29"),
+                crate::test_support::dated_blog_post("555", "other", "2026/11/30"),
+            ]),
+        )
+        .await;
+        let document = format!(
+            "---\ntype: confluence\ncontent_type: blogpost\ninstance: {}\npage_id: '777'\n\
+             title: Other\nspace_key: ENG\n---\n\nBody\n",
+            server.uri()
+        );
+        for dry_run in [true, false] {
+            let mut params = write(&document);
+            params.dry_run = dry_run;
+            let err = JiraiyaServer::new()
+                .confluence_blog_write(Parameters(params))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains(
+                    "The title \"Other\" is taken in space ENG on 2026-11-30: blog post 555"
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(!wrote(&server).await);
     }
 }

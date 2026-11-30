@@ -13,6 +13,7 @@ pub mod adf_validated;
 pub mod api;
 pub mod attrs;
 pub mod auth;
+pub(crate) mod blog_date;
 pub mod client;
 pub mod confluence_api;
 pub mod confluence_links;
