@@ -32,7 +32,8 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
-everything. When `jira search`, `jira board issues`, `jira sprint issues`,
+everything. When `jira search`, `jira board list`, `jira board issues`,
+`jira sprint list`, `jira sprint issues`, `jira project list`,
 `confluence search` or `confluence group search` stops at the limit with more
 results left, the table ends with a line saying so, and YAML or JSON output has
 `has_more: true`.
@@ -266,8 +267,10 @@ least one of the five is required. [`jira project statuses`](#projects) lists a
 project's status names. The table shows key, status, assignee and summary. When
 the limit cuts the results short, `total` in YAML or JSON output is Jira's
 approximate count of every match, and the table says how many it shows of how
-many; otherwise `total` is the number of issues returned. For board and sprint
-listings `total` is the count Jira reports.
+many; otherwise `total` is the number of issues returned. For `jira board list`,
+`jira board issues`, `jira sprint list`, `jira sprint issues` and
+`jira project list`, `total` is the count Jira reports (the number returned only
+if Jira reports none), whatever the limit.
 
 `--fields` adds fields to every issue, without reading each one: the table gets
 a column per field, and YAML or JSON lists them under each issue's
@@ -551,7 +554,11 @@ jiraiya jira field options --field-id customfield_10042 --context-id 10100
 A field can have different options in different contexts. Without
 `--context-id`, a field with one context shows its options, and a field with
 several fails and lists their IDs and names to choose from. Every option is
-listed, however many pages Jira splits them into.
+listed, however many pages Jira splits them into. A disabled option (kept on
+the issues that have it, but no longer offered) is listed with `(disabled)`
+after its value, and `disabled: true` in YAML or JSON. For a cascading select,
+the table gains a `PARENT` column naming each child option's parent, and YAML
+or JSON gives the child's `parent_id` and `parent_value`.
 
 To set a field on an issue:
 
