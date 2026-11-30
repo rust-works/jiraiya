@@ -10382,11 +10382,7 @@ mod tests {
     fn extract_worklog_comment_invalid_json() {
         let invalid = serde_json::json!({"not": "adf"});
         let reason = AtlassianClient::extract_worklog_comment(Some(&invalid)).unwrap_err();
-        assert!(
-            reason.starts_with("the comment is not empty but could not be rendered as JFM: "),
-            "{reason}"
-        );
-        assert!(reason.contains("missing field"), "{reason}");
+        assert_eq!(reason, "missing field `version`");
     }
 
     // ── worklog deserialization ────────────────────────────────────
@@ -10540,18 +10536,18 @@ mod tests {
         assert_eq!(
             reported,
             [
-                "worklog 100 on PROJ-1: the comment is not empty but could not be rendered as \
-              JFM: missing field `type`; writing a comment to the worklog replaces it"
+                "worklog 100 on PROJ-1 has a comment that could not be rendered as JFM \
+                 (missing field `type`); writing a comment to the worklog replaces it"
             ]
         );
         let unrendered = &result.worklogs[0];
         assert_eq!(unrendered.comment, None);
-        let reason = unrendered.comment_unrendered.as_deref().unwrap();
-        assert!(
-            reason.starts_with("the comment is not empty but could not be rendered as JFM: "),
-            "{reason}"
+        assert_eq!(
+            unrendered.comment_unrendered.as_deref(),
+            Some(
+                "the worklog has a comment that could not be rendered as JFM: missing field `type`"
+            )
         );
-        assert!(reason.contains("missing field `type`"), "{reason}");
         assert_eq!(result.worklogs[1].comment, None);
         assert_eq!(result.worklogs[1].comment_unrendered, None);
     }
@@ -12328,13 +12324,19 @@ impl AtlassianClient {
                 let (comment, comment_unrendered) =
                     match Self::extract_worklog_comment(w.comment.as_ref()) {
                         Ok(comment) => (comment, None),
-                        Err(unrendered) => {
+                        Err(err) => {
                             warnings::report(format!(
-                                "worklog {} on {key}: {unrendered}; writing a comment to \
-                                 the worklog replaces it",
+                                "worklog {} on {key} has a comment that could not be rendered \
+                                 as JFM ({err}); writing a comment to the worklog replaces it",
                                 w.id
                             ));
-                            (None, Some(unrendered))
+                            (
+                                None,
+                                Some(format!(
+                                    "the worklog has a comment that could not be rendered as \
+                                     JFM: {err}"
+                                )),
+                            )
                         }
                     };
                 JiraWorklog {
@@ -12511,8 +12513,10 @@ impl AtlassianClient {
     /// `update_worklog` take back: `None` when there is no comment or it is
     /// empty.
     ///
-    /// A comment that cannot be rendered is an `Err` saying so and why, never
+    /// A comment that cannot be rendered is an `Err` giving the reason, never
     /// `None`, so it cannot be mistaken for no comment and overwritten.
+    /// Today only deserialising the ADF can fail; `adf_to_markdown` returns a
+    /// `Result` but does not fail.
     fn extract_worklog_comment(
         adf_value: Option<&serde_json::Value>,
     ) -> std::result::Result<Option<String>, String> {
@@ -12522,9 +12526,7 @@ impl AtlassianClient {
         let md = serde_json::from_value::<AdfDocument>(adf_value.clone())
             .map_err(anyhow::Error::from)
             .and_then(|adf| adf_to_markdown(&adf))
-            .map_err(|err| {
-                format!("the comment is not empty but could not be rendered as JFM: {err}")
-            })?;
+            .map_err(|err| err.to_string())?;
         let trimmed = md.trim();
         Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
     }
