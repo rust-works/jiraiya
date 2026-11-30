@@ -443,8 +443,9 @@ async fn plan_standard_fields(
 }
 
 /// Plans the document's `parent`, the key of the issue's parent. It is sent as
-/// `jira link parent` sends it, when the edit screen has it; an empty value
-/// cannot remove the parent.
+/// `jira link parent` sends it, when the edit screen has it. An empty value
+/// removes the parent, as `jira link parent --remove` does, unless the screen
+/// marks the field required: a sub-task cannot lose its parent.
 async fn plan_parent(
     client: &AtlassianClient,
     key: &str,
@@ -463,27 +464,33 @@ async fn plan_parent(
         plan.overridden("parent");
         return Ok(());
     }
-    if requested.is_empty() {
-        plan.warnings.push(format!(
-            "`parent` cannot be removed from a document; kept {}",
-            preview_str(existing)
-        ));
-        return Ok(());
-    }
     let editmeta = match editmeta {
         Some(meta) => meta,
         None => editmeta.insert(client.get_editmeta(key).await?),
     };
-    if !editmeta.fields.contains_key("parent") {
-        plan.warnings.push(read_only_warning("parent"));
-    } else {
-        plan.set(
+    match editmeta.fields.get("parent") {
+        None => plan.warnings.push(read_only_warning("parent")),
+        Some(field) if requested.is_empty() && field.required => {
+            plan.warnings.push(format!(
+                "`parent` is required for {key} (a sub-task's parent cannot be removed); \
+                 kept {}",
+                preview_str(existing)
+            ));
+        }
+        Some(_) if requested.is_empty() => plan.set(
+            "parent",
+            "parent",
+            serde_json::Value::Null,
+            preview_str(existing),
+            preview_optional(""),
+        ),
+        Some(_) => plan.set(
             "parent",
             "parent",
             serde_json::json!({ "key": requested }),
             preview_optional(existing),
             preview_str(requested),
-        );
+        ),
     }
     Ok(())
 }
@@ -1729,19 +1736,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_emptied_parent_is_reported_not_sent() {
+    async fn an_emptied_parent_removes_it() {
+        // Issue #215: an emptied `parent:` used to be reported and kept.
         let server = MockServer::start().await;
-        for parent in ["parent: ''\n", "parent:\n"] {
+        mount_parent_editmeta(&server).await;
+        for parent in ["parent: ''\n", "parent:\n", "parent: ' '\n"] {
             let doc = document(&format!("summary: Old summary\n{parent}"), "Body\n");
             let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
                 .await
                 .unwrap();
-            assert!(plan.fields.is_empty(), "{:?}", plan.fields);
             assert_eq!(
-                plan.warnings,
-                [r#"`parent` cannot be removed from a document; kept "PROJ-37""#]
+                serde_json::to_value(&plan.fields).unwrap(),
+                serde_json::json!({"parent": null}),
+                "{parent}"
             );
+            assert_eq!(
+                plan.changes["parent"].to_string(),
+                r#"parent: "PROJ-37" -> (none)"#
+            );
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         }
+
+        // An issue without a parent has nothing to remove, and nothing is read.
+        let quiet = MockServer::start().await;
+        let doc = document("summary: Old summary\nparent: ''\n", "Body\n");
+        let plan = plan(&quiet, &doc).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(quiet.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_required_parent_is_reported_not_removed() {
+        // A sub-task's edit screen marks the parent required, and Jira refuses
+        // to remove it.
+        let server = MockServer::start().await;
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]["parent"] = serde_json::json!({
+            "name": "Parent",
+            "required": true,
+            "schema": {"type": "issuelink", "system": "parent"}
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(&server)
+            .await;
+        let doc = document("summary: New summary\nparent: ''\n", "Body\n");
+        let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        // The rest of the document is still written.
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"summary": "New summary"})
+        );
+        assert_eq!(
+            plan.warnings,
+            [
+                r#"`parent` is required for PROJ-1 (a sub-task's parent cannot be removed); kept "PROJ-37""#
+            ]
+        );
+
+        // A required parent can still be changed.
+        let doc = document("summary: Old summary\nparent: PROJ-38\n", "Body\n");
+        let moved = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&moved.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-38"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_emptied_parent_the_edit_screen_lacks_is_reported_not_sent() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document("summary: Old summary\nparent:\n", "Body\n");
+        let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings, [read_only_warning("parent")]);
     }
 
     #[tokio::test]

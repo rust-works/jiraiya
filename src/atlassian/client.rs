@@ -550,6 +550,7 @@ fn edit_meta_from_raw_fields(
                     name: field.name.unwrap_or_default(),
                     schema: field.schema.into(),
                     allowed_values,
+                    required: field.required,
                 },
             )
         })
@@ -1805,6 +1806,11 @@ mod tests {
                         "type": "string",
                         "system": "description"
                     }
+                },
+                "parent": {
+                    "name": "Parent",
+                    "required": true,
+                    "schema": {"type": "issuelink", "system": "parent"}
                 }
             }
         });
@@ -1821,7 +1827,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let meta = client.get_editmeta("ACME-1").await.unwrap();
 
-        assert_eq!(meta.fields.len(), 4);
+        assert_eq!(meta.fields.len(), 5);
         let ac = meta.fields.get("customfield_10088").unwrap();
         assert_eq!(ac.name, "Acceptance Criteria");
         assert!(ac.is_adf_rich_text());
@@ -1836,6 +1842,9 @@ mod tests {
         let description = meta.fields.get("description").unwrap();
         assert_eq!(description.schema.system.as_deref(), Some("description"));
         assert!(description.is_adf_rich_text());
+        // `required` is read where the meta gives it, and is `false` otherwise.
+        assert!(meta.fields["parent"].required);
+        assert!(!description.required);
     }
 
     #[tokio::test]
@@ -8521,6 +8530,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_issue_parent_sends_a_null_parent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-2"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {"parent": null}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.remove_issue_parent("PROJ-2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_issue_parent_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-3"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400).set_body_string(
+                    r#"{"errorMessages":["You can not remove a subtask's parent"]}"#,
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.remove_issue_parent("PROJ-3").await.unwrap_err();
+        assert!(err.to_string().contains("400"), "{err}");
+        // A key that is not one path segment is refused before any request.
+        assert!(client.remove_issue_parent("PROJ/3").await.is_err());
+    }
+
+    #[tokio::test]
     async fn modify_issue_labels_sends_update_verb() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
@@ -14608,6 +14653,20 @@ impl AtlassianClient {
     pub async fn set_issue_parent(&self, issue_key: &str, parent_key: &str) -> Result<()> {
         let url = self.issue_url(issue_key)?;
         let body = serde_json::json!({"fields": {"parent": {"key": parent_key}}});
+        let response = self.put_json(&url, &body).await?;
+        Self::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Removes the parent of a JIRA issue, taking a story out of its epic.
+    ///
+    /// Sends `{"fields": {"parent": null}}`. Jira Cloud refuses it for a
+    /// sub-task, which must have a parent, and accepts it as a no-op for an
+    /// issue without one. (The `update` form, `{"parent": [{"set": null}]}`, is
+    /// answered with success and changes nothing.)
+    pub async fn remove_issue_parent(&self, issue_key: &str) -> Result<()> {
+        let url = self.issue_url(issue_key)?;
+        let body = serde_json::json!({"fields": {"parent": null}});
         let response = self.put_json(&url, &body).await?;
         Self::ensure_success(response).await?;
         Ok(())
