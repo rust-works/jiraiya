@@ -46,7 +46,7 @@ environment: unset it first.
 ## Instance URL refused
 
 ```text
-Error: Instance URL `example.atlassian.net` has no scheme; use `https://example.atlassian.net`
+Error: Instance URL `example.atlassian.net` does not start with https://; use `https://example.atlassian.net`
 Error: Instance URL `https://example.atlassian.net/jira/software/projects/PROJ` has a path (`/jira/software/projects/PROJ`), but Atlassian Cloud sites have none; use `https://example.atlassian.net`
 Error: Instance URL `http://jira.example.com` uses http://, which would send your credentials unencrypted; use https://, or set JIRAIYA_ALLOW_INSECURE_HTTP=1 for a site on a trusted private network
 ```

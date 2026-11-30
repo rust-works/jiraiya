@@ -115,7 +115,8 @@ credentials are sent to it. A trailing slash is removed. It is refused, with a
 message naming the fix, when it:
 
 - has no scheme (`example.atlassian.net`): write `https://example.atlassian.net`;
-- has a path on an Atlassian Cloud host (`*.atlassian.net`), such as an address
+- has a path on an Atlassian Cloud host (`*.atlassian.net`, or the legacy
+  `*.jira.com`), such as an address
   copied from the browser: Cloud sites have none, so use the site alone. Other
   hosts keep their path, which is the Server/Data Center context path;
 - has a query string, a fragment, or a user name or password;
