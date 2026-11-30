@@ -63,22 +63,29 @@ pub struct ConfluenceBlogReadParams {
     /// (raw ADF JSON).
     #[serde(default)]
     pub format: Option<String>,
-    /// When set, writes the rendered content to this path and returns a short
-    /// YAML summary (path/bytes/format) instead of the inline body. A relative
-    /// path resolves against the MCP server's working directory and a leading
-    /// `~` against the home directory. Fails, before fetching, if a file is
-    /// already there, unless `overwrite` is true.
-    #[serde(default)]
-    pub output_file: Option<String>,
-    /// Replaces a file already at `output_file`; ignored without it.
-    /// Defaults to false.
-    #[serde(default)]
-    pub overwrite: Option<bool>,
     /// Read a specific historical version instead of the current head (e.g.
     /// `3`). `confluence_history` with `blog: true` lists them; omit for the
     /// latest.
     #[serde(default)]
     pub version: Option<u32>,
+}
+
+/// Parameters for the `confluence_blog_read_to_file` tool: those of
+/// `confluence_blog_read`, plus where to write the result.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogReadToFileParams {
+    /// The blog post to read and how, as for `confluence_blog_read`.
+    #[serde(flatten)]
+    pub read: ConfluenceBlogReadParams,
+    /// The file to write the rendered content to (e.g. `~/post.md`). A
+    /// relative path resolves against the MCP server's working directory and
+    /// a leading `~` against the home directory; the summary's `path` is the
+    /// absolute path written. Fails, before fetching, if a file is already
+    /// there, unless `overwrite` is true.
+    pub output_file: String,
+    /// Replaces a file already at `output_file`. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `confluence_blog_create` tool.
@@ -282,14 +289,14 @@ impl JiraiyaServer {
                        written to a page by mistake. Preserve its `localId` attributes when \
                        editing: they anchor inline comments. Pass format=\"adf\" for the raw ADF \
                        JSON. Pass `version` to read that historical version instead of the latest. \
-                       When `output_file` is set, the content is written to that path and a \
-                       short YAML summary is returned; an existing file is refused unless \
-                       `overwrite` is true. Use `confluence_read` for a page. Mirrors \
+                       The whole document is returned inline; for a blog post too large for \
+                       that, `confluence_blog_read_to_file` writes it to a file instead. Use \
+                       `confluence_read` for a page. Mirrors \
                        `jiraiya confluence blog read`.",
         annotations(
             title = "Read Confluence blog post",
-            read_only_hint = false,
-            destructive_hint = true,
+            read_only_hint = true,
+            destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -299,18 +306,54 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceBlogReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
-        let output_file = prepare_output_file(params.output_file.as_deref(), params.overwrite)
-            .map_err(tool_error)?;
         let rendered = read_content(
             ConfluenceContentType::BlogPost,
             &params.id,
             format,
-            output_file.as_ref(),
+            None,
             params.version,
         )
         .await
         .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(rendered)]))
+    }
+
+    /// Tool: fetch a blog post into a local file.
+    #[tool(
+        description = "Fetch a Confluence blog post as `confluence_blog_read` does (same `id`, \
+                       `format` and `version`) and write it to the local file `output_file` \
+                       instead of returning it, for a blog post too large to return inline. \
+                       Returns a short YAML summary (path/bytes/format, with the absolute path \
+                       written). A leading `~` in `output_file` names the home directory and a \
+                       relative path resolves against the server's working directory. An \
+                       existing file is refused, before fetching, unless `overwrite` is true. \
+                       Mirrors `jiraiya confluence blog read` with its output redirected to a \
+                       file.",
+        annotations(
+            title = "Read Confluence blog post to a file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_blog_read_to_file(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogReadToFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let format = parse_format(params.read.format.as_deref()).map_err(tool_error)?;
+        let output_file =
+            prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
+        let summary = read_content(
+            ConfluenceContentType::BlogPost,
+            &params.read.id,
+            format,
+            Some(&output_file),
+            params.read.version,
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(summary)]))
     }
 
     /// Tool: create a new blog post.
@@ -641,8 +684,6 @@ mod tests {
             .confluence_blog_read(Parameters(ConfluenceBlogReadParams {
                 id: "777".to_string(),
                 format: None,
-                output_file: None,
-                overwrite: None,
                 version: None,
             }))
             .await
@@ -655,6 +696,82 @@ mod tests {
         assert!(document.contains("Hello"), "{document}");
     }
 
+    /// `confluence_blog_read_to_file` writes the blog post that
+    /// `confluence_blog_read` would return and answers with the summary
+    /// (#177).
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_to_file_writes_the_blog_post_and_returns_a_summary() {
+        let (_server, _guard, _home) = mock_site().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("post.md");
+        let read = || ConfluenceBlogReadParams {
+            id: "777".to_string(),
+            format: None,
+            version: None,
+        };
+
+        let result = JiraiyaServer::new()
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: read(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        let inline = JiraiyaServer::new()
+            .confluence_blog_read(Parameters(read()))
+            .await
+            .unwrap();
+
+        let summary = text(&result);
+        assert!(summary.contains("format: jfm"), "{summary}");
+        assert!(!summary.contains("Hello"), "{summary}");
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), text(&inline));
+    }
+
+    /// The file is checked before the blog post is fetched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_to_file_refuses_an_existing_file() {
+        let (_server, _guard, _home) = mock_site().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("post.md");
+        std::fs::write(&out_path, "keep me").unwrap();
+
+        let error = JiraiyaServer::new()
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: ConfluenceBlogReadParams {
+                    id: "777".to_string(),
+                    format: None,
+                    version: None,
+                },
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap_err();
+
+        assert!(error.message.contains("Refusing to overwrite"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_to_file_refuses_an_invalid_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = JiraiyaServer::new()
+            .confluence_blog_read_to_file(Parameters(ConfluenceBlogReadToFileParams {
+                read: ConfluenceBlogReadParams {
+                    id: "777".to_string(),
+                    format: Some("xml".to_string()),
+                    version: None,
+                },
+                output_file: tmp.path().join("post.md").to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Invalid format"), "{error:?}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn read_with_a_version_reads_that_version_of_the_blog_post() {
         let (server, _guard, _home) = mock_site().await;
@@ -662,8 +779,6 @@ mod tests {
             .confluence_blog_read(Parameters(ConfluenceBlogReadParams {
                 id: "777".to_string(),
                 format: Some("adf".to_string()),
-                output_file: None,
-                overwrite: None,
                 version: Some(1),
             }))
             .await
