@@ -26,7 +26,6 @@ use crate::atlassian::convert::epoch_ms_to_iso_date;
 use crate::atlassian::document::markdown_body;
 use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_deployment::ServerDcGap;
-use crate::atlassian::jira_write::is_account_id;
 use crate::atlassian::request_url::path_segment;
 
 /// What Jira says about every notification, for the reply.
@@ -240,11 +239,8 @@ impl AtlassianClient {
                 ServerDcGap::AccountIds,
             )?;
         }
-        if let Some(id) = notification.to.users.iter().find(|id| !is_account_id(id)) {
-            bail!(
-                "User {id:?} is not an account ID. Find the account ID with `jira user search` \
-                 (MCP: `jira_user_search`)"
-            );
+        for id in &notification.to.users {
+            self.require_account_id("The user", id)?;
         }
         Ok(self.jira_api_path(&format!("issue/{key}/notify")))
     }
@@ -878,7 +874,7 @@ mod tests {
         let err = cloud(&server).notify_issue("PROJ-1", &n).await.unwrap_err();
         assert!(
             err.to_string()
-                .starts_with("User \"Ann Example\" is not an account ID"),
+                .starts_with("The user \"Ann Example\" is not an account ID: "),
             "{err}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
