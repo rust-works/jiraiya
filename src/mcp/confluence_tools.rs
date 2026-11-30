@@ -34,9 +34,7 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
-use crate::atlassian::create::{
-    prepend_lines, prepend_warnings, resolve_confluence_create, DocumentSite,
-};
+use crate::atlassian::create::{prepend_warnings, resolve_confluence_create, DocumentSite};
 use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
@@ -2133,7 +2131,10 @@ impl JiraiyaServer {
                        With a `document`, `space_key`/`title`/`parent_id` come from the \
                        frontmatter and the body becomes the page body — enabling the \
                        read → edit → create round-trip. Explicit `space_key`/`title`/`parent_id` \
-                       override frontmatter and a warning is returned when they do. JFM is \
+                       override frontmatter and a warning is returned when they do. A `document` \
+                       whose `instance` names another site is refused when it gives the parent, \
+                       and otherwise created with a warning. `content` is the body alone: one \
+                       that opens with frontmatter is refused. JFM is \
                        GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm`. The `document`/`content` bodies each also accept a \
                        filesystem-path form (`document_path`/`content_path`) the server reads from \
@@ -3484,7 +3485,7 @@ pub(super) async fn create_content(
         }
 
         let (client, instance_url) = create_client()?;
-        let site_warning = check_site(&resolved.site, &instance_url)?;
+        resolved.site.check(&instance_url)?;
         let api = ConfluenceApi::new(client);
         let id = api
             .create_content(
@@ -3496,7 +3497,6 @@ pub(super) async fn create_content(
                 resolved.status,
             )
             .await?;
-        let id = prepend_lines(site_warning.as_slice(), id);
         return Ok(prepend_warnings(&resolved.shadowed, id));
     }
 
@@ -3563,21 +3563,11 @@ fn refuse_frontmatter_in_content(content: &str) -> Result<()> {
     if declares_jfm_frontmatter(content) {
         anyhow::bail!(
             "`content` opens with a JFM frontmatter block, which `content` does not read: pass \
-             the whole document as `document` (or `document_path`) to create from its \
-             frontmatter, or remove the block to create from the body alone"
+             a `type: confluence` document as `document` (or `document_path`) to create from \
+             its frontmatter, or remove the block to create from the body alone"
         );
     }
     Ok(())
-}
-
-/// Checks the document's site against `instance_url`, the site the create is
-/// made on (see [`DocumentSite::check`]), logging the warning it returns.
-fn check_site(site: &DocumentSite, instance_url: &str) -> Result<Option<String>> {
-    let warning = site.check(instance_url)?;
-    if let Some(warning) = &warning {
-        tracing::warn!("{warning}");
-    }
-    Ok(warning)
 }
 
 /// A create dry run: makes the checks the create makes (the document's site,
@@ -3595,11 +3585,11 @@ async fn confluence_create_dry_run(
 ) -> Result<String> {
     let (space_id, warning) = match create_client() {
         Ok((client, instance_url)) => {
-            let warning = check_site(site, &instance_url)?.map(|warning| warning + "\n");
+            site.check(&instance_url)?;
             let id = ConfluenceApi::new(client)
                 .check_new_content(content_type, space_key, title, parent_id, status)
                 .await?;
-            (Some(id), warning)
+            (Some(id), None)
         }
         Err(err) => (
             None,
@@ -5202,8 +5192,9 @@ mod tests {
                 assert_eq!(
                     err.to_string(),
                     "`content` opens with a JFM frontmatter block, which `content` does not \
-                     read: pass the whole document as `document` (or `document_path`) to create \
-                     from its frontmatter, or remove the block to create from the body alone",
+                     read: pass a `type: confluence` document as `document` (or \
+                     `document_path`) to create from its frontmatter, or remove the block to \
+                     create from the body alone",
                     "{content:?}"
                 );
             }
@@ -5264,23 +5255,24 @@ mod tests {
         mount_space_and_page(&server, "54321").await;
         let _env = EnvGuard::set(&server.uri());
         let warning = format!(
-            "warning: the document's `instance` is https://other.example.net, but it is being \
-             created on {}\n",
+            "the document's `instance` is https://other.example.net, but it is being created on \
+             {}",
             server.uri()
         );
-        let text = run_confluence_create(&confluence_create_doc_params(OTHER_SITE_DOC, None))
-            .await
-            .unwrap();
-        assert_eq!(text, format!("{warning}54321"));
+        let (text, warnings) = crate::atlassian::warnings::collect(run_confluence_create(
+            &confluence_create_doc_params(OTHER_SITE_DOC, None),
+        ))
+        .await;
+        assert_eq!(text.unwrap(), "54321");
+        assert_eq!(warnings, std::slice::from_ref(&warning));
         let params = ConfluenceCreateParams {
             dry_run: true,
             ..confluence_create_doc_params(OTHER_SITE_DOC, None)
         };
-        let yaml = run_confluence_create(&params).await.unwrap();
-        assert!(
-            yaml.starts_with(&format!("{warning}dry_run: true")),
-            "{yaml}"
-        );
+        let (yaml, warnings) =
+            crate::atlassian::warnings::collect(run_confluence_create(&params)).await;
+        assert!(yaml.unwrap().starts_with("dry_run: true"));
+        assert_eq!(warnings, std::slice::from_ref(&warning));
         // An explicit parent is not the document's: it is created, with the
         // warning.
         let doc = OTHER_SITE_DOC.replace("space_key: ENG\n", "space_key: ENG\nparent_id: 42\n");
@@ -5289,9 +5281,24 @@ mod tests {
             parent_id: Some("11111".to_string()),
             ..confluence_create_doc_params(&doc, None)
         };
-        let text = run_confluence_create(&params).await.unwrap();
-        assert!(text.contains(&warning), "{text}");
-        assert!(text.ends_with("54321"), "{text}");
+        let (text, warnings) =
+            crate::atlassian::warnings::collect(run_confluence_create(&params)).await;
+        assert!(text.unwrap().ends_with("54321"));
+        assert_eq!(warnings, [warning]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_reports_another_site_when_the_create_fails() {
+        // The warning reaches the caller with the error the create ends in.
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let (result, warnings) = crate::atlassian::warnings::collect(run_confluence_create(
+            &confluence_create_doc_params(OTHER_SITE_DOC, None),
+        ))
+        .await;
+        assert!(result.is_err());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     // The non-document (explicit-fields) path required-field errors short-circuit
