@@ -5524,11 +5524,21 @@ fn render_inline_node(node: &AdfNode, output: &mut InlineBuf, opts: &RenderOptio
 
 /// Whether JFM has syntax for all of a mark on text.  A link has only its
 /// destination: Jira keeps a `title`, `id`, `collection` and `occurrenceKey`
-/// besides, which there is nowhere to write.
+/// besides, which there is nowhere to write.  A colour, a sub/superscript or a
+/// comment is written by its attribute, and a span without it would be read
+/// back as text (rust-works/jiraiya#192).
 fn is_writable_text_mark(mark: &AdfMark) -> bool {
+    let attr = |name: &str| {
+        mark.attrs
+            .as_ref()
+            .and_then(|attrs| attrs.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
     match mark.mark_type.as_str() {
-        "strong" | "em" | "code" | "strike" | "underline" | "subsup" | "textColor"
-        | "backgroundColor" | "annotation" => true,
+        "strong" | "em" | "code" | "strike" | "underline" => true,
+        "textColor" | "backgroundColor" => attr("color").is_some(),
+        "subsup" => matches!(attr("type"), Some("sub" | "sup")),
+        "annotation" => attr("id").is_some(),
         "link" => mark
             .attrs
             .as_ref()
@@ -6697,6 +6707,33 @@ mod tests {
             marked(":span[x]{underline}", "underline"),
             (":spanx".to_string(), "x".to_string())
         );
+    }
+
+    /// A colour, sub/superscript or comment mark without the attribute its
+    /// span writes is kept as JSON, since an empty span is read back as text
+    /// (rust-works/jiraiya#192).
+    #[test]
+    fn marks_a_span_cannot_write_are_kept_as_json() {
+        for mark in [
+            serde_json::json!({"type": "textColor"}),
+            serde_json::json!({"type": "backgroundColor", "attrs": {"color": 5}}),
+            serde_json::json!({"type": "subsup", "attrs": {"type": "foo"}}),
+            serde_json::json!({"type": "annotation", "attrs": {}}),
+        ] {
+            let mark: AdfMark = serde_json::from_value(mark).unwrap();
+            let md = paragraph_jfm(vec![AdfNode::text_with_marks("x", vec![mark.clone()])]);
+            assert!(md.starts_with(":adf-unsupported[]"), "{mark:?}: {md}");
+        }
+        // With their attribute they are spans.
+        for (mark, md) in [
+            (AdfMark::text_color("#ff0000"), ":span[x]{color=#ff0000}\n"),
+            (AdfMark::subsup("sup"), ":span[x]{sup}\n"),
+        ] {
+            assert_eq!(
+                paragraph_jfm(vec![AdfNode::text_with_marks("x", vec![mark])]),
+                md
+            );
+        }
     }
 
     // ── issue #8: spans, directive text and destinations ────────────
