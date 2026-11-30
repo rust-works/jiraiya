@@ -706,6 +706,8 @@ impl CreateCommand {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
     use super::*;
+    use crate::atlassian::jira_bulk::BulkTransitionOption;
+    use crate::test_support::failing_io::{assert_every_write_failure_propagates, FailingWriter};
     use std::io::Cursor;
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -871,6 +873,67 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn transition_names_a_transition_two_workflows_share_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/transition"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "availableTransitions": [
+                    {"issues": ["P-1"], "isTransitionsFiltered": false, "transitions": [
+                        {"transitionId": 41, "transitionName": "Done"}]},
+                    {"issues": ["Q-1"], "isTransitionsFiltered": false, "transitions": [
+                        {"transitionId": 7, "transitionName": "Done"}]},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(BulkWriteArgs::default());
+        let mut input = Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.starts_with("Transition 2 issues (P-1, Q-1) with \"Done\"? [y/N]"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transition_without_wait_propagates_a_write_failure() {
+        let server = MockServer::start().await;
+        mount_transitions(&server).await;
+        mount_task(&server, "transition", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let cmd = transition_cmd(forced());
+        let mut input = Cursor::new(Vec::new());
+        let err = cmd
+            .run_with_io(&client, FAST, &mut input, &mut FailingWriter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"), "{err}");
+    }
+
+    #[test]
+    fn write_progress_propagates_every_write_failure() {
+        let progress = BulkTaskProgress {
+            task_id: "77".to_string(),
+            status: "COMPLETE".to_string(),
+            progress_percent: 100,
+            total_issue_count: 3,
+            processed_issue_ids: vec![1],
+            failed_issues: [("2".to_string(), vec!["Not allowed".to_string()])].into(),
+            invalid_or_inaccessible_issue_count: 1,
+            created: None,
+            started: None,
+            updated: None,
+        };
+        assert_every_write_failure_propagates(|w| write_progress(&progress, w));
+    }
+
+    #[tokio::test]
     async fn transition_wait_reports_failures_and_exits_non_zero() {
         let server = MockServer::start().await;
         mount_transitions(&server).await;
@@ -961,6 +1024,20 @@ pub(crate) mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("  No transitions available."));
+    }
+
+    #[test]
+    fn transition_groups_text_propagates_every_write_failure() {
+        let groups = [BulkTransitionGroup {
+            issues: vec!["P-1".to_string()],
+            transitions: vec![BulkTransitionOption {
+                id: "41".to_string(),
+                name: "Done".to_string(),
+                to_status: Some("Done".to_string()),
+            }],
+            filtered: true,
+        }];
+        assert_every_write_failure_propagates(|w| write_transition_groups(&groups, w));
     }
 
     // ── edit ───────────────────────────────────────────────────────────────
@@ -1109,6 +1186,19 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn fields_text_propagates_every_write_failure() {
+        let fields = [BulkEditableField {
+            id: "components".to_string(),
+            name: "Components".to_string(),
+            field_type: "components".to_string(),
+            required: false,
+            multi_select_options: vec!["ADD".to_string()],
+            unavailable: Some("NOTE: none".to_string()),
+        }];
+        assert_every_write_failure_propagates(|w| write_fields(&fields, w));
+    }
+
     // ── status ─────────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1134,6 +1224,24 @@ pub(crate) mod tests {
         let yaml = String::from_utf8(out).unwrap();
         assert!(yaml.contains("status: RUNNING"), "{yaml}");
         assert!(yaml.contains("failed_issues:"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn status_writes_one_jsonl_line() {
+        let server = MockServer::start().await;
+        mount_task(&server, "move", "RUNNING").await;
+        let client = mock_client(&server.uri());
+        let cmd = StatusCommand {
+            task_id: "77".to_string(),
+            output: OutputFormat::Jsonl,
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, &mut out).await.unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["task_id"], "77");
+        assert_eq!(json["status"], "RUNNING");
     }
 
     // ── create ─────────────────────────────────────────────────────────────
@@ -1224,6 +1332,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn create_counts_the_links_when_there_is_not_exactly_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("no such issue"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = create_cmd(true, false);
+        let input = r#"{"links": [
+            {"link_type": "Blocks", "inward": "P-1", "outward": "P-2"},
+            {"link_type": "Blocks", "inward": "P-2", "outward": "P-3"}]}"#;
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(Some(&client), input, r, w).await).await;
+        assert!(out.contains("links_failed: 2"), "{out}");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "0 of 0 issues and 2 of 2 links failed; the report lists them"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_propagates_a_failure_to_write_the_report() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = create_cmd(true, false);
+        let input = r#"{"links": [{"link_type": "Blocks", "inward": "P-1", "outward": "P-2"}]}"#;
+        let mut reader = Cursor::new(Vec::new());
+        let err = cmd
+            .run_with_io(Some(&client), input, &mut reader, &mut FailingWriter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"), "{err}");
+    }
+
+    #[tokio::test]
     async fn create_succeeds_quietly_on_a_clean_batch() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1297,6 +1447,79 @@ pub(crate) mod tests {
         .execute()
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_edit_fields_and_forced_create_through_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = MockServer::start().await;
+        mount_task(&server, "fields", "COMPLETE").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(query_param("issueIdsOrKeys", "P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [{"id": "labels", "name": "Labels", "type": "labels"}],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issueLink"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let edits = dir.path().join("edits.yaml");
+        std::fs::write(&edits, LABEL_EDITS).unwrap();
+        let batch = dir.path().join("batch.json");
+        std::fs::write(
+            &batch,
+            r#"{"links": [{"link_type": "Blocks", "inward": "P-1", "outward": "P-2"}]}"#,
+        )
+        .unwrap();
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        BulkCommand {
+            command: BulkSubcommands::Edit(EditCommand {
+                selection: selection(&["P-1"]),
+                edits: edits.to_string_lossy().into_owned(),
+                actions: vec![],
+                write: forced(),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Fields(FieldsCommand {
+                selection: selection(&["P-1"]),
+                search: None,
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Create(CreateCommand {
+                file: Some(batch.to_string_lossy().into_owned()),
+                force: true,
+                dry_run: false,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        let edit_posts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.method.as_str() == "POST" && r.url.path() == "/rest/api/3/bulk/issues/fields"
+            })
+            .count();
+        assert_eq!(edit_posts, 1);
     }
 
     #[tokio::test]

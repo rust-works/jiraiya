@@ -1430,6 +1430,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_names_the_operation_when_the_request_cannot_be_sent() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = client
+            .submit_bulk_operation(BulkOperation::Transition, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to send bulk transition request"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn progress_converts_millisecond_timestamps() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
