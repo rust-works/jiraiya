@@ -2744,7 +2744,8 @@ impl JiraiyaServer {
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
                        per change (author, timestamp, items). The author is an Atlassian \
                        account ID — resolve it to a display name with `jira_user_get`. \
-                       Mirrors `jiraiya jira changelog`."
+                       Reads one issue per call; call it once per issue for several \
+                       (`jiraiya jira changelog` takes a comma-separated list)."
     )]
     pub async fn jira_changelog(
         &self,

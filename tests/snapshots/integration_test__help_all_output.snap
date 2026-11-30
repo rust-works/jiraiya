@@ -1280,7 +1280,7 @@ Commands:
   sprint      Manages JIRA agile sprints
   link        Manages JIRA issue links
   label       Adds or removes labels on a JIRA issue incrementally
-  changelog   Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
+  changelog   Shows change history for JIRA issues (the `jira_changelog` MCP tool reads one issue per call)
   attachment  Downloads JIRA issue attachments
   watcher     Manages watchers on a JIRA issue
   worklog     Manages worklogs (time tracking) on a JIRA issue
@@ -1582,9 +1582,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira changelog - Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
+jiraiya jira changelog - Shows change history for JIRA issues (the `jira_changelog` MCP tool reads one issue per call)
 
-Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool)
+Shows change history for JIRA issues (the `jira_changelog` MCP tool reads one issue per call)
 
 Usage: changelog [OPTIONS] <KEYS>
 
