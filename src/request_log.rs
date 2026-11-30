@@ -2987,6 +2987,36 @@ mod tests {
     }
 
     #[test]
+    fn header_values_and_json_strings_get_the_nested_and_userinfo_rules() {
+        // The rules of rust-works/jiraiya#285 reach these fields too.
+        let headers = BTreeMap::from([
+            (
+                "location".to_string(),
+                "https://example.com/authorize?redirect_uri=https%3A%2F%2Fexample.atlassian.net%2Fcb%3Faccess_token%3Ds3cret"
+                    .to_string(),
+            ),
+            (
+                "referer".to_string(),
+                "https://user:s3cret@proxy.example.com/x?a=1;token=s3cret".to_string(),
+            ),
+        ]);
+        let out = redact_headers(&headers);
+        assert_eq!(
+            out["location"],
+            "https://example.com/authorize?redirect_uri=https%3A%2F%2Fexample.atlassian.net%2Fcb%3Faccess_token%3DREDACTED"
+        );
+        assert_eq!(
+            out["referer"],
+            "https://user:REDACTED@proxy.example.com/x?a=1;token=REDACTED"
+        );
+        let body = r#"{"next":"https://example.com/?next=https://example.atlassian.net/cb?token=s3cret","proxy":"https://user:s3cret@proxy.example.com/"}"#;
+        assert_eq!(
+            redact_body(body.to_string()),
+            r#"{"next":"https://example.com/?next=https://example.atlassian.net/cb?token=REDACTED","proxy":"https://user:REDACTED@proxy.example.com/"}"#
+        );
+    }
+
+    #[test]
     fn header_values_with_nothing_to_redact_are_byte_identical() {
         let headers = BTreeMap::from([
             (
