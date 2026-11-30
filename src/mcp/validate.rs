@@ -1,9 +1,10 @@
 //! Input validation at the MCP tool boundary.
 //!
 //! Per STYLE-0001, we validate at the system boundary and reject obviously
-//! malformed input with a clear `invalid_params` MCP error rather than letting
+//! malformed input with a clear `invalid_params` error rather than letting
 //! it propagate into libgit2 or the Atlassian API where the error message
-//! becomes less actionable.
+//! becomes less actionable. Like every error a tool returns, it reaches the
+//! client as a tool error result (`isError: true`), not a JSON-RPC error.
 
 use std::path::Path;
 use std::sync::LazyLock;

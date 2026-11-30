@@ -70,6 +70,12 @@ pub fn cancelled_error() -> McpError {
     McpError::internal_error(CANCELLED_MESSAGE.to_string(), None)
 }
 
+/// Whether `err` is the error [`cancelled_error`] builds, which the server
+/// returns as a JSON-RPC error rather than a tool error result (#152).
+pub fn is_cancelled_error(err: &McpError) -> bool {
+    err.code == rmcp::model::ErrorCode::INTERNAL_ERROR && err.message == CANCELLED_MESSAGE
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
