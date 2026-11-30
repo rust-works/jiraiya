@@ -106,12 +106,21 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     ```
     The subject must keep this exact form: Phase 6 finds the rebased commit by it.
 
-12. **Open the Pull Request and Enqueue It**
+12. **Open the Pull Request, Dry-Run the Release Workflow, and Enqueue It**
     ```bash
     omni-dev git commit message lint origin/main..HEAD
     git push -u origin release/vX.Y.Z
     gh pr create --title "chore(release): prepare release vX.Y.Z" --body "Release preparation."
     gh pr checks --watch
+    ```
+    Before enqueueing, dry-run `release.yml` on the release branch. It checks `vX.Y.Z` against the branch's `Cargo.toml`, builds the four archives and runs the crate package check. It cannot publish: `publish-release` and `publish-crates` run only for a pushed `v*` tag, and the dispatch has no switch to change that.
+    ```bash
+    gh workflow run release.yml --ref release/vX.Y.Z -f tag=vX.Y.Z
+    gh run list --workflow=release.yml --branch=release/vX.Y.Z --event=workflow_dispatch --limit=1 --json databaseId,status,conclusion
+    gh run watch <run_id>   # every job succeeds; the two publish jobs are skipped
+    ```
+    A failure here is fixed on the release branch, before any tag exists. Then enqueue:
+    ```bash
     gh pr merge <PR>        # enqueues; never --admin
     ```
 
@@ -225,6 +234,7 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
 | Queue ejects the entry         | Show the failing check, fix on the release branch, re-enqueue       |
 | Tag verification fails         | Delete the local tag, fix via a follow-up PR; never push a bad tag  |
 | CI workflow fails              | Show failed job logs, suggest fixes                                 |
+| `publish-crates` fails         | The GitHub release already exists: see Failed Release Recovery      |
 | Timeout (>15 min)              | Provide manual verification commands                                |
 
 ## Polling Configuration
@@ -242,6 +252,13 @@ Pushing a `v*` tag triggers:
 |---------------|--------------------------------------------------------------------------------|
 | `ci.yml`      | Tests, linting, Windows build (Coverage skips on tags)                         |
 | `release.yml` | Tag and crate checks, binaries, then the GitHub release, then crates.io        |
+
+`release.yml` also runs as a **dry run**, which never publishes. Both publish jobs carry `if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`, which `scripts/test_check_release_tag.py` pins.
+
+| Trigger                                                      | Runs                                                                         |
+|--------------------------------------------------------------|------------------------------------------------------------------------------|
+| `gh workflow run release.yml --ref <branch> [-f tag=vX.Y.Z]` | Tag check (the given tag, or derived from `Cargo.toml`), builds, crate check |
+| A pull request changing `release.yml` or the scripts it runs | The same, with the tag derived from `Cargo.toml`                             |
 
 ## Important Notes
 
@@ -268,6 +285,9 @@ gh run view <run_id> --log-failed
 # Re-run only the failed jobs on the same tag
 gh run rerun <run_id> --failed
 
+# Dry-run the release workflow on a branch (never publishes)
+gh workflow run release.yml --ref <branch> -f tag=vX.Y.Z
+
 # Verify release
 gh release view vX.Y.Z
 
@@ -291,9 +311,56 @@ If the GitHub release itself must go:
 gh release delete vX.Y.Z --yes
 ```
 
-Delete a tag only when its workflows failed before anything reached crates.io, and then only to push the corrected one:
+Delete a tag only when its workflows failed before **anything** was published: no GitHub release (a leftover draft does not count) and no crate. Then delete it only to push the corrected one. Once the release exists, its archives are public under that tag, and moving the tag would make them disagree with it.
 
 ```bash
 git tag -d vX.Y.Z
 git push --delete origin vX.Y.Z
 ```
+
+### `publish-crates` Failed After the GitHub Release Exists
+
+`publish-crates` is the last job, so when it fails the GitHub release is already public, with every archive, and crates.io has no `X.Y.Z`. `cargo install jiraiya` keeps getting the previous version until this is resolved. Read the failure first:
+
+```bash
+gh run view <run_id> --log-failed
+```
+
+Then act on the cause:
+
+| Cause in the log                                                                                          | Action                                                                                      |
+|-----------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------|
+| Network error, timeout, crates.io 5xx or outage                                                           | `gh run rerun <run_id> --failed`                                                            |
+| `401`/`403`, or the token is missing, expired, revoked or lacks the publish-update scope                  | Replace the `CARGO_REGISTRY_TOKEN` repository secret, then `gh run rerun <run_id> --failed` |
+| The version already exists on crates.io                                                                   | Check where the existing crate came from (below)                                            |
+| A build or verification failure that `check-crate` did not catch (for example, a dependency yanked since) | A patch release (below)                                                                     |
+
+`gh run rerun --failed` re-runs only `publish-crates`, because `publish-release` succeeded. It uses the tag's commit and workflow, and reads the secrets as they are now, so a replaced token takes effect. GitHub allows re-runs for 30 days after the run. After that, publish from the tag by hand, in a clean checkout of it, with a crates.io token of your own:
+
+```bash
+git worktree add --detach ../jiraiya-vX.Y.Z vX.Y.Z
+cd ../jiraiya-vX.Y.Z && cargo publish --locked
+```
+
+**The version already exists.** This can happen when an earlier attempt uploaded the crate and then reported a failure. The crate records the commit it was packaged from, so compare that commit with the tag:
+
+```bash
+curl -sL https://static.crates.io/crates/jiraiya/jiraiya-X.Y.Z.crate | tar xzO jiraiya-X.Y.Z/.cargo_vcs_info.json
+git rev-parse 'vX.Y.Z^{commit}'
+```
+
+The same SHA means the crate and the release match: nothing more to do. A different SHA means crates.io holds a different `X.Y.Z` from the one the archives were built from. Treat that as a defect.
+
+**A defect: a patch release.** crates.io never takes `X.Y.Z` again, so the fix is a new version. Keep the tag, because its archives are public.
+
+1. If a wrong crate was published, yank it (`cargo yank --version X.Y.Z`).
+2. Edit the GitHub release notes to say that `X.Y.Z` has no crate, or has a different one, and to point at the patch release. If no one should download the archives, delete the release instead (`gh release delete vX.Y.Z --yes`; never `--cleanup-tag`).
+3. Fix the cause on `main` through a pull request, and release `X.Y.(Z+1)` from Phase 1.
+
+### Why the Crate Is Published Last
+
+jiraiya issue 213 weighed publishing the crate before the GitHub release, which would leave nothing public when `publish-crates` fails, and kept this order:
+
+- A crates.io version is permanent: it can be yanked but never replaced or reused. A GitHub release can still be edited or deleted. The irreversible step should be the last one, after everything that can be undone has succeeded.
+- Swapping the order only swaps one half-published state (a release with no crate) for the other (a crate with no archives). The failures that are likely here (token, network, crates.io outage) are repaired by re-running the one job either way.
+- `check-crate` already runs `cargo publish --locked --dry-run` before the release exists. The dry run of Phase 5 runs it on the release branch before the tag does. What neither can see is crates.io itself (an existing version, the token), and the steps above cover that.

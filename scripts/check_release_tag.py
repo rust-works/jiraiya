@@ -10,8 +10,17 @@ the crate under another, so the workflow runs this before it builds anything:
 The tag must be exactly `v` followed by `[package].version`; a pre-release or
 build suffix is compared as written, not normalised.
 
-Exit status: 0 when they match, 1 when they differ, 2 when `Cargo.toml` cannot
-be read or has no version.
+A dry run of the workflow has no tag to check. `--derive` instead prints the
+tag a release of the current `Cargo.toml` would carry, and still fails when the
+manifest has no version:
+
+    python3 scripts/check_release_tag.py --derive
+
+Exactly one of a tag and `--derive` is required, so a dropped argument is an
+error rather than a check that passes.
+
+Exit status: 0 when they match (or `--derive` read a version), 1 when they
+differ, 2 when `Cargo.toml` cannot be read or has no version.
 
 It parses `Cargo.toml` with `tomllib` (Python 3.11+). On an older Python, such
 as the 3.9 of the macOS command-line tools, it falls back to reading the
@@ -77,7 +86,13 @@ def expected_tag(version: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("tag", help="the pushed tag, e.g. v0.1.0 (GITHUB_REF_NAME)")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("tag", nargs="?", help="the pushed tag, e.g. v0.1.0 (GITHUB_REF_NAME)")
+    which.add_argument(
+        "--derive",
+        action="store_true",
+        help="print the tag the Cargo.toml version calls for instead of checking one",
+    )
     parser.add_argument(
         "--manifest",
         type=pathlib.Path,
@@ -93,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     want = expected_tag(version)
+    if args.derive:
+        print(f"Cargo.toml version {version}; a release of it is tagged {want}")
+        return 0
     if args.tag != want:
         print(
             f"::error::tag {args.tag!r} does not match Cargo.toml version {version!r}; "
