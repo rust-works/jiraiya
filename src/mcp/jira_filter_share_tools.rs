@@ -179,13 +179,25 @@ fn share_spec(target: &FilterShareTarget) -> Result<FilterShareSpec> {
     }
 }
 
-/// The targets of a `share` or `editors` list (named `list` in errors), or
-/// `None` when the list is absent. Editors cannot be every logged-in user or
-/// everyone.
+/// Which list of targets [`share_specs`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetList {
+    /// `share`: who can see the filter.
+    Share,
+    /// `editors`: who besides the owner can edit it.
+    Editors,
+}
+
+/// The targets of a `share` or `editors` list, or `None` when the list is
+/// absent. Editors cannot be every logged-in user or everyone.
 pub(crate) fn share_specs(
-    list: &str,
+    which: TargetList,
     targets: Option<&[FilterShareTarget]>,
 ) -> Result<Option<Vec<FilterShareSpec>>> {
+    let list = match which {
+        TargetList::Share => "share",
+        TargetList::Editors => "editors",
+    };
     let Some(targets) = targets else {
         return Ok(None);
     };
@@ -193,7 +205,7 @@ pub(crate) fn share_specs(
     for (i, target) in targets.iter().enumerate() {
         let spec = share_spec(target)
             .and_then(|spec| {
-                if list == "editors" {
+                if which == TargetList::Editors {
                     spec.ensure_editor()?;
                 }
                 Ok(spec)
@@ -256,7 +268,12 @@ fn ensure_remove_confirmed(params: &FilterShareRemoveParams) -> Result<()> {
 #[derive(Serialize)]
 struct ShareRemoved {
     status: &'static str,
-    shared_with: String,
+    /// Who a removed share was with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_with: Option<String>,
+    /// Who a removed edit permission let edit the filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editable_by: Option<String>,
     removed: FilterSharePermission,
 }
 
@@ -285,9 +302,16 @@ pub(crate) async fn filter_share_remove_yaml(
             .await?;
         permission
     };
+    let described = Some(permission.describe());
+    let (shared_with, editable_by) = if params.edit {
+        (None, described)
+    } else {
+        (described, None)
+    };
     serde_norway::to_string(&ShareRemoved {
         status: "ok",
-        shared_with: permission.describe(),
+        shared_with,
+        editable_by,
         removed: permission,
     })
     .context("Failed to serialize status as YAML")
@@ -374,7 +398,7 @@ impl JiraiyaServer {
                        edit permission with `edit: true`. Only the owner can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
-                       YAML `{status: ok, shared_with, removed}`. Mirrors \
+                       YAML `{status: ok, shared_with (or editable_by), removed}`. Mirrors \
                        `jiraiya jira filter share remove`.",
         annotations(
             title = "Remove Jira filter share",
@@ -833,7 +857,7 @@ mod tests {
 
     #[test]
     fn share_specs_maps_lists_and_names_the_bad_entry() {
-        assert_eq!(share_specs("share", None).unwrap(), None);
+        assert_eq!(share_specs(TargetList::Share, None).unwrap(), None);
         let targets = [
             FilterShareTarget {
                 global: true,
@@ -846,7 +870,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            share_specs("share", Some(&targets)).unwrap(),
+            share_specs(TargetList::Share, Some(&targets)).unwrap(),
             Some(vec![
                 FilterShareSpec::Global,
                 FilterShareSpec::Project {
@@ -855,19 +879,23 @@ mod tests {
                 },
             ])
         );
-        let err = share_specs("editors", Some(&targets)).unwrap_err();
+        let err = share_specs(TargetList::Editors, Some(&targets)).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("`editors[0]`: Edit permissions go to"),
             "{err}"
         );
-        let err = share_specs("share", Some(&[FilterShareTarget::default()])).unwrap_err();
+        let err =
+            share_specs(TargetList::Share, Some(&[FilterShareTarget::default()])).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("`share[0]`: Name exactly one of"),
             "{err}"
         );
-        assert_eq!(share_specs("share", Some(&[])).unwrap(), Some(vec![]));
+        assert_eq!(
+            share_specs(TargetList::Share, Some(&[])).unwrap(),
+            Some(vec![])
+        );
     }
 
     /// Mounts `GET /rest/api/3/filter/10000` with `edit` as its edit
@@ -972,7 +1000,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            yaml.starts_with("status: ok\nshared_with: project PROJ, role Developers\nremoved:\n"),
+            yaml.starts_with("status: ok\neditable_by: project PROJ, role Developers\nremoved:\n"),
             "{yaml}"
         );
     }
