@@ -6728,6 +6728,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn confluence_create_handler_refuses_an_unknown_frontmatter_key_before_any_request() {
+        // Issue #264: `parent:` for `parent_id:` made the page at the space
+        // root. A dry run is refused the same way.
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let doc = "---\ntype: confluence\ntitle: Child\nspace_key: ENG\nparent: 42\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let err = make_server()
+                .confluence_create(Parameters(ConfluenceCreateParams {
+                    dry_run,
+                    ..confluence_create_doc_params(doc, None)
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains(
+                    "Unknown Confluence frontmatter key(s): parent (did you mean `parent_id`?)"
+                ),
+                "dry_run={dry_run}: {err:?}"
+            );
+        }
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn confluence_create_handler_success_path_via_mock() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;

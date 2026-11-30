@@ -968,6 +968,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_unknown_frontmatter_key_is_refused_before_any_request() {
+        // Issue #264: `parent:` for `parent_id:` made the page at the space
+        // root. Neither a create nor a dry run, of a page or a blog post,
+        // reaches the site.
+        let document =
+            "---\ntype: confluence\ntitle: Child\nspace_key: ENG\nparent: 42\n---\n\nBody\n";
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for dry_run in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                let (_dir, mut cmd) = blog_command(document);
+                cmd.dry_run = dry_run;
+                let client = crate::atlassian::client::AtlassianClient::new(
+                    &server.uri(),
+                    "user@test.com",
+                    "token",
+                )
+                .unwrap();
+                let err = cmd
+                    .dispatch_as(content_type, move || Ok(client))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("parent (did you mean `parent_id`?)"),
+                    "{content_type} dry_run={dry_run}: {err}"
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn a_missing_title_names_the_flag() {
         let (_dir, mut cmd) = blog_command("just body\n");
