@@ -971,6 +971,7 @@ Options:
       --version <VERSION>  Restores this earlier version of a published page, as a new version, instead of restoring the page from the trash
       --message <MESSAGE>  The message of the new version that `--version` makes
       --restore-title      Also restores the title the version had (with `--version`). Refused when another page of the space holds that title now
+      --detach-comments    Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
       --force              Skips the confirmation prompt
       --dry-run            Prints what would be restored without restoring it. Reads the page, and looks up in the space the title a restore from the trash or `--restore-title` brings back
   -h, --help               Print help
