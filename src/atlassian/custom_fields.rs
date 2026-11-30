@@ -1105,6 +1105,17 @@ mod tests {
     }
 
     #[test]
+    fn scalar_issuelink_field_takes_a_numeric_id() {
+        let editmeta = meta(&[("parent", "Parent", "issuelink", None)]);
+        let scalars = BTreeMap::from([(
+            "Parent".to_string(),
+            serde_norway::from_str("id: 10042").unwrap(),
+        )]);
+        let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+        assert_eq!(out["parent"], serde_json::json!({"id": "10042"}));
+    }
+
+    #[test]
     fn scalar_issuelink_field_rejects_non_string() {
         let editmeta = meta(&[("parent", "Parent", "issuelink", None)]);
         let mut scalars = BTreeMap::new();

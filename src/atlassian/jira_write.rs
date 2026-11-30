@@ -744,10 +744,12 @@ fn as_read(value: &serde_norway::Value) -> serde_norway::Value {
     if !value.is_mapping() {
         return value.clone();
     }
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|json| extract_custom_field_scalar(&json))
-        .unwrap_or_else(|| value.clone())
+    match serde_json::to_value(value) {
+        // An object always reads as something.
+        Ok(json) => extract_custom_field_scalar(&json).unwrap_or_default(),
+        // A mapping JSON cannot hold (a key that is not text) stays as it is.
+        Err(_) => value.clone(),
+    }
 }
 
 /// One-line rendering of a document value, as a read would show it.
@@ -1523,6 +1525,39 @@ mod tests {
         .unwrap();
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mapping_json_cannot_hold_is_compared_as_it_is() {
+        let wanted: serde_norway::Value = serde_norway::from_str("? [a]\n: b\n").unwrap();
+        assert_eq!(as_read(&wanted), wanted);
+        assert!(!same_value(&wanted, &serde_json::json!("b")));
+    }
+
+    #[tokio::test]
+    async fn a_parent_is_checked_against_an_edit_screen_already_read() {
+        let server = MockServer::start().await;
+        mount_parent_editmeta(&server).await;
+        let editmeta = client(&server.uri()).get_editmeta("PROJ-1").await.unwrap();
+        let doc = document("summary: Old summary\nparent: PROJ-38\n", "Body\n");
+        let mut current = issue();
+        current.parent = Some("PROJ-37".to_string());
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &current,
+            &BTreeMap::new(),
+            &mut Some(editmeta),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-38"}})
+        );
+        // The edit screen was read once, above, and not again.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
