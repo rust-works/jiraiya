@@ -149,24 +149,33 @@ pub struct JiraCreateFrontmatter {
 }
 
 /// Confluence-specific frontmatter fields.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Only `type` is required. `read` writes every key, but a document may leave
+/// out `instance`, `title` and `space_key`, which then read as empty: a create
+/// takes them from its flags or parameters, and a write does not check them.
+/// IDs may be written as YAML strings or integers, and `version` as an integer
+/// or a numeric string.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfluenceFrontmatter {
     /// Whether the document is a page's or a blog post's. Omitted for a page.
     #[serde(default, skip_serializing_if = "ConfluenceContentType::is_page")]
     pub content_type: ConfluenceContentType,
 
-    /// Atlassian instance base URL.
+    /// Atlassian instance base URL. Empty when the document does not say.
+    #[serde(default)]
     pub instance: String,
 
     /// Confluence page ID, or the blog post ID of a blog post's document.
     /// Empty when creating new content.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_id")]
     pub page_id: String,
 
-    /// Page title.
+    /// Page title. Empty when the document does not say.
+    #[serde(default)]
     pub title: String,
 
-    /// Space key (e.g., "ENG").
+    /// Space key (e.g., "ENG"). Empty when the document does not say.
+    #[serde(default)]
     pub space_key: String,
 
     /// Page status ("current" or "draft").
@@ -174,12 +183,113 @@ pub struct ConfluenceFrontmatter {
     pub status: Option<String>,
 
     /// Page version number.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_version"
+    )]
     pub version: Option<u32>,
 
     /// Parent page ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_id"
+    )]
     pub parent_id: Option<String>,
+}
+
+/// Reads a Confluence ID written as a string or a non-negative integer. A null
+/// reads as `None`.
+struct IdVisitor;
+
+impl serde::de::Visitor<'_> for IdVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an ID, as a string or a non-negative integer")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        u64::try_from(value)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(value), &self))
+            .and_then(|value| self.visit_u64(value))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+/// Deserializes `page_id`: a string or an integer, empty when null.
+fn deserialize_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(deserializer.deserialize_any(IdVisitor)?.unwrap_or_default())
+}
+
+/// Deserializes `parent_id`: a string or an integer, `None` when null.
+fn deserialize_optional_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    deserializer.deserialize_any(IdVisitor)
+}
+
+/// Reads a version number written as an integer or a numeric string. A null
+/// reads as `None`.
+struct VersionVisitor;
+
+impl serde::de::Visitor<'_> for VersionVisitor {
+    type Value = Option<u32>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a version number")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        u32::try_from(value)
+            .map(Some)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(value), &self))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        u64::try_from(value)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(value), &self))
+            .and_then(|value| self.visit_u64(value))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        value
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| E::invalid_value(serde::de::Unexpected::Str(value), &self))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+/// Deserializes `version`: an integer or a numeric string, `None` when null.
+fn deserialize_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    deserializer.deserialize_any(VersionVisitor)
 }
 
 impl JfmFrontmatter {
@@ -1871,5 +1981,105 @@ mod tests {
             &page.replace("content_type: page", "content_type: whiteboard")
         )
         .is_err());
+    }
+
+    fn confluence_frontmatter(yaml: &str) -> Result<ConfluenceFrontmatter> {
+        match JfmDocument::parse(&format!("---\ntype: confluence\n{yaml}---\n\nBody\n"))?
+            .frontmatter
+        {
+            JfmFrontmatter::Confluence(fm) => Ok(fm),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn confluence_instance_title_and_space_key_may_be_omitted() {
+        let fm = confluence_frontmatter("").unwrap();
+        assert_eq!(fm.instance, "");
+        assert_eq!(fm.title, "");
+        assert_eq!(fm.space_key, "");
+        assert_eq!(fm.page_id, "");
+        assert_eq!(fm.version, None);
+        assert_eq!(fm.parent_id, None);
+        assert_eq!(fm.content_type, ConfluenceContentType::Page);
+    }
+
+    #[test]
+    fn confluence_ids_may_be_integers_or_strings() {
+        for yaml in [
+            "page_id: 12345\nparent_id: 67890\n",
+            "page_id: '12345'\nparent_id: \"67890\"\n",
+        ] {
+            let fm = confluence_frontmatter(yaml).unwrap();
+            assert_eq!(fm.page_id, "12345", "{yaml:?}");
+            assert_eq!(fm.parent_id.as_deref(), Some("67890"), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn a_null_confluence_id_is_no_id() {
+        let fm = confluence_frontmatter("page_id:\nparent_id: ~\nversion:\n").unwrap();
+        assert_eq!(fm.page_id, "");
+        assert_eq!(fm.parent_id, None);
+        assert_eq!(fm.version, None);
+    }
+
+    #[test]
+    fn a_confluence_id_must_be_a_string_or_a_whole_number() {
+        for yaml in [
+            "page_id: -5\n",
+            "parent_id: 1.5\n",
+            "page_id: [1]\n",
+            "parent_id: true\n",
+        ] {
+            let err = confluence_frontmatter(yaml).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("an ID, as a string or a non-negative integer"),
+                "{yaml:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confluence_version_may_be_a_numeric_string() {
+        for yaml in ["version: 14\n", "version: '14'\n", "version: \" 14 \"\n"] {
+            assert_eq!(confluence_frontmatter(yaml).unwrap().version, Some(14));
+        }
+        for yaml in [
+            "version: 'fourteen'\n",
+            "version: -1\n",
+            "version: 4294967296\n",
+            "version: 1.5\n",
+        ] {
+            let err = confluence_frontmatter(yaml).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("a version number"),
+                "{yaml:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_document_renders_as_before() {
+        // Lenient parsing changes nothing in what `read` writes: IDs stay
+        // quoted strings, the version a number.
+        let doc = JfmDocument {
+            frontmatter: JfmFrontmatter::Confluence(ConfluenceFrontmatter {
+                content_type: ConfluenceContentType::Page,
+                instance: "https://org.atlassian.net".to_string(),
+                page_id: "12345".to_string(),
+                title: "T".to_string(),
+                space_key: "ENG".to_string(),
+                status: None,
+                version: Some(3),
+                parent_id: Some("678".to_string()),
+            }),
+            body: String::new(),
+        };
+        assert_eq!(
+            doc.render().unwrap(),
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\n\
+             title: T\nspace_key: ENG\nversion: 3\nparent_id: '678'\n---\n"
+        );
     }
 }

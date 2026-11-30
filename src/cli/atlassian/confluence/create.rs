@@ -19,18 +19,21 @@ use crate::cli::atlassian::helpers::{create_client, read_input};
 /// `status: draft`.
 #[derive(Parser)]
 pub struct CreateCommand {
-    /// Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-").
+    /// Input file containing a JFM document, markdown without frontmatter, or ADF
+    /// JSON (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// Space key (e.g., "ENG"). Overrides frontmatter.
+    /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
+    /// has no `space_key`.
     #[arg(long)]
     pub space: Option<String>,
 
-    /// Page title. Overrides frontmatter.
+    /// Page title. Overrides frontmatter; required when the input has no
+    /// `title`.
     #[arg(long)]
     pub title: Option<String>,
 
@@ -911,6 +914,67 @@ mod tests {
             .resolve_params_as(ConfluenceContentType::BlogPost)
             .unwrap_err();
         assert!(err.to_string().contains("no parent page"));
+    }
+
+    /// Creates a page from `document` with `--space ENG --title "New page"`
+    /// against a mock site, returning the result and the body of every page
+    /// posted.
+    async fn create_page_with_flags(document: &str) -> (Result<()>, Vec<serde_json::Value>) {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "54321"})),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, mut cmd) = blog_command(document);
+        cmd.space = Some("ENG".to_string());
+        cmd.title = Some("New page".to_string());
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        let result = cmd.dispatch(move || Ok(client)).await;
+        let posted = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        (result, posted)
+    }
+
+    #[tokio::test]
+    async fn the_flags_supply_what_the_document_leaves_out() {
+        for document in [
+            // No frontmatter at all, as `jira create` takes.
+            "just body\n",
+            // A frontmatter block without `title` or `space_key`.
+            "---\ntype: confluence\ninstance: https://example.atlassian.net\n---\n\njust body\n",
+            // Nor `instance`.
+            "---\ntype: confluence\ntitle: Overridden\n---\n\njust body\n",
+        ] {
+            let (result, posted) = create_page_with_flags(document).await;
+            result.unwrap();
+            assert_eq!(posted.len(), 1, "{document:?}");
+            assert_eq!(posted[0]["spaceId"], "98765");
+            assert_eq!(posted[0]["title"], "New page");
+            let body = posted[0]["body"]["value"].as_str().unwrap();
+            assert!(body.contains("just body"), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_missing_title_names_the_flag() {
+        let (_dir, mut cmd) = blog_command("just body\n");
+        cmd.space = Some("ENG".to_string());
+        let err = cmd.resolve_params().unwrap_err().to_string();
+        assert!(err.contains("Title is required"), "{err}");
+        assert!(err.contains("`--title`"), "{err}");
     }
 
     #[test]

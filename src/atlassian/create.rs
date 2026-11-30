@@ -19,8 +19,8 @@ use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
 };
 use crate::atlassian::document::{
-    split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
-    JiraCreateFrontmatter,
+    split_custom_sections, split_frontmatter, ConfluenceFrontmatter, CustomFieldSection,
+    JfmFrontmatter, JiraCreateFrontmatter,
 };
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{EditMeta, JiraCreatedIssue, JiraField};
@@ -749,10 +749,13 @@ pub struct ResolvedConfluenceCreate {
 /// Resolves a JFM `document` plus explicit overrides into the fields to create
 /// a page or blog post (`content_type`) with.
 ///
-/// Expects the strict form `confluence_read` emits. Precedence is
-/// override → frontmatter. The frontmatter `status` decides between a
-/// published page (`current`, none, or the `historical` of a document read at
-/// an older version) and a `draft`; any other status is rejected.
+/// Takes the document `confluence_read` emits, one with fewer keys, or a body
+/// with no frontmatter at all; a frontmatter block must say
+/// `type: confluence`. Precedence is override → frontmatter, and the space and
+/// title must come from one or the other. The frontmatter `status` decides
+/// between a published page (`current`, none, or the `historical` of a
+/// document read at an older version) and a `draft`; any other status is
+/// rejected.
 ///
 /// As on a write, a blog post's document (`content_type: blogpost`) does not
 /// make a page, nor a page's (one with a `page_id` that does not say
@@ -765,12 +768,27 @@ pub fn resolve_confluence_create(
     override_title: Option<&str>,
     override_parent: Option<&str>,
 ) -> Result<ResolvedConfluenceCreate> {
-    let doc = JfmDocument::parse(document)?;
-
-    let fm = match &doc.frontmatter {
-        JfmFrontmatter::Confluence(fm) => fm,
-        JfmFrontmatter::Jira(_) => {
-            anyhow::bail!("Cannot create a Confluence {content_type} from JIRA frontmatter");
+    let (fm_yaml, body) = split_frontmatter(document)?;
+    let fm = match fm_yaml {
+        None => ConfluenceFrontmatter::default(),
+        Some(yaml) => {
+            let value: serde_norway::Value =
+                serde_norway::from_str(yaml).context("Failed to parse JFM frontmatter YAML")?;
+            if value.is_null() {
+                // An empty block says nothing, like no block.
+                ConfluenceFrontmatter::default()
+            } else {
+                match serde_norway::from_value(value)
+                    .context("Failed to parse JFM frontmatter YAML")?
+                {
+                    JfmFrontmatter::Confluence(fm) => fm,
+                    JfmFrontmatter::Jira(_) => {
+                        anyhow::bail!(
+                            "Cannot create a Confluence {content_type} from JIRA frontmatter"
+                        );
+                    }
+                }
+            }
         }
     };
     match content_type {
@@ -813,7 +831,7 @@ pub fn resolve_confluence_create(
         })?,
     };
 
-    let adf = markdown_to_validated_adf(&doc.body)?;
+    let adf = markdown_to_validated_adf(&body)?;
     report_link_warnings(&adf);
 
     let mut shadowed = Vec::new();
@@ -822,8 +840,8 @@ pub fn resolve_confluence_create(
     let space_key = resolve_override("space_key", override_space, fm_space, &mut shadowed)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Space key is required: set `space_key:` in the frontmatter, or pass an explicit \
-                 space"
+                "Space key is required: set `space_key:` in the frontmatter, or pass `--space` \
+                 (the `space_key` parameter over MCP)"
             )
         })?;
 
@@ -831,16 +849,12 @@ pub fn resolve_confluence_create(
     let title =
         resolve_override("title", override_title, fm_title, &mut shadowed).ok_or_else(|| {
             anyhow::anyhow!(
-                "Title is required: set `title:` in the frontmatter, or pass an explicit title"
+                "Title is required: set `title:` in the frontmatter, or pass `--title` (the \
+                 `title` parameter over MCP)"
             )
         })?;
 
-    let parent_id = resolve_override(
-        "parent_id",
-        override_parent,
-        fm.parent_id.clone(),
-        &mut shadowed,
-    );
+    let parent_id = resolve_override("parent_id", override_parent, fm.parent_id, &mut shadowed);
     // A blank frontmatter `parent_id` was let through above; it means none.
     let parent_id = match content_type {
         ConfluenceContentType::Page => parent_id,
@@ -1013,6 +1027,127 @@ mod tests {
         let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
             .unwrap_err();
         assert!(err.to_string().contains("Title is required"));
+    }
+
+    #[test]
+    fn confluence_missing_values_name_the_flag_and_the_parameter() {
+        let doc = "---\ntype: confluence\ntitle: T\n---\n\nB\n";
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`--space`"), "{err}");
+        assert!(err.contains("`space_key` parameter"), "{err}");
+
+        let doc = "---\ntype: confluence\nspace_key: ENG\n---\n\nB\n";
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Title is required"), "{err}");
+        assert!(err.contains("`--title`"), "{err}");
+    }
+
+    #[test]
+    fn confluence_omitted_keys_come_from_the_overrides() {
+        // Neither `instance`, `title` nor `space_key` is needed in the document
+        // when the overrides supply them; none of them is then shadowed.
+        let doc = "---\ntype: confluence\n---\n\nBody\n";
+        let r = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            doc,
+            Some("ENG"),
+            Some("New page"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.space_key, "ENG");
+        assert_eq!(r.title, "New page");
+        assert!(r.shadowed.is_empty());
+
+        let doc = "---\ntype: confluence\ninstance: https://o.net\n---\n\nBody\n";
+        let r = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            doc,
+            Some("ENG"),
+            Some("New page"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.title, "New page");
+    }
+
+    #[test]
+    fn confluence_creates_from_a_body_without_frontmatter() {
+        for document in ["just body\n", "---\n---\n\njust body\n"] {
+            let r = resolve_confluence_create(
+                ConfluenceContentType::Page,
+                document,
+                Some("ENG"),
+                Some("New page"),
+                Some("123"),
+            )
+            .unwrap();
+            assert_eq!(r.space_key, "ENG", "{document:?}");
+            assert_eq!(r.title, "New page");
+            assert_eq!(r.parent_id.as_deref(), Some("123"));
+            assert_eq!(r.status, PageStatus::Current);
+            let adf = serde_json::to_string(&r.adf).unwrap();
+            assert!(adf.contains("just body"), "{adf}");
+        }
+
+        let blog = resolve_confluence_create(
+            ConfluenceContentType::BlogPost,
+            "just body\n",
+            Some("ENG"),
+            Some("News"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(blog.title, "News");
+
+        let err = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            "just body\n",
+            None,
+            Some("T"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Space key is required"), "{err}");
+    }
+
+    #[test]
+    fn confluence_create_takes_integer_ids() {
+        let doc = "---\ntype: confluence\npage_id: 7\nparent_id: 42\nversion: '3'\ntitle: T\nspace_key: ENG\n---\n\nB\n";
+        let r =
+            resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None).unwrap();
+        assert_eq!(r.parent_id.as_deref(), Some("42"));
+        // An integer `page_id` still marks a page's document.
+        let err = resolve_confluence_create(ConfluenceContentType::BlogPost, doc, None, None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("page's"), "{err}");
+    }
+
+    #[test]
+    fn confluence_create_frontmatter_must_be_a_confluence_mapping() {
+        for doc in [
+            "---\ntitle: T\nspace_key: ENG\n---\n\nB\n",
+            "---\n- a list\n---\n\nB\n",
+            "---\ntype: confluence\n: [\n---\n\nB\n",
+        ] {
+            let err = resolve_confluence_create(
+                ConfluenceContentType::Page,
+                doc,
+                Some("ENG"),
+                Some("T"),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Failed to parse JFM frontmatter YAML"),
+                "{doc:?}: {err:#}"
+            );
+        }
     }
 
     #[test]

@@ -132,6 +132,12 @@ impl PageContent {
         }
     }
 
+    /// Whether the document is a Confluence one with no `title` line.
+    fn omits_title(&self) -> bool {
+        matches!(self.frontmatter, Some(JfmFrontmatter::Confluence(_)))
+            && !self.present.contains("title")
+    }
+
     /// The title the document asks for, when it names one.
     pub fn title(&self) -> Option<&str> {
         self.frontmatter
@@ -307,6 +313,8 @@ pub fn plan_page_write(
     match content.title() {
         Some(title) if title != current.title => plan.title = Some(title.to_string()),
         Some(_) => {}
+        // A document with no `title` line leaves the title alone.
+        None if content.omits_title() => {}
         None => plan
             .warnings
             .push("the document's title is empty; the current title is kept".to_string()),
@@ -745,10 +753,78 @@ mod tests {
 
     #[test]
     fn omitted_metadata_is_left_alone() {
-        for line in ["status: current\n", "parent_id: '100'\n", "version: 3\n"] {
-            let plan = plan(&content(line, ""), OnMismatch::Refuse(None)).unwrap();
-            assert!(plan.warnings.is_empty(), "{line}: {:?}", plan.warnings);
+        for line in [
+            "status: current\n",
+            "parent_id: '100'\n",
+            "version: 3\n",
+            "instance: https://org.atlassian.net\n",
+            "title: Old Title\n",
+            "space_key: ENG\n",
+        ] {
+            let written = plan(&content(line, ""), OnMismatch::Refuse(None)).unwrap();
+            assert!(
+                written.warnings.is_empty(),
+                "{line}: {:?}",
+                written.warnings
+            );
+            assert_eq!(written.title, None, "{line}");
         }
+        // With only a `type` line, the body is all a document writes.
+        let bare = PageContent::from_document("---\ntype: confluence\n---\n\nNew body\n").unwrap();
+        let written = plan(&bare, OnMismatch::Refuse(None)).unwrap();
+        assert_eq!(written.title, None);
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    }
+
+    #[test]
+    fn integer_ids_and_a_numeric_string_version_are_checked_like_strings() {
+        let unquoted = DOCUMENT
+            .replacen("page_id: '12345'", "page_id: 12345", 1)
+            .replacen("parent_id: '100'", "parent_id: 100", 1)
+            .replacen("version: 3", "version: '3'", 1);
+        let written = plan(
+            &PageContent::from_document(&unquoted).unwrap(),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+
+        let message = refusal("page_id: '12345'", "page_id: 999");
+        assert!(message.contains("`page_id` is 999, not 12345"), "{message}");
+        let message = refusal("parent_id: '100'", "parent_id: 7");
+        assert!(message.contains("`parent_id` is 7"), "{message}");
+        let message = plan(
+            &content("version: 3", "version: '2'"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("based on version 2"), "{message}");
+    }
+
+    #[test]
+    fn a_document_without_a_space_key_or_title_still_names_its_page_and_site() {
+        // The keys that may be left out do not weaken the checks of the ones
+        // that are there.
+        let partial = |document: &str| PageContent::from_document(document).unwrap();
+        let other_site =
+            partial("---\ntype: confluence\ninstance: https://other.atlassian.net\npage_id: 12345\n---\n\nBody\n");
+        let message = plan(&other_site, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("other.atlassian.net"), "{message}");
+
+        let other_page = partial("---\ntype: confluence\npage_id: 999\n---\n\nBody\n");
+        let message = plan(&other_page, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`page_id` is 999"), "{message}");
+
+        let other_space = partial("---\ntype: confluence\nspace_key: OPS\n---\n\nBody\n");
+        let message = plan(&other_space, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`space_key` is OPS"), "{message}");
     }
 
     #[test]

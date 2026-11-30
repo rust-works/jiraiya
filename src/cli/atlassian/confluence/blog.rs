@@ -338,18 +338,21 @@ impl From<WriteBlogCommand> for WriteCommand {
 /// a blog post has no parent page.
 #[derive(Parser)]
 pub struct CreateBlogCommand {
-    /// Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-").
+    /// Input file containing a JFM document, markdown without frontmatter, or ADF
+    /// JSON (reads from stdin if omitted or "-").
     pub file: Option<String>,
 
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// Space key (e.g., "ENG"). Overrides frontmatter.
+    /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
+    /// has no `space_key`.
     #[arg(long)]
     pub space: Option<String>,
 
-    /// Blog post title. Overrides frontmatter.
+    /// Blog post title. Overrides frontmatter; required when the input has no
+    /// `title`.
     #[arg(long)]
     pub title: Option<String>,
 
