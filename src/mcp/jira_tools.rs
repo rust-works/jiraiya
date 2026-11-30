@@ -39,6 +39,7 @@ use crate::atlassian::jira_types::{
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::visibility::Caller;
 use crate::cli::atlassian::jira::worklog::{check_worklog_added, check_worklog_edited};
 use crate::mcp::jira_core_tools::{visibility_change, JiraVisibilityParam};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
@@ -1881,7 +1882,7 @@ pub(crate) async fn worklog_add_yaml(
     let created = client
         .add_worklog(key, time_spent, started, comment.as_ref(), options)
         .await?;
-    check_worklog_added(key, &created, options.visibility.as_ref())?;
+    check_worklog_added(key, &created, options.visibility.as_ref(), Caller::Mcp)?;
     worklog_report_yaml(&created)
 }
 
@@ -1936,7 +1937,7 @@ pub(crate) async fn worklog_update_yaml(
             options,
         )
         .await?;
-    check_worklog_edited(key, &updated, options.visibility.as_ref())?;
+    check_worklog_edited(key, &updated, options.visibility.as_ref(), Caller::Mcp)?;
     worklog_report_yaml(&updated)
 }
 
@@ -7818,6 +7819,14 @@ mod tests {
             ),
             "{err}"
         );
+        // An MCP caller is pointed at the MCP tools (#335).
+        assert!(
+            err.ends_with(
+                "Restrict it with `jira_worklog_update` (`visibility`) or remove it with \
+                 `jira_worklog_delete`"
+            ),
+            "{err}"
+        );
     }
 
     /// `jira_worklog_update` fails when Jira's answer keeps a restriction
@@ -7854,7 +7863,8 @@ mod tests {
         assert_eq!(
             err,
             "Jira updated worklog 10010 on PROJ-1 but kept its restriction to role Developers, \
-             so only they can see it"
+             so only they can see it. Clear the restriction with `jira_worklog_update` \
+             (`clear_visibility: true`) or delete the worklog with `jira_worklog_delete`"
         );
     }
 

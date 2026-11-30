@@ -18,7 +18,7 @@ use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::comment_added_message;
-use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs};
+use crate::cli::atlassian::jira::visibility::{self, Caller, VisibilityArgs};
 
 /// Lists or executes workflow transitions on a JIRA issue.
 #[derive(Parser)]
@@ -115,7 +115,7 @@ impl ExecuteCommand {
     /// inject a wiremock-backed client without env-configured credentials.
     async fn execute_with_client(self, client: &AtlassianClient) -> Result<()> {
         let visibility = self.visibility.into_visibility("comment")?;
-        let comment = TransitionComment::new(self.comment.as_deref(), visibility)?;
+        let comment = TransitionComment::new(self.comment.as_deref(), visibility, Caller::Cli)?;
         let report = run_execute_transition(
             client,
             &self.key,
@@ -223,11 +223,13 @@ const READ_BACK_COMMENTS: u32 = 100;
 /// Jira answers a transition with no body, so a restricted comment that rode
 /// in it is found afterwards among the issue's newest comments (newer than
 /// the newest before, by the caller, with the same text) to report the
-/// restriction Jira applied.
+/// restriction Jira applied. Errors about the comment name the commands or
+/// tools of the caller that asked for it.
 #[derive(Debug)]
 pub(crate) struct TransitionComment {
     adf: ValidatedAdfDocument,
     visibility: Option<JiraVisibility>,
+    caller: Caller,
 }
 
 /// What a transition's comment did or read before the transition.
@@ -248,12 +250,13 @@ pub(crate) enum CommentBefore {
 
 impl CommentBefore {
     /// `err`, from a transition that failed, saying that its comment was
-    /// already posted when it was.
-    fn transition_failed(&self, key: &str, err: anyhow::Error) -> anyhow::Error {
+    /// already posted when it was, and how `caller` deletes it.
+    fn transition_failed(&self, key: &str, caller: Caller, err: anyhow::Error) -> anyhow::Error {
         match self {
             Self::Posted { id, .. } => err.context(format!(
                 "Comment {id} was added to {key} for the transition, but the transition \
-                 failed; remove it with `jira comment delete` if it should not stay"
+                 failed; remove it with {delete} if it should not stay",
+                delete = caller.either("`jira comment delete`", "`jira_comment_delete`")
             )),
             _ => err,
         }
@@ -262,22 +265,28 @@ impl CommentBefore {
 
 impl TransitionComment {
     /// The comment to post with a transition (JFM), restricted to
-    /// `visibility`; `None` when there is no comment. A restriction without a
-    /// comment is refused, before any request.
+    /// `visibility`, for `caller`; `None` when there is no comment. A
+    /// restriction without a comment is refused, before any request.
     pub(crate) fn new(
         text: Option<&str>,
         visibility: Option<JiraVisibility>,
+        caller: Caller,
     ) -> Result<Option<Self>> {
         let adf = text
             .filter(|s| !s.is_empty())
             .map(body_to_validated_adf)
             .transpose()?;
         match (adf, visibility) {
-            (Some(adf), visibility) => Ok(Some(Self { adf, visibility })),
+            (Some(adf), visibility) => Ok(Some(Self {
+                adf,
+                visibility,
+                caller,
+            })),
             (None, None) => Ok(None),
             (None, Some(_)) => anyhow::bail!(
                 "a visibility restriction applies to the transition's comment; give the comment \
-                 too (`--comment`, MCP `comment`)"
+                 too ({})",
+                caller.either("`--comment`", "`comment`")
             ),
         }
     }
@@ -292,7 +301,11 @@ impl TransitionComment {
         key: &str,
         err: anyhow::Error,
     ) -> anyhow::Error {
-        if comment.is_some() && on_screen {
+        // Without a comment, nothing was posted before the transition.
+        let Some(comment) = comment else {
+            return err;
+        };
+        if on_screen {
             // Jira answered with a refusal (a 4xx, rejected credentials), so
             // the request changed nothing. Without an answer, or after a
             // server error, it may have been applied.
@@ -317,7 +330,7 @@ impl TransitionComment {
                 )
             });
         }
-        before.transition_failed(key, err)
+        before.transition_failed(key, comment.caller, err)
     }
 
     /// What rides in the transition request: the comment and its restriction
@@ -356,8 +369,8 @@ impl TransitionComment {
                      transitioned",
                 )?;
             // The comment exists now, just not restricted as asked.
-            let report =
-                comment_added_message(key, &created, Some(requested)).with_context(|| {
+            let report = comment_added_message(key, &created, Some(requested), comment.caller)
+                .with_context(|| {
                     format!(
                     "the transition's comment {id} was added first but not restricted as asked, \
                      so the issue was not transitioned; fix the comment's restriction or delete \
@@ -415,14 +428,17 @@ impl TransitionComment {
                         anyhow::anyhow!(
                             "the comment the transition added was not among the issue's \
                              {READ_BACK_COMMENTS} newest comments, so its restriction to \
-                             {requested} could not be confirmed; check it with `jira comment list`"
+                             {requested} could not be confirmed; check it with {list}",
+                            list = comment
+                                .caller
+                                .either("`jira comment list`", "`jira_comment` (`action: list`)")
                         )
                     })?;
-                comment_added_message(key, found, Some(requested)).map(Some)
+                comment_added_message(key, found, Some(requested), comment.caller).map(Some)
             }
             (CommentBefore::Nothing, _) if !on_screen => {
                 let created = client.add_comment(key, &comment.adf, None).await?;
-                comment_added_message(key, &created, None).map(Some)
+                comment_added_message(key, &created, None, comment.caller).map(Some)
             }
             _ => Ok(None),
         }
@@ -715,7 +731,7 @@ mod tests {
 
     /// A transition comment of `text`, restricted to `visibility`.
     fn comment(text: &str, visibility: Option<JiraVisibility>) -> Option<TransitionComment> {
-        TransitionComment::new(Some(text), visibility).unwrap()
+        TransitionComment::new(Some(text), visibility, Caller::Cli).unwrap()
     }
 
     #[tokio::test]
@@ -1521,7 +1537,8 @@ mod tests {
         assert!(
             err.contains(
                 "the comment the transition added was not among the issue's 100 newest comments, \
-                 so its restriction to role Administrators could not be confirmed"
+                 so its restriction to role Administrators could not be confirmed; check it with \
+                 `jira comment list`"
             ),
             "{err}"
         );
@@ -1629,7 +1646,8 @@ mod tests {
         let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
         assert!(
             err.starts_with(
-                "Comment c1 was added to PROJ-1 for the transition, but the transition failed"
+                "Comment c1 was added to PROJ-1 for the transition, but the transition failed; \
+                 remove it with `jira comment delete` if it should not stay"
             ),
             "{err}"
         );
@@ -1638,10 +1656,19 @@ mod tests {
     #[test]
     fn a_restriction_needs_a_comment() {
         for text in [None, Some("")] {
-            let err = TransitionComment::new(text, Some(role("Administrators"))).unwrap_err();
-            assert!(err.to_string().contains("give the comment too"), "{err}");
+            for (caller, flag) in [(Caller::Cli, "(`--comment`)"), (Caller::Mcp, "(`comment`)")] {
+                let err = TransitionComment::new(text, Some(role("Administrators")), caller)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.ends_with(&format!("give the comment too {flag}")),
+                    "{err}"
+                );
+            }
         }
-        assert!(TransitionComment::new(Some(""), None).unwrap().is_none());
+        assert!(TransitionComment::new(Some(""), None, Caller::Cli)
+            .unwrap()
+            .is_none());
     }
 
     /// The visibility flags parse into the restriction and require

@@ -120,6 +120,27 @@ pub(crate) fn clear_help(item: &str) -> impl FnOnce(Arg) -> Arg {
     move |arg| arg.help(help)
 }
 
+/// Who asked for a write: the CLI or an MCP client. Errors that say how to
+/// fix what Jira did name the caller's own commands or tools, since an MCP
+/// client cannot run a CLI command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// The `jiraiya` CLI.
+    Cli,
+    /// A client of the `jiraiya-mcp` server.
+    Mcp,
+}
+
+impl Caller {
+    /// `cli` for the CLI, `mcp` for an MCP client.
+    pub(crate) fn either<'a>(self, cli: &'a str, mcp: &'a str) -> &'a str {
+        match self {
+            Self::Cli => cli,
+            Self::Mcp => mcp,
+        }
+    }
+}
+
 /// An item whose restriction [`check_visibility_applied`] checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestrictedItem {
@@ -130,8 +151,7 @@ pub(crate) enum RestrictedItem {
 }
 
 impl RestrictedItem {
-    /// The item's name, as the `jira <item> edit` and `delete` commands
-    /// spell it.
+    /// The item's name, as errors spell it.
     fn name(self) -> &'static str {
         match self {
             Self::Comment => "comment",
@@ -146,11 +166,47 @@ impl RestrictedItem {
             Self::Worklog => "see",
         }
     }
+
+    /// The command or tool that edits the item.
+    fn edit(self, caller: Caller) -> &'static str {
+        match self {
+            Self::Comment => caller.either("`jira comment edit`", "`jira_comment_edit`"),
+            Self::Worklog => caller.either("`jira worklog edit`", "`jira_worklog_update`"),
+        }
+    }
+
+    /// The command or tool that deletes the item.
+    fn delete(self, caller: Caller) -> &'static str {
+        match self {
+            Self::Comment => caller.either("`jira comment delete`", "`jira_comment_delete`"),
+            Self::Worklog => caller.either("`jira worklog delete`", "`jira_worklog_delete`"),
+        }
+    }
+
+    /// How to restrict the item, or delete it, after Jira dropped or changed
+    /// the restriction asked for.
+    fn restrict_hint(self, caller: Caller) -> String {
+        let (edit, delete) = (self.edit(caller), self.delete(caller));
+        let with = caller.either("", " (`visibility`)");
+        format!("Restrict it with {edit}{with} or remove it with {delete}")
+    }
+
+    /// How to clear the item's restriction, or delete it, after Jira kept a
+    /// restriction asked to be removed.
+    fn clear_hint(self, caller: Caller) -> String {
+        let (name, delete) = (self.name(), self.delete(caller));
+        let edit = match caller {
+            Caller::Cli => format!("`jira {name} edit --clear-visibility`"),
+            Caller::Mcp => format!("{} (`clear_visibility: true`)", self.edit(caller)),
+        };
+        format!("Clear the restriction with {edit} or delete the {name} with {delete}")
+    }
 }
 
 /// Checks that the restriction Jira reports on an item it just added or
 /// updated (`applied`) is the `change` asked for; `done` says what Jira did
-/// (`"added comment 10010 to PROJ-123"`).
+/// (`"added comment 10010 to PROJ-123"`), and `caller` says whose commands
+/// or tools the error names as the fix.
 ///
 /// A restriction asked for but missing leaves the item visible to everyone
 /// who can see the issue, one other than asked for (compared with
@@ -159,28 +215,32 @@ impl RestrictedItem {
 /// error. No change asked for always passes.
 pub(crate) fn check_visibility_applied(
     item: RestrictedItem,
+    caller: Caller,
     done: &str,
     applied: Option<&JiraReportedVisibility>,
     change: Option<&JiraVisibilityChange>,
 ) -> Result<()> {
-    let (name, verb) = (item.name(), item.verb());
-    let fix = format!("Restrict it with `jira {name} edit` or remove it with `jira {name} delete`");
+    let verb = item.verb();
     match (change, applied) {
         (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
             "Jira {done} but did not restrict it to {requested}, so everyone who can see the \
-             issue can {verb} it. {fix}"
+             issue can {verb} it. {fix}",
+            fix = item.restrict_hint(caller)
         ),
         (Some(JiraVisibilityChange::Restrict(requested)), Some(applied))
             if !applied.may_be(requested) =>
         {
             anyhow::bail!(
                 "Jira {done} but restricted it to {applied}, not {requested}, so people it was \
-                 meant to be hidden from may {verb} it. {fix}"
+                 meant to be hidden from may {verb} it. {fix}",
+                fix = item.restrict_hint(caller)
             )
         }
         (Some(JiraVisibilityChange::Remove), Some(kept)) => {
             anyhow::bail!(
-                "Jira {done} but kept its restriction to {kept}, so only they can {verb} it"
+                "Jira {done} but kept its restriction to {kept}, so only they can {verb} it. \
+                 {fix}",
+                fix = item.clear_hint(caller)
             )
         }
         _ => Ok(()),
@@ -295,6 +355,7 @@ mod tests {
     ) -> Result<()> {
         check_visibility_applied(
             RestrictedItem::Comment,
+            Caller::Cli,
             "updated comment 10010 on PROJ-1",
             applied,
             change,
@@ -349,8 +410,22 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
-             Administrators, so only they can read it"
+             Administrators, so only they can read it. Clear the restriction with `jira comment \
+             edit --clear-visibility` or delete the comment with `jira comment delete`"
         );
+    }
+
+    /// The check's error for `item`, written for `caller`, after Jira
+    /// applied `applied` instead of `change`.
+    fn mismatch(
+        item: RestrictedItem,
+        caller: Caller,
+        applied: Option<&JiraReportedVisibility>,
+        change: &JiraVisibilityChange,
+    ) -> String {
+        check_visibility_applied(item, caller, "updated it", applied, Some(change))
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
@@ -358,6 +433,7 @@ mod tests {
         let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
         let err = check_visibility_applied(
             RestrictedItem::Worklog,
+            Caller::Cli,
             "added worklog 10010 to PROJ-1",
             Some(&reported_role("Developers")),
             Some(&restrict),
@@ -369,6 +445,62 @@ mod tests {
             "Jira added worklog 10010 to PROJ-1 but restricted it to role Developers, not role \
              Administrators, so people it was meant to be hidden from may see it. Restrict it \
              with `jira worklog edit` or remove it with `jira worklog delete`"
+        );
+        assert!(mismatch(
+            RestrictedItem::Worklog,
+            Caller::Cli,
+            Some(&reported_role("Developers")),
+            &JiraVisibilityChange::Remove
+        )
+        .ends_with(
+            "so only they can see it. Clear the restriction with `jira worklog edit \
+                 --clear-visibility` or delete the worklog with `jira worklog delete`"
+        ));
+    }
+
+    #[test]
+    fn mcp_callers_are_pointed_at_the_comment_tools() {
+        let developers = reported_role("Developers");
+        let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
+        let fix = "Restrict it with `jira_comment_edit` (`visibility`) or remove it with \
+                   `jira_comment_delete`";
+        for applied in [None, Some(&developers)] {
+            let err = mismatch(RestrictedItem::Comment, Caller::Mcp, applied, &restrict);
+            assert!(err.ends_with(&format!("read it. {fix}")), "{err}");
+        }
+        assert_eq!(
+            mismatch(
+                RestrictedItem::Comment,
+                Caller::Mcp,
+                Some(&developers),
+                &JiraVisibilityChange::Remove
+            ),
+            "Jira updated it but kept its restriction to role Developers, so only they can read \
+             it. Clear the restriction with `jira_comment_edit` (`clear_visibility: true`) or \
+             delete the comment with `jira_comment_delete`"
+        );
+    }
+
+    #[test]
+    fn mcp_callers_are_pointed_at_the_worklog_tools() {
+        let developers = reported_role("Developers");
+        let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
+        let fix = "Restrict it with `jira_worklog_update` (`visibility`) or remove it with \
+                   `jira_worklog_delete`";
+        for applied in [None, Some(&developers)] {
+            let err = mismatch(RestrictedItem::Worklog, Caller::Mcp, applied, &restrict);
+            assert!(err.ends_with(&format!("see it. {fix}")), "{err}");
+        }
+        assert_eq!(
+            mismatch(
+                RestrictedItem::Worklog,
+                Caller::Mcp,
+                Some(&developers),
+                &JiraVisibilityChange::Remove
+            ),
+            "Jira updated it but kept its restriction to role Developers, so only they can see \
+             it. Clear the restriction with `jira_worklog_update` (`clear_visibility: true`) or \
+             delete the worklog with `jira_worklog_delete`"
         );
     }
 

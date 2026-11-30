@@ -39,6 +39,7 @@ use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
 use crate::cli::atlassian::jira::transition::TransitionComment;
+use crate::cli::atlassian::jira::visibility::Caller;
 
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
@@ -1190,7 +1191,7 @@ async fn run_jira_transition(
         return yaml_result(&transitions);
     }
     let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
-    let comment = TransitionComment::new(comment, visibility)?;
+    let comment = TransitionComment::new(comment, visibility, Caller::Mcp)?;
 
     let (transitions, metas) = client.get_transitions_with_fields(key).await?;
     let target = transition.unwrap_or_default();
@@ -1334,7 +1335,7 @@ async fn run_jira_comment(
             let adf = body_to_validated_adf(text)?;
             let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
             let created = client.add_comment(key, &adf, visibility.as_ref()).await?;
-            let message = comment_added_message(key, &created, visibility.as_ref())?;
+            let message = comment_added_message(key, &created, visibility.as_ref(), Caller::Mcp)?;
             Ok(format!("{message}\n"))
         }
         other => {
@@ -1358,7 +1359,7 @@ async fn run_jira_comment_edit(
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
         .await?;
-    check_comment_edited(key, &updated, visibility.as_ref())?;
+    check_comment_edited(key, &updated, visibility.as_ref(), Caller::Mcp)?;
     yaml_result(&updated)
 }
 
@@ -5628,6 +5629,124 @@ mod tests {
         );
     }
 
+    /// Runs the "Resolve" transition with a comment restricted to the
+    /// Administrators role, and returns the whole error chain.
+    async fn restricted_transition_error(server: &MockServer) -> String {
+        let err = run_jira_transition(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            Some("Resolve"),
+            Some("done"),
+            Some(&admins_param()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(!chain.contains("`jira comment"), "{chain}");
+        chain
+    }
+
+    /// Mounts the separate comment POST of a screenless transition, which
+    /// must carry the restriction and answers with `created`.
+    async fn mount_separate_comment(server: &MockServer, created: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(created))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the transition POST, answered with `status` and expected
+    /// `times`.
+    async fn mount_transition_post(server: &MockServer, status: u16, times: u64) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// A restriction Jira dropped from a transition's comment names the
+    /// MCP tools that fix it, not the CLI's commands (#335).
+    #[tokio::test]
+    async fn run_jira_transition_names_the_mcp_tools_for_a_dropped_restriction() {
+        let server = MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        mount_separate_comment(&server, serde_json::json!({"id": "c1"})).await;
+        mount_transition_post(&server, 204, 0).await;
+        let chain = restricted_transition_error(&server).await;
+        assert!(
+            chain.ends_with(
+                "Restrict it with `jira_comment_edit` (`visibility`) or remove it with \
+                 `jira_comment_delete`"
+            ),
+            "{chain}"
+        );
+    }
+
+    /// A transition that failed after its restricted comment was posted
+    /// names `jira_comment_delete` (#335).
+    #[tokio::test]
+    async fn run_jira_transition_names_the_mcp_delete_tool_for_a_left_comment() {
+        let server = MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        mount_separate_comment(
+            &server,
+            serde_json::json!({"id": "c1", "visibility": admins_reported()}),
+        )
+        .await;
+        mount_transition_post(&server, 400, 1).await;
+        let chain = restricted_transition_error(&server).await;
+        assert!(
+            chain.starts_with(
+                "Comment c1 was added to PROJ-1 for the transition, but the transition failed; \
+                 remove it with `jira_comment_delete` if it should not stay"
+            ),
+            "{chain}"
+        );
+    }
+
+    /// A restricted comment that rode in the transition but cannot be found
+    /// afterwards names the `jira_comment` listing (#335).
+    #[tokio::test]
+    async fn run_jira_transition_names_the_mcp_listing_for_a_lost_comment() {
+        let server = MockServer::start().await;
+        mount_expanded_transitions(&server, assignee_field()).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"displayName": "Me", "accountId": "me"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"comments": []})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        mount_transition_post(&server, 204, 1).await;
+        let chain = restricted_transition_error(&server).await;
+        assert!(
+            chain.ends_with(
+                "so its restriction to role Administrators could not be confirmed; check it with \
+                 `jira_comment` (`action: list`)"
+            ),
+            "{chain}"
+        );
+    }
+
     /// A restriction without a comment, on a listing, or that Jira would
     /// refuse is an error before any request (no mock is mounted).
     #[tokio::test]
@@ -5643,14 +5762,14 @@ mod tests {
                 None,
                 admins_param(),
                 false,
-                "give the comment too",
+                "give the comment too (`comment`)",
             ),
             (
                 Some("Resolve"),
                 Some(""),
                 admins_param(),
                 false,
-                "give the comment too",
+                "give the comment too (`comment`)",
             ),
             (None, None, admins_param(), true, "give `transition`"),
             (
@@ -6534,6 +6653,35 @@ mod tests {
         assert!(!yaml.contains("visibility"), "{yaml}");
     }
 
+    /// A restriction Jira dropped from a new comment names the MCP tools
+    /// that fix it, not the CLI's commands (#335).
+    #[tokio::test]
+    async fn run_jira_comment_add_names_the_mcp_tools_for_a_dropped_restriction() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let visibility = visibility_param("role", Some("Administrators"), None);
+        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, Some(&visibility))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Jira added comment 1 to PROJ-1 but did not restrict it to role Administrators, so \
+             everyone who can see the issue can read it. Restrict it with `jira_comment_edit` \
+             (`visibility`) or remove it with `jira_comment_delete`"
+        );
+    }
+
     /// A removal Jira did not apply is an error, not a success.
     #[tokio::test]
     async fn run_jira_comment_edit_reports_a_kept_restriction() {
@@ -6553,10 +6701,11 @@ mod tests {
         let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None, true)
             .await
             .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("kept its restriction to role Administrators"),
-            "{err}"
+        assert_eq!(
+            err.to_string(),
+            "Jira updated comment 100 on PROJ-1 but kept its restriction to role Administrators, \
+             so only they can read it. Clear the restriction with `jira_comment_edit` \
+             (`clear_visibility: true`) or delete the comment with `jira_comment_delete`"
         );
     }
 
@@ -6590,6 +6739,13 @@ mod tests {
             err.starts_with(
                 "Jira updated comment 100 on PROJ-1 but restricted it to role Administrators, \
                  not role Developers"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(
+                "Restrict it with `jira_comment_edit` (`visibility`) or remove it with \
+                 `jira_comment_delete`"
             ),
             "{err}"
         );
