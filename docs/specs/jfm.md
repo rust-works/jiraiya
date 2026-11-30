@@ -510,7 +510,10 @@ Code fences follow CommonMark:
 - A fence's own indentation is removed from each line of the code.
 
 Directive fences (`:::`) inside a code block are code: they neither open nor
-close a container.
+close a container. This holds at any list depth: each list level indents its
+item's lines, code included, two spaces past its marker, so the code under
+`` - - - ``` `` is indented six spaces, and a line indented less ends the item and
+its code block.
 
 ADF to JFM conversion writes three backticks, or a longer fence when the code
 itself contains a run of three or more, so that nothing in the code can close
