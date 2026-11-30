@@ -11,7 +11,9 @@
 //! Parameterised client methods (`get_projects(limit)`,
 //! `get_boards(project, board_type, limit)`) are cached by **fetching the full
 //! unfiltered result** and applying limits/filters at the caller; this keeps
-//! the cache hit rate independent of caller arguments.
+//! the cache hit rate independent of caller arguments. A board `project`
+//! filter is the exception: Jira decides which boards are relevant to a
+//! project, so `jira_board_list` sends it to Jira and does not use the cache.
 //!
 //! Per-issue editmeta entries are cached with a shorter TTL than the
 //! catalogue slots because edit screens can change with workflow/project
