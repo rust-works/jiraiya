@@ -393,6 +393,35 @@ mod tests {
         );
     }
 
+    /// rust-works/jiraiya#176: the selection a call made is named after its
+    /// result, or at the end of a protocol error's message; a call that did
+    /// not complete is passed through.
+    #[test]
+    fn the_target_follows_the_result_or_the_error() {
+        let target = auth::CheckedCallTarget {
+            profile: Some("work".to_string()),
+            instance_url: None,
+        };
+        let done: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
+            rmcp::model::CallToolResult::success(vec![Content::text("{\"a\": 1}")]),
+        ));
+        let response = with_target(done, &target).unwrap();
+        assert_eq!(
+            texts(&response),
+            ["{\"a\": 1}", "target:\n  profile: work\n"]
+        );
+
+        let failed = Err(McpError::internal_error("it failed\n", None));
+        let err = with_target(failed, &target).unwrap_err();
+        assert_eq!(err.message, "it failed\n\ntarget:\n  profile: work\n");
+
+        let pending = Ok(CallToolResponse::InputRequired(
+            rmcp::model::InputRequiredResult::new(None, Some("state".to_string())),
+        ));
+        let response = with_target(pending, &target).unwrap();
+        assert!(matches!(response, CallToolResponse::InputRequired(_)));
+    }
+
     /// Issue #152: a failure while a tool runs is a tool error result, with
     /// the message (and any `data`) as its text, not a JSON-RPC error.
     #[test]
