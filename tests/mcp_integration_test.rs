@@ -1081,6 +1081,51 @@ async fn atlassian_convert_returns_conversion_warnings_after_the_document() -> R
 }
 
 #[tokio::test]
+async fn atlassian_convert_returns_ignored_attribute_warnings() -> Result<()> {
+    // Issue #395: an attribute a span or a pipe-table cell prefix ignores is a
+    // warning the client receives with the document.
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({
+                    "content": "[x]{underline color=#ff0000}\n\n| {foo=1} H |\n|---|\n| a |",
+                    "direction": "to-adf",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let doc: serde_json::Value = serde_json::from_str(&texts[0])?;
+    assert_eq!(doc["type"], "doc");
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    let warnings: Vec<&str> = warnings["warnings"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("Ignored `color=#ff0000` on the bracketed span"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].starts_with("Ignored `foo=1` on the pipe-table cell prefix `{foo=1}`"),
+        "{warnings:?}"
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result<()> {
     // Issues #162, #124 and #204: a comment body's warnings reach the client.
     use wiremock::matchers::{body_partial_json, method, path};

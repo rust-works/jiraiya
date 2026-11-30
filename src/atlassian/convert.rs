@@ -2415,6 +2415,7 @@ fn extract_cell_attrs(cell_text: &str) -> (String, Option<serde_json::Value>) {
     }
     if let Some((end_pos, attrs)) = parse_attrs(trimmed, 0) {
         let remaining = trimmed[end_pos..].trim_start().to_string();
+        report_ignored_attrs(&attrs, &trimmed[..end_pos], &PIPE_CELL_READS);
         let adf_attrs = build_cell_attrs(&attrs);
         (remaining, Some(adf_attrs))
     } else {
@@ -3059,6 +3060,98 @@ fn strip_code_span_padding(content: &str) -> &str {
     }
 }
 
+/// The attributes a form of JFM reads, for reporting the ones written on it
+/// that it does not ([`report_ignored_attrs`]).
+struct AttrsRead {
+    /// The form, as a warning names it.
+    form: &'static str,
+    /// Every attribute it reads, in the order a warning lists them.
+    names: &'static [&'static str],
+    /// Those of `names` it reads as a flag; it reads the others as `key=value`.
+    flags: &'static [&'static str],
+    /// The attributes it does not read that another form does, and where the
+    /// author can write them instead.
+    elsewhere: fn(&str) -> Option<&'static str>,
+}
+
+impl AttrsRead {
+    /// Whether the form reads `name` written as a flag (`flag`) or as a key.
+    fn reads(&self, name: &str, flag: bool) -> bool {
+        self.names.contains(&name) && self.flags.contains(&name) == flag
+    }
+}
+
+/// What a bracketed span `[text]{…}` reads.
+const BRACKETED_SPAN_READS: AttrsRead = AttrsRead {
+    form: "bracketed span",
+    names: &["underline", "annotation-id", "annotation-type"],
+    flags: &["underline"],
+    elsewhere: |name| {
+        matches!(name, "color" | "bg" | "sub" | "sup").then_some(
+            "put a `:span[…]{…}` inside it, as in `[:span[x]{color=#ff0000}]{underline}`",
+        )
+    },
+};
+
+/// What a `:span[text]{…}` reads.
+const SPAN_READS: AttrsRead = AttrsRead {
+    form: "span",
+    names: &["color", "bg", "sub", "sup"],
+    flags: &["sub", "sup"],
+    elsewhere: |name| {
+        matches!(name, "underline" | "annotation-id" | "annotation-type").then_some(
+            "put the `:span` inside a bracketed span, as in \
+             `[:span[x]{color=#ff0000}]{underline}`",
+        )
+    },
+};
+
+/// What the `{…}` prefix of a pipe-table cell reads.
+const PIPE_CELL_READS: AttrsRead = AttrsRead {
+    form: "pipe-table cell prefix",
+    names: &["bg", "colspan", "rowspan", "colwidth", "localId", "valign"],
+    flags: &[],
+    elsewhere: |_| None,
+};
+
+/// Reports a warning for each attribute of `attrs`, written as `written`,
+/// that the form `read` describes does not read and so drops, in the order
+/// written.  A key the form reads as a flag, such as `underline=yes`, is not
+/// read either.
+fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
+    let names = read.names.iter().map(|name| format!("`{name}`"));
+    let names: Vec<String> = names.collect();
+    let reads = match names.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => "nothing".to_string(),
+    };
+    let mut seen = Vec::new();
+    for name in attrs.keys_in_order() {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
+        let mut ignored = Vec::new();
+        if attrs.has_flag(name) && !read.reads(name, true) {
+            ignored.push(name.to_string());
+        }
+        if !read.reads(name, false) {
+            ignored.extend(attrs.get_all(name).into_iter().map(|v| format_kv(name, v)));
+        }
+        for attr in ignored {
+            let mut message = format!(
+                "Ignored `{attr}` on the {} `{written}`, which reads only {reads}",
+                read.form
+            );
+            if let Some(instead) = (read.elsewhere)(name) {
+                message.push_str(&format!("; for `{name}`, {instead}"));
+            }
+            warnings::report(message);
+        }
+    }
+}
+
 /// Tries to parse a bracketed span `[text]{attrs}` starting at position `i`.
 /// Used for `[text]{underline}` and similar constructs.  `depth` is the
 /// caller's inline recursion depth (see [`parse_inline_impl`]).
@@ -3095,6 +3188,11 @@ fn try_parse_bracketed_span(text: &str, i: usize, depth: usize) -> Option<(usize
     if marks.is_empty() {
         return None; // no recognized marks
     }
+    report_ignored_attrs(
+        &attrs,
+        &format!("[…]{}", &text[attrs_start..attrs_end]),
+        &BRACKETED_SPAN_READS,
+    );
 
     let inner = parse_inline_impl(span_text, false, depth + 1);
 
@@ -3208,6 +3306,12 @@ fn try_dispatch_inline_directive(
             // as a bracketed span is.
             if marks.is_empty() || content.is_empty() {
                 return None;
+            }
+            if let Some(ref attrs) = d.attrs {
+                // The attributes follow the content and its closing `]`.
+                let attrs_start = pos + ":span[".len() + content.len() + 1;
+                let written = format!(":span[…]{}", &text[attrs_start..d.end_pos]);
+                report_ignored_attrs(attrs, &written, &SPAN_READS);
             }
             // Parse inner content to handle nested syntax (e.g., links).
             let inner = parse_inline_impl(content, false, depth + 1);
@@ -6734,6 +6838,173 @@ mod tests {
                 md
             );
         }
+    }
+
+    /// The marks on each text run of the first paragraph of `md`, and the
+    /// warnings its conversion gives.
+    fn span_marks_and_warnings(md: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+        let doc = doc.unwrap();
+        let runs = doc.content[0].content.iter().flatten().map(|n| {
+            let marks = n.marks.iter().flatten().map(|m| m.mark_type.clone());
+            (n.text.clone().unwrap_or_default(), marks.collect())
+        });
+        (runs.collect(), warnings)
+    }
+
+    /// A span that is read reports each attribute it ignores, naming it and
+    /// the span, and keeps the marks it reads (rust-works/jiraiya#395).
+    #[test]
+    fn a_span_reports_each_attribute_it_ignores() {
+        let run = |text: &str, marks: &[&str]| {
+            let marks = marks.iter().map(ToString::to_string).collect();
+            vec![(text.to_string(), marks)]
+        };
+        assert_eq!(
+            span_marks_and_warnings("[x]{underline color=#ff0000}"),
+            (
+                run("x", &["underline"]),
+                vec!["Ignored `color=#ff0000` on the bracketed span \
+                     `[…]{underline color=#ff0000}`, which reads only `underline`, \
+                     `annotation-id` and `annotation-type`; for `color`, put a \
+                     `:span[…]{…}` inside it, as in `[:span[x]{color=#ff0000}]{underline}`"
+                    .to_string()]
+            )
+        );
+        assert_eq!(
+            span_marks_and_warnings(":span[x]{color=#ff0000 underline}"),
+            (
+                run("x", &["textColor"]),
+                vec![
+                    "Ignored `underline` on the span `:span[…]{color=#ff0000 underline}`, \
+                     which reads only `color`, `bg`, `sub` and `sup`; for `underline`, put \
+                     the `:span` inside a bracketed span, as in \
+                     `[:span[x]{color=#ff0000}]{underline}`"
+                        .to_string()
+                ]
+            )
+        );
+
+        // One warning for each, in the order written. A key spelled as a flag
+        // the span reads is not read, and only the attributes of the other
+        // kind of span get the hint.
+        let (runs, warnings) =
+            span_marks_and_warnings("[x]{foo underline=yes annotation-id=a1 sub bar=1}");
+        assert_eq!(runs, run("x", &["annotation"]));
+        let ignored: Vec<&str> = warnings
+            .iter()
+            .map(|w| w.split('`').nth(1).unwrap())
+            .collect();
+        assert_eq!(ignored, ["foo", "underline=yes", "sub", "bar=1"]);
+        let hinted: Vec<bool> = warnings.iter().map(|w| w.contains("; for ")).collect();
+        assert_eq!(hinted, [false, false, true, false]);
+
+        // A flag the `:span` reads written as a key, a repeated key, and a key
+        // written both ways.
+        let (runs, warnings) =
+            span_marks_and_warnings(":span[x]{sup=1 foo=a foo=b bg=#00ff00 sup}");
+        assert_eq!(runs, run("x", &["backgroundColor", "subsup"]));
+        let ignored: Vec<&str> = warnings
+            .iter()
+            .map(|w| w.split('`').nth(1).unwrap())
+            .collect();
+        assert_eq!(ignored, ["sup=1", "foo=a", "foo=b"]);
+    }
+
+    /// A pipe-table cell prefix reports each attribute it ignores, in a header
+    /// or a body row, and keeps those it reads (rust-works/jiraiya#395).
+    #[test]
+    fn a_pipe_cell_prefix_reports_each_attribute_it_ignores() {
+        let md = "| {foo=1} H | {bar colspan=2} I |\n|---|---|\n| {valign=top baz=x} a | b |";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+        let doc = doc.unwrap();
+        let attrs: Vec<serde_json::Value> = doc.content[0]
+            .content
+            .iter()
+            .flatten()
+            .flat_map(|row| row.content.iter().flatten())
+            .map(|cell| cell.attrs.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            attrs,
+            [
+                serde_json::json!({}),
+                serde_json::json!({"colspan": 2}),
+                serde_json::json!({"valign": "top"}),
+                serde_json::Value::Null,
+            ]
+        );
+        assert_eq!(
+            warnings,
+            [
+                "Ignored `foo=1` on the pipe-table cell prefix `{foo=1}`, which reads only \
+                 `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
+                "Ignored `bar` on the pipe-table cell prefix `{bar colspan=2}`, which reads \
+                 only `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
+                "Ignored `baz=x` on the pipe-table cell prefix `{valign=top baz=x}`, which \
+                 reads only `bg`, `colspan`, `rowspan`, `colwidth`, `localId` and `valign`",
+            ]
+        );
+    }
+
+    /// Spans and cell prefixes that write only what they read give no warning,
+    /// nor does text that is not a span, since nothing in it is lost
+    /// (rust-works/jiraiya#395).
+    #[test]
+    fn attributes_a_form_reads_give_no_ignored_attribute_warning() {
+        for md in [
+            "[x]{underline annotation-id=a1 annotation-type=inlineComment}",
+            ":span[x]{color=#ff0000 bg=#00ff00 sub}",
+            "[:span[x]{color=#ff0000}]{underline}",
+            "| {bg=#ff0000 colspan=1 rowspan=1 colwidth=100 localId=c1 valign=top} H |\n\
+             |---|\n| {} a |",
+            // Not spans: left as written.
+            "[x]{color=#ff0000} [x]{foo} :span[x]{} :span[x]{foo=1} :span[]{color=#ff0000}",
+        ] {
+            let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+            doc.unwrap();
+            assert!(warnings.is_empty(), "{md}: {warnings:?}");
+        }
+    }
+
+    /// ADF to JFM conversion writes spans and cell prefixes with only what
+    /// they read, and text shaped like a span is checked for escaping without
+    /// a warning, so neither direction of a round trip gives one
+    /// (rust-works/jiraiya#395).
+    #[test]
+    fn a_round_trip_gives_no_ignored_attribute_warning() {
+        let marks = vec![
+            AdfMark::underline(),
+            AdfMark::annotation("a1", "inlineComment"),
+            AdfMark::text_color("#ff0000"),
+            AdfMark::background_color("#00ff00"),
+            AdfMark::subsup("sub"),
+        ];
+        let mut cell_attrs = serde_json::json!({"background": "#ff0000", "colspan": 1});
+        cell_attrs["valign"] = "top".into();
+        let mut doc = AdfDocument::new();
+        doc.content = vec![
+            AdfNode::paragraph(vec![
+                AdfNode::text_with_marks("x", marks),
+                AdfNode::text(
+                    " [x]{underline color=#ff0000} :span[y]{color=#ff0000 underline} \
+                     | {foo=1} z |",
+                ),
+            ]),
+            AdfNode::table(vec![AdfNode::table_row(vec![
+                AdfNode::table_header_with_attrs(
+                    vec![AdfNode::paragraph(vec![AdfNode::text("{foo=1} h")])],
+                    cell_attrs,
+                ),
+            ])]),
+        ];
+        let (md, warnings) = warnings::collect_sync(|| adf_to_markdown(&doc));
+        let md = md.unwrap();
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
+        assert!(md.contains("| {"), "written as a pipe table: {md}");
+        let (back, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
+        assert_eq!(back.unwrap(), doc, "{md}");
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
     }
 
     // ── issue #8: spans, directive text and destinations ────────────

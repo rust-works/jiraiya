@@ -68,6 +68,31 @@ fn binary_prints_conversion_warnings_as_warning_lines() {
 }
 
 #[test]
+fn binary_warns_of_an_attribute_a_span_ignores() {
+    // Issue #395: the underline a `:span` does not read is a `warning:` line,
+    // and the colour it does read is kept.
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.md");
+    std::fs::write(&input, ":span[x]{color=#ff0000 underline}\n").unwrap();
+    let output = jiraiya_unlogged()
+        .env_remove("RUST_LOG")
+        .args(["convert", "to-adf", "--compact"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "warning: Ignored `underline` on the span `:span[…]{color=#ff0000 underline}`, which \
+         reads only `color`, `bg`, `sub` and `sup`; for `underline`, put the `:span` inside a \
+         bracketed span, as in `[:span[x]{color=#ff0000}]{underline}`\n"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"textColor\""), "{stdout}");
+}
+
+#[test]
 fn binary_version_flag_succeeds() {
     let output = jiraiya_unlogged()
         .arg("--version")
