@@ -198,6 +198,35 @@ A blog post's `confluence_history` keeps its header under `page`, with
 | `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.              | `jiraiya convert`     |
 | `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).             | `jiraiya log`         |
 
+### Annotations
+
+Every tool carries MCP [tool
+annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool),
+so a client can run reads without asking and ask before anything destructive.
+Each has a `title` (such as "Read Jira issue") and sets all four hints:
+
+- `readOnlyHint` is `true` for reads, searches, listings, comparisons and
+  audits, `atlassian_convert`, `atlassian_auth_status` and `log_search`. A
+  read that is passed [`output_file`](#output_file-on-read-tools) writes its
+  result locally but is still read-only. The download tools are not read-only.
+- `destructiveHint` is `true` for a call that can delete, remove or revoke
+  something, overwrite existing content or field values, or run a workflow
+  transition. That includes every [`confirm: true`](#confirm-true) tool,
+  `confluence_restriction_grant` (a restriction locks others out of the
+  page), and the downloads, which can replace local files. Creates, adds,
+  uploads, rank, sprint and board moves, page moves, parent links,
+  publishing, restoring, and completing or resolving are not destructive.
+- `idempotentHint` is `true` when repeating the call with the same arguments
+  changes nothing more: deletes, removes, adds of a label or watcher, and
+  sets of a value. Creates, comments, uploads, transitions and downloads are
+  not idempotent, and neither are Confluence writes and comment edits, which
+  add a version each time.
+- `openWorldHint` is `false` only for the three offline tools
+  (`atlassian_convert`, `atlassian_auth_status`, `log_search`).
+
+Hints are advisory. The `confirm` parameter is still what stops a
+destructive call.
+
 ## Resources
 
 `resources/list` lists the concrete resources, which a client can read as
