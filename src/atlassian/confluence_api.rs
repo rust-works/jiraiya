@@ -2121,7 +2121,11 @@ impl ConfluenceApi {
     /// Server and Data Center serve the page and space forms at `/rest/api`,
     /// but name another user by user name or key, and cannot watch a label,
     /// so a personal access token refuses those.
-    fn watch_url(&self, target: WatchTarget<'_>, account_id: Option<&str>) -> Result<String> {
+    pub(crate) fn watch_url(
+        &self,
+        target: WatchTarget<'_>,
+        account_id: Option<&str>,
+    ) -> Result<String> {
         if account_id.is_some() {
             self.require_cloud("Naming a Confluence watcher by account ID", Gap::AccountIds)?;
         }
@@ -2142,7 +2146,8 @@ impl ConfluenceApi {
     /// Reports whether a user is watching a Confluence page, space or label
     /// (the authenticated user when `account_id` is `None`).
     ///
-    /// `GET /wiki/rest/api/user/watch/{content|space|label}/{...}`.
+    /// `GET /wiki/rest/api/user/watch/{content|space|label}/{...}`, or
+    /// `/rest/api/user/watch/{content|space}/{...}` on Server and Data Center.
     pub async fn watch_status(
         &self,
         target: WatchTarget<'_>,
@@ -2164,7 +2169,8 @@ impl ConfluenceApi {
     /// Adds a watcher to a Confluence page, space or label (the authenticated
     /// user when `account_id` is `None`).
     ///
-    /// `POST /wiki/rest/api/user/watch/{content|space|label}/{...}`.
+    /// `POST /wiki/rest/api/user/watch/{content|space|label}/{...}`, or
+    /// `/rest/api/user/watch/{content|space}/{...}` on Server and Data Center.
     pub async fn add_watcher(
         &self,
         target: WatchTarget<'_>,
@@ -2179,7 +2185,8 @@ impl ConfluenceApi {
     /// Removes a watcher from a Confluence page, space or label (the
     /// authenticated user when `account_id` is `None`).
     ///
-    /// `DELETE /wiki/rest/api/user/watch/{content|space|label}/{...}`.
+    /// `DELETE /wiki/rest/api/user/watch/{content|space|label}/{...}`, or
+    /// `/rest/api/user/watch/{content|space}/{...}` on Server and Data Center.
     pub async fn remove_watcher(
         &self,
         target: WatchTarget<'_>,
@@ -4081,7 +4088,8 @@ impl ConfluenceApi {
 
     /// Removes a label from a Confluence page.
     ///
-    /// `DELETE /wiki/rest/api/content/{id}/label?name={label}`. The label is
+    /// `DELETE /wiki/rest/api/content/{id}/label?name={label}` (`/rest/api/…` on
+    /// Server and Data Center). The label is
     /// named in the query string because the path form of this endpoint cannot
     /// carry every label name.
     pub async fn remove_label(&self, page_id: &str, label_name: &str) -> Result<()> {

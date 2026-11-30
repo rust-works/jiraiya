@@ -758,6 +758,7 @@ mod tests {
                     refusal(&client.get_confluence_users(&ids).await),
                     AccountIds,
                 ),
+                (refusal(&client.get_confluence_users(&[]).await), AccountIds),
             ];
             for (found, gap) in results {
                 assert_eq!(found.map(|r| r.gap), refused.then_some(gap));
