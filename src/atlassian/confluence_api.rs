@@ -1114,8 +1114,12 @@ impl ConfluenceApi {
             .site_time_zone()
             .await
             .map_err(|err| format!("the site's time zone could not be read ({err:#})"))?;
-        let mut zones = vec![site];
-        zones.extend(self.user_time_zone().await);
+        let mut zones = vec![("the site's time zone", site)];
+        zones.extend(
+            self.user_time_zone()
+                .await
+                .map(|zone| ("your time zone", zone)),
+        );
         blog_date::publication_date(now, &zones)
     }
 
@@ -1282,7 +1286,12 @@ impl ConfluenceApi {
         let Some(holder) = self.title_holder(space_id, title, Some(id)).await? else {
             return Ok(());
         };
-        let space_key = self.resolve_space_key(space_id).await?;
+        // The key only words the error, so a failed lookup must not hide it.
+        let space_key = self
+            .resolve_space_key(space_id)
+            .await
+            .inspect_err(|err| debug!(error = %err, "The space key is not known"))
+            .unwrap_or_else(|_| format!("with ID {space_id}"));
         anyhow::bail!(
             "{refusal}: its title {title:?} {}. {remedy}",
             held_by(&space_key, &holder)
@@ -13702,6 +13711,38 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_taken_title_is_reported_when_the_space_key_cannot_be_read() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(
+                    "trashed",
+                    2,
+                    "Plan",
+                    Some(&adf("body")),
+                )))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/spaces/98765/pages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"results": [{"id": "555", "title": "Plan"}]}),
+                ))
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let error = ConfluenceApi::new(client)
+                .plan_trash_restore("12345")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("is taken in space with ID 98765: page 555"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
         async fn a_title_lookup_failure_stops_the_publish() {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -14434,6 +14475,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": "777",
@@ -14443,10 +14488,24 @@ mod tests {
                     "version": {"number": 2},
                     "body": {"atlas_doc_format": {
                         "value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"
-                    }},
+                    }}
+                })),
+            )
+            .mount(&server)
+            .await;
+        // The read a rename makes for the post's date, without the body. A
+        // test's own read of the post takes precedence.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param_is_missing("body-format"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
                     "_links": {"webui": "/spaces/ENG/blog/2026/11/30/777/Release+notes"}
                 })),
             )
+            .with_priority(10)
             .mount(&server)
             .await;
         // No other blog post of the space holds a title it is renamed to.
