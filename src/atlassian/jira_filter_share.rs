@@ -1421,8 +1421,8 @@ pub(crate) mod tests {
             ),
             ("group-id:g-1", FilterShareSpec::GroupId("g-1".to_string())),
             (
-                "user:557058:abc",
-                FilterShareSpec::User("557058:abc".to_string()),
+                "user:123456:abc",
+                FilterShareSpec::User("123456:abc".to_string()),
             ),
             ("authenticated", FilterShareSpec::Authenticated),
             ("global", FilterShareSpec::Global),
