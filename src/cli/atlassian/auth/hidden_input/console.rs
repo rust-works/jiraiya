@@ -1,6 +1,6 @@
 //! The Windows side of the secret prompt: a console's echo is the
-//! `ENABLE_ECHO_INPUT` bit of its input mode, and Ctrl-C is the console's
-//! `CTRL_C_EVENT`.
+//! `ENABLE_ECHO_INPUT` bit of its input mode, and an interrupt is the
+//! console's `CTRL_C_EVENT` or `CTRL_BREAK_EVENT`.
 //!
 //! This module holds the crate's only `unsafe` code, the two console-mode
 //! calls (ADR-0091, `docs/adrs/adr-0091.md`). Everything else
@@ -10,7 +10,7 @@
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 
-use tokio::signal::windows::{ctrl_c, CtrlC};
+use tokio::signal::windows::{ctrl_break, ctrl_c, CtrlBreak, CtrlC};
 use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT,
@@ -18,8 +18,8 @@ use windows_sys::Win32::System::Console::{
 
 use super::Echo;
 
-/// The exit status of a Windows process ended by Ctrl-C, as the default
-/// console control handler would have ended it.
+/// The exit status of a Windows process ended by Ctrl-C or Ctrl-Break, as
+/// the default console control handler would have ended it.
 pub(super) const INTERRUPTED_EXIT_CODE: i32 = STATUS_CONTROL_C_EXIT;
 
 /// A console input buffer, by handle.
@@ -35,9 +35,30 @@ pub(super) fn stdin() -> Option<Console> {
         .map(Console)
 }
 
-/// Ctrl-C, as tokio delivers it through its console control handler.
-pub(super) fn interrupts() -> io::Result<CtrlC> {
-    ctrl_c()
+/// Ctrl-C and Ctrl-Break, as tokio delivers them through its console control
+/// handler. Both end a process by default, and the console's mode is shared
+/// with the shell, so either would leave the shell's input hidden.
+pub(super) struct Interrupts {
+    ctrl_c: CtrlC,
+    ctrl_break: CtrlBreak,
+}
+
+impl Interrupts {
+    /// The next Ctrl-C or Ctrl-Break; `None` once tokio stops delivering them.
+    pub(super) async fn recv(&mut self) -> Option<()> {
+        tokio::select! {
+            event = self.ctrl_c.recv() => event,
+            event = self.ctrl_break.recv() => event,
+        }
+    }
+}
+
+/// Starts listening for Ctrl-C and Ctrl-Break.
+pub(super) fn interrupts() -> io::Result<Interrupts> {
+    Ok(Interrupts {
+        ctrl_c: ctrl_c()?,
+        ctrl_break: ctrl_break()?,
+    })
 }
 
 impl Echo for Console {
