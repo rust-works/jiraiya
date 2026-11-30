@@ -661,6 +661,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn create_refuses_an_unknown_frontmatter_key_before_any_request() {
+        // Issue #264: an unknown key was dropped. A dry run is refused too.
+        let (server, _guard, _home) = mock_site().await;
+        let document = "---\ntype: confluence\ncontent_type: blogpost\ntitle: Launch\nspace_key: ENG\nlabels: [news]\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let mut params = create(Some(document));
+            params.dry_run = dry_run;
+            let err = JiraiyaServer::new()
+                .confluence_blog_create(Parameters(params))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message
+                    .contains("Unknown Confluence frontmatter key(s): labels."),
+                "dry_run={dry_run}: {err:?}"
+            );
+        }
+        assert!(received(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_create_dry_run_previews_the_blogposts_request() {
         let (server, _guard, _home) = mock_site().await;
         let mut params = create(None);

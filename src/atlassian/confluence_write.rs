@@ -27,7 +27,7 @@ use crate::atlassian::document::{
 };
 
 /// Frontmatter keys a `type: confluence` document may carry.
-const FRONTMATTER_KEYS: [&str; 9] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 9] = [
     "type",
     "content_type",
     "instance",
@@ -38,6 +38,90 @@ const FRONTMATTER_KEYS: [&str; 9] = [
     "version",
     "parent_id",
 ];
+
+/// Refuses the keys of a `type: confluence` document's frontmatter that are
+/// not [`FRONTMATTER_KEYS`], naming each with the known key it most likely
+/// means. A create and a write both check a document this way, so neither
+/// drops a misspelt key such as `parent` for `parent_id`.
+pub(crate) fn check_frontmatter_keys(mapping: &serde_norway::Mapping) -> Result<()> {
+    let unknown: Vec<String> = mapping
+        .keys()
+        .filter_map(|key| match key.as_str() {
+            Some(name) if FRONTMATTER_KEYS.contains(&name) => None,
+            Some(name) => Some(match closest_key(name) {
+                Some(known) => format!("{name} (did you mean `{known}`?)"),
+                None => name.to_string(),
+            }),
+            None => Some(format!("{key:?}")),
+        })
+        .collect();
+    if !unknown.is_empty() {
+        bail!(
+            "Unknown Confluence frontmatter key(s): {}. Supported keys are {}",
+            unknown.join(", "),
+            FRONTMATTER_KEYS.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The known frontmatter key an unknown `key` most likely means: one it
+/// begins as a word of (`parent` for `parent_id`), or failing that the nearest
+/// in spelling, when no more than a third of its letters differ.
+fn closest_key(key: &str) -> Option<&'static str> {
+    let wanted: Vec<char> = key
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let prefix: String = wanted.iter().collect::<String>() + "_";
+    if let Some(known) = FRONTMATTER_KEYS
+        .into_iter()
+        .find(|known| known.starts_with(&prefix))
+    {
+        return Some(known);
+    }
+    let limit = (wanted.len() / 3).max(1);
+    FRONTMATTER_KEYS
+        .into_iter()
+        .map(|known| (edit_distance(&wanted, known), known))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, known)| known)
+}
+
+/// The optimal string alignment distance from `a` to `b`: the insertions,
+/// deletions, substitutions and swaps of neighbouring letters that turn one
+/// into the other.
+fn edit_distance(a: &[char], b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
+}
 
 /// Content addressed at an existing page: a converted body, with the
 /// frontmatter it came with, if any.
@@ -79,18 +163,7 @@ impl PageContent {
             .collect();
 
         if matches!(document.frontmatter, JfmFrontmatter::Confluence(_)) {
-            let unknown: Vec<&str> = present
-                .iter()
-                .map(String::as_str)
-                .filter(|key| !FRONTMATTER_KEYS.contains(key))
-                .collect();
-            if !unknown.is_empty() {
-                bail!(
-                    "Unknown Confluence frontmatter key(s): {}. Supported keys are {}",
-                    unknown.join(", "),
-                    FRONTMATTER_KEYS.join(", ")
-                );
-            }
+            check_frontmatter_keys(&mapping)?;
         }
 
         let adf = markdown_to_adf(&document.body)?;
@@ -860,7 +933,47 @@ mod tests {
         ))
         .unwrap_err()
         .to_string();
-        assert!(err.contains("labels, parent"), "{err}");
+        assert!(
+            err.contains("labels, parent (did you mean `parent_id`?)"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Supported keys are type, content_type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_suggests_the_key_it_most_likely_means() {
+        for (key, known) in [
+            ("parent", Some("parent_id")),
+            ("space", Some("space_key")),
+            ("content", Some("content_type")),
+            ("page", Some("page_id")),
+            ("Parent-ID", Some("parent_id")),
+            ("spacekey", Some("space_key")),
+            ("titel", Some("title")),
+            ("verison", Some("version")),
+            ("stats", Some("status")),
+            ("labels", None),
+            ("tags", None),
+            ("id", None),
+            ("  ", None),
+        ] {
+            assert_eq!(closest_key(key), known, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_string_is_named_as_written() {
+        let mapping: serde_norway::Mapping = serde_norway::from_str(
+            "type: confluence
+42: x
+",
+        )
+        .unwrap();
+        let err = check_frontmatter_keys(&mapping).unwrap_err().to_string();
+        assert!(err.contains("key(s): Number(42)."), "{err}");
     }
 
     #[test]

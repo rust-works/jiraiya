@@ -15,6 +15,7 @@ use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDoc
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::report_link_warnings;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
+use crate::atlassian::confluence_write::check_frontmatter_keys;
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
 };
@@ -751,11 +752,12 @@ pub struct ResolvedConfluenceCreate {
 ///
 /// Takes the document `confluence_read` emits, one with fewer keys, or a body
 /// with no frontmatter at all; a frontmatter block must say
-/// `type: confluence`. Precedence is override → frontmatter, and the space and
-/// title must come from one or the other. The frontmatter `status` decides
-/// between a published page (`current`, none, or the `historical` of a
-/// document read at an older version) and a `draft`; any other status is
-/// rejected.
+/// `type: confluence`, and a key `confluence_read` does not write is rejected
+/// with the known key it most likely means. Precedence is override →
+/// frontmatter, and the space and title must come from one or the other. The
+/// frontmatter `status` decides between a published page (`current`, none, or
+/// the `historical` of a document read at an older version) and a `draft`; any
+/// other status is rejected.
 ///
 /// As on a write, a blog post's document (`content_type: blogpost`) does not
 /// make a page, nor a page's (one with a `page_id` that does not say
@@ -781,10 +783,16 @@ pub fn resolve_confluence_create(
                 // An empty block says nothing, like no block.
                 ConfluenceFrontmatter::default()
             } else {
+                let keys = value.as_mapping().cloned().unwrap_or_default();
                 match serde_norway::from_value(value)
                     .context("Failed to parse JFM frontmatter YAML")?
                 {
-                    JfmFrontmatter::Confluence(fm) => fm,
+                    JfmFrontmatter::Confluence(fm) => {
+                        // A key the create does not know, such as `parent` for
+                        // `parent_id`, would otherwise be dropped (issue #264).
+                        check_frontmatter_keys(&keys)?;
+                        fm
+                    }
                     JfmFrontmatter::Jira(_) => {
                         anyhow::bail!(
                             "Cannot create a Confluence {content_type} from JIRA frontmatter"
@@ -1190,6 +1198,71 @@ mod tests {
                 "{doc:?}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn confluence_create_rejects_an_unknown_frontmatter_key() {
+        // Issue #264: `parent: 42` was dropped, and the page made at the
+        // space root.
+        let doc = "---\ntype: confluence\ntitle: T\nspace_key: ENG\nparent: 42\n---\n\nB\n";
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let err = resolve_confluence_create(content_type, doc, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(
+                    "Unknown Confluence frontmatter key(s): parent (did you mean `parent_id`?)"
+                ),
+                "{content_type}: {err}"
+            );
+        }
+        // Overrides do not excuse the key, nor does an empty value.
+        let doc = "---\ntype: confluence\nlabels:\n---\n\nB\n";
+        let err = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            doc,
+            Some("ENG"),
+            Some("T"),
+            Some("42"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("key(s): labels."), "{err}");
+    }
+
+    #[test]
+    fn confluence_create_takes_every_key_a_read_writes() {
+        let doc =
+            "---\ntype: confluence\ncontent_type: page\ninstance: https://org.atlassian.net\n\
+                   page_id: '7'\ntitle: T\nspace_key: ENG\nstatus: current\nversion: 3\n\
+                   parent_id: '42'\n---\n\nB\n";
+        let r =
+            resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None).unwrap();
+        assert_eq!(r.parent_id.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn confluence_create_keeps_its_errors_for_other_frontmatter() {
+        // The key check is for a Confluence document: a Jira one, or one with
+        // no `type`, fails as before.
+        let doc = "---\ntype: jira\nkey: PROJ-2\nsummary: S\ninstance: https://o.net\nparent: PROJ-1\n---\n\nB\n";
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("JIRA frontmatter"), "{err}");
+        let doc = "---\nparent: 42\n---\n\nB\n";
+        let err = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            doc,
+            Some("ENG"),
+            Some("T"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse JFM frontmatter YAML"),
+            "{err:#}"
+        );
     }
 
     #[test]
