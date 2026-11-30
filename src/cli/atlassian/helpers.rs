@@ -270,7 +270,7 @@ pub fn print_create_dry_run(
     project: &str,
     issue_type: &str,
     summary: &str,
-    adf: &ValidatedAdfDocument,
+    adf: Option<&ValidatedAdfDocument>,
     labels: &[String],
     fields: FieldPreview<'_>,
 ) -> Result<()> {
@@ -282,10 +282,13 @@ pub fn print_create_dry_run(
         println!("  Labels:     {}", labels.join(", "));
     }
     fields.print()?;
-    println!(
-        "\nADF body:\n{}",
-        serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
-    );
+    match adf {
+        Some(adf) => println!(
+            "\nADF body:\n{}",
+            serde_json::to_string_pretty(adf).context("Failed to serialize ADF")?
+        ),
+        None => println!("\nADF body: none (the description is set as a field)"),
+    }
     Ok(())
 }
 
@@ -1324,7 +1327,7 @@ mod tests {
             "PROJ",
             "Bug",
             "Fix login",
-            &adf,
+            Some(&adf),
             &labels,
             FieldPreview::Resolved(&BTreeMap::new()),
         );
@@ -1333,12 +1336,11 @@ mod tests {
 
     #[test]
     fn print_create_dry_run_without_labels() {
-        let adf = ValidatedAdfDocument::empty();
         let result = print_create_dry_run(
             "PROJ",
             "Task",
             "Add feature",
-            &adf,
+            None,
             &[],
             FieldPreview::Resolved(&BTreeMap::new()),
         );

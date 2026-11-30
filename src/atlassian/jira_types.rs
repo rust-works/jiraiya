@@ -1092,10 +1092,11 @@ impl JiraIssueEnvelope {
             .remove("labels")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .unwrap_or_default();
-        // Taken out before the custom fields are collected, so that a read
-        // naming it (`--fields Parent`) does not list it twice.
+        // Left among the custom fields too, under its site's name, so that a
+        // document entry naming it can be compared with it; a document shows
+        // it only as `parent`.
         let parent = fields
-            .remove("parent")
+            .get("parent")
             .and_then(|v| v.get("key").and_then(|k| k.as_str().map(str::to_string)));
 
         let collect_customs = !matches!(selection, FieldSelection::Standard);
