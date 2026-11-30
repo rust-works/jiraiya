@@ -28,31 +28,32 @@ use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardConfig, AgileBoardConfigResponse, AgileBoardEstimation,
     AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileIssueResult,
     AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
-    AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
-    DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse,
-    EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraAttachment,
-    JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment, JiraChangelogEntry,
-    JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse,
-    JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
-    JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
-    JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
-    JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
-    JiraEditMetaResponse, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
-    JiraFieldOptionEntry, JiraIssue, JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse,
-    JiraIssueLink, JiraIssueLinksResponse, JiraIssueSubtasks, JiraIssueSubtasksResponse,
-    JiraIssueType, JiraIssueTypeEntry, JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse,
-    JiraListValueEntry, JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject,
-    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse,
-    JiraProjectStatusesEntry, JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList,
-    JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
-    JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution,
-    JiraSearchResponse, JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry,
-    JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
-    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
-    JiraVersionDetails, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse,
-    JiraVersionRelease, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
-    JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
-    JiraWorklogResponse, RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope, CreateMeta,
+    CreateMetaField, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
+    DevStatusSummaryResponse, EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw,
+    JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
+    JiraChangelogEntry, JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry,
+    JiraCommentsResponse, JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw,
+    JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw,
+    JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch, JiraDevCommit,
+    JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus, JiraDevStatusCount,
+    JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
+    JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue,
+    JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
+    JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
+    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
+    JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject, JiraProjectDetails,
+    JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
+    JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
+    JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
+    JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse,
+    JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
+    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
+    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount, JiraVersionDetails,
+    JiraVersionIssueCounts, JiraVersionRelatedCountsResponse, JiraVersionRelease,
+    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
+    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
+    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -192,6 +193,10 @@ const PAGE_SIZE: u32 = 100;
 /// The most pages an offset-paged listing follows, so that a server that
 /// ignores `startAt` cannot keep one going for ever.
 const MAX_OFFSET_PAGES: usize = 1000;
+
+/// How far into the users an assignable-user search can page: Jira takes its
+/// ranges from the first thousand users only.
+const ASSIGNABLE_RANGE: u32 = 1000;
 
 /// Fields requested for each issue of a search, board or sprint listing.
 const LISTED_ISSUE_FIELDS: [&str; 6] = [
@@ -5069,6 +5074,371 @@ mod tests {
         let result = client.search_jira_users("former", 25).await.unwrap();
         assert_eq!(result.count, 1);
         assert!(!result.users[0].active);
+    }
+
+    // ── search_assignable_jira_users ────────────────────────────
+
+    fn assignable_user(account_id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accountId": account_id,
+            "displayName": name,
+            "active": true,
+            "accountType": "atlassian"
+        })
+    }
+
+    /// Answers the assignable search at `path` for the page starting at
+    /// `start_at` with `users`.
+    async fn mount_assignable_page(
+        server: &wiremock::MockServer,
+        path: &str,
+        start_at: u32,
+        users: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .and(wiremock::matchers::query_param(
+                "startAt",
+                start_at.to_string(),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(users))
+            .mount(server)
+            .await;
+    }
+
+    /// The query parameters of every request `server` received, in order.
+    async fn received_queries(server: &wiremock::MockServer) -> Vec<Vec<(String, String)>> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.query_pairs().into_owned().collect())
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_of_an_issue_sends_the_key_and_query() {
+        let server = wiremock::MockServer::start().await;
+        let path = "/rest/api/3/user/assignable/search";
+        mount_assignable_page(
+            &server,
+            path,
+            0,
+            serde_json::json!([assignable_user("abc123", "Alice Smith")]),
+        )
+        .await;
+        mount_assignable_page(&server, path, 100, serde_json::json!([])).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue(" PROJ-1 ".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, Some("alice"), None, 25)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 1);
+        assert_eq!(result.users[0].account_id, "abc123");
+        assert_eq!(
+            received_queries(&server).await,
+            vec![
+                pairs(&[
+                    ("issueKey", "PROJ-1"),
+                    ("query", "alice"),
+                    ("startAt", "0"),
+                    ("maxResults", "100"),
+                ]),
+                pairs(&[
+                    ("issueKey", "PROJ-1"),
+                    ("query", "alice"),
+                    ("startAt", "100"),
+                    ("maxResults", "100"),
+                ]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_of_one_project_lists_everyone_without_a_query() {
+        let server = wiremock::MockServer::start().await;
+        let path = "/rest/api/3/user/assignable/search";
+        mount_assignable_page(
+            &server,
+            path,
+            0,
+            serde_json::json!([assignable_user("abc123", "Alice Smith")]),
+        )
+        .await;
+        mount_assignable_page(&server, path, 100, serde_json::json!([])).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Projects(vec![" PROJ".to_string(), String::new()]);
+        let result = client
+            .search_assignable_jira_users(&scope, Some("  "), None, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 1);
+        assert_eq!(
+            received_queries(&server).await[0],
+            pairs(&[("project", "PROJ"), ("startAt", "0"), ("maxResults", "100")])
+        );
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_of_several_projects_uses_the_multi_project_search() {
+        let server = wiremock::MockServer::start().await;
+        let path = "/rest/api/3/user/assignable/multiProjectSearch";
+        mount_assignable_page(
+            &server,
+            path,
+            0,
+            serde_json::json!([assignable_user("abc123", "Alice Smith")]),
+        )
+        .await;
+        mount_assignable_page(&server, path, 100, serde_json::json!([])).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope =
+            AssignableScope::Projects(vec![" ONE ".to_string(), String::new(), "TWO".to_string()]);
+        let result = client
+            .search_assignable_jira_users(&scope, Some("al"), None, 25)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 1);
+        assert_eq!(
+            received_queries(&server).await[0],
+            pairs(&[
+                ("projectKeys", "ONE,TWO"),
+                ("query", "al"),
+                ("startAt", "0"),
+                ("maxResults", "100"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_checks_one_account_with_one_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .and(wiremock::matchers::query_param("accountId", "abc123"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([assignable_user("abc123", "Alice")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, None, Some("abc123"), 25)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 1);
+        assert_eq!(
+            received_queries(&server).await[0],
+            pairs(&[
+                ("issueKey", "PROJ-1"),
+                ("accountId", "abc123"),
+                ("startAt", "0"),
+                ("maxResults", "100"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_reads_on_past_a_short_page() {
+        // Jira filters each range after taking it, so a page with fewer users
+        // than asked for is not the last one.
+        let server = wiremock::MockServer::start().await;
+        let path = "/rest/api/3/user/assignable/search";
+        mount_assignable_page(
+            &server,
+            path,
+            0,
+            serde_json::json!([assignable_user("a", "Ann")]),
+        )
+        .await;
+        mount_assignable_page(
+            &server,
+            path,
+            100,
+            serde_json::json!([assignable_user("b", "Ben")]),
+        )
+        .await;
+        mount_assignable_page(&server, path, 200, serde_json::json!([])).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, None, None, 0)
+            .await
+            .unwrap();
+
+        let ids: Vec<_> = result.users.iter().map(|u| u.account_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(received_queries(&server).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_stops_at_a_page_of_users_already_seen() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    assignable_user("a", "Ann"),
+                    assignable_user("a", "Ann"),
+                    assignable_user("b", "Ben")
+                ])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, None, None, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 2);
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_truncates_at_the_limit() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    assignable_user("a", "Ann"),
+                    assignable_user("b", "Ben"),
+                    assignable_user("c", "Cat")
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, None, None, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 2);
+        assert_eq!(result.users[1].account_id, "b");
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_stops_at_the_thousandth_user() {
+        let server = wiremock::MockServer::start().await;
+        let path = "/rest/api/3/user/assignable/search";
+        for page in 0..=10 {
+            let id = format!("user-{page}");
+            mount_assignable_page(
+                &server,
+                path,
+                page * 100,
+                serde_json::json!([assignable_user(&id, "User")]),
+            )
+            .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Issue("PROJ-1".to_string());
+        let result = client
+            .search_assignable_jira_users(&scope, None, None, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(result.count, 10);
+        let queries = received_queries(&server).await;
+        assert_eq!(queries.len(), 10);
+        assert!(queries[9].contains(&("startAt".to_string(), "900".to_string())));
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_needs_an_issue_or_a_project() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        for (scope, message) in [
+            (
+                AssignableScope::Issue("  ".to_string()),
+                "The issue key must not be empty",
+            ),
+            (
+                AssignableScope::Projects(vec![" ".to_string()]),
+                "Give at least one project key",
+            ),
+            (
+                AssignableScope::Projects(vec![]),
+                "Give at least one project key",
+            ),
+        ] {
+            let err = client
+                .search_assignable_jira_users(&scope, None, None, 25)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_assignable_users_propagates_an_unknown_project() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_json(
+                serde_json::json!({"errorMessages": ["No project with the provided key exists"]}),
+            ))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let scope = AssignableScope::Projects(vec!["NOPE".to_string()]);
+        let err = client
+            .search_assignable_jira_users(&scope, None, None, 25)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[test]
+    fn assignable_scope_describes_itself_and_its_flag() {
+        let issue = AssignableScope::Issue(" PROJ-1 ".to_string());
+        assert_eq!(issue.describe(), "PROJ-1");
+        assert_eq!(issue.cli_flag(), "--issue PROJ-1");
+        let projects =
+            AssignableScope::Projects(vec!["ONE".to_string(), " ".to_string(), "TWO ".to_string()]);
+        assert_eq!(projects.describe(), "issues in ONE, TWO");
+        assert_eq!(projects.cli_flag(), "--project ONE,TWO");
     }
 
     // ── search_confluence_users ─────────────────────────────────
@@ -14406,6 +14776,105 @@ impl AtlassianClient {
             users: all_results,
             count,
         })
+    }
+
+    /// Searches the JIRA users who can be assigned an issue, or issues in one
+    /// or more projects.
+    ///
+    /// One issue or project uses `GET /rest/api/3/user/assignable/search`;
+    /// several projects use `.../user/assignable/multiProjectSearch`. `query`
+    /// is matched like [`Self::search_jira_users`]'s; without it (and without
+    /// `account_id`) every assignable user is listed. `account_id` checks one
+    /// account: it is returned only if it can be assigned. `limit` of `0`
+    /// returns every match.
+    ///
+    /// Jira takes each range of `startAt`..`startAt + maxResults`, up to the
+    /// thousandth user, and only then drops the users who cannot be assigned,
+    /// so a short page does not mark the end. Pages are therefore requested
+    /// at full size and the offset advances by the size requested; the search
+    /// stops at the limit, at the thousandth user, or at a page that adds no
+    /// new user.
+    pub async fn search_assignable_jira_users(
+        &self,
+        scope: &AssignableScope,
+        query: Option<&str>,
+        account_id: Option<&str>,
+        limit: u32,
+    ) -> Result<JiraUserSearchResults> {
+        let (endpoint, scope_param) = match scope {
+            AssignableScope::Issue(key) => {
+                let key = key.trim();
+                if key.is_empty() {
+                    anyhow::bail!("The issue key must not be empty");
+                }
+                ("search", ("issueKey", key.to_string()))
+            }
+            AssignableScope::Projects(keys) => match AssignableScope::project_keys(keys).as_slice()
+            {
+                [] => anyhow::bail!("Give at least one project key"),
+                [key] => ("search", ("project", (*key).to_string())),
+                keys => ("multiProjectSearch", ("projectKeys", keys.join(","))),
+            },
+        };
+        let base = format!(
+            "{}/rest/api/3/user/assignable/{endpoint}",
+            self.instance_url
+        );
+        let effective_limit = if limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        let mut users: Vec<JiraUserSearchResult> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut start_at: u32 = 0;
+
+        while users.len() < effective_limit && start_at < ASSIGNABLE_RANGE {
+            let mut params = vec![scope_param.clone()];
+            if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
+                params.push(("query", query.to_string()));
+            }
+            if let Some(account_id) = account_id {
+                params.push(("accountId", account_id.to_string()));
+            }
+            params.push(("startAt", start_at.to_string()));
+            params.push(("maxResults", PAGE_SIZE.to_string()));
+            let url = reqwest::Url::parse_with_params(&base, &params)
+                .context("Failed to build JIRA assignable user search URL")?;
+
+            let response = self.get_json(url.as_str()).await?;
+            let page: Vec<JiraUserSearchEntry> = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA assignable user search response",
+            )
+            .await?;
+
+            let before = users.len();
+            for entry in page {
+                if users.len() >= effective_limit {
+                    break;
+                }
+                if !seen.insert(entry.account_id.clone()) {
+                    continue;
+                }
+                users.push(JiraUserSearchResult {
+                    account_id: entry.account_id,
+                    display_name: entry.display_name,
+                    email_address: entry.email_address,
+                    active: entry.active,
+                    account_type: entry.account_type,
+                });
+            }
+
+            // One account ID matches one user at most, so one page answers it.
+            if users.len() == before || account_id.is_some() {
+                break;
+            }
+            start_at += PAGE_SIZE;
+        }
+
+        let count = users.len() as u32;
+        Ok(JiraUserSearchResults { users, count })
     }
 
     /// Searches Confluence users by display name. Confluence offers no search

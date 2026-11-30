@@ -389,6 +389,42 @@ pub struct JiraUserSearchResults {
     pub count: u32,
 }
 
+/// What a search for assignable users is about: the users Jira lets be
+/// assigned one existing issue, or new issues in one or more projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignableScope {
+    /// An existing issue, by key (e.g. `PROJ-123`).
+    Issue(String),
+    /// New issues in these projects, by key (case-sensitive, as Jira has them).
+    Projects(Vec<String>),
+}
+
+impl AssignableScope {
+    /// The scope in words, for messages: `PROJ-1`, or `issues in PROJ`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Issue(key) => key.trim().to_string(),
+            Self::Projects(keys) => format!("issues in {}", Self::project_keys(keys).join(", ")),
+        }
+    }
+
+    /// The `jira user assignable` flag that lists the users in this scope.
+    pub fn cli_flag(&self) -> String {
+        match self {
+            Self::Issue(key) => format!("--issue {}", key.trim()),
+            Self::Projects(keys) => format!("--project {}", Self::project_keys(keys).join(",")),
+        }
+    }
+
+    /// The project keys with surrounding whitespace removed and blanks dropped.
+    pub(crate) fn project_keys(keys: &[String]) -> Vec<&str> {
+        keys.iter()
+            .map(|key| key.trim())
+            .filter(|key| !key.is_empty())
+            .collect()
+    }
+}
+
 /// A single user resolved by account ID via `GET /rest/api/3/user?accountId=`.
 ///
 /// Unlike the search result, this is the *reverse* direction (ID → record) and
