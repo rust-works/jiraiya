@@ -466,12 +466,12 @@ where that call would fail before writing. These read from the site:
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps                                                      |
 | `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
-| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))                                                         |
+| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes     |
 | `confluence_delete`           | the page's status                                                                                                                                   |
 | `confluence_publish`          | the page                                                                                                                                            |
 | `confluence_restore`          | the page                                                                                                                                            |
 | `confluence_blog_create`      | the space                                                                                                                                           |
-| `confluence_blog_write`       | the blog post                                                                                                                                       |
+| `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes                                                                                   |
 | `confluence_blog_delete`      | the blog post's status                                                                                                                              |
 | `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
 

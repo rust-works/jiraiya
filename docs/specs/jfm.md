@@ -275,6 +275,36 @@ the body is written. A dry run reads the page, and the space's titles when the
 title changes, and reports the same errors as the write; without credentials it
 only checks the input.
 
+#### Inline Comments
+
+An inline comment is anchored to the text that bears its `annotation` mark,
+written in JFM as an `annotation-id` span (see
+[Annotation](#annotation-inline-comments)). A write replaces the whole body, so
+a body without a comment's span detaches the comment. Confluence keeps it open,
+but it highlights nothing on the page, and nobody is told. This happens both
+when the commented text is deleted and when only the span is left out, as in a
+hand-written body. A span kept around reworded text keeps its comment attached,
+and Confluence takes the new words as the comment's highlight.
+
+So before a write, jiraiya compares the `annotation` marks of the page's
+current body with those of the new body:
+
+- When the new body drops the mark of an open (or reopened) inline comment, the
+  write is refused, dry run included. The refusal names each comment and the
+  text it highlights. `--detach-comments` (`detach_comments: true` over MCP)
+  writes it anyway, with a warning naming the comments it detaches.
+  `--force` only skips the confirmation prompt and does not detach comments.
+  `confluence edit` has no such flag: quit, and write the kept document with
+  `confluence write --detach-comments`.
+- When a kept mark covers different text, the write warns which comment will
+  highlight which words.
+
+Resolved comments, and comments the current body already lacks a mark for,
+are not reported. The page's inline comments are listed only when a mark is
+dropped or covers other text, so a write that keeps every span costs no extra
+request. A detached comment can be attached again: write its span back, or move
+it with `confluence comment reanchor`.
+
 ### Reading Custom Fields
 
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the
@@ -1421,6 +1451,8 @@ comment system. JFM preserves these marks for round-trip fidelity:
   `[**bold comment**]{annotation-id="abc123" annotation-type=inlineComment}`
 - A bracket of the highlighted text that has no partner is escaped, as in any
   bracketed or `:span` wrapper: `[item 12\] in the list]{annotation-id=...}`
+- Keep the span when editing a page: a write whose body drops the span of an
+  open comment is refused (see [Inline Comments](#inline-comments)).
 
 ## Panels and Layouts
 
