@@ -109,6 +109,15 @@ mapping of the person's `name` and `account_id`; see
 [Reading Custom Fields](#reading-custom-fields). It is set by its `account_id`;
 see [Setting User Fields](#setting-user-fields).
 
+An account ID given in a document (`assignee_account_id`,
+`reporter_account_id`, a user field's `account_id`) is checked before anything
+is sent. It must have one of the forms Atlassian accounts use: a number, a
+colon and a UUID (`123456:00000000-0000-0000-0000-000000000000`); 24
+hexadecimal digits (`0123456789abcdef01234567`); or `qm:` followed by a Jira
+Service Management customer's ID (parts of letters, digits and `-`, separated
+by `:`). Anything else, such as a display name, is refused with that
+description.
+
 ### Confluence Frontmatter Fields
 
 | Field          | Required | Description                                                                         |
@@ -446,9 +455,9 @@ custom_fields:
 ```
 
 Find an account ID with `jira user search` (MCP: `jira_user_search`). An ID is
-checked before anything is sent, as `assignee_account_id` is: letters, digits,
-`:`, `-` and `_`, with at least one digit. A user is never looked up by display
-name. A value that gives no account ID (a display name, or a mapping with a
+checked before anything is sent, as `assignee_account_id` is (see
+[JIRA Frontmatter Fields](#jira-frontmatter-fields) for the forms), and a
+number is never one. A user is never looked up by display name. A value that gives no account ID (a display name, or a mapping with a
 `name` and no `account_id`) is refused. From `--set-field` or an MCP field map
 that is an error. From a document it is skipped with a warning, so a document
 read before account IDs were given, whose names went stale, still writes the

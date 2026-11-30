@@ -211,6 +211,20 @@ jiraiya jira write PROJ-123 --set-field "Labels=triage,backend" --dry-run
 assigned the issue) or `jira user search` finds. `""` clears the field;
 `--assignee -1` assigns automatically.
 
+Every account ID jiraiya is given is checked before anything is sent. It must
+have one of the forms Atlassian accounts use: a number, a colon and a UUID
+(`123456:00000000-0000-0000-0000-000000000000`); 24 hexadecimal digits
+(`0123456789abcdef01234567`); or `qm:` followed by a Jira Service Management
+customer's ID. Anything else, such as a display name or an email address, is
+refused with that description. The check covers `--assignee` and `--reporter`,
+a document's account IDs and user fields, `--set-field` and `jira bulk edit`,
+the watcher commands, filter shares (`user:ID`, `--user`) and `filter list
+--owner`, `jira user get` and `jira user assignable --account-id`, Confluence's
+`watcher`, `restriction` and `user get` (`--account-id`), and the MCP tools
+that take the same values. With a personal access token (Server or Data
+Center), where users have no account IDs, the command is refused for that
+reason instead.
+
 #### `--set-field`
 
 `--set-field "NAME=VALUE"` sets one field and may be repeated. It works with
@@ -615,8 +629,11 @@ jiraiya jira bulk create batch.yaml
     what the issues have; priorities, issue types and select options are named
     (any case) or given by ID, and components and versions are given by ID (or
     named, when `jira bulk fields -o yaml` lists them as `options`); rich-text
-    fields take JFM; numbers, dates (`2026-12-31`), URLs, estimates (`2h`) and
-    account IDs are taken as written. An empty VALUE (or `[]`) clears a labels,
+    fields take JFM; numbers, dates (`2026-12-31`), URLs and estimates (`2h`)
+    are taken as written. Users (the assignee, the reporter and user pickers)
+    take account IDs, alone or as `{name, account_id}` mappings as `jira read`
+    writes them, checked as [`--assignee`](#writing-issues) is; a display name is
+    refused, never looked up. An empty VALUE (or `[]`) clears a labels,
     components, versions, multi-select, number, date or user field, but not the
     reporter.
   - `--add-field NAME=VALUE` and `--remove-field NAME=VALUE` add values to, or
