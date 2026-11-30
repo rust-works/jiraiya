@@ -2791,8 +2791,9 @@ fn check_label_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The label names a request is about: each without surrounding spaces, and
-/// once however its case is written, as Confluence ignores it.
+/// The label names a request is about: each without surrounding whitespace
+/// (which no label can hold), and once however its case is written, as
+/// Confluence ignores it.
 ///
 /// Fails on the first blank name, so one bad name stops the whole request
 /// before anything is sent.
@@ -2800,7 +2801,7 @@ pub(crate) fn label_names(labels: &[String]) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
     let mut names = Vec::new();
     for label in labels {
-        let name = label.trim_matches(|c: char| c.is_ascii_whitespace());
+        let name = label.trim_matches(is_label_whitespace);
         check_label_name(name)?;
         if seen.insert(name.to_lowercase()) {
             names.push(name.to_string());
@@ -2815,19 +2816,20 @@ pub(crate) fn label_names(labels: &[String]) -> Result<Vec<String>> {
 /// refused: Confluence splits the name into several labels there.
 const LABEL_FORBIDDEN_PUNCTUATION: &str = "!#&()*.:;<>?@[]^";
 
+/// Whether Confluence counts `c` as whitespace in a label.
+///
+/// It does as Java's `Character.isWhitespace` does: the Unicode white space
+/// other than the no-break spaces (U+00A0, U+2007, U+202F) and U+0085, plus
+/// the separators U+001C to U+001F.
+fn is_label_whitespace(c: char) -> bool {
+    ('\u{1c}'..='\u{1f}').contains(&c)
+        || (c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
+}
+
 /// Whether Confluence refuses `c` in a label, leaving aside the space and the
 /// comma, at which it splits a label instead.
-///
-/// Confluence treats whitespace as Java's `Character.isWhitespace` does: the
-/// Unicode white space other than the no-break spaces (U+00A0, U+2007, U+202F)
-/// and U+0085, plus the separators U+001C to U+001F.
 fn is_forbidden_label_char(c: char) -> bool {
-    if c == ' ' {
-        return false;
-    }
-    LABEL_FORBIDDEN_PUNCTUATION.contains(c)
-        || ('\u{1c}'..='\u{1f}').contains(&c)
-        || (c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
+    c != ' ' && (LABEL_FORBIDDEN_PUNCTUATION.contains(c) || is_label_whitespace(c))
 }
 
 /// Rejects the names Confluence would not store as one label each: those it
@@ -2877,7 +2879,7 @@ fn check_labels_can_be_added(names: &[String]) -> Result<()> {
     if problems.is_empty() {
         return Ok(());
     }
-    anyhow::bail!("{}. Nothing was added.", problems.join("; "))
+    anyhow::bail!("{}. Nothing was added.", problems.join(". "))
 }
 
 /// "Invalid label name" or "Invalid label names", by how many there are.
@@ -6908,7 +6910,7 @@ mod tests {
             error,
             "Invalid label names \"two words\", \"x,y\": Confluence splits a label at spaces and \
              commas, so it would add several. Join the words with \"-\" or \"_\", or list the \
-             labels separately; Invalid label names \"inv:colon\" (has ':'), \"a&b&c.d\" (has \
+             labels separately. Invalid label names \"inv:colon\" (has ':'), \"a&b&c.d\" (has \
              '&', '.'): Confluence does not allow any of ! # & ( ) * . : ; < > ? @ [ ] ^ or \
              whitespace other than a space in a label. Nothing was added."
         );
@@ -6965,7 +6967,7 @@ mod tests {
     async fn add_labels_returns_the_names_as_stored() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
-            // Surrounding spaces and repeats are not sent.
+            // Surrounding whitespace and repeats are not sent.
             .and(wiremock::matchers::body_json(serde_json::json!([
                 {"prefix": "global", "name": "Draft"},
                 {"prefix": "global", "name": "Unlisted"}
@@ -6982,7 +6984,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let labels = [" Draft", "draft ", "Unlisted"].map(String::from);
+        let labels = [" Draft", "draft\u{3000}", "\tUnlisted\u{b}"].map(String::from);
 
         let added = ConfluenceApi::new(client)
             .add_labels("12345", &labels)
