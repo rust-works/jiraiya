@@ -20,7 +20,8 @@
 //!   URL field and in any URL an error's text, a header value or a JSON string
 //!   value names (`redact_urls_in_text`), and request/response bodies
 //!   are opt-in via `JIRAIYA_LOG_BODIES=1`, with secret-looking JSON values
-//!   redacted and each body cut to [`MAX_LOGGED_BODY_BYTES`].
+//!   redacted, every other body text given the URL redaction, and each body
+//!   cut to [`MAX_LOGGED_BODY_BYTES`].
 //! - **Never from unit tests.** Under `cfg(test)` [`record`] keeps records in
 //!   memory instead of writing the file, so the test suite cannot reach the
 //!   developer's real log (rust-works/jiraiya#225).
@@ -332,13 +333,19 @@ pub(crate) fn log_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
 /// goes to the in-memory `test_sink` instead, so a test run against mock
 /// servers cannot reach the developer's real log.
 pub fn record(entry: &LogRecord) {
-    if disabled() {
+    record_with(&SystemEnv, entry);
+}
+
+/// [`record`], reading `JIRAIYA_LOG_DISABLE` and the log file's location
+/// through an injected [`EnvSource`] (STYLE-0028).
+fn record_with(env: &impl EnvSource, entry: &LogRecord) {
+    if disabled_with(env) {
         return;
     }
     #[cfg(test)]
     test_sink::push(entry);
     #[cfg(not(test))]
-    if let Err(e) = try_record(&SystemEnv, entry) {
+    if let Err(e) = try_record(env, entry) {
         tracing::debug!("request_log: failed to append record: {e}");
     }
 }
@@ -841,9 +848,10 @@ pub fn record_http_with(
     );
 }
 
-/// [`record_http_with`], reading `JIRAIYA_LOG_DISABLE` and the header and
-/// body gates through `env` (STYLE-0028), so a test can switch them on
-/// without changing the process environment.
+/// [`record_http_with`], reading every log variable (`JIRAIYA_LOG_DISABLE`,
+/// the header and body gates, the log file) through `env` (STYLE-0028), so a
+/// test can switch headers and bodies on without changing the process
+/// environment.
 #[allow(clippy::too_many_arguments)]
 fn record_http_in(
     env: &impl EnvSource,
@@ -869,7 +877,7 @@ fn record_http_in(
     rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     rec.error = error.map(redact_urls_in_text);
     apply_extra(&mut rec, extra, env);
-    record(&rec);
+    record_with(env, &rec);
 }
 
 /// Copies `extra` onto `rec`: the principal and context always; the headers,
@@ -958,12 +966,13 @@ fn is_text_type(essence: &str) -> bool {
 }
 
 /// Replaces, in a JSON body, the value of every key that looks secret-bearing
-/// with `REDACTED`, at any depth, and gives every other string value the URL
-/// redaction ([`redact_urls_in_text`]). A body that is not JSON, or has
-/// nothing to redact, is returned unchanged.
+/// with `REDACTED`, at any depth, and gives every other string, value or key,
+/// the URL redaction ([`redact_urls_in_text`]). A body that is not JSON (an
+/// HTML or XML page, plain text, a form) gets the URL redaction as a whole.
+/// A body with nothing to redact is returned unchanged.
 fn redact_body(body: String) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return body;
+        return redact_urls_in_text(&body);
     };
     if !redact_json(&mut value) {
         return body;
@@ -972,12 +981,27 @@ fn redact_body(body: String) -> String {
 }
 
 /// Redacts secret-looking keys of `value` in place, and secret-bearing URL
-/// parameters in its other strings (rust-works/jiraiya#298), reporting whether
-/// anything was.
+/// parameters in its other strings, keys included (rust-works/jiraiya#298),
+/// reporting whether anything was.
 fn redact_json(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
             let mut redacted = false;
+            // A key can name a URL too. It is renamed before the values are
+            // looked at, so the secret-key rule sees the redacted key.
+            let renamed: Vec<(String, String)> = map
+                .keys()
+                .filter_map(|key| {
+                    let new = redact_urls_in_text(key);
+                    (new != *key).then(|| (key.clone(), new))
+                })
+                .collect();
+            for (old, new) in renamed {
+                if let Some(field) = map.remove(&old) {
+                    map.insert(new, field);
+                    redacted = true;
+                }
+            }
             for (key, field) in map.iter_mut() {
                 if sensitive_body_key(key) {
                     *field = serde_json::Value::String("REDACTED".to_string());
@@ -3014,6 +3038,39 @@ mod tests {
     }
 
     #[test]
+    fn json_keys_naming_a_url_are_redacted() {
+        let body = r#"{"https://example.atlassian.net/x?token=s3cret":{"status":200},
+            "https://example.atlassian.net/y?page=1":"https://example.atlassian.net/z?sig=s3cret"}"#;
+        let out: serde_json::Value = serde_json::from_str(&redact_body(body.to_string())).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "https://example.atlassian.net/x?token=REDACTED": {"status": 200},
+                "https://example.atlassian.net/y?page=1": "https://example.atlassian.net/z?sig=REDACTED",
+            })
+        );
+    }
+
+    #[test]
+    fn text_bodies_that_are_not_json_have_their_urls_redacted() {
+        let html = "<html><body><a href=\"https://example.atlassian.net/cb?access_token=s3cret\">here</a>\n</body></html>";
+        // A secret's value runs to the next `&`, so the markup glued to it is
+        // redacted with it: lossy, but nothing of the secret is kept.
+        assert_eq!(
+            redact_body(html.to_string()),
+            "<html><body><a href=\"https://example.atlassian.net/cb?access_token=REDACTED>\n</body></html>"
+        );
+        let text = "Moved to https://example.atlassian.net/cb#id_token=s3cret.";
+        assert_eq!(
+            redact_body(text.to_string()),
+            "Moved to https://example.atlassian.net/cb#id_token=REDACTED."
+        );
+        let benign =
+            "<p>See https://example.atlassian.net/browse/PROJ-1?focusedId=2 &amp; more</p>\n";
+        assert_eq!(redact_body(benign.to_string()), benign);
+    }
+
+    #[test]
     fn json_bodies_whose_urls_have_nothing_to_redact_are_byte_identical() {
         let body = "{ \"self\" : \"https://example.atlassian.net/rest/api/3/issue/1?expand=names\",\n  \"links\": [ \"/wiki/x#heading\", \"plain text?\" ] }";
         assert_eq!(redact_body(body.to_string()), body);
@@ -3081,6 +3138,19 @@ mod tests {
         );
         let line = serde_json::to_string(rec).unwrap();
         assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    #[test]
+    fn record_with_writes_nothing_when_the_log_is_disabled() {
+        let env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_DISABLE", "1");
+        let id = "record-with-disabled".to_string();
+        record_with(&env, &LogRecord::new(RecordKind::Http, id.clone()));
+        assert!(test_sink::records_for(&id).is_empty());
+        record_with(
+            &crate::test_support::env::MapEnv::new(),
+            &LogRecord::new(RecordKind::Http, id.clone()),
+        );
+        assert_eq!(test_sink::records_for(&id).len(), 1);
     }
 
     #[test]
