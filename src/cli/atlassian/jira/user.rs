@@ -490,11 +490,7 @@ mod tests {
     // ── user assignable ───────────────────────────────────────────
 
     fn parse_assignable(args: &[&str]) -> Result<UserAssignableCommand, clap::Error> {
-        let argv = ["user", "assignable"].iter().chain(args);
-        match UserCommand::try_parse_from(argv)?.command {
-            UserSubcommands::Assignable(cmd) => Ok(cmd),
-            _ => unreachable!("parsed another subcommand"),
-        }
+        UserAssignableCommand::try_parse_from(std::iter::once(&"assignable").chain(args))
     }
 
     fn assignable_cmd(scope: AssignableScope, output: OutputFormat) -> UserAssignableCommand {
