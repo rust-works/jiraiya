@@ -679,7 +679,8 @@ async fn report_anchor_changes(
         OnDetach::Allow => {
             warnings.push(format!(
                 "detaching {count} open inline comment{plural} from the text of {noun} {id} \
-                 ({named}); `comment reanchor` attaches one to text again"
+                 ({named}); `comment reanchor` (MCP: `confluence_comment_reanchor`) attaches \
+                 one to text again"
             ));
             Ok(warnings)
         }
@@ -2494,7 +2495,8 @@ mod tests {
             warnings,
             [
                 "detaching 1 open inline comment from the text of page 12345 (comment 101 on \
-              \"rollout plan\"); `comment reanchor` attaches one to text again"
+                 \"rollout plan\"); `comment reanchor` (MCP: `confluence_comment_reanchor`) \
+                 attaches one to text again"
             ]
         );
     }
@@ -2860,7 +2862,8 @@ mod tests {
             [
                 "inline comment 101 will highlight \"release plan\" instead of \"rollout plan\"",
                 "detaching 1 open inline comment from the text of page 12345 (comment 102 on \
-                 \"budget review\"); `comment reanchor` attaches one to text again"
+                 \"budget review\"); `comment reanchor` (MCP: `confluence_comment_reanchor`) \
+                 attaches one to text again"
             ]
         );
     }

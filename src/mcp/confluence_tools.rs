@@ -12913,8 +12913,8 @@ mod tests {
         let mut params = restore_params(Some(2), true);
         params.detach_comments = true;
         let warning = "detaching 1 open inline comment from the text of page 12345 \
-                       (comment 101 on \"pending\"); `comment reanchor` attaches one to text \
-                       again";
+                       (comment 101 on \"pending\"); `comment reanchor` (MCP: \
+                       `confluence_comment_reanchor`) attaches one to text again";
         params.restore_title = true;
         let preview = restore_text(&api, ConfluenceContentType::Page, &params)
             .await

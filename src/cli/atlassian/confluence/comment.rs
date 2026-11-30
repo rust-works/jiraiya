@@ -863,7 +863,7 @@ fn describe_added(
         }
         None => format!(
             "Added {kind} comment to {content_type} {page_id}{detail}. Confluence did not return \
-             its ID; `comment list` shows it."
+             its ID; `comment list` (MCP: `confluence_comment_list`) shows it."
         ),
     }
 }
@@ -2991,7 +2991,7 @@ mod tests {
         assert_eq!(
             describe_added_comment(None, ConfluenceContentType::Page, "12345"),
             "Added footer comment to page 12345. Confluence did not return its ID; \
-             `comment list` shows it."
+             `comment list` (MCP: `confluence_comment_list`) shows it."
         );
         let anchor = InlineAnchor {
             text: "plan".to_string(),
@@ -3001,7 +3001,8 @@ mod tests {
         assert_eq!(
             describe_added_inline_comment(None, ConfluenceContentType::Page, "12345", &anchor),
             "Added inline comment to page 12345, anchored to \"plan\" (occurrence 1 of 1). \
-             Confluence did not return its ID; `comment list` shows it."
+             Confluence did not return its ID; `comment list` (MCP: `confluence_comment_list`) \
+             shows it."
         );
     }
 

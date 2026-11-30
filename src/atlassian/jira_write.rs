@@ -394,8 +394,8 @@ async fn plan_standard_fields(
         let existing = current.status.as_deref().unwrap_or_default();
         if !status.trim().eq_ignore_ascii_case(existing) {
             plan.warnings.push(format!(
-                "`status` is read-only here and stays {}; use `jira transition` to move the \
-                 issue to {}",
+                "`status` is read-only here and stays {}; use `jira transition` (MCP: \
+                 `jira_transition`) to move the issue to {}",
                 preview_optional(existing),
                 preview_str(status)
             ));
@@ -422,7 +422,7 @@ async fn plan_standard_fields(
     } else if !reporter_changes.is_empty() {
         plan.warnings.push(format!(
             "{} {} read-only in a document, so the reporter stays {}; set it with `jira write \
-             --reporter <account ID>` (the `reporter` parameter)",
+             --reporter <account ID>` (MCP: the `reporter` parameter of `jira_write`)",
             reporter_changes.join(" and "),
             if reporter_changes.len() == 1 {
                 "is"
@@ -691,7 +691,7 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
         bail!(
             "`{key}` {id:?} is not an account ID. Give the person's display name in \
              `assignee` and remove `{key}`, or find the account ID with `jira user search` \
-             (`jira_user_search`)"
+             (MCP: `jira_user_search`)"
         );
     }
     Ok(())
@@ -1756,8 +1756,8 @@ mod tests {
         assert_eq!(
             changed.warnings,
             ["`reporter` and `reporter_account_id` are read-only in a document, so the reporter \
-              stays \"Rita Example\"; set it with `jira write --reporter <account ID>` (the \
-              `reporter` parameter)"]
+              stays \"Rita Example\"; set it with `jira write --reporter <account ID>` (MCP: \
+              the `reporter` parameter of `jira_write`)"]
         );
         // The account ID alone changed.
         let doc = document(

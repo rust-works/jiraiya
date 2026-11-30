@@ -7318,6 +7318,44 @@ mod tests {
         assert!(err.to_string().contains("400"));
     }
 
+    /// Jira wrote the worklog but its answer cannot be read: the error says to
+    /// check before trying again, naming the MCP tool (#358).
+    #[tokio::test]
+    async fn worklog_writes_with_an_unreadable_answer_name_the_mcp_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("created"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/10010"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("updated"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let options = WorklogWriteOptions::default();
+
+        let err = worklog_add_yaml(&client, "PROJ-1", "1h", None, None, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("(MCP: `jira_worklog_list`) before adding it again"),
+            "{err:#}"
+        );
+        let err = worklog_update_yaml(&client, "PROJ-1", "10010", Some("1h"), None, None, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("check it with `jira worklog list` (MCP: `jira_worklog_list`)"),
+            "{err:#}"
+        );
+    }
+
     /// The answer carries the updated worklog as Jira returned it (#318).
     #[tokio::test]
     async fn worklog_update_yaml_returns_the_updated_worklog() {
