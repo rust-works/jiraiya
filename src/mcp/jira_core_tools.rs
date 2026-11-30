@@ -2439,6 +2439,41 @@ mod tests {
         assert!(yaml.contains("PROJ-7"), "{yaml}");
     }
 
+    #[tokio::test]
+    async fn run_jira_search_query_counts_the_saved_filter_jql() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000", "name": "Bugs", "jql": "type = Bug ORDER BY key"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/approximate-count"))
+            .and(body_json(
+                serde_json::json!({"jql": "type = Bug ORDER BY key"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 12})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = run_jira_search_query(
+            &client,
+            SearchQuery::SavedFilter("10000".into()),
+            20,
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(yaml, "count: 12\n");
+    }
+
     // ── run_jira_create ────────────────────────────────────────────────────
 
     /// Builds `JiraCreateParams` for the explicit-fields (non-document) path.
