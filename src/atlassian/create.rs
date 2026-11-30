@@ -15,7 +15,7 @@ use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDoc
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_links::check_links;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
-use crate::atlassian::confluence_write::check_frontmatter_keys;
+use crate::atlassian::confluence_write::{check_frontmatter_keys, same_site};
 use crate::atlassian::custom_fields::{
     accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
 };
@@ -745,6 +745,52 @@ pub struct ResolvedConfluenceCreate {
     pub adf: ValidatedAdfDocument,
     /// Frontmatter values shadowed by an explicit override.
     pub shadowed: Vec<ShadowedField>,
+    /// What the document says about the site it came from.
+    pub site: DocumentSite,
+}
+
+/// What a document's frontmatter says about the site it came from.
+///
+/// The document is resolved before a client is built, so this is kept for the
+/// create to check against the site it is made on once that is known (see
+/// [`Self::check`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentSite {
+    /// The frontmatter `instance`, trimmed. Empty when the document does not
+    /// say.
+    pub instance: String,
+    /// The frontmatter `parent_id` the create uses: `None` when the document
+    /// has none, or an explicit parent overrides it.
+    pub parent_id: Option<String>,
+}
+
+impl DocumentSite {
+    /// Checks the document's site against `instance_url`, the site the create
+    /// is made on, before any request.
+    ///
+    /// A document from another site is refused when the create would use its
+    /// `parent_id`, since a page ID identifies a page only together with its
+    /// site (as a write refuses a document whose `page_id` is from another
+    /// site). Otherwise it is created, and the returned warning says so.
+    pub fn check(&self, instance_url: &str) -> Result<Option<String>> {
+        if self.instance.is_empty() || same_site(&self.instance, instance_url) {
+            return Ok(None);
+        }
+        if let Some(parent_id) = &self.parent_id {
+            anyhow::bail!(
+                "Refusing to create the page under parent {parent_id}: the document's `instance` \
+                 is {}, but the page is being created on {instance_url}, and a page ID names a \
+                 page only on its own site. Create it on that site, pass the parent explicitly \
+                 (`--parent`, the `parent_id` parameter over MCP), or change or remove the \
+                 `instance` and `parent_id` lines",
+                self.instance
+            );
+        }
+        Ok(Some(format!(
+            "warning: the document's `instance` is {}, but it is being created on {instance_url}",
+            self.instance
+        )))
+    }
 }
 
 /// Resolves a JFM `document` plus explicit overrides into the fields to create
@@ -868,6 +914,13 @@ pub fn resolve_confluence_create(
             )
         })?;
 
+    let site = DocumentSite {
+        instance: fm.instance.trim().to_string(),
+        parent_id: fm
+            .parent_id
+            .clone()
+            .filter(|id| override_parent.is_none() && !id.trim().is_empty()),
+    };
     let parent_id = resolve_override("parent_id", override_parent, fm.parent_id, &mut shadowed);
     // A blank frontmatter `parent_id` was let through above; it means none.
     let parent_id = match content_type {
@@ -882,6 +935,7 @@ pub fn resolve_confluence_create(
         status,
         adf,
         shadowed,
+        site,
     })
 }
 
@@ -1254,6 +1308,95 @@ mod tests {
         let r =
             resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None).unwrap();
         assert_eq!(r.parent_id.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn confluence_create_records_the_document_site() {
+        // Issue #277: what the document says about its site is kept for the
+        // check made once the client is built.
+        let doc = "---\ntype: confluence\ninstance: ' https://a.example.net '\ntitle: T\n\
+                   space_key: ENG\nparent_id: 42\n---\n\nB\n";
+        let resolve = |parent: Option<&str>, doc: &str| {
+            resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, parent)
+                .unwrap()
+                .site
+        };
+        assert_eq!(
+            resolve(None, doc),
+            DocumentSite {
+                instance: "https://a.example.net".to_string(),
+                parent_id: Some("42".to_string()),
+            }
+        );
+        // An explicit parent is not the document's.
+        assert_eq!(resolve(Some("7"), doc).parent_id, None);
+        // Nor is a blank one any parent.
+        let blank = doc.replace("parent_id: 42", "parent_id: ' '");
+        assert_eq!(resolve(None, &blank).parent_id, None);
+        // A document without frontmatter says nothing about its site.
+        assert_eq!(
+            resolve_confluence_create(
+                ConfluenceContentType::Page,
+                "B\n",
+                Some("E"),
+                Some("T"),
+                None
+            )
+            .unwrap()
+            .site,
+            DocumentSite::default()
+        );
+    }
+
+    #[test]
+    fn the_document_site_must_be_the_target_for_its_parent() {
+        let site = |instance: &str, parent: Option<&str>| DocumentSite {
+            instance: instance.to_string(),
+            parent_id: parent.map(ToString::to_string),
+        };
+        let target = "https://a.example.net";
+        // The same site, spelt differently, or no site, is silent.
+        for instance in ["", "https://a.example.net", "HTTPS://A.example.net/wiki/"] {
+            assert_eq!(site(instance, Some("42")).check(target).unwrap(), None);
+        }
+        // Another site is reported.
+        assert_eq!(
+            site("https://b.example.net", None).check(target).unwrap(),
+            Some(
+                "warning: the document's `instance` is https://b.example.net, but it is being \
+                 created on https://a.example.net"
+                    .to_string()
+            )
+        );
+        // And refused when the parent is the document's.
+        let err = site("https://b.example.net", Some("42"))
+            .check(target)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Refusing to create the page under parent 42: the document's `instance` is \
+             https://b.example.net, but the page is being created on https://a.example.net, and \
+             a page ID names a page only on its own site. Create it on that site, pass the \
+             parent explicitly (`--parent`, the `parent_id` parameter over MCP), or change or \
+             remove the `instance` and `parent_id` lines"
+        );
+    }
+
+    #[test]
+    fn confluence_create_takes_a_whole_number_title_and_space_key() {
+        // Issue #277: these failed with "invalid type: integer".
+        let doc = "---\ntype: confluence\ntitle: 2024\nspace_key: 42\n---\n\nB\n";
+        let r =
+            resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None).unwrap();
+        assert_eq!((r.title.as_str(), r.space_key.as_str()), ("2024", "42"));
+        let doc = "---\ntype: confluence\ntitle: 1.10\nspace_key: ENG\n---\n\nB\n";
+        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the `title` reads as the number 1.1, not as text"),
+            "{err:#}"
+        );
     }
 
     #[test]

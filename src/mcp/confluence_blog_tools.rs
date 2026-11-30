@@ -109,7 +109,9 @@ pub struct ConfluenceBlogCreateParams {
     #[serde(default)]
     pub title: Option<String>,
     /// Blog post body. Parsed according to `format`. Required unless
-    /// `document` is provided (and rejected when it is).
+    /// `document` is provided (and rejected when it is). The body alone: one
+    /// that opens with JFM frontmatter is refused, so pass a whole document as
+    /// `document`.
     ///
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
     /// NOT Confluence wiki markup. Full reference: MCP resource
@@ -691,6 +693,25 @@ mod tests {
                 "dry_run={dry_run}: {err:?}"
             );
         }
+        assert!(received(&server).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_refuses_frontmatter_in_content_before_any_request() {
+        // Issue #277: `content` does not read frontmatter, so it is refused
+        // rather than dropped.
+        let (server, _guard, _home) = mock_site().await;
+        let mut params = create(None);
+        params.content = Some("---\ntype: confluence\ntitle: Other\n---\n\nBody\n".to_string());
+        let err = JiraiyaServer::new()
+            .confluence_blog_create(Parameters(params))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("`content` opens with a JFM frontmatter block"),
+            "{err:?}"
+        );
         assert!(received(&server).await.is_empty());
     }
 
