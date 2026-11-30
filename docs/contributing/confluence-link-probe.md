@@ -38,8 +38,10 @@ A run takes a few seconds: three writes of about 640 links each.
 When comparing, a carriage return in a kept `href` may come back as a line
 feed, and the page's or comment's own address is recognised by its ID. A
 mismatch names the request, the `href` sent, what the row expects and what
-Confluence stored. It never prints that address, since the address names the
-site.
+Confluence stored. The probe's output may be read in a public workflow log,
+so it never prints the page's or the comment's own address or ID, and names
+the page by its title. GitHub masks the site's address and the space key,
+both secrets, anywhere else they appear.
 
 ## Running it locally
 
