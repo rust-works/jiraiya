@@ -1,14 +1,18 @@
 //! Saved JIRA filters (`/rest/api/3/filter`): listing, reading, creating,
 //! updating, deleting and favouriting them.
 //!
-//! A new filter gets the account's default share scope; its share permissions
-//! are managed in [`super::jira_filter_share`].
+//! A new filter gets the account's default share scope unless it is created
+//! with share permissions. A filter's shares and edit permissions can be set
+//! here as whole lists, or changed one at a time in
+//! [`super::jira_filter_share`].
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_filter_share::{FilterSharePermission, SharePermissionEntry};
+use crate::atlassian::jira_filter_share::{
+    FilterSharePermission, FilterShareSpec, SharePermissionEntry, ShareResolver,
+};
 use crate::atlassian::request_url::{path_segment, query_value};
 
 /// Filters requested per page of `GET /rest/api/3/filter/search`.
@@ -87,13 +91,23 @@ pub struct FilterUpdate {
     pub jql: Option<String>,
     /// New description (empty clears it).
     pub description: Option<String>,
+    /// Who the filter is shared with, replacing every current share (empty:
+    /// only its owner and editors).
+    pub share_permissions: Option<Vec<FilterShareSpec>>,
+    /// Who besides its owner can edit the filter, replacing every current
+    /// edit permission (empty: only its owner).
+    pub edit_permissions: Option<Vec<FilterShareSpec>>,
 }
 
 impl FilterUpdate {
     /// True when no field would change.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.jql.is_none() && self.description.is_none()
+        self.name.is_none()
+            && self.jql.is_none()
+            && self.description.is_none()
+            && self.share_permissions.is_none()
+            && self.edit_permissions.is_none()
     }
 }
 
@@ -277,7 +291,8 @@ impl AtlassianClient {
         Ok(entry.into())
     }
 
-    /// Creates a filter (`POST /rest/api/3/filter`). It gets the account's
+    /// Creates a filter (`POST /rest/api/3/filter`), shared with `shares`
+    /// and editable by `editors`. Without `shares` it gets the account's
     /// default share scope.
     pub async fn create_filter(
         &self,
@@ -285,6 +300,8 @@ impl AtlassianClient {
         jql: &str,
         description: Option<&str>,
         favourite: bool,
+        shares: &[FilterShareSpec],
+        editors: &[FilterShareSpec],
     ) -> Result<JiraFilter> {
         let url = format!("{}/rest/api/3/filter", self.instance_url());
         let mut body = serde_json::json!({ "name": name, "jql": jql });
@@ -293,6 +310,15 @@ impl AtlassianClient {
         }
         if favourite {
             body["favourite"] = serde_json::Value::Bool(true);
+        }
+        let mut resolver = ShareResolver::new(self);
+        if !editors.is_empty() {
+            body["editPermissions"] =
+                serde_json::Value::Array(resolver.edit_inputs(editors).await?);
+        }
+        if !shares.is_empty() {
+            body["sharePermissions"] =
+                serde_json::Value::Array(resolver.share_inputs(shares).await?);
         }
         let response = self.post_json(&url, &body).await?;
         let entry: FilterEntry = Self::parse_json(
@@ -304,14 +330,14 @@ impl AtlassianClient {
     }
 
     /// Updates a filter (`PUT /rest/api/3/filter/{id}`), sending only the
-    /// fields `update` sets; Jira keeps the others. Only the owner can update
-    /// a filter.
+    /// fields `update` sets; Jira keeps the others. A share or edit list
+    /// replaces the filter's current one. Only the owner can update a filter.
     pub async fn update_filter(
         &self,
         filter_id: &str,
         update: &FilterUpdate,
     ) -> Result<JiraFilter> {
-        let url = self.filter_url(filter_id)?;
+        self.filter_url(filter_id)?;
         let mut body = serde_json::Map::new();
         for (key, value) in [
             ("name", &update.name),
@@ -322,14 +348,39 @@ impl AtlassianClient {
                 body.insert(key.to_string(), serde_json::Value::String(v.clone()));
             }
         }
-        let response = self
-            .put_json(&url, &serde_json::Value::Object(body))
-            .await?;
-        let entry: FilterEntry = Self::parse_json(
-            Self::ensure_success(response).await?,
+        let mut resolver = ShareResolver::new(self);
+        if let Some(editors) = &update.edit_permissions {
+            body.insert(
+                "editPermissions".to_string(),
+                serde_json::Value::Array(resolver.edit_inputs(editors).await?),
+            );
+        }
+        if let Some(shares) = &update.share_permissions {
+            body.insert(
+                "sharePermissions".to_string(),
+                serde_json::Value::Array(resolver.share_inputs(shares).await?),
+            );
+        }
+        self.put_filter(
+            filter_id,
+            &serde_json::Value::Object(body),
             "Failed to parse filter update response",
         )
-        .await?;
+        .await
+    }
+
+    /// Sends `body` with `PUT /rest/api/3/filter/{id}` and returns the
+    /// filter as Jira now has it.
+    pub(crate) async fn put_filter(
+        &self,
+        filter_id: &str,
+        body: &serde_json::Value,
+        context: &'static str,
+    ) -> Result<JiraFilter> {
+        let url = self.filter_url(filter_id)?;
+        let response = self.put_json(&url, body).await?;
+        let entry: FilterEntry =
+            Self::parse_json(Self::ensure_success(response).await?, context).await?;
         Ok(entry.into())
     }
 
@@ -694,7 +745,7 @@ mod tests {
             .mount(&server)
             .await;
         let filter = client(&server)
-            .create_filter("Bugs", "type = Bug", Some("Open bugs"), true)
+            .create_filter("Bugs", "type = Bug", Some("Open bugs"), true, &[], &[])
             .await
             .unwrap();
         assert_eq!(filter.id, "10000");
@@ -713,7 +764,7 @@ mod tests {
             .mount(&server)
             .await;
         client(&server)
-            .create_filter("Bugs", "type = Bug", None, false)
+            .create_filter("Bugs", "type = Bug", None, false, &[], &[])
             .await
             .unwrap();
     }
@@ -730,7 +781,7 @@ mod tests {
             .mount(&server)
             .await;
         let err = client(&server)
-            .create_filter("Bugs", "type = Bug", None, false)
+            .create_filter("Bugs", "type = Bug", None, false, &[], &[])
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("same name"));
@@ -775,6 +826,7 @@ mod tests {
             name: Some("Renamed".to_string()),
             jql: Some("type = Story".to_string()),
             description: Some(String::new()),
+            ..FilterUpdate::default()
         };
         assert!(!update.is_empty());
         client(&server)
@@ -786,6 +838,142 @@ mod tests {
     #[test]
     fn filter_update_default_is_empty() {
         assert!(FilterUpdate::default().is_empty());
+        for update in [
+            FilterUpdate {
+                share_permissions: Some(vec![]),
+                ..FilterUpdate::default()
+            },
+            FilterUpdate {
+                edit_permissions: Some(vec![]),
+                ..FilterUpdate::default()
+            },
+        ] {
+            assert!(!update.is_empty(), "{update:?}");
+        }
+    }
+
+    /// Mounts `GET /rest/api/3/project/PROJ`, expected once.
+    async fn mount_project(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10001",
+                "key": "PROJ",
+                "roles": {
+                    "Developers": "https://example.atlassian.net/rest/api/3/project/10001/role/10100"
+                }
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn create_filter_sends_shares_and_editors() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(serde_json::json!({
+                "name": "Bugs",
+                "jql": "type = Bug",
+                "sharePermissions": [
+                    {"type": "project", "project": {"id": "10001"}},
+                    {"type": "authenticated"}
+                ],
+                "editPermissions": [
+                    {"type": "projectRole", "project": {"id": "10001"}, "role": {"id": "10100"}},
+                    {"type": "user", "user": {"accountId": "acc-2"}}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .create_filter(
+                "Bugs",
+                "type = Bug",
+                None,
+                false,
+                &[
+                    FilterShareSpec::Project {
+                        project: "PROJ".to_string(),
+                        role: None,
+                    },
+                    FilterShareSpec::Authenticated,
+                ],
+                &[
+                    FilterShareSpec::Project {
+                        project: "PROJ".to_string(),
+                        role: Some("Developers".to_string()),
+                    },
+                    FilterShareSpec::User("acc-2".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_filter_refuses_everyone_as_an_editor_before_any_request() {
+        let err = AtlassianClient::new("http://127.0.0.1:1", "u", "t")
+            .unwrap()
+            .create_filter(
+                "Bugs",
+                "type = Bug",
+                None,
+                false,
+                &[],
+                &[FilterShareSpec::Global],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Edit permissions go to"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_filter_replaces_shares_and_editors() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({
+                "sharePermissions": [{"type": "group", "group": {"groupId": "g-1"}}],
+                "editPermissions": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let update = FilterUpdate {
+            share_permissions: Some(vec![FilterShareSpec::GroupId("g-1".to_string())]),
+            edit_permissions: Some(vec![]),
+            ..FilterUpdate::default()
+        };
+        client(&server)
+            .update_filter("10000", &update)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_filter_checks_the_filter_id_before_resolving_projects() {
+        let update = FilterUpdate {
+            share_permissions: Some(vec![FilterShareSpec::Project {
+                project: "PROJ".to_string(),
+                role: None,
+            }]),
+            ..FilterUpdate::default()
+        };
+        let err = AtlassianClient::new("http://127.0.0.1:1", "u", "t")
+            .unwrap()
+            .update_filter("1/2", &update)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Invalid filter ID"), "{err}");
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! `jira filter share`: who a saved JIRA filter is shared with, and your
-//! default share scope for new filters.
+//! `jira filter share`: who a saved JIRA filter is shared with or editable
+//! by, and your default share scope for new filters.
 
 use anyhow::Result;
 use clap::{ArgGroup, Parser, Subcommand};
@@ -25,11 +25,11 @@ pub struct ShareCommand {
 /// Filter share subcommands.
 #[derive(Subcommand)]
 pub enum ShareSubcommands {
-    /// Lists who a filter is shared with (mirrors the `jira_filter_share_list` MCP tool).
+    /// Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool).
     List(ShareListCommand),
-    /// Shares a filter with a project, project role, group, user, every logged-in user or everyone (mirrors the `jira_filter_share_add` MCP tool).
+    /// Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool).
     Add(ShareAddCommand),
-    /// Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool).
+    /// Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool).
     Remove(ShareRemoveCommand),
     /// Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool).
     Default(ShareDefaultCommand),
@@ -61,11 +61,15 @@ impl ShareCommand {
     }
 }
 
-/// Lists a filter's share permissions.
+/// Lists a filter's share permissions, or its edit permissions.
 #[derive(Parser)]
 pub struct ShareListCommand {
     /// Filter ID (from `filter list`).
     pub filter_id: String,
+
+    /// Lists who besides the owner can edit the filter instead.
+    #[arg(long)]
+    pub edit: bool,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -81,16 +85,21 @@ impl ShareListCommand {
     /// Runs against an injected client result (issue #950 DI seam).
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
-        let shares = client.get_filter_share_permissions(&self.filter_id).await?;
+        let shares = if self.edit {
+            client.get_filter_edit_permissions(&self.filter_id).await?
+        } else {
+            client.get_filter_share_permissions(&self.filter_id).await?
+        };
         if output_as(&shares, &self.output)? {
             return Ok(());
         }
-        print_shares(&shares, &mut std::io::stdout())
+        print_shares(&shares, self.edit, &mut std::io::stdout())
     }
 }
 
 /// Shares a filter with one project, project role, group or user, with every
-/// logged-in user, or with everyone. Only the filter's owner can.
+/// logged-in user, or with everyone; or, with `--edit`, lets one project,
+/// project role, group or user edit it. Only the filter's owner can.
 #[derive(Parser)]
 #[command(group(
     ArgGroup::new("target")
@@ -134,7 +143,11 @@ pub struct ShareAddCommand {
     #[arg(long)]
     pub global: bool,
 
-    /// Output format of the filter's share permissions afterwards.
+    /// Lets the target edit the filter (and so see it) instead of only see it.
+    #[arg(long, conflicts_with_all = ["authenticated", "global"])]
+    pub edit: bool,
+
+    /// Output format of the filter's share (or edit) permissions afterwards.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
 }
@@ -149,13 +162,19 @@ impl ShareAddCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
         let spec = self.spec();
-        let shares = client
-            .add_filter_share_permission(&self.filter_id, &spec)
-            .await?;
+        let shares = if self.edit {
+            client
+                .add_filter_edit_permission(&self.filter_id, &spec)
+                .await?
+        } else {
+            client
+                .add_filter_share_permission(&self.filter_id, &spec)
+                .await?
+        };
         if output_as(&shares, &self.output)? {
             return Ok(());
         }
-        print_added(&shares, &mut std::io::stdout())
+        print_added(&shares, self.edit, &mut std::io::stdout())
     }
 
     /// The target the flags name. Clap requires exactly one, and `--role`
@@ -180,15 +199,21 @@ impl ShareAddCommand {
     }
 }
 
-/// Removes one of a filter's share permissions. Only the filter's owner can.
+/// Removes one of a filter's share permissions, or with `--edit` one of its
+/// edit permissions. Only the filter's owner can.
 #[derive(Parser)]
 pub struct ShareRemoveCommand {
     /// Filter ID (from `filter list`).
     pub filter_id: String,
 
-    /// Share permission ID (from `filter share list`). Jira renumbers a
-    /// filter's share permissions whenever they change.
+    /// Share permission ID (from `filter share list`), or edit permission ID
+    /// with `--edit` (from `filter share list --edit`). Jira renumbers a
+    /// filter's permissions whenever they change.
     pub permission_id: String,
+
+    /// Removes an edit permission instead of a share.
+    #[arg(long)]
+    pub edit: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -217,20 +242,28 @@ impl ShareRemoveCommand {
 
     /// Inner form taking explicit client and IO handles, for unit tests.
     ///
-    /// Reads the filter's current share permissions first: Jira answers a
-    /// delete of an ID the filter does not have with success, so a stale ID
-    /// would otherwise report a removal that never happened.
+    /// Reads the filter's current permissions first: Jira answers a delete of
+    /// a share ID the filter does not have with success, so a stale ID would
+    /// otherwise report a removal that never happened.
     async fn execute_with_io(
         self,
         client: &AtlassianClient,
         reader: &mut (dyn std::io::BufRead + Send),
         writer: &mut (dyn std::io::Write + Send),
     ) -> Result<()> {
-        let permission = client
-            .find_filter_share_permission(&self.filter_id, &self.permission_id)
-            .await?;
+        let (permission, noun) = if self.edit {
+            let found = client
+                .find_filter_edit_permission(&self.filter_id, &self.permission_id)
+                .await?;
+            (found, "edit permission")
+        } else {
+            let found = client
+                .find_filter_share_permission(&self.filter_id, &self.permission_id)
+                .await?;
+            (found, "share")
+        };
         let what = format!(
-            "share {} ({}) from filter {}",
+            "{noun} {} ({}) from filter {}",
             permission.id,
             permission.describe(),
             self.filter_id
@@ -253,24 +286,33 @@ impl ShareRemoveCommand {
                 GuardOutcome::Proceed => {}
             }
             // A change to the filter's shares while the prompt waited
-            // renumbers them, so the ID may now name another share.
-            let current = client
-                .find_filter_share_permission(&self.filter_id, &self.permission_id)
-                .await?;
-            if !current.same_share(&permission) {
-                anyhow::bail!(
-                    "Filter {}'s shares changed while waiting: share {} is now {}. Nothing was \
-                     removed; list them again for the current IDs.",
-                    self.filter_id,
-                    self.permission_id,
-                    current.describe()
-                );
+            // renumbers them, so the ID may now name another share. Removing
+            // an edit permission makes this check itself.
+            if !self.edit {
+                let current = client
+                    .find_filter_share_permission(&self.filter_id, &self.permission_id)
+                    .await?;
+                if !current.same_share(&permission) {
+                    anyhow::bail!(
+                        "Filter {}'s shares changed while waiting: share {} is now {}. Nothing \
+                         was removed; list them again for the current IDs.",
+                        self.filter_id,
+                        self.permission_id,
+                        current.describe()
+                    );
+                }
             }
         }
 
-        client
-            .delete_filter_share_permission(&self.filter_id, &self.permission_id)
-            .await?;
+        if self.edit {
+            client
+                .remove_filter_edit_permission(&self.filter_id, &permission)
+                .await?;
+        } else {
+            client
+                .delete_filter_share_permission(&self.filter_id, &self.permission_id)
+                .await?;
+        }
         writeln!(writer, "Removed {what}.")?;
         Ok(())
     }
@@ -321,14 +363,22 @@ impl JsonlSerialize for DefaultShareScope {
     }
 }
 
-/// Prints a filter's share permissions after one was added.
-fn print_added(shares: &FilterShareList, out: &mut dyn std::io::Write) -> Result<()> {
-    writeln!(
-        out,
-        "Shared filter {}. Its share permissions are now:",
-        shares.filter_id
-    )?;
-    print_shares(shares, out)
+/// Prints a filter's share (or edit) permissions after one was added.
+fn print_added(shares: &FilterShareList, edit: bool, out: &mut dyn std::io::Write) -> Result<()> {
+    if edit {
+        writeln!(
+            out,
+            "Changed who can edit filter {}. Its edit permissions are now:",
+            shares.filter_id
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Shared filter {}. Its share permissions are now:",
+            shares.filter_id
+        )?;
+    }
+    print_shares(shares, edit, out)
 }
 
 /// Prints the default share scope, saying whether it was just set.
@@ -346,14 +396,19 @@ fn print_default_scope(
     Ok(())
 }
 
-/// Prints share permissions as a table of ID and who they share with.
-fn print_shares(shares: &FilterShareList, out: &mut dyn std::io::Write) -> Result<()> {
+/// Prints share (or edit) permissions as a table of ID and who they share
+/// with (or who can edit).
+fn print_shares(shares: &FilterShareList, edit: bool, out: &mut dyn std::io::Write) -> Result<()> {
     if shares.permissions.is_empty() {
-        writeln!(
-            out,
-            "Filter {} is not shared: only its owner can see it.",
-            shares.filter_id
-        )?;
+        if edit {
+            writeln!(out, "Only the owner can edit filter {}.", shares.filter_id)?;
+        } else {
+            writeln!(
+                out,
+                "Filter {} is not shared: only its owner and editors can see it.",
+                shares.filter_id
+            )?;
+        }
         return Ok(());
     }
     let id_width = shares
@@ -363,7 +418,8 @@ fn print_shares(shares: &FilterShareList, out: &mut dyn std::io::Write) -> Resul
         .max()
         .unwrap_or(0)
         .max("ID".len());
-    writeln!(out, "{:<id_width$}  SHARED WITH", "ID")?;
+    let header = if edit { "EDITABLE BY" } else { "SHARED WITH" };
+    writeln!(out, "{:<id_width$}  {header}", "ID")?;
     for p in &shares.permissions {
         writeln!(out, "{:<id_width$}  {}", p.id, p.describe())?;
     }
@@ -487,7 +543,7 @@ mod tests {
     #[test]
     fn print_shares_lists_each_permission() {
         let mut out = Vec::new();
-        print_shares(&sample_shares(), &mut out).unwrap();
+        print_shares(&sample_shares(), false, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "ID     SHARED WITH\n\
@@ -499,13 +555,13 @@ mod tests {
     #[test]
     fn print_added_heads_the_table() {
         let mut out = Vec::new();
-        print_added(&sample_shares(), &mut out).unwrap();
+        print_added(&sample_shares(), false, &mut out).unwrap();
         assert!(String::from_utf8(out).unwrap().starts_with(
             "Shared filter 10000. Its share permissions are now:\nID     SHARED WITH\n"
         ));
         use crate::test_support::failing_io::assert_every_write_failure_propagates;
         let shares = sample_shares();
-        assert_every_write_failure_propagates(|out| print_added(&shares, out));
+        assert_every_write_failure_propagates(|out| print_added(&shares, false, out));
     }
 
     #[test]
@@ -516,12 +572,13 @@ mod tests {
                 filter_id: "10000".to_string(),
                 permissions: vec![],
             },
+            false,
             &mut out,
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Filter 10000 is not shared: only its owner can see it.\n"
+            "Filter 10000 is not shared: only its owner and editors can see it.\n"
         );
     }
 
@@ -529,12 +586,12 @@ mod tests {
     fn print_shares_propagates_every_write_failure() {
         use crate::test_support::failing_io::assert_every_write_failure_propagates;
         let shares = sample_shares();
-        assert_every_write_failure_propagates(|out| print_shares(&shares, out));
+        assert_every_write_failure_propagates(|out| print_shares(&shares, false, out));
         let empty = FilterShareList {
             filter_id: "1".to_string(),
             permissions: vec![],
         };
-        assert_every_write_failure_propagates(|out| print_shares(&empty, out));
+        assert_every_write_failure_propagates(|out| print_shares(&empty, false, out));
     }
 
     #[test]
@@ -649,6 +706,7 @@ mod tests {
         ShareRemoveCommand {
             filter_id: "10000".to_string(),
             permission_id: permission_id.to_string(),
+            edit: false,
             force,
             dry_run,
         }
@@ -906,5 +964,195 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "no credentials");
+    }
+
+    /// Mounts `GET /rest/api/3/filter/10000` with `edit` as its edit
+    /// permissions, expected `times` times.
+    async fn mount_filter_edits(server: &MockServer, edit: serde_json::Value, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "name": "Bugs",
+                "editPermissions": edit
+            })))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts a `PUT /rest/api/3/filter/10000` expecting `edit` as its edit
+    /// permissions, expected `times` times.
+    async fn mount_put_edits(server: &MockServer, edit: serde_json::Value, times: u64) {
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({ "editPermissions": edit })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "name": "Bugs",
+                "editPermissions": [project_share_json(11)]
+            })))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn list_edit_reads_the_filters_edit_permissions() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([role_share_json(9)]), 2).await;
+        for args in [
+            ["list", "10000", "--edit"].as_slice(),
+            ["list", "10000", "--edit", "-o", "json"].as_slice(),
+        ] {
+            parse(args)
+                .unwrap()
+                .execute_with(client_for(&server))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn print_shares_and_added_name_edit_permissions() {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        let mut out = Vec::new();
+        print_added(&sample_shares(), true, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Changed who can edit filter 10000. Its edit permissions are now:\n\
+             ID     EDITABLE BY\n\
+             7      project PROJ\n\
+             20002  project PROJ, role Developers\n"
+        );
+        let mut out = Vec::new();
+        let empty = FilterShareList {
+            filter_id: "10000".to_string(),
+            permissions: vec![],
+        };
+        print_shares(&empty, true, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Only the owner can edit filter 10000.\n"
+        );
+        assert_every_write_failure_propagates(|out| print_added(&sample_shares(), true, out));
+        assert_every_write_failure_propagates(|out| print_shares(&empty, true, out));
+    }
+
+    #[test]
+    fn add_edit_refuses_everyone_and_every_logged_in_user() {
+        for target in ["--authenticated", "--global"] {
+            let err = parse_add(&[target, "--edit"]).err().expect("conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[tokio::test]
+    async fn add_edit_writes_back_the_edit_permissions() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([project_share_json(7)]), 2).await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([
+                {"type": "project", "project": {"id": "10001"}},
+                {"type": "group", "group": {"name": "devs"}}
+            ]),
+            2,
+        )
+        .await;
+        for output in ["table", "yaml"] {
+            parse(&["add", "10000", "--group", "devs", "--edit", "-o", output])
+                .unwrap()
+                .execute_with(client_for(&server))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn remove_edit_command(force: bool, dry_run: bool) -> ShareRemoveCommand {
+        ShareRemoveCommand {
+            edit: true,
+            ..remove_command("9", force, dry_run)
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_edit_with_force_writes_back_the_rest() {
+        let server = MockServer::start().await;
+        mount_filter_edits(
+            &server,
+            serde_json::json!([project_share_json(7), role_share_json(9)]),
+            2,
+        )
+        .await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "project", "project": {"id": "10001"}}]),
+            1,
+        )
+        .await;
+        parse(&["remove", "10000", "9", "--edit", "--force"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_edit_prompt_yes_names_the_edit_permission() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([role_share_json(9)]), 2).await;
+        mount_put_edits(&server, serde_json::json!([]), 1).await;
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        remove_edit_command(false, false)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Remove edit permission 9 (project PROJ, role Developers) from filter 10000? [y/N] \
+             Removed edit permission 9 (project PROJ, role Developers) from filter 10000.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_edit_prompt_no_and_dry_run_write_nothing() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([role_share_json(9)]), 2).await;
+        mount_put_edits(&server, serde_json::json!([]), 0).await;
+        let mut input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        remove_edit_command(false, false)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap();
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut output = Vec::<u8>::new();
+        remove_edit_command(true, true)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Would remove edit permission 9 (project PROJ, role Developers) from filter 10000.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_edit_refuses_a_stale_id() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([]), 1).await;
+        mount_put_edits(&server, serde_json::json!([]), 0).await;
+        let err = parse(&["remove", "10000", "9", "--edit", "--force"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Filter 10000 has no edit permission 9."),
+            "{err}"
+        );
     }
 }

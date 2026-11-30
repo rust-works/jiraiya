@@ -2342,12 +2342,12 @@ Usage: filter <COMMAND>
 Commands:
   list         Lists saved filters: all visible ones, yours, or your favourites (mirrors the `jira_filter_list` MCP tool)
   show         Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool)
-  create       Creates a filter (mirrors the `jira_filter_create` MCP tool)
-  update       Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+  create       Creates a filter, optionally already shared (mirrors the `jira_filter_create` MCP tool)
+  update       Changes a filter's name, JQL, description, shares or editors (mirrors the `jira_filter_update` MCP tool)
   delete       Deletes a filter (mirrors the `jira_filter_delete` MCP tool)
   favourite    Adds a filter to your favourites (mirrors the `jira_filter_favourite` MCP tool)
   unfavourite  Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool)
-  share        Lists, adds and removes who a filter is shared with, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
+  share        Lists, adds and removes who a filter is shared with or editable by, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2356,9 +2356,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter create - Creates a filter (mirrors the `jira_filter_create` MCP tool)
+jiraiya jira filter create - Creates a filter, optionally already shared (mirrors the `jira_filter_create` MCP tool)
 
-Creates a filter (mirrors the `jira_filter_create` MCP tool)
+Creates a filter, optionally already shared (mirrors the `jira_filter_create` MCP tool)
 
 Usage: create [OPTIONS] --name <NAME> --jql <JQL>
 
@@ -2367,6 +2367,8 @@ Options:
       --jql <JQL>                  The filter's JQL query
       --description <DESCRIPTION>  Filter description
       --favourite                  Also adds the filter to your favourites
+      --share <SPEC>               Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more
+      --editor <SPEC>              Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more
   -h, --help                       Print help
 
 
@@ -2422,16 +2424,16 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter share - Lists, adds and removes who a filter is shared with, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
+jiraiya jira filter share - Lists, adds and removes who a filter is shared with or editable by, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
 
-Lists, adds and removes who a filter is shared with, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
+Lists, adds and removes who a filter is shared with or editable by, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools)
 
 Usage: share <COMMAND>
 
 Commands:
-  list     Lists who a filter is shared with (mirrors the `jira_filter_share_list` MCP tool)
-  add      Shares a filter with a project, project role, group, user, every logged-in user or everyone (mirrors the `jira_filter_share_add` MCP tool)
-  remove   Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool)
+  list     Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool)
+  add      Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
+  remove   Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
   default  Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool)
   help     Print this message or the help of the given subcommand(s)
 
@@ -2441,9 +2443,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter share add - Shares a filter with a project, project role, group, user, every logged-in user or everyone (mirrors the `jira_filter_share_add` MCP tool)
+jiraiya jira filter share add - Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
 
-Shares a filter with a project, project role, group, user, every logged-in user or everyone (mirrors the `jira_filter_share_add` MCP tool)
+Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
 
 Usage: add [OPTIONS] <--project <KEY>|--group <NAME>|--group-id <ID>|--user <ACCOUNT_ID>|--authenticated|--global> <FILTER_ID>
 
@@ -2458,7 +2460,8 @@ Options:
       --user <ACCOUNT_ID>  Shares with this user (an account ID, from `jira user search`)
       --authenticated      Shares with every logged-in user
       --global             Shares with everyone, including anonymous users (most sites refuse it)
-  -o, --output <OUTPUT>    Output format of the filter's share permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl]
+      --edit               Lets the target edit the filter (and so see it) instead of only see it
+  -o, --output <OUTPUT>    Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help               Print help (see more with '--help')
 
 
@@ -2478,9 +2481,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter share list - Lists who a filter is shared with (mirrors the `jira_filter_share_list` MCP tool)
+jiraiya jira filter share list - Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool)
 
-Lists who a filter is shared with (mirrors the `jira_filter_share_list` MCP tool)
+Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool)
 
 Usage: list [OPTIONS] <FILTER_ID>
 
@@ -2488,23 +2491,25 @@ Arguments:
   <FILTER_ID>  Filter ID (from `filter list`)
 
 Options:
+      --edit             Lists who besides the owner can edit the filter instead
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
 
-jiraiya jira filter share remove - Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool)
+jiraiya jira filter share remove - Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
 
-Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool)
+Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
 
 Usage: remove [OPTIONS] <FILTER_ID> <PERMISSION_ID>
 
 Arguments:
   <FILTER_ID>      Filter ID (from `filter list`)
-  <PERMISSION_ID>  Share permission ID (from `filter share list`). Jira renumbers a filter's share permissions whenever they change
+  <PERMISSION_ID>  Share permission ID (from `filter share list`), or edit permission ID with `--edit` (from `filter share list --edit`). Jira renumbers a filter's permissions whenever they change
 
 Options:
+      --edit     Removes an edit permission instead of a share
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be removed without changing anything
   -h, --help     Print help
@@ -2543,9 +2548,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter update - Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+jiraiya jira filter update - Changes a filter's name, JQL, description, shares or editors (mirrors the `jira_filter_update` MCP tool)
 
-Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool)
+Changes a filter's name, JQL, description, shares or editors (mirrors the `jira_filter_update` MCP tool)
 
 Usage: update [OPTIONS] <FILTER_ID>
 
@@ -2556,6 +2561,10 @@ Options:
       --name <NAME>                New filter name
       --jql <JQL>                  New JQL query
       --description <DESCRIPTION>  New description; an empty string clears it
+      --share <SPEC>               Shares the filter with SPEC, replacing every current share: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more
+      --private                    Removes every share, so only the owner and editors can see the filter
+      --editor <SPEC>              Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more
+      --no-editors                 Removes every editor, so only the owner can edit the filter
   -h, --help                       Print help
 
 

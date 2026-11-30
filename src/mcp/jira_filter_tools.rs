@@ -13,6 +13,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
+use super::jira_filter_share_tools::{share_specs, FilterShareTarget};
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
@@ -70,6 +71,14 @@ pub struct FilterCreateParams {
     /// Also adds the filter to your favourites. Defaults to false.
     #[serde(default)]
     pub favourite: bool,
+    /// Who to share the new filter with. Omit (or `[]`) for your default
+    /// share scope.
+    #[serde(default)]
+    pub share: Vec<FilterShareTarget>,
+    /// Who besides you can edit the new filter (projects, roles, groups or
+    /// users).
+    #[serde(default)]
+    pub editors: Vec<FilterShareTarget>,
 }
 
 /// Parameters for the `jira_filter_update` tool.
@@ -86,6 +95,15 @@ pub struct FilterUpdateParams {
     /// New description; an empty string clears it. Omit to leave unchanged.
     #[serde(default)]
     pub description: Option<String>,
+    /// Who to share the filter with, replacing every current share; `[]`
+    /// removes them all. Omit to leave unchanged.
+    #[serde(default)]
+    pub share: Option<Vec<FilterShareTarget>>,
+    /// Who besides the owner can edit the filter (projects, roles, groups or
+    /// users), replacing every current editor; `[]` removes them all. Omit to
+    /// leave unchanged.
+    #[serde(default)]
+    pub editors: Option<Vec<FilterShareTarget>>,
 }
 
 /// Parameters for the `jira_filter_delete` tool.
@@ -144,12 +162,16 @@ pub(crate) async fn filter_create_yaml(
     client: &AtlassianClient,
     params: &FilterCreateParams,
 ) -> Result<String> {
+    let shares = share_specs("share", Some(&params.share))?.unwrap_or_default();
+    let editors = share_specs("editors", Some(&params.editors))?.unwrap_or_default();
     let filter = client
         .create_filter(
             &params.name,
             &params.jql,
             params.description.as_deref(),
             params.favourite,
+            &shares,
+            &editors,
         )
         .await?;
     serde_norway::to_string(&filter).context("Failed to serialize filter as YAML")
@@ -160,13 +182,16 @@ pub(crate) async fn filter_update_yaml(
     params: FilterUpdateParams,
 ) -> Result<String> {
     let update = FilterUpdate {
+        share_permissions: share_specs("share", params.share.as_deref())?,
+        edit_permissions: share_specs("editors", params.editors.as_deref())?,
         name: params.name,
         jql: params.jql,
         description: params.description,
     };
     if update.is_empty() {
         return Err(anyhow!(
-            "Nothing to update: supply at least one of `name`, `jql` or `description`."
+            "Nothing to update: supply at least one of `name`, `jql`, `description`, `share` or \
+             `editors`."
         ));
     }
     let filter = client.update_filter(&params.filter_id, &update).await?;
@@ -239,7 +264,8 @@ impl JiraiyaServer {
     /// Tool: get one saved filter.
     #[tool(
         description = "Get one saved JIRA filter by `filter_id`: name, description, JQL, owner, \
-                       whether it is a favourite, and its URL. Returns YAML. Mirrors \
+                       whether it is a favourite, its URL, who it is shared with and who else \
+                       can edit it. Returns YAML. Mirrors \
                        `jiraiya jira filter show`.",
         annotations(
             title = "Get Jira filter",
@@ -265,8 +291,12 @@ impl JiraiyaServer {
     /// Tool: create a saved filter.
     #[tool(
         description = "Create a saved JIRA filter from `name` (unique among your filters) and \
-                       `jql`, with optional `description` and `favourite: true`. It gets your \
-                       account's default share scope. Returns YAML for the new filter. Mirrors \
+                       `jql`, with optional `description` and `favourite: true`. `share` lists \
+                       who to share it with and `editors` who else can edit it, each entry \
+                       shaped like `jira_filter_share_add`'s target (`project` with an optional \
+                       `role`, `group`, `group_id`, `account_id`, and for `share` also \
+                       `authenticated` or `global`). Without `share` it gets your default \
+                       share scope. Returns YAML for the new filter. Mirrors \
                        `jiraiya jira filter create`.",
         annotations(
             title = "Create Jira filter",
@@ -291,9 +321,11 @@ impl JiraiyaServer {
 
     /// Tool: update a saved filter.
     #[tool(
-        description = "Change a saved JIRA filter's `name`, `jql` and/or `description` (by \
-                       `filter_id`; supply at least one; the others are kept). Only the owner \
-                       can. Returns YAML for the updated filter. Mirrors \
+        description = "Change a saved JIRA filter's `name`, `jql`, `description`, `share` and/or \
+                       `editors` (by `filter_id`; supply at least one; the others are kept). \
+                       `share` and `editors` take targets as `jira_filter_create` does and \
+                       replace the filter's current shares or editors; `[]` removes them all. \
+                       Only the owner can. Returns YAML for the updated filter. Mirrors \
                        `jiraiya jira filter update`.",
         annotations(
             title = "Update Jira filter",
@@ -550,6 +582,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filter_create_yaml_sends_share_and_editors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(serde_json::json!({
+                "name": "Bugs",
+                "jql": "type = Bug",
+                "sharePermissions": [{"type": "authenticated"}],
+                "editPermissions": [{"type": "group", "group": {"groupId": "g-1"}}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let params: FilterCreateParams = serde_json::from_value(serde_json::json!({
+            "name": "Bugs",
+            "jql": "type = Bug",
+            "share": [{"authenticated": true}],
+            "editors": [{"group_id": "g-1"}]
+        }))
+        .unwrap();
+        filter_create_yaml(&mock_client(&server), &params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn filter_create_yaml_refuses_a_bad_target_without_a_request() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
+        for (json, message) in [
+            (
+                serde_json::json!({"share": [{"group": "devs"}, {}]}),
+                "`share[1]`: Name exactly one of",
+            ),
+            (
+                serde_json::json!({"editors": [{"global": true}]}),
+                "`editors[0]`: Edit permissions go to",
+            ),
+        ] {
+            let mut json = json;
+            json["name"] = "Bugs".into();
+            json["jql"] = "type = Bug".into();
+            let params: FilterCreateParams = serde_json::from_value(json).unwrap();
+            let err = filter_create_yaml(&client, &params).await.unwrap_err();
+            assert!(err.to_string().starts_with(message), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_update_yaml_replaces_and_clears_lists() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({
+                "sharePermissions": [],
+                "editPermissions": [{"type": "user", "user": {"accountId": "acc-2"}}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let params: FilterUpdateParams = serde_json::from_value(serde_json::json!({
+            "filter_id": "10000",
+            "share": [],
+            "editors": [{"account_id": "acc-2"}]
+        }))
+        .unwrap();
+        filter_update_yaml(&mock_client(&server), params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn filter_update_yaml_without_fields_errors() {
         let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
         let params: FilterUpdateParams =
@@ -687,6 +792,8 @@ mod tests {
                 jql: "type = Bug".to_string(),
                 description: None,
                 favourite: false,
+                share: vec![],
+                editors: vec![],
             }))
             .await,
             s.jira_filter_update(Parameters(FilterUpdateParams {
@@ -694,6 +801,8 @@ mod tests {
                 name: Some("Renamed".to_string()),
                 jql: None,
                 description: None,
+                share: None,
+                editors: None,
             }))
             .await,
             s.jira_filter_delete(Parameters(FilterDeleteParams {

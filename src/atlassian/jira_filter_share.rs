@@ -1,22 +1,29 @@
 //! Share permissions of saved JIRA filters
-//! (`/rest/api/3/filter/{id}/permission`), and the caller's default share
-//! scope for new filters (`/rest/api/3/filter/defaultShareScope`).
+//! (`/rest/api/3/filter/{id}/permission`), their edit permissions, and the
+//! caller's default share scope for new filters
+//! (`/rest/api/3/filter/defaultShareScope`).
 //!
-//! Two behaviours of Jira Cloud shape this module:
+//! Some behaviours of Jira Cloud shape this module:
 //!
 //! - Jira renumbers every share permission of a filter whenever one is added
 //!   or removed, so an ID read before a change is stale after it.
 //! - `DELETE /rest/api/3/filter/{id}/permission/{permissionId}` answers 204
 //!   for an ID the filter does not have.
+//! - Edit permissions are not listed by `GET .../permission`, and that
+//!   `DELETE` cannot remove one. They live in the filter's `editPermissions`,
+//!   which `PUT /rest/api/3/filter/{id}` replaces as a whole.
 //!
-//! Together they make a blind delete report success while changing nothing,
-//! so [`AtlassianClient::find_filter_share_permission`] reads the current list
-//! and callers remove only a permission it finds.
+//! Together the first two make a blind delete report success while changing
+//! nothing, so [`AtlassianClient::find_filter_share_permission`] reads the
+//! current list and callers remove only a permission it finds. Edit
+//! permissions are changed by reading the filter's list and writing it back
+//! with one added or removed.
 
 use std::collections::BTreeMap;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::string_or_number;
@@ -146,6 +153,66 @@ pub enum FilterShareSpec {
     Authenticated,
     /// Everyone, including anonymous users (Jira Cloud usually refuses it).
     Global,
+}
+
+/// The `SPEC` forms [`FilterShareSpec`] parses from.
+pub const SHARE_SPEC_FORMS: &str =
+    "project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or \
+     global";
+
+impl std::str::FromStr for FilterShareSpec {
+    type Err = String;
+
+    /// Parses `project:KEY` (a key or ID), `project:KEY:ROLE` (a role name or
+    /// ID), `group:NAME`, `group-id:ID`, `user:ACCOUNT_ID`, `authenticated` or
+    /// `global`. Only the first colon (the second for a role) separates, so a
+    /// group name or account ID may hold more.
+    fn from_str(spec: &str) -> std::result::Result<Self, Self::Err> {
+        let bad = || format!("Invalid share target {spec:?}: use {SHARE_SPEC_FORMS}.");
+        match spec {
+            "authenticated" => return Ok(Self::Authenticated),
+            "global" => return Ok(Self::Global),
+            _ => {}
+        }
+        let (kind, value) = spec.split_once(':').ok_or_else(bad)?;
+        if value.is_empty() {
+            return Err(bad());
+        }
+        match kind {
+            "project" => match value.split_once(':') {
+                None => Ok(Self::Project {
+                    project: value.to_string(),
+                    role: None,
+                }),
+                Some((project, role)) if !project.is_empty() && !role.is_empty() => {
+                    Ok(Self::Project {
+                        project: project.to_string(),
+                        role: Some(role.to_string()),
+                    })
+                }
+                Some(_) => Err(bad()),
+            },
+            "group" => Ok(Self::Group(value.to_string())),
+            "group-id" => Ok(Self::GroupId(value.to_string())),
+            "user" => Ok(Self::User(value.to_string())),
+            _ => Err(bad()),
+        }
+    }
+}
+
+impl FilterShareSpec {
+    /// Refuses a target that should not get edit rights: every logged-in
+    /// user or everyone. Edit rights go to a project, a project role, a group
+    /// or a user, as in the Jira UI.
+    pub fn ensure_editor(&self) -> Result<()> {
+        match self {
+            Self::Authenticated | Self::Global => bail!(
+                "Edit permissions go to a project, project role, group or user, not to every \
+                 logged-in user or everyone."
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The caller's default share scope for new filters and dashboards.
@@ -313,6 +380,181 @@ fn project_role_id(project: &ShareProjectEntry, project_label: &str, role: &str)
         .ok_or_else(|| anyhow!("Jira returned no ID for role {role:?} of project {project_label}"))
 }
 
+/// A share target with the IDs Jira needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedShare {
+    /// A project, by ID.
+    Project(String),
+    /// A role of a project, both by ID.
+    Role { project_id: String, role_id: String },
+    /// A group, by name.
+    Group(String),
+    /// A group, by ID.
+    GroupId(String),
+    /// A user, by account ID.
+    User(String),
+    /// Every logged-in user.
+    Authenticated,
+    /// Everyone.
+    Global,
+}
+
+impl ResolvedShare {
+    /// The `POST /rest/api/3/filter/{id}/permission` body.
+    fn permission_body(&self) -> Value {
+        match self {
+            Self::Project(id) => serde_json::json!({"type": "project", "projectId": id}),
+            Self::Role {
+                project_id,
+                role_id,
+            } => serde_json::json!({
+                "type": "projectRole",
+                "projectId": project_id,
+                "projectRoleId": role_id,
+            }),
+            Self::Group(name) => serde_json::json!({"type": "group", "groupname": name}),
+            Self::GroupId(id) => serde_json::json!({"type": "group", "groupId": id}),
+            Self::User(account_id) => serde_json::json!({"type": "user", "accountId": account_id}),
+            Self::Authenticated => serde_json::json!({"type": "authenticated"}),
+            Self::Global => serde_json::json!({"type": "global"}),
+        }
+    }
+
+    /// The nested form a `sharePermissions` or `editPermissions` entry takes
+    /// in `POST /rest/api/3/filter` and `PUT /rest/api/3/filter/{id}`.
+    fn filter_input(&self) -> Value {
+        match self {
+            Self::Project(id) => serde_json::json!({"type": "project", "project": {"id": id}}),
+            Self::Role {
+                project_id,
+                role_id,
+            } => serde_json::json!({
+                "type": "projectRole",
+                "project": {"id": project_id},
+                "role": {"id": role_id},
+            }),
+            Self::Group(name) => serde_json::json!({"type": "group", "group": {"name": name}}),
+            Self::GroupId(id) => serde_json::json!({"type": "group", "group": {"groupId": id}}),
+            Self::User(account_id) => {
+                serde_json::json!({"type": "user", "user": {"accountId": account_id}})
+            }
+            Self::Authenticated => serde_json::json!({"type": "authenticated"}),
+            Self::Global => serde_json::json!({"type": "global"}),
+        }
+    }
+}
+
+impl FilterSharePermission {
+    /// The permission as it was read, in the form `PUT
+    /// /rest/api/3/filter/{id}` takes back, or an error when it lacks the IDs
+    /// to write it (such as a share with a project the caller cannot see).
+    fn resolved(&self) -> Result<ResolvedShare> {
+        let resolved = match self.share_type.as_str() {
+            "project" | "projectRole" => match (&self.project_id, &self.role_id) {
+                (Some(project_id), Some(role_id)) => Some(ResolvedShare::Role {
+                    project_id: project_id.clone(),
+                    role_id: role_id.clone(),
+                }),
+                (Some(project_id), None) => Some(ResolvedShare::Project(project_id.clone())),
+                (None, _) => None,
+            },
+            "group" => self
+                .group_id
+                .clone()
+                .map(ResolvedShare::GroupId)
+                .or_else(|| self.group_name.clone().map(ResolvedShare::Group)),
+            "user" => self.user_account_id.clone().map(ResolvedShare::User),
+            "authenticated" | "loggedin" => Some(ResolvedShare::Authenticated),
+            "global" => Some(ResolvedShare::Global),
+            _ => None,
+        };
+        resolved.ok_or_else(|| {
+            anyhow!(
+                "permission {} ({}) cannot be written back: Jira did not return the IDs it needs",
+                self.id,
+                self.describe()
+            )
+        })
+    }
+}
+
+/// Resolves share targets to the IDs Jira needs, reading each project (for
+/// its ID and roles) once.
+pub(crate) struct ShareResolver<'a> {
+    client: &'a AtlassianClient,
+    projects: BTreeMap<String, ShareProjectEntry>,
+}
+
+impl<'a> ShareResolver<'a> {
+    /// A resolver that reads projects through `client`.
+    pub(crate) fn new(client: &'a AtlassianClient) -> Self {
+        Self {
+            client,
+            projects: BTreeMap::new(),
+        }
+    }
+
+    /// Resolves `spec`, reading its project the first time it is named.
+    async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
+        Ok(match spec {
+            FilterShareSpec::Project { project, role } => {
+                if !self.projects.contains_key(project) {
+                    let entry = self.client.share_project(project).await?;
+                    self.projects.insert(project.clone(), entry);
+                }
+                let entry = &self.projects[project];
+                let project_id = entry
+                    .id
+                    .clone()
+                    .ok_or_else(|| anyhow!("Jira returned no ID for project {project}"))?;
+                match role {
+                    None => ResolvedShare::Project(project_id),
+                    Some(role) => ResolvedShare::Role {
+                        project_id,
+                        role_id: project_role_id(entry, project, role)?,
+                    },
+                }
+            }
+            FilterShareSpec::Group(name) => ResolvedShare::Group(name.clone()),
+            FilterShareSpec::GroupId(id) => ResolvedShare::GroupId(id.clone()),
+            FilterShareSpec::User(account_id) => ResolvedShare::User(account_id.clone()),
+            FilterShareSpec::Authenticated => ResolvedShare::Authenticated,
+            FilterShareSpec::Global => ResolvedShare::Global,
+        })
+    }
+
+    /// `specs` as `sharePermissions` entries.
+    pub(crate) async fn share_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+        let mut inputs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            inputs.push(self.resolve(spec).await?.filter_input());
+        }
+        Ok(inputs)
+    }
+
+    /// `specs` as `editPermissions` entries, refusing every logged-in user
+    /// and everyone before reading anything.
+    pub(crate) async fn edit_inputs(&mut self, specs: &[FilterShareSpec]) -> Result<Vec<Value>> {
+        specs.iter().try_for_each(FilterShareSpec::ensure_editor)?;
+        self.share_inputs(specs).await
+    }
+}
+
+/// `permissions` in the form `PUT /rest/api/3/filter/{id}` takes, or an error
+/// naming the one that cannot be written back.
+fn written_back(filter_id: &str, permissions: &[FilterSharePermission]) -> Result<Vec<Value>> {
+    permissions
+        .iter()
+        .map(|p| p.resolved().map(|r| r.filter_input()))
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| {
+            format!(
+                "Not changing filter {filter_id}'s edit permissions: one of them would be lost. \
+                 Change them in Jira instead"
+            )
+        })
+}
+
 impl AtlassianClient {
     /// `{instance}/rest/api/3/filter/{id}/permission`.
     fn filter_permission_url(&self, filter_id: &str) -> Result<String> {
@@ -356,35 +598,6 @@ impl AtlassianClient {
         .await
     }
 
-    /// The `POST /rest/api/3/filter/{id}/permission` body for `spec`,
-    /// resolving a project key to its ID and a role name to its ID.
-    async fn share_body(&self, spec: &FilterShareSpec) -> Result<serde_json::Value> {
-        Ok(match spec {
-            FilterShareSpec::Project { project, role } => {
-                let entry = self.share_project(project).await?;
-                let project_id = entry
-                    .id
-                    .clone()
-                    .ok_or_else(|| anyhow!("Jira returned no ID for project {project}"))?;
-                match role {
-                    None => serde_json::json!({"type": "project", "projectId": project_id}),
-                    Some(role) => serde_json::json!({
-                        "type": "projectRole",
-                        "projectId": project_id,
-                        "projectRoleId": project_role_id(&entry, project, role)?,
-                    }),
-                }
-            }
-            FilterShareSpec::Group(name) => serde_json::json!({"type": "group", "groupname": name}),
-            FilterShareSpec::GroupId(id) => serde_json::json!({"type": "group", "groupId": id}),
-            FilterShareSpec::User(account_id) => {
-                serde_json::json!({"type": "user", "accountId": account_id})
-            }
-            FilterShareSpec::Authenticated => serde_json::json!({"type": "authenticated"}),
-            FilterShareSpec::Global => serde_json::json!({"type": "global"}),
-        })
-    }
-
     /// Shares a filter (`POST /rest/api/3/filter/{id}/permission`) and
     /// returns all of its share permissions, renumbered by Jira.
     pub async fn add_filter_share_permission(
@@ -393,7 +606,10 @@ impl AtlassianClient {
         spec: &FilterShareSpec,
     ) -> Result<FilterShareList> {
         let url = self.filter_permission_url(filter_id)?;
-        let body = self.share_body(spec).await?;
+        let body = ShareResolver::new(self)
+            .resolve(spec)
+            .await?
+            .permission_body();
         let response = self.post_json(&url, &body).await?;
         let entries: Vec<SharePermissionEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -445,6 +661,116 @@ impl AtlassianClient {
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
+    }
+
+    /// Lists who besides its owner can edit a filter: the `editPermissions`
+    /// of `GET /rest/api/3/filter/{id}`, which `GET .../permission` leaves
+    /// out.
+    pub async fn get_filter_edit_permissions(&self, filter_id: &str) -> Result<FilterShareList> {
+        let filter = self.get_filter(filter_id).await?;
+        Ok(FilterShareList {
+            filter_id: filter_id.to_string(),
+            permissions: filter.edit_permissions.unwrap_or_default(),
+        })
+    }
+
+    /// Replaces a filter's edit permissions with `inputs`
+    /// (`PUT /rest/api/3/filter/{id}`) and returns them as Jira now has them.
+    async fn put_filter_edit_permissions(
+        &self,
+        filter_id: &str,
+        inputs: Vec<Value>,
+    ) -> Result<FilterShareList> {
+        let filter = self
+            .put_filter(
+                filter_id,
+                &serde_json::json!({ "editPermissions": inputs }),
+                "Failed to parse filter update response",
+            )
+            .await?;
+        Ok(FilterShareList {
+            filter_id: filter_id.to_string(),
+            permissions: filter.edit_permissions.unwrap_or_default(),
+        })
+    }
+
+    /// Lets `spec` edit a filter, keeping its other edit permissions, and
+    /// returns them all. Jira has no endpoint for one edit permission, so
+    /// this reads the filter's list and writes it back with `spec` added.
+    /// Every logged-in user and everyone are refused before any request.
+    pub async fn add_filter_edit_permission(
+        &self,
+        filter_id: &str,
+        spec: &FilterShareSpec,
+    ) -> Result<FilterShareList> {
+        spec.ensure_editor()?;
+        let current = self.get_filter_edit_permissions(filter_id).await?;
+        let mut inputs = written_back(filter_id, &current.permissions)?;
+        inputs.extend(
+            ShareResolver::new(self)
+                .edit_inputs(std::slice::from_ref(spec))
+                .await?,
+        );
+        self.put_filter_edit_permissions(filter_id, inputs).await
+    }
+
+    /// Finds edit permission `permission_id` among the filter's current ones,
+    /// or fails naming the stale or mistyped ID.
+    pub async fn find_filter_edit_permission(
+        &self,
+        filter_id: &str,
+        permission_id: &str,
+    ) -> Result<FilterSharePermission> {
+        self.get_filter_edit_permissions(filter_id)
+            .await?
+            .permissions
+            .into_iter()
+            .find(|p| p.id == permission_id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Filter {filter_id} has no edit permission {permission_id}. Jira renumbers a \
+                     filter's permissions whenever they change; list them again for the current \
+                     IDs."
+                )
+            })
+    }
+
+    /// Removes edit permission `expected` (found with
+    /// [`Self::find_filter_edit_permission`]) and returns the ones left. It
+    /// reads the filter's list again and writes it back without that
+    /// permission, refusing when its ID now names another one.
+    pub async fn remove_filter_edit_permission(
+        &self,
+        filter_id: &str,
+        expected: &FilterSharePermission,
+    ) -> Result<FilterShareList> {
+        let current = self.get_filter_edit_permissions(filter_id).await?;
+        let found = current
+            .permissions
+            .iter()
+            .find(|p| p.id == expected.id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Filter {filter_id} no longer has edit permission {}. Nothing was removed; \
+                     list them again for the current IDs.",
+                    expected.id
+                )
+            })?;
+        if !found.same_share(expected) {
+            bail!(
+                "Filter {filter_id}'s edit permissions changed: permission {} is now {}. Nothing \
+                 was removed; list them again for the current IDs.",
+                expected.id,
+                found.describe()
+            );
+        }
+        let remaining: Vec<FilterSharePermission> = current
+            .permissions
+            .into_iter()
+            .filter(|p| p.id != expected.id)
+            .collect();
+        let inputs = written_back(filter_id, &remaining)?;
+        self.put_filter_edit_permissions(filter_id, inputs).await
     }
 
     /// Reads the caller's default share scope for new filters
@@ -1052,5 +1378,475 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("400"), "{err:#}");
+    }
+
+    #[test]
+    fn share_spec_parses_each_form() {
+        let project = |p: &str, r: Option<&str>| FilterShareSpec::Project {
+            project: p.to_string(),
+            role: r.map(str::to_string),
+        };
+        let cases = [
+            ("project:PROJ", project("PROJ", None)),
+            ("project:10001", project("10001", None)),
+            (
+                "project:PROJ:Developers",
+                project("PROJ", Some("Developers")),
+            ),
+            ("project:PROJ:Role: two", project("PROJ", Some("Role: two"))),
+            (
+                "group:jira:devs",
+                FilterShareSpec::Group("jira:devs".to_string()),
+            ),
+            ("group-id:g-1", FilterShareSpec::GroupId("g-1".to_string())),
+            (
+                "user:557058:abc",
+                FilterShareSpec::User("557058:abc".to_string()),
+            ),
+            ("authenticated", FilterShareSpec::Authenticated),
+            ("global", FilterShareSpec::Global),
+        ];
+        for (text, spec) in cases {
+            assert_eq!(text.parse::<FilterShareSpec>().unwrap(), spec, "{text}");
+        }
+    }
+
+    #[test]
+    fn share_spec_refuses_malformed_forms() {
+        for text in [
+            "",
+            "project",
+            "project:",
+            "project::Developers",
+            "project:PROJ:",
+            "group:",
+            "team:x",
+            "Authenticated",
+        ] {
+            let err = text.parse::<FilterShareSpec>().unwrap_err();
+            assert_eq!(
+                err,
+                format!("Invalid share target {text:?}: use {SHARE_SPEC_FORMS}."),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_editor_refuses_everyone_and_every_logged_in_user() {
+        for spec in [FilterShareSpec::Authenticated, FilterShareSpec::Global] {
+            let err = spec.ensure_editor().unwrap_err();
+            assert!(
+                err.to_string().starts_with("Edit permissions go to"),
+                "{err}"
+            );
+        }
+        for spec in [
+            FilterShareSpec::Group("devs".to_string()),
+            FilterShareSpec::GroupId("g-1".to_string()),
+            FilterShareSpec::User("acc-1".to_string()),
+            FilterShareSpec::Project {
+                project: "PROJ".to_string(),
+                role: None,
+            },
+        ] {
+            spec.ensure_editor().unwrap();
+        }
+    }
+
+    #[test]
+    fn resolved_writes_back_each_kind_of_permission() {
+        let mut project = permission("project");
+        project.project_id = Some("10001".to_string());
+        let mut role = project.clone();
+        role.role_id = Some("10100".to_string());
+        let mut legacy_role = role.clone();
+        legacy_role.share_type = "projectRole".to_string();
+        let mut group_id = permission("group");
+        group_id.group_id = Some("g-1".to_string());
+        group_id.group_name = Some("devs".to_string());
+        let mut group_name = permission("group");
+        group_name.group_name = Some("devs".to_string());
+        let mut user = permission("user");
+        user.user_account_id = Some("acc-1".to_string());
+        let cases = [
+            (
+                project,
+                serde_json::json!({"type": "project", "project": {"id": "10001"}}),
+            ),
+            (
+                role,
+                serde_json::json!({
+                    "type": "projectRole",
+                    "project": {"id": "10001"},
+                    "role": {"id": "10100"}
+                }),
+            ),
+            (
+                legacy_role,
+                serde_json::json!({
+                    "type": "projectRole",
+                    "project": {"id": "10001"},
+                    "role": {"id": "10100"}
+                }),
+            ),
+            (
+                group_id,
+                serde_json::json!({"type": "group", "group": {"groupId": "g-1"}}),
+            ),
+            (
+                group_name,
+                serde_json::json!({"type": "group", "group": {"name": "devs"}}),
+            ),
+            (
+                user,
+                serde_json::json!({"type": "user", "user": {"accountId": "acc-1"}}),
+            ),
+            (
+                permission("loggedin"),
+                serde_json::json!({"type": "authenticated"}),
+            ),
+            (
+                permission("authenticated"),
+                serde_json::json!({"type": "authenticated"}),
+            ),
+            (permission("global"), serde_json::json!({"type": "global"})),
+        ];
+        for (permission, input) in cases {
+            assert_eq!(
+                permission.resolved().unwrap().filter_input(),
+                input,
+                "{permission:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_refuses_a_permission_without_its_ids() {
+        for share_type in ["project", "group", "user", "project-unknown"] {
+            let err = permission(share_type).resolved().unwrap_err();
+            assert!(
+                err.to_string().starts_with("permission 1 (")
+                    && err
+                        .to_string()
+                        .ends_with("cannot be written back: Jira did not return the IDs it needs"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A filter response carrying `edit` as its edit permissions.
+    fn filter_with_edits(edit: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "10000",
+            "name": "Bugs",
+            "sharePermissions": [],
+            "editPermissions": edit
+        })
+    }
+
+    /// Mounts `GET /rest/api/3/filter/10000` answering with `edit` as its edit
+    /// permissions, expected `times` times.
+    async fn mount_filter(server: &MockServer, edit: serde_json::Value, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_with_edits(edit)))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts a `PUT /rest/api/3/filter/10000` expecting `edit` as the whole
+    /// body's `editPermissions`, and answering with `answer` as them.
+    async fn mount_put_edits(
+        server: &MockServer,
+        edit: serde_json::Value,
+        answer: serde_json::Value,
+        times: u64,
+    ) {
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({ "editPermissions": edit })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_with_edits(answer)))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn get_filter_edit_permissions_reads_the_filter() {
+        let server = MockServer::start().await;
+        mount_filter(&server, serde_json::json!([role_share_json(9)]), 1).await;
+        let list = client(&server)
+            .get_filter_edit_permissions("10000")
+            .await
+            .unwrap();
+        assert_eq!(list.filter_id, "10000");
+        assert_eq!(list.permissions.len(), 1);
+        assert_eq!(
+            list.permissions[0].describe(),
+            "project PROJ, role Developers"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_filter_edit_permissions_without_the_field_is_empty() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "Bugs"})),
+            )
+            .mount(&server)
+            .await;
+        let list = client(&server)
+            .get_filter_edit_permissions("10000")
+            .await
+            .unwrap();
+        assert!(list.permissions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_edit_permission_keeps_the_others_and_resolves_the_role() {
+        let server = MockServer::start().await;
+        mount_filter(
+            &server,
+            serde_json::json!([
+                project_share_json(7),
+                {"id": 8, "type": "group", "group": {"name": "devs", "groupId": "g-1"}},
+                {"id": 9, "type": "user", "user": {"accountId": "acc-1", "displayName": "Alice"}}
+            ]),
+            1,
+        )
+        .await;
+        mount_project(&server).await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([
+                {"type": "project", "project": {"id": "10001"}},
+                {"type": "group", "group": {"groupId": "g-1"}},
+                {"type": "user", "user": {"accountId": "acc-1"}},
+                {"type": "projectRole", "project": {"id": "10001"}, "role": {"id": "10101"}}
+            ]),
+            serde_json::json!([project_share_json(11), role_share_json(12)]),
+            1,
+        )
+        .await;
+        let list = client(&server)
+            .add_filter_edit_permission(
+                "10000",
+                &FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: Some("viewers".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list.permissions.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["11", "12"]);
+    }
+
+    #[tokio::test]
+    async fn add_edit_permission_to_a_filter_without_editors() {
+        let server = MockServer::start().await;
+        mount_filter(&server, serde_json::json!([]), 1).await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "group", "group": {"name": "devs"}}]),
+            serde_json::json!([]),
+            1,
+        )
+        .await;
+        client(&server)
+            .add_filter_edit_permission("10000", &FilterShareSpec::Group("devs".to_string()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_edit_permission_refuses_everyone_before_any_request() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "u", "t").unwrap();
+        for spec in [FilterShareSpec::Authenticated, FilterShareSpec::Global] {
+            let err = client
+                .add_filter_edit_permission("10000", &spec)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().starts_with("Edit permissions go to"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_edit_permission_refuses_to_drop_an_unwritable_one() {
+        let server = MockServer::start().await;
+        mount_filter(
+            &server,
+            serde_json::json!([{"id": 7, "type": "project-unknown"}]),
+            1,
+        )
+        .await;
+        mount_put_edits(&server, serde_json::json!([]), serde_json::json!([]), 0).await;
+        let err = client(&server)
+            .add_filter_edit_permission("10000", &FilterShareSpec::Group("devs".to_string()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Not changing filter 10000's edit permissions: one of them would be lost. Change \
+             them in Jira instead: permission 7 (a project you cannot see) cannot be written \
+             back: Jira did not return the IDs it needs"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_filter_edit_permission_finds_a_current_id() {
+        let server = MockServer::start().await;
+        mount_filter(&server, serde_json::json!([role_share_json(9)]), 2).await;
+        let client = client(&server);
+        let found = client
+            .find_filter_edit_permission("10000", "9")
+            .await
+            .unwrap();
+        assert_eq!(found.role_name.as_deref(), Some("Developers"));
+        let err = client
+            .find_filter_edit_permission("10000", "8")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Filter 10000 has no edit permission 8. Jira renumbers"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_edit_permission_writes_back_the_others() {
+        let server = MockServer::start().await;
+        mount_filter(
+            &server,
+            serde_json::json!([project_share_json(7), role_share_json(9)]),
+            1,
+        )
+        .await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "project", "project": {"id": "10001"}}]),
+            serde_json::json!([project_share_json(10)]),
+            1,
+        )
+        .await;
+        let expected: FilterSharePermission =
+            serde_json::from_value::<SharePermissionEntry>(role_share_json(9))
+                .unwrap()
+                .into();
+        let left = client(&server)
+            .remove_filter_edit_permission("10000", &expected)
+            .await
+            .unwrap();
+        assert_eq!(left.permissions.len(), 1);
+        assert_eq!(left.permissions[0].id, "10");
+    }
+
+    #[tokio::test]
+    async fn remove_the_last_edit_permission_sends_an_empty_list() {
+        let server = MockServer::start().await;
+        mount_filter(&server, serde_json::json!([role_share_json(9)]), 1).await;
+        mount_put_edits(&server, serde_json::json!([]), serde_json::json!([]), 1).await;
+        let expected: FilterSharePermission =
+            serde_json::from_value::<SharePermissionEntry>(role_share_json(9))
+                .unwrap()
+                .into();
+        let left = client(&server)
+            .remove_filter_edit_permission("10000", &expected)
+            .await
+            .unwrap();
+        assert!(left.permissions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_edit_permission_refuses_a_changed_or_missing_id() {
+        let server = MockServer::start().await;
+        mount_filter(&server, serde_json::json!([project_share_json(9)]), 2).await;
+        mount_put_edits(&server, serde_json::json!([]), serde_json::json!([]), 0).await;
+        let client = client(&server);
+        let mut expected: FilterSharePermission =
+            serde_json::from_value::<SharePermissionEntry>(role_share_json(9))
+                .unwrap()
+                .into();
+        let err = client
+            .remove_filter_edit_permission("10000", &expected)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Filter 10000's edit permissions changed: permission 9 is now project PROJ. \
+             Nothing was removed; list them again for the current IDs."
+        );
+        expected.id = "8".to_string();
+        let err = client
+            .remove_filter_edit_permission("10000", &expected)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Filter 10000 no longer has edit permission 8. Nothing was removed; list them \
+             again for the current IDs."
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_reads_each_project_once_and_renders_every_target() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        let client = client(&server);
+        let mut resolver = ShareResolver::new(&client);
+        let inputs = resolver
+            .share_inputs(&[
+                FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: None,
+                },
+                FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: Some("Developers".to_string()),
+                },
+                FilterShareSpec::Group("devs".to_string()),
+                FilterShareSpec::GroupId("g-1".to_string()),
+                FilterShareSpec::User("acc-1".to_string()),
+                FilterShareSpec::Authenticated,
+                FilterShareSpec::Global,
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            inputs,
+            [
+                serde_json::json!({"type": "project", "project": {"id": "10001"}}),
+                serde_json::json!({
+                    "type": "projectRole",
+                    "project": {"id": "10001"},
+                    "role": {"id": "10100"}
+                }),
+                serde_json::json!({"type": "group", "group": {"name": "devs"}}),
+                serde_json::json!({"type": "group", "group": {"groupId": "g-1"}}),
+                serde_json::json!({"type": "user", "user": {"accountId": "acc-1"}}),
+                serde_json::json!({"type": "authenticated"}),
+                serde_json::json!({"type": "global"}),
+            ]
+        );
+        let err = resolver
+            .edit_inputs(&[
+                FilterShareSpec::Group("devs".to_string()),
+                FilterShareSpec::Global,
+            ])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Edit permissions go to"),
+            "{err}"
+        );
     }
 }

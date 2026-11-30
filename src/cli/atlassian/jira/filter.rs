@@ -1,10 +1,13 @@
 //! CLI commands for saved JIRA filters.
 
+use std::io::Write as _;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate, JiraFilter, JiraFilterList};
+use crate::atlassian::jira_filter_share::FilterShareSpec;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{
     output_as, write_items_jsonl, write_scalar_jsonl, JsonlSerialize, OutputFormat,
@@ -29,9 +32,9 @@ pub enum FilterSubcommands {
     List(ListCommand),
     /// Shows one filter with its JQL (mirrors the `jira_filter_get` MCP tool).
     Show(ShowCommand),
-    /// Creates a filter (mirrors the `jira_filter_create` MCP tool).
+    /// Creates a filter, optionally already shared (mirrors the `jira_filter_create` MCP tool).
     Create(CreateCommand),
-    /// Changes a filter's name, JQL or description (mirrors the `jira_filter_update` MCP tool).
+    /// Changes a filter's name, JQL, description, shares or editors (mirrors the `jira_filter_update` MCP tool).
     Update(UpdateCommand),
     /// Deletes a filter (mirrors the `jira_filter_delete` MCP tool).
     Delete(DeleteCommand),
@@ -39,7 +42,7 @@ pub enum FilterSubcommands {
     Favourite(FavouriteCommand),
     /// Removes a filter from your favourites (mirrors the `jira_filter_favourite` MCP tool).
     Unfavourite(UnfavouriteCommand),
-    /// Lists, adds and removes who a filter is shared with, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools).
+    /// Lists, adds and removes who a filter is shared with or editable by, and shows or sets your default share scope (mirrors the `jira_filter_share_*` MCP tools).
     Share(share::ShareCommand),
 }
 
@@ -171,7 +174,8 @@ impl ShowCommand {
     }
 }
 
-/// Creates a saved filter. It gets your account's default share scope.
+/// Creates a saved filter. Without `--share` it gets your account's default
+/// share scope.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Filter name; it must be unique among your filters.
@@ -189,6 +193,14 @@ pub struct CreateCommand {
     /// Also adds the filter to your favourites.
     #[arg(long)]
     pub favourite: bool,
+
+    /// Shares the filter with SPEC: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more.
+    #[arg(long, value_name = "SPEC")]
+    pub share: Vec<FilterShareSpec>,
+
+    /// Lets SPEC edit the filter: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more.
+    #[arg(long, value_name = "SPEC")]
+    pub editor: Vec<FilterShareSpec>,
 }
 
 impl CreateCommand {
@@ -206,9 +218,15 @@ impl CreateCommand {
                 &self.jql,
                 self.description.as_deref(),
                 self.favourite,
+                &self.share,
+                &self.editor,
             )
             .await?;
-        println!("Created filter {} (id: {}).", filter.name, filter.id);
+        let mut out = std::io::stdout();
+        writeln!(out, "Created filter {} (id: {}).", filter.name, filter.id)?;
+        if !self.share.is_empty() || !self.editor.is_empty() {
+            print_filter_permissions(&filter, &mut out)?;
+        }
         Ok(())
     }
 }
@@ -230,6 +248,28 @@ pub struct UpdateCommand {
     /// New description; an empty string clears it.
     #[arg(long)]
     pub description: Option<String>,
+
+    /// Shares the filter with SPEC, replacing every current share: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID, user:ACCOUNT_ID, authenticated or global. Repeat for more.
+    #[arg(long, value_name = "SPEC", conflicts_with = "private")]
+    pub share: Vec<FilterShareSpec>,
+
+    /// Removes every share, so only the owner and editors can see the filter.
+    #[arg(long)]
+    pub private: bool,
+
+    /// Lets SPEC edit the filter, replacing every current editor: project:KEY, project:KEY:ROLE, group:NAME, group-id:ID or user:ACCOUNT_ID. Repeat for more.
+    #[arg(long, value_name = "SPEC", conflicts_with = "no_editors")]
+    pub editor: Vec<FilterShareSpec>,
+
+    /// Removes every editor, so only the owner can edit the filter.
+    #[arg(long)]
+    pub no_editors: bool,
+}
+
+/// The replacement list `--SPEC`s and a clearing flag ask for: `None` keeps
+/// the current one. Clap keeps the two apart.
+fn replacement(specs: Vec<FilterShareSpec>, clear: bool) -> Option<Vec<FilterShareSpec>> {
+    (clear || !specs.is_empty()).then_some(specs)
 }
 
 impl UpdateCommand {
@@ -245,13 +285,22 @@ impl UpdateCommand {
             name: self.name,
             jql: self.jql,
             description: self.description,
+            share_permissions: replacement(self.share, self.private),
+            edit_permissions: replacement(self.editor, self.no_editors),
         };
         if update.is_empty() {
-            anyhow::bail!("Nothing to update: pass --name, --jql and/or --description.");
+            anyhow::bail!(
+                "Nothing to update: pass --name, --jql, --description, --share, --private, \
+                 --editor and/or --no-editors."
+            );
         }
         let (client, _instance_url) = client?;
         let filter = client.update_filter(&self.filter_id, &update).await?;
-        println!("Updated filter {} ({}).", filter.id, filter.name);
+        let mut out = std::io::stdout();
+        writeln!(out, "Updated filter {} ({}).", filter.id, filter.name)?;
+        if update.share_permissions.is_some() || update.edit_permissions.is_some() {
+            print_filter_permissions(&filter, &mut out)?;
+        }
         Ok(())
     }
 }
@@ -439,9 +488,23 @@ fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()>
     if let Some(url) = &filter.view_url {
         writeln!(out, "URL:         {url}")?;
     }
+    print_filter_permissions(filter, out)
+}
+
+/// Prints who a filter is shared with and who else can edit it, each with
+/// its permission ID, when the filter carries them.
+fn print_filter_permissions(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()> {
+    let has_editors = filter
+        .edit_permissions
+        .as_ref()
+        .is_some_and(|e| !e.is_empty());
     if let Some(shares) = &filter.share_permissions {
         if shares.is_empty() {
-            writeln!(out, "Shared with: nobody (private)")?;
+            if has_editors {
+                writeln!(out, "Shared with: only its editors")?;
+            } else {
+                writeln!(out, "Shared with: nobody (private)")?;
+            }
         }
         for (i, share) in shares.iter().enumerate() {
             let label = if i == 0 { "Shared with:" } else { "" };
@@ -450,7 +513,7 @@ fn print_filter(filter: &JiraFilter, out: &mut dyn std::io::Write) -> Result<()>
     }
     for (i, edit) in filter.edit_permissions.iter().flatten().enumerate() {
         let label = if i == 0 { "Editable by:" } else { "" };
-        writeln!(out, "{label:<12} {}", edit.describe())?;
+        writeln!(out, "{label:<12} {} (edit {})", edit.describe(), edit.id)?;
     }
     Ok(())
 }
@@ -627,8 +690,8 @@ mod tests {
                 "JQL:         type = Bug\n\
                  Shared with: project PROJ (share 7)\n\
                  \x20            project PROJ, role Developers (share 8)\n\
-                 Editable by: project OPS\n\
-                 \x20            project DEV\n"
+                 Editable by: project OPS (edit 9)\n\
+                 \x20            project DEV (edit 10)\n"
             ),
             "{out}"
         );
@@ -821,6 +884,118 @@ mod tests {
             .execute_with(client_for(&server))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_sends_shares_and_editors_and_prints_them() {
+        let server = MockServer::start().await;
+        let mut answer = filter_json("10000", "Bugs");
+        answer["sharePermissions"] =
+            serde_json::json!([{"id": 7, "type": "group", "group": {"name": "devs"}}]);
+        answer["editPermissions"] =
+            serde_json::json!([{"id": 8, "type": "user", "user": {"accountId": "acc-2"}}]);
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/filter"))
+            .and(body_json(serde_json::json!({
+                "name": "Bugs",
+                "jql": "type = Bug",
+                "sharePermissions": [
+                    {"type": "group", "group": {"name": "devs"}},
+                    {"type": "group", "group": {"groupId": "g-1"}}
+                ],
+                "editPermissions": [{"type": "user", "user": {"accountId": "acc-2"}}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&[
+            "create",
+            "--name",
+            "Bugs",
+            "--jql",
+            "type = Bug",
+            "--share",
+            "group:devs",
+            "--share",
+            "group-id:g-1",
+            "--editor",
+            "user:acc-2",
+        ])
+        .unwrap()
+        .execute_with(client_for(&server))
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn share_and_editor_flags_parse_and_conflict() {
+        let err = parse(&["create", "--name", "x", "--jql", "y", "--share", "team:x"])
+            .err()
+            .expect("bad spec");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        for args in [
+            ["update", "1", "--share", "group:devs", "--private"].as_slice(),
+            ["update", "1", "--editor", "group:devs", "--no-editors"].as_slice(),
+        ] {
+            let err = parse(args).err().expect("conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn replacement_keeps_clears_or_replaces() {
+        let devs = FilterShareSpec::Group("devs".to_string());
+        assert_eq!(replacement(vec![], false), None);
+        assert_eq!(replacement(vec![], true), Some(vec![]));
+        assert_eq!(replacement(vec![devs.clone()], false), Some(vec![devs]));
+    }
+
+    #[tokio::test]
+    async fn update_private_and_no_editors_send_empty_lists() {
+        let server = MockServer::start().await;
+        let mut answer = filter_json("10000", "Bugs");
+        answer["sharePermissions"] = serde_json::json!([]);
+        answer["editPermissions"] = serde_json::json!([]);
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({
+                "sharePermissions": [],
+                "editPermissions": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        parse(&["update", "10000", "--private", "--no-editors"])
+            .unwrap()
+            .execute_with(client_for(&server))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn print_filter_says_when_only_editors_can_see_it() {
+        let mut filter = sample_filter();
+        filter.share_permissions = Some(vec![]);
+        filter.edit_permissions =
+            Some(
+                serde_json::from_value::<
+                    Vec<crate::atlassian::jira_filter_share::SharePermissionEntry>,
+                >(
+                    serde_json::json!([{"id": 8, "type": "group", "group": {"name": "devs"}}])
+                )
+                .unwrap()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            );
+        let mut out = Vec::new();
+        print_filter_permissions(&filter, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Shared with: only its editors\nEditable by: group devs (edit 8)\n"
+        );
     }
 
     #[tokio::test]
