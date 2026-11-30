@@ -7,7 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
+use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::resolve_confluence_create;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -37,8 +37,8 @@ pub struct CreateCommand {
     #[arg(long)]
     pub parent: Option<String>,
 
-    /// Shows what would be sent without creating. Reads the space to check
-    /// that it exists.
+    /// Shows what would be sent without creating. Makes the create's checks:
+    /// reads the space, looks up the title in it, and reads the parent.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -98,15 +98,18 @@ impl CreateCommand {
         self.resolve_params_as(ConfluenceContentType::Page)
     }
 
-    /// Resolves creation parameters from input file and CLI flags.
+    /// Resolves creation parameters from input file and CLI flags, and checks
+    /// what can be checked without a request.
     fn resolve_params_as(&self, content_type: ConfluenceContentType) -> Result<CreateParams> {
         if content_type == ConfluenceContentType::BlogPost && self.parent.is_some() {
             anyhow::bail!("A blog post has no parent page");
         }
-        match self.format {
+        let params = match self.format {
             ContentFormat::Jfm => self.resolve_from_jfm(content_type),
             ContentFormat::Adf => self.resolve_from_adf(content_type),
-        }
+        }?;
+        check_page_title(&params.title)?;
+        Ok(params)
     }
 
     /// Resolves parameters from JFM input, with CLI flags as overrides.
@@ -178,8 +181,8 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     Ok(())
 }
 
-/// Shows the page or blog post that would be created, after looking up its
-/// space as the create does.
+/// Shows the page or blog post that would be created, after making the
+/// checks the create makes: its space, its title and, for a page, its parent.
 async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
 where
     F: FnOnce() -> Result<AtlassianClient>,
@@ -187,12 +190,18 @@ where
     let space_id = match make_client() {
         Ok(client) => Some(
             ConfluenceApi::new(client)
-                .resolve_space_id(&params.space)
+                .check_new_content(
+                    params.content_type,
+                    &params.space,
+                    &params.title,
+                    params.parent_id.as_deref(),
+                    params.status,
+                )
                 .await?,
         ),
         // The input can still be checked offline.
         Err(err) => {
-            eprintln!("warning: the space was not read ({err:#}); checking the input alone");
+            eprintln!("warning: the site was not read ({err:#}); checking the input alone");
             None
         }
     };
@@ -452,11 +461,28 @@ mod tests {
             )
             .mount(&server)
             .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&server)
+            .await;
+        dry_run_on(server, |_| {}).await
+    }
 
+    /// Runs a dry run of an ADF page titled "Test" in space `ENG` against
+    /// `server`, after `adjust` changes the command, and returns its result
+    /// with the requests it made.
+    async fn dry_run_on(
+        server: wiremock::MockServer,
+        adjust: impl FnOnce(&mut CreateCommand),
+    ) -> (Result<()>, Vec<wiremock::Request>) {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("body.json");
         fs::write(&file_path, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
-        let cmd = CreateCommand {
+        let mut cmd = CreateCommand {
             file: Some(file_path.to_str().unwrap().to_string()),
             format: ContentFormat::Adf,
             space: Some("ENG".to_string()),
@@ -464,6 +490,7 @@ mod tests {
             parent: None,
             dry_run: true,
         };
+        adjust(&mut cmd);
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
@@ -480,6 +507,17 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // A page's title is looked up in the space, as the create does.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765/pages"))
+            .and(wiremock::matchers::query_param("title", "Test"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
             )
             .expect(1)
             .mount(&server)
@@ -509,8 +547,75 @@ mod tests {
         ]))
         .await;
         result.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method.as_str(), "GET");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        // The title is looked up among the pages that hold titles.
+        assert_eq!(requests[1].url.path(), "/wiki/api/v2/spaces/98765/pages");
+        assert_eq!(
+            requests[1].url.query(),
+            Some("title=Test&status=current,archived")
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_a_title_taken_in_the_space() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "TEST", "status": "current"}]),
+        )
+        .await;
+        let (result, requests) = dry_run_on(server, |_| {}).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("page 555 is titled \"TEST\""), "{err}");
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_rejects_a_parent_in_another_space() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "current", 4242, "OPS").await;
+        let (result, requests) =
+            dry_run_on(server, |cmd| cmd.parent = Some("11111".to_string())).await;
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Parent 11111 is in space OPS, not ENG"),
+            "{err}"
+        );
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_accepts_a_parent_in_the_space() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "draft", 98765, "ENG").await;
+        let (result, requests) =
+            dry_run_on(server, |cmd| cmd.parent = Some("11111".to_string())).await;
+        result.unwrap();
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_title_too_long_is_refused_before_a_client_is_made() {
+        let (result, _) = dry_run_on(wiremock::MockServer::start().await, |cmd| {
+            cmd.title = Some("x".repeat(256));
+        })
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("at most 255"), "{err}");
+
+        // The real create is refused the same way, before any request.
+        let (result, requests) = dry_run_on(wiremock::MockServer::start().await, |cmd| {
+            cmd.title = Some("x".repeat(256));
+            cmd.dry_run = false;
+        })
+        .await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("at most 255"), "{err}");
+        assert!(requests.is_empty());
     }
 
     #[tokio::test]
@@ -599,6 +704,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
@@ -669,6 +775,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let client =
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();

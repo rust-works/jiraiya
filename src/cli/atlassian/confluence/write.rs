@@ -112,6 +112,10 @@ impl WriteCommand {
             on_mismatch,
             on_stale,
         )?;
+        // The update checks the title again, but a taken one is better found
+        // before the question is asked.
+        api.check_title_change(&self.id, &current, plan.title.as_deref())
+            .await?;
 
         run_write(&self.id, &validated, &plan, self.force, &api).await
     }
@@ -130,10 +134,9 @@ impl WriteCommand {
     {
         let (title, status) = match make_client() {
             Ok((client, instance_url)) => {
-                let current = ConfluenceApi::new(client)
-                    .content(content_type)
-                    .get_content(&self.id)
-                    .await?;
+                let api = ConfluenceApi::new(client);
+                let api = api.content(content_type);
+                let current = api.get_content(&self.id).await?;
                 let plan = plan_page_write(
                     content,
                     &self.id,
@@ -143,6 +146,9 @@ impl WriteCommand {
                     on_stale,
                 )?;
                 print_write_warnings(&plan.warnings);
+                // The write checks the new title against the space as it sends it.
+                api.check_title_change(&self.id, &current, plan.title.as_deref())
+                    .await?;
                 (plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it
@@ -209,9 +215,21 @@ mod tests {
         }
     }
 
-    /// A page `12345` titled "Old" in `status`, accepting updates.
+    /// A page `12345` titled "Old" in `status`, accepting updates, in a space
+    /// where no other page holds a title.
     async fn mock_page(status: &str, version: u32) -> wiremock::MockServer {
+        mock_page_among(status, version, serde_json::json!([])).await
+    }
+
+    /// [`mock_page`], in a space where the title looked up is held by
+    /// `holders`.
+    async fn mock_page_among(
+        status: &str,
+        version: u32,
+        holders: serde_json::Value,
+    ) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_title_lookup(&server, "98765", holders).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
@@ -310,6 +328,68 @@ mod tests {
             .map(|r| r.url.path().to_string())
             .collect();
         assert_eq!(puts, ["/wiki/api/v2/pages/12345"]);
+    }
+
+    #[tokio::test]
+    async fn a_title_another_page_holds_is_refused_by_the_write_and_its_dry_run() {
+        let holder = serde_json::json!([{"id": "555", "title": "my page", "status": "archived"}]);
+        for dry_run in [false, true] {
+            let server = mock_page_among("current", 3, holder.clone()).await;
+            let (result, sent) = write_to(server, DOCUMENT, |cmd| cmd.dry_run = dry_run).await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains(
+                    "The title \"My Page\" is taken in space ENG: archived page 555 is titled \
+                     \"my page\""
+                ),
+                "{message}"
+            );
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_title_another_page_holds_is_refused_before_the_question() {
+        let holder = serde_json::json!([{"id": "555", "title": "My Page", "status": "current"}]);
+        let server = mock_page_among("current", 3, holder).await;
+        // Without --force the write would ask; the title is refused first.
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| cmd.force = false).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("page 555"), "{message}");
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_title_too_long_is_refused_before_a_request() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        let long = "x".repeat(256);
+        fs::write(&file_path, DOCUMENT.replace("My Page", &long)).unwrap();
+        for dry_run in [false, true] {
+            let mut cmd = command(&file_path);
+            cmd.dry_run = dry_run;
+            let err = cmd
+                .dispatch(ConfluenceContentType::Page, || {
+                    panic!("no client should be made")
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("at most 255"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_takes_a_title_another_page_holds() {
+        let holder = serde_json::json!([{"id": "555", "title": "My Page", "status": "current"}]);
+        let server = mock_page_among("draft", 1, holder).await;
+        let (result, sent) = write_to(
+            server,
+            &DOCUMENT.replace("space_key: ENG", "space_key: ENG\nstatus: draft"),
+            |_| {},
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(sent[0]["title"], "My Page");
     }
 
     #[tokio::test]

@@ -24,9 +24,9 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
-    ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceContentType,
-    ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition, PageStatus, PageSummaryPage,
-    SearchExcerpt, PAGE_CONTENT_TYPE,
+    check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
+    ConfluenceContentType, ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition,
+    PageStatus, PageSummaryPage, SearchExcerpt, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -173,8 +173,9 @@ pub struct ConfluenceCreateParams {
     /// Ignored for the `document` path (a document is always JFM).
     #[serde(default)]
     pub format: Option<String>,
-    /// When true, validate and return the would-be request (method, path,
-    /// body) without creating the page. Defaults to `false`.
+    /// When true, validate, make the create's checks against the site (the
+    /// space, the title and the parent), and return the would-be request
+    /// (method, path, body) without creating the page. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -2048,9 +2049,11 @@ impl JiraiyaServer {
                        disk — prefer it when the body is already on disk, to avoid emitting a large \
                        body inline. The page is published unless the document says \
                        `status: draft`. Set `dry_run: true` first when uncertain about \
-                       required fields or formatting — validates the input, looks up the space, and \
-                       returns the request that would be sent (method, path, body) without \
-                       creating the page. \
+                       required fields or formatting — validates the input, makes the create's \
+                       checks (the space; the title, which no other current or archived page of \
+                       the space may have; the parent, which must be in the space), and returns \
+                       the request that would be sent (method, path, body) without creating the \
+                       page. \
                        Returns the new page's ID. \
                        Mirrors `jiraiya confluence create` (and its `--dry-run`)."
     )]
@@ -3330,6 +3333,7 @@ pub(super) async fn create_content(
         for shadowed in &resolved.shadowed {
             tracing::warn!("{}", shadowed.warning_line());
         }
+        check_page_title(&resolved.title)?;
 
         if params.dry_run {
             let preview = confluence_create_dry_run(
@@ -3373,6 +3377,7 @@ pub(super) async fn create_content(
     let content = content
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("`content` is required (or provide a `document`)"))?;
+    check_page_title(title)?;
 
     let format = parse_format(params.format.as_deref())?;
     let adf = match format {
@@ -3407,9 +3412,9 @@ pub(super) async fn create_content(
     Ok(id)
 }
 
-/// A create dry run: looks up the space, as the create does, and returns the
-/// request that would be sent. Without credentials the preview still checks the
-/// input, with a warning.
+/// A create dry run: makes the checks the create makes (the space, the title
+/// and the parent), and returns the request that would be sent. Without
+/// credentials the preview still checks the input, with a warning.
 async fn confluence_create_dry_run(
     content_type: ConfluenceContentType,
     space_key: &str,
@@ -3421,14 +3426,14 @@ async fn confluence_create_dry_run(
     let (space_id, warning) = match create_client() {
         Ok((client, _instance_url)) => {
             let id = ConfluenceApi::new(client)
-                .resolve_space_id(space_key)
+                .check_new_content(content_type, space_key, title, parent_id, status)
                 .await?;
             (Some(id), None)
         }
         Err(err) => (
             None,
             Some(format!(
-                "warning: the space was not read ({err:#}); only the input was checked\n"
+                "warning: the site was not read ({err:#}); only the input was checked\n"
             )),
         ),
     };
@@ -3576,6 +3581,9 @@ pub(super) async fn write_content(
     }
 
     if dry_run {
+        // The write checks the new title against the space as it sends it.
+        api.check_title_change(id, &current, plan.title.as_deref())
+            .await?;
         report.push_str(&confluence_write_dry_run_preview(
             content_type,
             id,
@@ -4169,6 +4177,7 @@ mod tests {
             )
             .mount(server)
             .await;
+        crate::test_support::mount_title_lookup(server, "98765", serde_json::json!([])).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4420,6 +4429,7 @@ mod tests {
             )
             .mount(&server)
             .await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let _env = EnvGuard::set(&server.uri());
 
         let params = ConfluenceCreateParams {
@@ -4457,6 +4467,8 @@ mod tests {
             )
             .mount(&server)
             .await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "current", 98765, "ENG").await;
         let _env = EnvGuard::set(&server.uri());
 
         let params = ConfluenceCreateParams {
@@ -4566,6 +4578,7 @@ mod tests {
             )
             .mount(server)
             .await;
+        crate::test_support::mount_title_lookup(server, "98765", serde_json::json!([])).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5226,6 +5239,102 @@ mod tests {
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("title: New Title"));
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_refuses_a_title_another_page_holds() {
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            // Mounted first, so it answers the title lookup.
+            crate::test_support::mount_title_lookup(
+                &server,
+                "98765",
+                serde_json::json!([{"id": "555", "title": "New Title", "status": "current"}]),
+            )
+            .await;
+            mock_page(&server, "12345").await;
+            let _env = EnvGuard::set(&server.uri());
+
+            let content =
+                format!("---\n{OWN_PAGE}\n---\n\nBody\n").replace("INSTANCE", &server.uri());
+            let error =
+                run_confluence_write("12345", &content, ContentFormat::Jfm, false, false, dry_run)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains("page 555"), "{error}");
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_refuses_a_taken_title_and_a_foreign_parent() {
+        let _lock = env_lock();
+        let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: Doc Title\nspace_key: ENG\n---\n\nBody\n";
+        // The title is held, or the parent is in another space.
+        for (holders, parent) in [
+            (
+                serde_json::json!([{"id": "555", "title": "Doc Title", "status": "current"}]),
+                None,
+            ),
+            (serde_json::json!([]), Some("11111")),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_title_lookup(&server, "98765", holders).await;
+            crate::test_support::mount_parent(&server, "11111", "current", 4242, "OPS").await;
+            let _env = EnvGuard::set(&server.uri());
+
+            let mut params = confluence_create_doc_params(doc, None);
+            params.dry_run = true;
+            params.parent_id = parent.map(String::from);
+            let error = run_confluence_create(&params)
+                .await
+                .unwrap_err()
+                .to_string();
+            let expected = match parent {
+                None => "page 555 is titled",
+                Some(_) => "Parent 11111 is in space OPS",
+            };
+            assert!(error.contains(expected), "{error}");
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_refuses_a_title_too_long_before_a_client_is_made() {
+        // Both modes fail before `create_client()`, so no site is needed.
+        let long = "x".repeat(256);
+        let doc = format!(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: {long}\nspace_key: ENG\n---\n\nBody\n"
+        );
+        let explicit = ConfluenceCreateParams {
+            content_path: None,
+            document_path: None,
+            document: None,
+            space_key: Some("ENG".to_string()),
+            title: Some(long.clone()),
+            content: Some("Body".to_string()),
+            parent_id: None,
+            format: None,
+            dry_run: false,
+        };
+        for mut params in [confluence_create_doc_params(&doc, None), explicit] {
+            for dry_run in [false, true] {
+                params.dry_run = dry_run;
+                let error = run_confluence_create(&params).await.unwrap_err();
+                assert!(error.to_string().contains("at most 255"), "{error}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6208,6 +6317,7 @@ mod tests {
             )
             .mount(&srv)
             .await;
+        crate::test_support::mount_title_lookup(&srv, "98765", serde_json::json!([])).await;
         let _env = EnvGuard::set(&srv.uri());
 
         let server = make_server();
@@ -8522,10 +8632,7 @@ mod tests {
             dry_run: true,
         };
         let yaml = run_confluence_create(&params).await.unwrap();
-        assert!(
-            yaml.starts_with("warning: the space was not read"),
-            "{yaml}"
-        );
+        assert!(yaml.starts_with("warning: the site was not read"), "{yaml}");
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("method: POST"));
         assert!(yaml.contains("path: /wiki/api/v2/pages"));
@@ -8569,6 +8676,14 @@ mod tests {
             )
             .mount(&server)
             .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": [] })),
+            )
+            .mount(&server)
+            .await;
         let _env = EnvGuard::set(&server.uri());
 
         let params = ConfluenceCreateParams {
@@ -8595,8 +8710,13 @@ mod tests {
         let yaml = result.unwrap();
         assert!(yaml.starts_with("dry_run: true"), "{yaml}");
         assert!(yaml.contains("spaceId: '98765'"), "{yaml}");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method.as_str(), "GET");
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        assert_eq!(requests[1].url.path(), "/wiki/api/v2/spaces/98765/pages");
+        assert_eq!(
+            requests[1].url.query(),
+            Some("title=My%20Page&status=current,archived")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

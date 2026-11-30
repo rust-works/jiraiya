@@ -1554,6 +1554,55 @@ impl PageStatus {
     }
 }
 
+/// The longest page title Confluence stores, in UTF-16 code units: it counts
+/// the title as sent, so an emoji counts twice and a trailing space once.
+pub const MAX_TITLE_LENGTH: usize = 255;
+
+/// Fails when Confluence would refuse `title` for its length.
+///
+/// Confluence's own error for a long title does not mention the title, so
+/// every create, write and copy checks it before sending anything.
+pub fn check_page_title(title: &str) -> Result<()> {
+    let length = title.encode_utf16().count();
+    if length > MAX_TITLE_LENGTH {
+        anyhow::bail!(
+            "The title is too long: Confluence allows at most {MAX_TITLE_LENGTH} characters \
+             (counted in UTF-16 code units, as Confluence counts them), and this one has {length}"
+        );
+    }
+    Ok(())
+}
+
+/// `GET /wiki/rest/api/content/{id}?expand=space&status=any`, read for the
+/// parent of a new page: its status and space. A trashed item has no space.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceParentResponse {
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) space: Option<ConfluenceParentSpace>,
+}
+
+/// The space of a [`ConfluenceParentResponse`]. The v1 API gives the ID as a
+/// number.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceParentSpace {
+    #[serde(default)]
+    pub(crate) id: Option<serde_json::Value>,
+    pub(crate) key: String,
+}
+
+impl ConfluenceParentSpace {
+    /// The space ID as the v2 API writes it.
+    pub(crate) fn id(&self) -> Option<String> {
+        match self.id.as_ref()? {
+            serde_json::Value::String(id) => Some(id.clone()),
+            serde_json::Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        }
+    }
+}
+
 // ── Move types ─────────────────────────────────────────────────────
 
 /// Position for [`ConfluenceApi::move_page`](crate::atlassian::confluence_api::ConfluenceApi::move_page).
@@ -1649,4 +1698,49 @@ pub struct CopiedPage {
 pub(crate) struct ConfluencePageStatus {
     #[serde(default)]
     pub(crate) status: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_measured_in_utf16_code_units() {
+        // As Confluence counts: 255 units pass, 256 fail, whatever the bytes.
+        for title in ["x".repeat(255), "é".repeat(255), "😀".repeat(127) + "x"] {
+            check_page_title(&title).unwrap();
+        }
+        for (title, length) in [
+            ("x".repeat(256), 256),
+            ("😀".repeat(128), 256),
+            ("x".repeat(255) + " ", 256),
+        ] {
+            let error = check_page_title(&title).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "The title is too long: Confluence allows at most 255 characters (counted in \
+                     UTF-16 code units, as Confluence counts them), and this one has {length}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_parent_space_id_reads_as_a_string() {
+        let space = |id: serde_json::Value| -> ConfluenceParentSpace {
+            serde_json::from_value(serde_json::json!({"id": id, "key": "ENG"})).unwrap()
+        };
+        assert_eq!(
+            space(serde_json::json!(98765)).id().as_deref(),
+            Some("98765")
+        );
+        assert_eq!(
+            space(serde_json::json!("98765")).id().as_deref(),
+            Some("98765")
+        );
+        assert_eq!(space(serde_json::json!(null)).id(), None);
+        assert_eq!(space(serde_json::json!(true)).id(), None);
+    }
 }

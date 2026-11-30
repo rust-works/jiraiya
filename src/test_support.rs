@@ -55,6 +55,60 @@ pub(crate) async fn mount_attachment_on_page(
     mount_page_attachments(server, page_id, serde_json::json!([attachment])).await;
 }
 
+/// Mocks the reads a page create or a title change makes in space `ENG`: the
+/// key resolves to `space_id`, and the pages of the space that hold the title
+/// are `holders`.
+pub(crate) async fn mount_title_lookup(
+    server: &wiremock::MockServer,
+    space_id: &str,
+    holders: serde_json::Value,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+        .and(wiremock::matchers::query_param("keys", "ENG"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": [{"id": space_id, "key": "ENG"}]})),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{space_id}/pages"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "results": holders })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Mocks the v1 read of `parent_id`, the parent of a new page: its `status`,
+/// and its space, `space_key` with ID `space_id` (a number, as v1 sends it).
+pub(crate) async fn mount_parent(
+    server: &wiremock::MockServer,
+    parent_id: &str,
+    status: &str,
+    space_id: u64,
+    space_key: &str,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/rest/api/content/{parent_id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": parent_id,
+                "type": "page",
+                "status": status,
+                "space": {"id": space_id, "key": space_key},
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Mocks the read of page `id` that precedes its deletion, answering that the
 /// page's status is `status`.
 pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, status: &str) {
