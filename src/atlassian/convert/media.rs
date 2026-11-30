@@ -14,7 +14,7 @@ use super::escape::{
 use super::{
     find_link_end, fmt_numeric_attr, image_alt_end, link_mark, maybe_push_local_id,
     parse_image_syntax, parse_numeric_attr, render_caption_content, try_parse_link,
-    unescape_destination, RenderOptions,
+    unescape_destination, AttrsRead, RenderOptions,
 };
 use crate::atlassian::adf::{AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
@@ -466,6 +466,23 @@ const INLINE_ATTRS: [&str; 9] = [
     "data",
 ];
 
+/// What a `:media-inline` reads ([`parse_media_inline`]).
+pub(super) const MEDIA_INLINE_READS: AttrsRead = AttrsRead::keys(
+    "inline media",
+    &[
+        "type",
+        "id",
+        "collection",
+        "occurrenceKey",
+        "url",
+        "alt",
+        "width",
+        "height",
+        "data",
+        "localId",
+    ],
+);
+
 /// Reads the `mediaInline` that a `:media-inline` directive describes, or
 /// `None` for one whose `data` is not JSON.
 pub(super) fn parse_media_inline(attrs: Option<&Attrs>) -> Option<AdfNode> {
@@ -528,4 +545,18 @@ pub(super) fn render_media_inline(
     }
     output.push_str(&format!(":media-inline[]{{{}}}", parts.join(" ")));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a `:media-inline` reads, for its warnings, is what
+    /// [`parse_media_inline`] reads (rust-works/jiraiya#402).
+    #[test]
+    fn inline_media_reads_its_attributes_and_local_id() {
+        let mut names = INLINE_ATTRS.to_vec();
+        names.push("localId");
+        assert_eq!(MEDIA_INLINE_READS.names, names);
+    }
 }

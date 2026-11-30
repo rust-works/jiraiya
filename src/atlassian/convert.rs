@@ -13,7 +13,7 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_inline_directive,
-    try_parse_leaf_directive,
+    try_parse_leaf_directive, ParsedDirective,
 };
 use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
 use crate::atlassian::warnings;
@@ -1060,6 +1060,21 @@ impl<'a> MarkdownParser<'a> {
         // Move past the closing fence, if there is one.
         self.pos = end + usize::from(closed);
 
+        let read = match d.name.as_str() {
+            "panel" => Some(&PANEL_READS),
+            "expand" => Some(&EXPAND_READS),
+            "nested-expand" => Some(&NESTED_EXPAND_READS),
+            "layout" => Some(&LAYOUT_READS),
+            "decisions" => Some(&DECISIONS_READS),
+            "table" => Some(&TABLE_READS),
+            "extension" => Some(&EXTENSION_READS),
+            // An error below.
+            _ => None,
+        };
+        if let Some(read) = read {
+            report_ignored_directive_attrs(&d, line.trim(), colon_count, read);
+        }
+
         let node = match d.name.as_str() {
             "panel" => {
                 let panel_type = d
@@ -1194,6 +1209,7 @@ impl<'a> MarkdownParser<'a> {
             let line = lines[i];
             if let Some((col_d, _)) = try_parse_container_open(line) {
                 if col_d.name == "column" && depth == 0 {
+                    report_ignored_directive_attrs(&col_d, line.trim(), 3, &COLUMN_READS);
                     // Flush previous column
                     if in_column {
                         let col_text = current_column_lines.join("\n");
@@ -1271,8 +1287,9 @@ impl<'a> MarkdownParser<'a> {
 
         while i < lines.len() {
             let line = lines[i];
-            if let Some((d, _)) = try_parse_container_open(line) {
+            if let Some((d, colons)) = try_parse_container_open(line) {
                 if d.name == "tr" {
+                    report_ignored_directive_attrs(&d, line.trim(), colons, &ROW_READS);
                     let tr_attrs = d.attrs;
                     i += 1;
                     let (mut row, next_i) = self.parse_directive_table_row(&lines, i)?;
@@ -1288,6 +1305,7 @@ impl<'a> MarkdownParser<'a> {
                     continue;
                 }
                 if d.name == "caption" {
+                    report_ignored_directive_attrs(&d, line.trim(), colons, &CAPTION_READS);
                     let dir_attrs = d.attrs;
                     i += 1;
                     let mut caption_lines = Vec::new();
@@ -1325,8 +1343,9 @@ impl<'a> MarkdownParser<'a> {
                 i += 1;
                 break;
             }
-            if let Some((d, _)) = try_parse_container_open(line) {
+            if let Some((d, colons)) = try_parse_container_open(line) {
                 if d.name == "th" || d.name == "td" {
+                    report_ignored_directive_attrs(&d, line.trim(), colons, &DIRECTIVE_CELL_READS);
                     let is_header = d.name == "th";
                     let cell_attrs = d.attrs;
                     i += 1;
@@ -1402,6 +1421,14 @@ impl<'a> MarkdownParser<'a> {
         let Some(d) = try_parse_leaf_directive(line) else {
             return Ok(None);
         };
+        let read = match d.name.as_str() {
+            "card" => cards::reads("blockCard"),
+            "embed" => cards::reads("embedCard"),
+            "extension" => &EXTENSION_READS,
+            "paragraph" => &PARAGRAPH_READS,
+            _ => return Ok(None),
+        };
+        report_ignored_directive_attrs(&d, line.trim(), 2, read);
 
         let node = match d.name.as_str() {
             "card" => cards::parse_card("blockCard", &d)?,
@@ -1424,7 +1451,8 @@ impl<'a> MarkdownParser<'a> {
                 }
                 node
             }
-            "paragraph" => {
+            // `paragraph`, the only other one read above.
+            _ => {
                 let mut node = if let Some(ref text) = d.content {
                     AdfNode::paragraph(parse_inline(text))
                 } else {
@@ -1433,7 +1461,6 @@ impl<'a> MarkdownParser<'a> {
                 pass_through_local_id(&d.attrs, &mut node);
                 node
             }
-            _ => return Ok(None),
         };
 
         self.advance();
@@ -1450,8 +1477,10 @@ impl<'a> MarkdownParser<'a> {
 
         // Check for a trailing :::caption directive
         if !self.at_end() {
-            if let Some((d, _)) = try_parse_container_open(self.current_line()) {
+            let line = self.current_line();
+            if let Some((d, colons)) = try_parse_container_open(line) {
                 if d.name == "caption" {
+                    report_ignored_directive_attrs(&d, line.trim(), colons, &CAPTION_READS);
                     let dir_attrs = d.attrs;
                     self.advance(); // past :::caption
                     let mut caption_lines = Vec::new();
@@ -3070,18 +3099,44 @@ struct AttrsRead {
     names: &'static [&'static str],
     /// Those of `names` it reads as a flag; it reads the others as `key=value`.
     flags: &'static [&'static str],
+    /// Those of `flags` it reads as `key=value` too.
+    keyed_flags: &'static [&'static str],
     /// How many of the values written for the key `name`, one of `names`, it
     /// reads, given all its attributes.
     values_read: fn(&Attrs, &str) -> usize,
+    /// How it reads the key `name`, one of `names`, when it cannot use the
+    /// value written for it, as in "it reads `name` only as a number"; `None`
+    /// when it can use the value.
+    unusable: fn(&str, &str) -> Option<&'static str>,
     /// Where the author can write an attribute, given as its name and whether
     /// it is a flag, that this form does not read but another form does.
     elsewhere: fn(&str, bool) -> Option<&'static str>,
 }
 
 impl AttrsRead {
+    /// A form that reads each of `names` once, as `key=value`, and can use
+    /// any value of it.
+    const fn keys(form: &'static str, names: &'static [&'static str]) -> Self {
+        Self {
+            form,
+            names,
+            flags: &[],
+            keyed_flags: &[],
+            values_read: |_, _| 1,
+            unusable: |_, _| None,
+            elsewhere: |_, _| None,
+        }
+    }
+
     /// Whether the form reads `name` written as a flag (`flag`) or as a key.
     fn reads(&self, name: &str, flag: bool) -> bool {
-        self.names.contains(&name) && self.flags.contains(&name) == flag
+        let is_flag = self.flags.contains(&name);
+        self.names.contains(&name)
+            && if flag {
+                is_flag
+            } else {
+                !is_flag || self.keyed_flags.contains(&name)
+            }
     }
 
     /// The attributes it reads, as a warning lists them.
@@ -3102,8 +3157,6 @@ impl AttrsRead {
 
 /// What a bracketed span `[text]{…}` reads.
 const BRACKETED_SPAN_READS: AttrsRead = AttrsRead {
-    form: "bracketed span",
-    names: &["underline", "annotation-id", "annotation-type"],
     flags: &["underline"],
     // Each `annotation-id` is a comment, and the `annotation-type` in the
     // same place among the types is its type.
@@ -3116,30 +3169,168 @@ const BRACKETED_SPAN_READS: AttrsRead = AttrsRead {
             "put a `:span[…]{…}` inside it, as in `[:span[x]{color=#ff0000}]{underline}`",
         )
     },
+    ..AttrsRead::keys(
+        "bracketed span",
+        &["underline", "annotation-id", "annotation-type"],
+    )
 };
 
 /// What a `:span[text]{…}` reads.
 const SPAN_READS: AttrsRead = AttrsRead {
-    form: "span",
-    names: &["color", "bg", "sub", "sup"],
     flags: &["sub", "sup"],
-    values_read: |_, _| 1,
     elsewhere: |name, flag| {
         BRACKETED_SPAN_READS.reads(name, flag).then_some(
             "put the `:span` inside a bracketed span, as in \
              `[:span[x]{color=#ff0000}]{underline}`",
         )
     },
+    ..AttrsRead::keys("span", &["color", "bg", "sub", "sup"])
 };
+
+/// How a form reads a number, if it cannot read `value` as one.
+fn unless_number(value: &str) -> Option<&'static str> {
+    parse_numeric_attr(value).is_none().then_some("as a number")
+}
+
+/// How a cell reads `name` if it cannot use `value` for it: the spans and
+/// border size are numbers, and the column widths numbers separated by
+/// commas ([`build_cell_attrs`], [`build_border_marks`]).
+fn cell_value_unusable(name: &str, value: &str) -> Option<&'static str> {
+    match name {
+        "colspan" | "rowspan" | "border-size" => unless_number(value),
+        "colwidth" => value
+            .split(',')
+            .any(|width| parse_numeric_attr(width.trim()).is_none())
+            .then_some("as numbers separated by commas"),
+        _ => None,
+    }
+}
 
 /// What the `{…}` prefix of a pipe-table cell reads.
 const PIPE_CELL_READS: AttrsRead = AttrsRead {
-    form: "pipe-table cell",
-    names: &["bg", "colspan", "rowspan", "colwidth", "localId", "valign"],
-    flags: &[],
-    values_read: |_, _| 1,
-    elsewhere: |_, _| None,
+    unusable: cell_value_unusable,
+    ..AttrsRead::keys(
+        "pipe-table cell",
+        &["bg", "colspan", "rowspan", "colwidth", "localId", "valign"],
+    )
 };
+
+/// What a `:::th` or `:::td` reads: what a pipe-table cell does, and a
+/// border.
+const DIRECTIVE_CELL_READS: AttrsRead = AttrsRead {
+    unusable: cell_value_unusable,
+    ..AttrsRead::keys(
+        "table cell",
+        &[
+            "bg",
+            "colspan",
+            "rowspan",
+            "colwidth",
+            "localId",
+            "valign",
+            "border-color",
+            "border-size",
+        ],
+    )
+};
+
+/// What a `::::table` reads ([`table_attrs_and_marks`]).
+const TABLE_READS: AttrsRead = AttrsRead {
+    flags: &["numbered"],
+    keyed_flags: &["numbered"],
+    // `numbered` written as a flag is read before `numbered=…`, and a
+    // fragment's name only with its `localId`.
+    values_read: |attrs, name| match name {
+        "numbered" if attrs.has_flag("numbered") => 0,
+        "fragmentName" => attrs.get_all("fragmentLocalId").len().min(1),
+        _ => 1,
+    },
+    unusable: |name, value| match name {
+        "width" => unless_number(value),
+        "numbered" => (value != "false").then_some("as a flag or as `numbered=false`"),
+        _ => None,
+    },
+    ..AttrsRead::keys(
+        "table",
+        &[
+            "layout",
+            "width",
+            "numbered",
+            "displayMode",
+            "localId",
+            "fragmentLocalId",
+            "fragmentName",
+        ],
+    )
+};
+
+/// What a `:::panel` reads.
+const PANEL_READS: AttrsRead =
+    AttrsRead::keys("panel", &["type", "icon", "iconId", "iconText", "color"]);
+
+/// What a `:::expand` reads ([`pass_through_expand_params`]).
+const EXPAND_READS: AttrsRead = AttrsRead::keys("expand", &["title", "localId", "params"]);
+
+/// What a `:::nested-expand` reads.
+const NESTED_EXPAND_READS: AttrsRead =
+    AttrsRead::keys("nested expand", &["title", "localId", "params"]);
+
+/// What a `:::layout` reads: nothing.
+const LAYOUT_READS: AttrsRead = AttrsRead::keys("layout", &[]);
+
+/// What a `:::decisions` reads: nothing.
+const DECISIONS_READS: AttrsRead = AttrsRead::keys("decision list", &[]);
+
+/// What a `:::column` reads ([`pass_through_column_attrs`]).
+const COLUMN_READS: AttrsRead = AttrsRead {
+    unusable: |name, value| match name {
+        "width" => unless_number(value),
+        _ => None,
+    },
+    ..AttrsRead::keys("layout column", &["width", "valign", "localId"])
+};
+
+/// What a `:::tr` reads.
+const ROW_READS: AttrsRead = AttrsRead::keys("table row", &["localId"]);
+
+/// What a `:::caption` reads.
+const CAPTION_READS: AttrsRead = AttrsRead::keys("caption", &["localId"]);
+
+/// What a `::extension` or `:::extension` reads.
+const EXTENSION_READS: AttrsRead = AttrsRead::keys(
+    "extension",
+    &["type", "key", "layout", "params", "text", "localId"],
+);
+
+/// What a `::paragraph` reads.
+const PARAGRAPH_READS: AttrsRead = AttrsRead::keys("paragraph", &["localId"]);
+
+/// What a `:status` reads.
+const STATUS_READS: AttrsRead = AttrsRead::keys("status", &["color", "style", "localId"]);
+
+/// What a `:date` reads.
+const DATE_READS: AttrsRead = AttrsRead::keys("date", &["timestamp", "localId"]);
+
+/// What a `:mention` with empty brackets reads; its `text` stands in for them.
+const MENTION_READS: AttrsRead = AttrsRead::keys(
+    "mention",
+    &["id", "text", "userType", "accessLevel", "localId"],
+);
+
+/// What a `:mention` with content reads: not `text`, which the content is.
+const MENTION_WITH_CONTENT_READS: AttrsRead = AttrsRead {
+    elsewhere: |name, flag| {
+        (name == "text" && !flag)
+            .then_some("leave the brackets empty, as in `:mention[]{id=… text=…}`")
+    },
+    ..AttrsRead::keys("mention", &["id", "userType", "accessLevel", "localId"])
+};
+
+/// What a `:placeholder` reads.
+const PLACEHOLDER_READS: AttrsRead = AttrsRead::keys("placeholder", &["localId"]);
+
+/// What an `:adf-unsupported` reads.
+const UNSUPPORTED_INLINE_READS: AttrsRead = AttrsRead::keys("unsupported inline node", &["json"]);
 
 /// `text` as a warning quotes it: whole if short, otherwise its start.
 fn excerpt(text: &str) -> Cow<'_, str> {
@@ -3150,11 +3341,41 @@ fn excerpt(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The directive `d`, `written` with `colons` colons before its name, as a
+/// warning quotes it: with the content between its brackets shortened.
+fn directive_quote(written: &str, colons: usize, d: &ParsedDirective) -> String {
+    let name_end = colons + d.name.len();
+    match &d.content {
+        // `written` holds the content, between its brackets, as it is.
+        Some(content) => format!(
+            "{}[{}]{}",
+            &written[..name_end],
+            excerpt(content),
+            &written[name_end + content.len() + 2..]
+        ),
+        None => written.to_string(),
+    }
+}
+
+/// [`report_ignored_attrs`] for the attributes, if any, of the directive `d`,
+/// written as [`directive_quote`] takes it.
+fn report_ignored_directive_attrs(
+    d: &ParsedDirective,
+    written: &str,
+    colons: usize,
+    read: &AttrsRead,
+) {
+    if let Some(attrs) = &d.attrs {
+        report_ignored_attrs(attrs, &directive_quote(written, colons, d), read);
+    }
+}
+
 /// Reports a warning for each attribute of `attrs` that the form `read`
 /// describes does not read and so drops, in the order written, quoting the
 /// construct as `written`.  A key the form reads as a flag, such as
 /// `underline=yes`, is not read, nor is a value beyond those it reads of a
-/// key written more than once.
+/// key written more than once, nor a value it cannot use, such as
+/// `colspan=two`.
 fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
     let mut seen = Vec::new();
     for name in attrs.keys_in_order() {
@@ -3163,7 +3384,7 @@ fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
         }
         seen.push(name);
         if attrs.has_flag(name) && !read.reads(name, true) {
-            report_ignored_attr(name, name, true, written, read);
+            report_ignored_attr(name, name, true, None, written, read);
         }
         let values = attrs.get_all(name);
         let values_read = if read.reads(name, false) {
@@ -3171,18 +3392,45 @@ fn report_ignored_attrs(attrs: &Attrs, written: &str, read: &AttrsRead) {
         } else {
             0
         };
-        for value in values.into_iter().skip(values_read) {
-            report_ignored_attr(&format_kv(name, value), name, false, written, read);
+        for (i, value) in values.into_iter().enumerate() {
+            let unusable = if i < values_read {
+                match (read.unusable)(name, value) {
+                    Some(how) => Some(how),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            report_ignored_attr(
+                &format_kv(name, value),
+                name,
+                false,
+                unusable,
+                written,
+                read,
+            );
         }
     }
 }
 
 /// Reports that `read`'s form, quoted as `written`, ignores `attr`: the
-/// attribute named `name`, written as a flag (`flag`) or a key.
-fn report_ignored_attr(attr: &str, name: &str, flag: bool, written: &str, read: &AttrsRead) {
+/// attribute named `name`, written as a flag (`flag`) or a key, whose value
+/// the form reads only as `unusable` says, if it says.
+fn report_ignored_attr(
+    attr: &str,
+    name: &str,
+    flag: bool,
+    unusable: Option<&str>,
+    written: &str,
+    read: &AttrsRead,
+) {
     let mut message = format!("Ignored `{attr}` on the {} `{written}`, which ", read.form);
-    if read.reads(name, flag) {
+    if let Some(how) = unusable {
+        message.push_str(&format!("reads `{name}` only {how}"));
+    } else if read.reads(name, flag) {
         message.push_str(&format!("has more `{name}` values than it reads"));
+    } else if read.names.is_empty() {
+        message.push_str("reads no attributes");
     } else {
         message.push_str(&format!("reads only {}", read.listed()));
     }
@@ -3343,14 +3591,7 @@ fn try_dispatch_inline_directive(
             if marks.is_empty() || content.is_empty() {
                 return None;
             }
-            // The attributes follow the content and its closing `]`.
-            let attrs_start = pos + ":span[".len() + content.len() + 1;
-            let written = format!(
-                ":span[{}]{}",
-                excerpt(content),
-                &text[attrs_start..d.end_pos]
-            );
-            report_ignored_attrs(attrs, &written, &SPAN_READS);
+            report_ignored_directive_attrs(&d, &text[pos..d.end_pos], 1, &SPAN_READS);
             // Parse inner content to handle nested syntax (e.g., links).
             let inner = parse_inline_impl(content, false, depth + 1);
             return Some((with_outer_marks(inner, &marks), d.end_pos));
@@ -3376,6 +3617,20 @@ fn try_dispatch_inline_directive(
         }
         _ => return None, // unknown directive — fall through to plain text
     };
+
+    let read = match d.name.as_str() {
+        "card" => cards::reads("inlineCard"),
+        "status" => &STATUS_READS,
+        "date" => &DATE_READS,
+        "mention" if content.is_empty() => &MENTION_READS,
+        "mention" => &MENTION_WITH_CONTENT_READS,
+        "placeholder" => &PLACEHOLDER_READS,
+        "media-inline" => &media::MEDIA_INLINE_READS,
+        "extension" => extensions::reads(&d),
+        // `adf-unsupported`, the only other one.
+        _ => &UNSUPPORTED_INLINE_READS,
+    };
+    report_ignored_directive_attrs(&d, &text[pos..d.end_pos], 1, read);
 
     Some((vec![node], d.end_pos))
 }
@@ -7106,6 +7361,400 @@ mod tests {
         let md = md.unwrap();
         assert!(warnings.is_empty(), "{md}: {warnings:?}");
         assert!(md.contains("| {"), "written as a pipe table: {md}");
+        let (back, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
+        assert_eq!(back.unwrap(), doc, "{md}");
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
+    }
+
+    /// The warnings that converting `md` gives.
+    fn conversion_warnings(md: &str) -> Vec<String> {
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+        doc.unwrap();
+        warnings
+    }
+
+    /// A `:::th` or `:::td` reports each attribute it ignores and each value
+    /// it cannot read, and keeps those it can (rust-works/jiraiya#402).
+    #[test]
+    fn a_directive_table_cell_reports_attributes_it_ignores_or_cannot_read() {
+        let opening = ":::td{foo=1 colspan=two bg=#ffffff colwidth=100,x border-size=thick}";
+        let md = format!("::::table\n:::tr\n:::th{{bar}}\nh\n:::\n{opening}\na\n:::\n:::\n::::");
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
+        let doc = doc.unwrap();
+        let cell = &doc.content[0].content.as_ref().unwrap()[0]
+            .content
+            .as_ref()
+            .unwrap()[1];
+        // The width that is a number is kept.
+        assert_eq!(
+            cell.attrs,
+            Some(serde_json::json!({"background": "#ffffff", "colwidth": [100]}))
+        );
+        let reads = "`bg`, `colspan`, `rowspan`, `colwidth`, `localId`, `valign`, \
+                     `border-color` and `border-size`";
+        assert_eq!(
+            warnings,
+            [
+                format!("Ignored `bar` on the table cell `:::th{{bar}}`, which reads only {reads}"),
+                format!("Ignored `foo=1` on the table cell `{opening}`, which reads only {reads}"),
+                format!(
+                    "Ignored `colspan=two` on the table cell `{opening}`, which reads `colspan` \
+                     only as a number"
+                ),
+                format!(
+                    "Ignored `colwidth=100,x` on the table cell `{opening}`, which reads \
+                     `colwidth` only as numbers separated by commas"
+                ),
+                format!(
+                    "Ignored `border-size=thick` on the table cell `{opening}`, which reads \
+                     `border-size` only as a number"
+                ),
+            ]
+        );
+    }
+
+    /// A pipe-table cell reports a value it cannot read, such as a `colspan`
+    /// that is not a number, and drops it (rust-works/jiraiya#402).
+    #[test]
+    fn a_pipe_cell_prefix_reports_values_it_cannot_read() {
+        let md = "| {colspan=two} a | {rowspan=1 colwidth=} b |\n|---|---|\n| c | d |";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+        let doc = doc.unwrap();
+        let header = doc.content[0].content.as_ref().unwrap()[0]
+            .content
+            .as_ref()
+            .unwrap();
+        assert_eq!(header[0].attrs, Some(serde_json::json!({})));
+        assert_eq!(header[1].attrs, Some(serde_json::json!({"rowspan": 1})));
+        assert_eq!(
+            warnings,
+            [
+                "Ignored `colspan=two` on the pipe-table cell `| {colspan=two} a |`, which reads \
+                 `colspan` only as a number",
+                "Ignored `colwidth=` on the pipe-table cell `| {rowspan=1 colwidth=} b |`, which \
+                 reads `colwidth` only as numbers separated by commas",
+            ]
+        );
+    }
+
+    /// A panel, an expand and a nested expand report each attribute they
+    /// ignore, and keep those they read (rust-works/jiraiya#402).
+    #[test]
+    fn panels_and_expands_report_attributes_they_ignore() {
+        let md = ":::panel{type=note foo=1 icon}\na\n:::\n\n\
+                  :::expand{title=T bar=2 title=U}\n\
+                  :::nested-expand{title=N baz}\nb\n:::\n:::";
+        let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+        let doc = doc.unwrap();
+        assert_eq!(
+            doc.content[0].attrs,
+            Some(serde_json::json!({"panelType": "note"}))
+        );
+        assert_eq!(
+            doc.content[1].attrs,
+            Some(serde_json::json!({"title": "T"}))
+        );
+        let nested = &doc.content[1].content.as_ref().unwrap()[0];
+        assert_eq!(nested.attrs, Some(serde_json::json!({"title": "N"})));
+        let panel = ":::panel{type=note foo=1 icon}";
+        let panel_reads = "`type`, `icon`, `iconId`, `iconText` and `color`";
+        assert_eq!(
+            warnings,
+            [
+                format!("Ignored `foo=1` on the panel `{panel}`, which reads only {panel_reads}"),
+                format!("Ignored `icon` on the panel `{panel}`, which reads only {panel_reads}"),
+                // A key's values are reported together, where it is first written.
+                "Ignored `title=U` on the expand `:::expand{title=T bar=2 title=U}`, which has \
+                 more `title` values than it reads"
+                    .to_string(),
+                "Ignored `bar=2` on the expand `:::expand{title=T bar=2 title=U}`, which reads \
+                 only `title`, `localId` and `params`"
+                    .to_string(),
+                "Ignored `baz` on the nested expand `:::nested-expand{title=N baz}`, which reads \
+                 only `title`, `localId` and `params`"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// Every other directive reports what it ignores too: each case is the
+    /// JFM, and the attribute, form, quote and reason of each warning it gives
+    /// (rust-works/jiraiya#402).
+    #[test]
+    fn each_directive_reports_attributes_it_ignores() {
+        /// A warning: the attribute, the form, its quote and the reason.
+        type Warning = (&'static str, &'static str, &'static str, &'static str);
+        let cases: &[(&str, &[Warning])] = &[
+            (
+                "::::layout{x=1}\n:::column{width=40 y}\na\n:::\n:::column{width=half}\nb\n:::\n::::",
+                &[
+                    ("x=1", "layout", "::::layout{x=1}", "reads no attributes"),
+                    (
+                        "y",
+                        "layout column",
+                        ":::column{width=40 y}",
+                        "reads only `width`, `valign` and `localId`",
+                    ),
+                    (
+                        "width=half",
+                        "layout column",
+                        ":::column{width=half}",
+                        "reads `width` only as a number",
+                    ),
+                ],
+            ),
+            (
+                ":::decisions{z}\n- <> a\n:::",
+                &[("z", "decision list", ":::decisions{z}", "reads no attributes")],
+            ),
+            (
+                "::::table{width=wide numbered=true}\n:::tr{foo=1}\n:::td\na\n:::\n:::\n\
+                 :::caption{bar}\nc\n:::\n::::",
+                &[
+                    (
+                        "width=wide",
+                        "table",
+                        "::::table{width=wide numbered=true}",
+                        "reads `width` only as a number",
+                    ),
+                    (
+                        "numbered=true",
+                        "table",
+                        "::::table{width=wide numbered=true}",
+                        "reads `numbered` only as a flag or as `numbered=false`",
+                    ),
+                    ("foo=1", "table row", ":::tr{foo=1}", "reads only `localId`"),
+                    ("bar", "caption", ":::caption{bar}", "reads only `localId`"),
+                ],
+            ),
+            (
+                "::::table{numbered numbered=false fragmentName=n}\n:::tr\n:::td\na\n:::\n:::\n::::",
+                &[
+                    (
+                        "numbered=false",
+                        "table",
+                        "::::table{numbered numbered=false fragmentName=n}",
+                        "has more `numbered` values than it reads",
+                    ),
+                    (
+                        "fragmentName=n",
+                        "table",
+                        "::::table{numbered numbered=false fragmentName=n}",
+                        "has more `fragmentName` values than it reads",
+                    ),
+                ],
+            ),
+            (
+                "![a](https://example.com/a.png)\n:::caption{bar}\nc\n:::",
+                &[("bar", "caption", ":::caption{bar}", "reads only `localId`")],
+            ),
+            (
+                ":::extension{type=t key=k foo=1}\na\n:::\n\n::extension{type=t key=k bar}",
+                &[
+                    (
+                        "foo=1",
+                        "extension",
+                        ":::extension{type=t key=k foo=1}",
+                        "reads only `type`, `key`, `layout`, `params`, `text` and `localId`",
+                    ),
+                    (
+                        "bar",
+                        "extension",
+                        "::extension{type=t key=k bar}",
+                        "reads only `type`, `key`, `layout`, `params`, `text` and `localId`",
+                    ),
+                ],
+            ),
+            (
+                "::card[https://example.com]{foo=1}\n\n::embed[https://example.com]{bar}\n\n\
+                 ::paragraph{baz}",
+                &[
+                    (
+                        "foo=1",
+                        "card",
+                        "::card[https://example.com]{foo=1}",
+                        "reads only `url`, `layout`, `width`, `data`, `datasource` and `localId`",
+                    ),
+                    (
+                        "bar",
+                        "embed card",
+                        "::embed[https://example.com]{bar}",
+                        "reads only `url`, `layout`, `originalHeight`, `originalWidth`, `width` \
+                         and `localId`",
+                    ),
+                    ("baz", "paragraph", "::paragraph{baz}", "reads only `localId`"),
+                ],
+            ),
+            (
+                ":status[a status whose text goes on and on]{color=blue foo=1}",
+                &[(
+                    "foo=1",
+                    "status",
+                    ":status[a status whose text goes on an…]{color=blue foo=1}",
+                    "reads only `color`, `style` and `localId`",
+                )],
+            ),
+            (
+                ":date[2026-01-01]{foo=1} :placeholder[p]{bar} :card[https://example.com]{baz}",
+                &[
+                    (
+                        "foo=1",
+                        "date",
+                        ":date[2026-01-01]{foo=1}",
+                        "reads only `timestamp` and `localId`",
+                    ),
+                    ("bar", "placeholder", ":placeholder[p]{bar}", "reads only `localId`"),
+                    (
+                        "baz",
+                        "inline card",
+                        ":card[https://example.com]{baz}",
+                        "reads only `url`, `data` and `localId`",
+                    ),
+                ],
+            ),
+            (
+                ":mention[]{id=a foo=1} :mention[Al]{id=a text=Bob}",
+                &[
+                    (
+                        "foo=1",
+                        "mention",
+                        ":mention[]{id=a foo=1}",
+                        "reads only `id`, `text`, `userType`, `accessLevel` and `localId`",
+                    ),
+                    (
+                        "text=Bob",
+                        "mention",
+                        ":mention[Al]{id=a text=Bob}",
+                        "reads only `id`, `userType`, `accessLevel` and `localId`; for `text`, \
+                         leave the brackets empty, as in `:mention[]{id=… text=…}`",
+                    ),
+                ],
+            ),
+            (
+                ":extension[]{type=a key=b foo=1} :extension[t]{type=a key=b text=q}",
+                &[
+                    (
+                        "foo=1",
+                        "inline extension",
+                        ":extension[]{type=a key=b foo=1}",
+                        "reads only `type`, `key`, `text`, `params` and `localId`",
+                    ),
+                    (
+                        "text=q",
+                        "inline extension",
+                        ":extension[t]{type=a key=b text=q}",
+                        "reads only `type`, `key`, `params` and `localId`; for `text`, leave the \
+                         brackets empty, as in `:extension[]{type=… key=… text=…}`",
+                    ),
+                ],
+            ),
+            (
+                ":media-inline[]{type=file id=i collection=c foo=1}",
+                &[(
+                    "foo=1",
+                    "inline media",
+                    ":media-inline[]{type=file id=i collection=c foo=1}",
+                    "reads only `type`, `id`, `collection`, `occurrenceKey`, `url`, `alt`, \
+                     `width`, `height`, `data` and `localId`",
+                )],
+            ),
+            (
+                r#":adf-unsupported[]{json='{"type":"text","text":"x"}' foo=1}"#,
+                &[(
+                    "foo=1",
+                    "unsupported inline node",
+                    r#":adf-unsupported[]{json='{"type":"text","text":"x"}' foo=1}"#,
+                    "reads only `json`",
+                )],
+            ),
+        ];
+        for (md, expected) in cases {
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|(attr, form, quote, why)| {
+                    format!("Ignored `{attr}` on the {form} `{quote}`, which {why}")
+                })
+                .collect();
+            assert_eq!(conversion_warnings(md), expected, "{md}");
+        }
+    }
+
+    /// JFM with every attribute each directive reads, as the renderer writes
+    /// them, and some it reads in other ways.
+    const EVERY_DIRECTIVE_ATTRIBUTE: &str = r##":::panel{type=custom icon=":smile:" iconId=1f600 iconText=x color="#ffffff"}
+a
+:::
+
+:::expand{title=T localId=e1 params='{"a":1}'}
+:::nested-expand{title=N localId=n1}
+b
+:::
+:::
+
+::::layout
+:::column{width=50.5 localId=c1 valign=top}
+c
+:::
+:::column{width=49.5}
+d
+:::
+::::
+
+::::table{layout=default numbered width=760 localId=t1 displayMode=fixed fragmentLocalId=f1 fragmentName=F}
+:::tr{localId=r1}
+:::th{colspan=1 rowspan=1 bg=#ffffff colwidth=100,200.5 valign=top localId=h1 border-color=#000000 border-size=2}
+h
+:::
+:::
+:::caption{localId=cap1}
+cap
+:::
+::::
+
+::::table{numbered=false}
+:::tr
+:::td
+e
+:::
+:::
+::::
+
+| {colspan=2 rowspan=1 colwidth=100,200 valign=top localId=p1} f |
+|---|
+
+:::extension{type=t key=k layout=default params='{"a":1}' text=x localId=x1}
+g
+:::
+
+::extension{type=t key=k layout=default params='{"a":1}' text=x localId=x2}
+
+::card[https://example.com]{localId=k1}
+
+::embed[https://example.com]{layout=center originalHeight=1 originalWidth=2 width=50 localId=k2}
+
+::paragraph{localId=p2}
+
+:status[a]{color=blue style=bold localId=s1} :date[2026-01-01]{timestamp=1767225600000 localId=d1} :mention[]{id=a text=Al userType=DEFAULT accessLevel=CONTAINER localId=m1} :mention[Al]{id=b} :mention[]{id=c text=""} :placeholder[p]{localId=p3} :media-inline[]{type=file id=i collection=c alt=a width=1 height=2 localId=mi} :extension[]{type=a key=b text=t params='{"b":2}' localId=ie} :extension[t]{type=a key=b} :card[https://example.com]{localId=ic} :card[]{url="https://example.com/a]b" data='{"c":3}'}
+"##;
+
+    /// A directive with only attributes it reads gives no warning
+    /// (rust-works/jiraiya#402).
+    #[test]
+    fn attributes_a_directive_reads_give_no_ignored_attribute_warning() {
+        assert_eq!(
+            conversion_warnings(EVERY_DIRECTIVE_ATTRIBUTE),
+            Vec::<String>::new()
+        );
+    }
+
+    /// ADF to JFM conversion writes each directive with only attributes it
+    /// reads, so a round trip gives no warning (rust-works/jiraiya#402).
+    #[test]
+    fn a_round_trip_of_every_directive_gives_no_ignored_attribute_warning() {
+        let doc = markdown_to_adf(EVERY_DIRECTIVE_ATTRIBUTE).unwrap();
+        let (md, warnings) = warnings::collect_sync(|| adf_to_markdown(&doc));
+        let md = md.unwrap();
+        assert!(warnings.is_empty(), "{md}: {warnings:?}");
         let (back, warnings) = warnings::collect_sync(|| markdown_to_adf(&md));
         assert_eq!(back.unwrap(), doc, "{md}");
         assert!(warnings.is_empty(), "{md}: {warnings:?}");

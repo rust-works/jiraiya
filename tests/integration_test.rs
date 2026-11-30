@@ -93,6 +93,30 @@ fn binary_warns_of_an_attribute_a_span_ignores() {
 }
 
 #[test]
+fn binary_warns_of_an_attribute_a_directive_ignores() {
+    // Issue #402: the attribute a panel does not read is a `warning:` line,
+    // and the type it does read is kept.
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.md");
+    std::fs::write(&input, ":::panel{type=note foo=1}\nx\n:::\n").unwrap();
+    let output = jiraiya_unlogged()
+        .env_remove("RUST_LOG")
+        .args(["convert", "to-adf", "--compact"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "warning: Ignored `foo=1` on the panel `:::panel{type=note foo=1}`, which reads only \
+         `type`, `icon`, `iconId`, `iconText` and `color`\n"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"panelType\":\"note\""), "{stdout}");
+}
+
+#[test]
 fn binary_version_flag_succeeds() {
     let output = jiraiya_unlogged()
         .arg("--version")

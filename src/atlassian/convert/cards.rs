@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use super::escape::url_safe_in_bracket_content;
-use super::{fmt_numeric_attr, maybe_push_local_id, parse_numeric_attr, RenderOptions};
+use super::{fmt_numeric_attr, maybe_push_local_id, parse_numeric_attr, AttrsRead, RenderOptions};
 use crate::atlassian::adf::AdfNode;
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted};
 use crate::atlassian::directive::ParsedDirective;
@@ -50,6 +50,34 @@ fn attributes_of(node_type: &str) -> &'static [(&'static str, Kind)] {
         "blockCard" => BLOCK_CARD,
         "embedCard" => EMBED_CARD,
         _ => INLINE_CARD,
+    }
+}
+
+/// What the directive of each card reads ([`parse_card`]): its URL, the
+/// attributes [`attributes_of`] gives, and a `localId`.
+const BLOCK_CARD_READS: AttrsRead = AttrsRead::keys(
+    "card",
+    &["url", "layout", "width", "data", "datasource", "localId"],
+);
+const EMBED_CARD_READS: AttrsRead = AttrsRead::keys(
+    "embed card",
+    &[
+        "url",
+        "layout",
+        "originalHeight",
+        "originalWidth",
+        "width",
+        "localId",
+    ],
+);
+const INLINE_CARD_READS: AttrsRead = AttrsRead::keys("inline card", &["url", "data", "localId"]);
+
+/// What the directive of a card of `node_type` reads.
+pub(super) fn reads(node_type: &str) -> &'static AttrsRead {
+    match node_type {
+        "blockCard" => &BLOCK_CARD_READS,
+        "embedCard" => &EMBED_CARD_READS,
+        _ => &INLINE_CARD_READS,
     }
 }
 
@@ -191,4 +219,21 @@ pub(super) fn render_inline_card(
         output.push_str(&format!("{{{}}}", parts.join(" ")));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a card's directive reads, for its warnings, is what
+    /// [`parse_card`] reads (rust-works/jiraiya#402).
+    #[test]
+    fn a_card_reads_its_url_attributes_and_local_id() {
+        for node_type in ["blockCard", "embedCard", "inlineCard"] {
+            let mut names = vec!["url"];
+            names.extend(attributes_of(node_type).iter().map(|&(key, _)| key));
+            names.push("localId");
+            assert_eq!(reads(node_type).names, names, "{node_type}");
+        }
+    }
 }
