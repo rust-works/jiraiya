@@ -221,15 +221,21 @@ pub enum FieldPreview<'a> {
 }
 
 impl FieldPreview<'_> {
-    /// Whether the previewed fields set the issue description. A resolved
-    /// preview names it by field ID; an unchecked one can only be matched by
-    /// the plain name (or ID) `description`, ignoring case.
-    fn sets_description(&self) -> bool {
+    /// What the previewed fields do to the issue description, if they set it:
+    /// `will clear` for an empty value, otherwise `will overwrite`.
+    ///
+    /// A resolved preview names it by field ID. An unchecked one can only be
+    /// matched by the spellings the resolver would accept for the system
+    /// field, its ID `description` or its name `Description`.
+    fn description_effect(&self) -> Option<&'static str> {
         match self {
-            Self::Resolved(fields) => fields.contains_key("description"),
-            Self::Unchecked { scalars, .. } => scalars
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("description")),
+            Self::Resolved(fields) => fields
+                .get("description")
+                .map(|value| description_effect(value.is_null())),
+            Self::Unchecked { scalars, .. } => ["description", "Description"]
+                .iter()
+                .find_map(|name| scalars.get(*name))
+                .map(|value| description_effect(value.is_null())),
         }
     }
 
@@ -359,16 +365,10 @@ pub async fn run_write_jira_with_resolved_fields(
     client: &AtlassianClient,
 ) -> Result<()> {
     if !force {
-        println!("About to update {key}:");
-        if !title.is_empty() {
-            println!("  Title: {title}");
-        }
-        if description_adf.is_some() {
-            println!("  Description: (will overwrite)");
-        }
-        if !custom_fields.is_empty() {
-            println!("  Custom fields: {}", custom_fields.len());
-        }
+        print!(
+            "{}",
+            describe_jira_fields_write(key, title, description_adf.is_some(), custom_fields)
+        );
         if !confirm_apply()? {
             return Ok(());
         }
@@ -382,6 +382,45 @@ pub async fn run_write_jira_with_resolved_fields(
     println!("Updated {key} successfully.");
 
     Ok(())
+}
+
+/// What a write does to a description it sets: clears it when the value is
+/// empty (null), otherwise overwrites it.
+fn description_effect(clears: bool) -> &'static str {
+    if clears {
+        "will clear"
+    } else {
+        "will overwrite"
+    }
+}
+
+/// Renders the confirmation summary of a JIRA write with resolved fields.
+/// A description set through the fields (`--set-field`) gets the same line
+/// as a body, rather than being counted among the custom fields.
+fn describe_jira_fields_write(
+    key: &str,
+    title: &str,
+    has_body: bool,
+    custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> String {
+    let mut out = format!("About to update {key}:\n");
+    if !title.is_empty() {
+        out.push_str(&format!("  Title: {title}\n"));
+    }
+    let field_description = custom_fields.get("description");
+    if has_body {
+        out.push_str("  Description: (will overwrite)\n");
+    } else if let Some(value) = field_description {
+        out.push_str(&format!(
+            "  Description: ({})\n",
+            description_effect(value.is_null())
+        ));
+    }
+    let others = custom_fields.len() - usize::from(field_description.is_some());
+    if others > 0 {
+        out.push_str(&format!("  Custom fields: {others}\n"));
+    }
+    out
 }
 
 /// Prints the dry run of a JIRA write that carries no document: the
@@ -434,11 +473,10 @@ fn describe_jira_fields_dry_run(
         }
     }
     if !has_body {
-        out.push_str(if fields.sets_description() {
-            "  Description: (will overwrite, from --set-field)\n"
-        } else {
-            "  Description: (unchanged)\n"
-        });
+        match fields.description_effect() {
+            Some(effect) => out.push_str(&format!("  Description: ({effect}, from --set-field)\n")),
+            None => out.push_str("  Description: (unchanged)\n"),
+        }
     }
     let preview = fields.describe()?;
     if !preview.is_empty() {
@@ -1765,12 +1803,10 @@ mod tests {
     }
 
     #[test]
-    fn fields_dry_run_matches_an_unchecked_description_by_name() {
-        for name in ["Description", "description", "DESCRIPTION"] {
-            let scalars = BTreeMap::from([(
-                name.to_string(),
-                serde_norway::Value::String("new text".to_string()),
-            )]);
+    fn fields_dry_run_matches_an_unchecked_description_as_the_resolver_would() {
+        /// The description line of an offline dry run of one `--set-field`.
+        fn line(name: &str, value: serde_norway::Value) -> String {
+            let scalars = BTreeMap::from([(name.to_string(), value)]);
             let text = describe_jira_fields_dry_run(
                 "ACME-1",
                 false,
@@ -1783,25 +1819,95 @@ mod tests {
             )
             .unwrap();
             assert!(
-                text.starts_with(
-                    "Dry run for ACME-1:\n  Description: (will overwrite, from --set-field)\n\n\
-                     Field values (not validated):\n"
-                ),
-                "{name}: {text}"
+                text.contains("\n\nField values (not validated):\n"),
+                "{text}"
+            );
+            text.lines().nth(1).unwrap().to_string()
+        }
+        let text = || serde_norway::Value::String("new text".to_string());
+        // The system field's ID and its name, as the resolver matches them.
+        for name in ["description", "Description"] {
+            assert_eq!(
+                line(name, text()),
+                "  Description: (will overwrite, from --set-field)",
+                "{name}"
+            );
+            assert_eq!(
+                line(name, serde_norway::Value::Null),
+                "  Description: (will clear, from --set-field)",
+                "{name}"
             );
         }
+        // Spellings the resolver would reject, and other fields.
+        for name in ["DESCRIPTION", "Planned / Unplanned Work"] {
+            assert_eq!(line(name, text()), "  Description: (unchanged)", "{name}");
+        }
+    }
+
+    #[test]
+    fn fields_dry_run_reports_a_cleared_description() {
+        let fields = BTreeMap::from([("description".to_string(), serde_json::Value::Null)]);
         let text = describe_jira_fields_dry_run(
             "ACME-1",
             false,
             None,
             None,
-            FieldPreview::Unchecked {
-                scalars: &scalar_values(),
-                sections: &[],
-            },
+            FieldPreview::Resolved(&fields),
         )
         .unwrap();
-        assert!(text.contains("  Description: (unchanged)\n"), "{text}");
+        assert!(
+            text.starts_with(
+                "Dry run for ACME-1:\n  Description: (will clear, from --set-field)\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn fields_write_prompt_names_the_description_it_sets() {
+        let doc = serde_json::json!({ "type": "doc", "version": 1, "content": [] });
+        let flagged = serde_json::json!({ "value": "Unplanned" });
+        let fields =
+            |entries: &[(&str, &serde_json::Value)]| -> BTreeMap<String, serde_json::Value> {
+                entries
+                    .iter()
+                    .map(|(id, value)| ((*id).to_string(), (*value).clone()))
+                    .collect()
+            };
+        for (has_body, custom, wanted) in [
+            (
+                false,
+                fields(&[("description", &doc)]),
+                "About to update ACME-1:\n  Description: (will overwrite)\n",
+            ),
+            (
+                false,
+                fields(&[
+                    ("description", &serde_json::Value::Null),
+                    ("customfield_10001", &flagged),
+                ]),
+                "About to update ACME-1:\n  Description: (will clear)\n  Custom fields: 1\n",
+            ),
+            (
+                false,
+                fields(&[("customfield_10001", &flagged)]),
+                "About to update ACME-1:\n  Custom fields: 1\n",
+            ),
+            (
+                true,
+                fields(&[]),
+                "About to update ACME-1:\n  Description: (will overwrite)\n",
+            ),
+        ] {
+            assert_eq!(
+                describe_jira_fields_write("ACME-1", "", has_body, &custom),
+                wanted
+            );
+        }
+        assert_eq!(
+            describe_jira_fields_write("ACME-1", "New title", false, &BTreeMap::new()),
+            "About to update ACME-1:\n  Title: New title\n"
+        );
     }
 
     #[test]
