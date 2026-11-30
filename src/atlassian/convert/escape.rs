@@ -8,13 +8,14 @@
 //! itself whether it would read markup there.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
-    is_table_separator, split_leading_item_ids, starts_nested_list, trailing_attrs,
-    try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji,
-    try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
+    is_table_separator, names_emoji, shortcode_reads_as_emoji, split_leading_item_ids,
+    starts_nested_list, trailing_attrs, try_dispatch_inline_directive, try_parse_bracketed_span,
+    try_parse_emoji_shortcode, try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::directive::{
@@ -86,17 +87,24 @@ impl InlineBuf {
         let mut text = self.text;
         // Whether a `](` or `]{` that could close a link or a span follows.
         let mut closer_follows = false;
+        let mut runs = ShortcodeRuns::default();
         // Right to left, so that what follows a character is final when it is
         // considered, and inserting an escape moves nothing still to be seen.
         for i in (0..literal.len()).rev() {
             let byte = text.as_bytes()[i];
             let next = text.as_bytes().get(i + 1).copied();
             let closes = byte == b']' && matches!(next, Some(b'(' | b'{'));
+            let run = if byte == b':' {
+                runs.at(&text, i)
+            } else {
+                None
+            };
             if literal[i] {
                 let escape = match byte {
                     b':' => {
-                        try_parse_emoji(&text, i).is_some()
-                            || try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
+                        run.is_some_and(|(run_end, named)| {
+                            shortcode_reads_as_emoji(&text, i, run_end, named)
+                        }) || try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
                     }
                     b']' => in_brackets,
                     b'[' => {
@@ -136,6 +144,35 @@ impl InlineBuf {
             text.insert(text.len() - 1, '\\');
         }
         text
+    }
+}
+
+/// The runs of back-to-back `:name:` shortcodes met so far by a right-to-left
+/// pass over a text, so that each run is walked once however many shortcodes
+/// it holds.
+///
+/// Each is keyed by the distance of its first colon from the end of the text,
+/// and holds the distance of its own end from there, and whether attributes
+/// naming an emoji follow it.  Escapes inserted at or before a run's start
+/// leave those distances as they are.
+#[derive(Default)]
+struct ShortcodeRuns(HashMap<usize, (usize, bool)>);
+
+impl ShortcodeRuns {
+    /// The end of the shortcode run starting at byte `i` of `text`, and
+    /// whether attributes naming an emoji follow it, or `None` when no
+    /// shortcode starts there.  Every colon after `i` must have been passed
+    /// here first.
+    fn at(&mut self, text: &str, i: usize) -> Option<(usize, bool)> {
+        let (end, _) = try_parse_emoji_shortcode(text, i)?;
+        let len = text.len();
+        // A shortcode starting where this one ends carries the run on.
+        let (run_end, named) = match self.0.get(&(len - end)) {
+            Some(&(from_end, named)) => (len - from_end, named),
+            None => (end, names_emoji(text, end)),
+        };
+        self.0.insert(len - i, (len - run_end, named));
+        Some((run_end, named))
     }
 }
 
