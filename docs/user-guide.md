@@ -410,6 +410,7 @@ jiraiya jira comment add PROJ-123 note.md \
 jiraiya jira comment edit PROJ-123 10010 revised.md
 jiraiya jira comment edit PROJ-123 10010 revised.md \
   --visibility-type group --visibility-id 00000000-0000-0000-0000-000000000000
+jiraiya jira comment edit PROJ-123 10010 revised.md --clear-visibility
 jiraiya jira comment delete PROJ-123 10010
 ```
 
@@ -417,7 +418,9 @@ jiraiya jira comment delete PROJ-123 10010
 role a restricted comment is limited to.
 
 `--visibility-type role|group` restricts a comment to a project role or a group
-as it is added, or changes the restriction on `edit`. Name the role or group
+as it is added, or changes the restriction on `edit`; `edit --clear-visibility`
+removes it, so everyone who can see the issue can read the comment, and an
+`edit` with neither keeps the current one. Name the role or group
 with `--visibility-value`, or give a group's ID with `--visibility-id`
 (Atlassian prefers IDs for groups, since a group can be renamed; a role is
 always given by name). `comment add` prints the new comment's ID and the
@@ -751,6 +754,7 @@ jiraiya jira worklog add PROJ-123 --time-spent 2h --adjust-estimate manual --red
 jiraiya jira worklog add PROJ-123 --time-spent 30m --adjust-estimate leave --no-notify
 jiraiya jira worklog add PROJ-123 --time-spent 1h \
   --visibility-type role --visibility-value Administrators
+jiraiya jira worklog edit PROJ-123 10010 --clear-visibility
 jiraiya jira worklog delete PROJ-123 10010 --adjust-estimate manual --increase-by 2h
 ```
 
@@ -787,8 +791,9 @@ emailing the issue's watchers, and `delete` names the estimate change and
 for a group ID. A role is given by name only.
 `worklog list` adds a `VISIBLE TO` column when a listed worklog is restricted,
 and its JSON and YAML output carry Jira's `visibility` object. Jira refuses a
-group restriction when group-level visibility is turned off for the site. A
-restriction cannot yet be removed with `edit`.
+group restriction when group-level visibility is turned off for the site.
+`worklog edit --clear-visibility` removes a restriction (on its own, or with
+other changes); an `edit` without either flag keeps the current one.
 
 ### Attachments
 
