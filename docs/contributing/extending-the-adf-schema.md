@@ -160,13 +160,18 @@ new node.
   `CONTENT_ENTRIES` that upstream doesn't have, the drift test in
   [`tests/adf_schema_drift_bin_test.rs`](../../tests/adf_schema_drift_bin_test.rs)
   will tell you which atoms are misaligned. Read its error message before
-  changing anything else.
+  changing anything else. A node that Confluence uses but `full.json` does
+  not model (`multiBodiedExtension`, `extensionFrame`) goes in
+  `STAGE0_ENTRIES` instead, transcribed from the package's `stage-0.json`:
+  the runtime model layers those entries over `CONTENT_ENTRIES`, and the
+  drift detector does not see them.
 - **Legacy tests intentionally produce invalid ADF.** Inline tests like
   `nested_expand_inside_panel` document the converter's pre-ADR-0023
   behaviour and assert on structurally invalid output. Don't copy that
   pattern for new node types — the goal is the opposite.
-- **Permissive on unknowns.** Per [ADR-0023](../adrs/adr-0023.md), parents
-  the validator doesn't know about are treated as opaque, preserving the
+- **Permissive on unknowns.** Per [ADR-0023](../adrs/adr-0023.md), node
+  types the validator doesn't know about are treated as opaque (accepted
+  under any parent, their subtrees not walked), preserving the
   `adf-unsupported` escape hatch from [ADR-0020](../adrs/adr-0020.md). A
   brand-new upstream node will round-trip silently until you encode it
   here — so a missing recipe step manifests as "my new node works in JSON
