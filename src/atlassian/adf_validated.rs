@@ -286,7 +286,7 @@ impl std::fmt::Display for AdfValidationError {
                 AdfSchemaViolation::RepeatedMark { .. } => {
                     out.push_str(&format!("invalid ADF mark — {v}.\n"));
                     out.push_str(
-                        "hint: keep one mark of each type (only `annotation` may repeat): Confluence and Jira each keep just one of them, and not the same one.",
+                        "hint: keep one mark of each type (only `annotation` may repeat): of two that differ, Confluence keeps the last and Jira the first, and two alignments or indentations make Confluence answer 500.",
                     );
                 }
             }

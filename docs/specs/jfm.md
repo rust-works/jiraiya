@@ -566,8 +566,10 @@ ADF v1.
 >
 > **One mark of each type.** A text run, inline node or block carries at most
 > one mark of each type, except `annotation` (inline comments overlap). Given
-> two, Confluence keeps the last and Jira the first, and two `alignment` marks
-> make Confluence answer 500, so `:span[x]{sub sup}` is refused.
+> two that differ, Confluence keeps the last and Jira the first, so
+> `:span[x]{sub sup}` is refused. Two equal marks are stored once and pass,
+> except two `alignment` or two `indentation` marks, which make Confluence
+> answer 500.
 
 > **Inline `code` in headings.** Heading text takes the same marks as
 > paragraph text, `code` included: `` ### `GET /api/services/example` `` is a
@@ -1298,18 +1300,18 @@ the write succeeded (for a list it also appends a junk
 `__confluenceADFMigrationUnsupportedContentInternalExtension__` block to the
 page), and Jira refuses the write with an opaque 400.
 
-| Block                                                             | Where                                                      | Marks it keeps                  |
-|-------------------------------------------------------------------|------------------------------------------------------------|---------------------------------|
-| paragraph                                                         | top level, layout column                                   | `align` or `indent`, `fontSize` |
-| paragraph                                                         | table cell or header                                       | `align`, `fontSize`             |
-| paragraph                                                         | list item, quote, panel, expand, bodied macro              | `fontSize`                      |
-| heading                                                           | top level, layout column, table cell or header             | `align` or `indent`             |
-| heading                                                           | panel, expand, bodied macro                                | none                            |
-| code block                                                        | top level, quote, panel                                    | `breakout`                      |
-| code block                                                        | list item, layout column, expand, table cell, bodied macro | none                            |
-| expand                                                            | top level                                                  | `breakout`                      |
-| layout section                                                    | anywhere                                                   | `breakout`                      |
-| list, task list, decision list, quote, rule, panel, nested expand | anywhere                                                   | none                            |
+| Block                                                             | Where                                                                | Marks it keeps                  |
+|-------------------------------------------------------------------|----------------------------------------------------------------------|---------------------------------|
+| paragraph                                                         | top level, layout column                                             | `align` or `indent`, `fontSize` |
+| paragraph                                                         | table cell or header                                                 | `align`, `fontSize`             |
+| paragraph                                                         | list item, quote, panel, expand, bodied macro                        | `fontSize`                      |
+| heading                                                           | top level, layout column, table cell or header                       | `align` or `indent`             |
+| heading                                                           | panel, expand, bodied macro                                          | none                            |
+| code block                                                        | top level, quote, panel                                              | `breakout`                      |
+| code block                                                        | list item, layout column, expand, table cell or header, bodied macro | none                            |
+| expand                                                            | top level                                                            | `breakout`                      |
+| layout section                                                    | anywhere                                                             | `breakout`                      |
+| list, task list, decision list, quote, rule, panel, nested expand | anywhere                                                             | none                            |
 
 A paragraph or heading takes `align` or `indent`, not both: Confluence answers
 both with a 500.

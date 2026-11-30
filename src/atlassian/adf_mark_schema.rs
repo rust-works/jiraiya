@@ -188,6 +188,7 @@ const NO_CODE_BREAKOUT_PARENTS: &[&str] = &[
     "listItem",
     "nestedExpand",
     "tableCell",
+    "tableHeader",
 ];
 
 /// `(node, parents, marks)`: marks that `node` takes elsewhere (see
@@ -507,6 +508,8 @@ pub fn validate_marks(
         (allowed_block_marks(node_type), node_type)
     };
 
+    // The marks this context takes, for the checks across marks.
+    let mut allowed_here: Vec<&crate::atlassian::adf::AdfMark> = Vec::new();
     for (mark_idx, mark) in marks.iter().enumerate() {
         let mark_type = mark.mark_type.as_str();
 
@@ -537,6 +540,7 @@ pub fn validate_marks(
             });
             continue;
         }
+        allowed_here.push(mark);
 
         if let Some(schema) = mark_attr_schema(mark_type) {
             validate_mark_attrs_against(
@@ -550,43 +554,50 @@ pub fn validate_marks(
         }
     }
 
-    check_repeated_marks(context, marks, inline, path, out);
+    check_repeated_marks(context, &allowed_here, inline, path, out);
 
     // Cross-mark combination check (issue #1047). Only text marks are
     // partitioned into mutually-exclusive groups; the other inline nodes'
     // own lists and block marks have no such constraint.
     if is_text {
         check_inline_mark_combination(parent_type, marks, path, out);
-    } else if !inline {
-        check_block_mark_combination(node_type, marks, path, out);
+    } else if matches!(node_type, "paragraph" | "heading") {
+        check_block_mark_combination(node_type, &allowed_here, path, out);
     }
 }
 
-/// Marks that may appear more than once on one node: inline comments, which
-/// overlap, and the round-trip wrappers.
-fn may_repeat(mark_type: &str) -> bool {
-    mark_type == "annotation" || is_unsupported_mark(mark_type)
+/// Whether `later` repeats `earlier` in a way that Confluence or Jira loses.
+///
+/// Inline comments overlap, so `annotation` may repeat, as may the round-trip
+/// wrappers. Any other mark may repeat with the same attributes, which both
+/// products store once, except `alignment` and `indentation`, which make
+/// Confluence answer 500 however they are repeated. Two marks of one type that
+/// differ are kept by neither: Confluence keeps the last `subsup`, `link` or
+/// colour and Jira the first (issue rust-works/jiraiya#184).
+fn repeats(
+    earlier: &crate::atlassian::adf::AdfMark,
+    later: &crate::atlassian::adf::AdfMark,
+) -> bool {
+    let mark_type = later.mark_type.as_str();
+    earlier.mark_type == mark_type
+        && mark_type != "annotation"
+        && !is_unsupported_mark(mark_type)
+        && (earlier.attrs != later.attrs || matches!(mark_type, "alignment" | "indentation"))
 }
 
-/// Emits a [`AdfSchemaViolation::RepeatedMark`] for the first mark type that
-/// `marks` holds twice, other than those that [`may_repeat`].
-///
-/// Neither product keeps both: Confluence keeps the last `subsup`, `link` or
-/// colour, Jira the first, and Confluence answers a paragraph with two
-/// `alignment` marks with a 500 (issue rust-works/jiraiya#184).
+/// Emits a [`AdfSchemaViolation::RepeatedMark`] for the first mark in `marks`
+/// that [`repeats`] an earlier one.
 fn check_repeated_marks(
     context: &str,
-    marks: &[crate::atlassian::adf::AdfMark],
+    marks: &[&crate::atlassian::adf::AdfMark],
     inline: bool,
     path: &[usize],
     out: &mut Vec<AdfSchemaViolation>,
 ) {
-    let repeated = marks.iter().enumerate().find(|(i, mark)| {
-        !may_repeat(&mark.mark_type)
-            && marks[..*i]
-                .iter()
-                .any(|earlier| earlier.mark_type == mark.mark_type)
-    });
+    let repeated = marks
+        .iter()
+        .enumerate()
+        .find(|(i, mark)| marks[..*i].iter().any(|earlier| repeats(earlier, mark)));
     if let Some((_, mark)) = repeated {
         out.push(AdfSchemaViolation::RepeatedMark {
             mark_type: mark.mark_type.clone(),
@@ -606,7 +617,7 @@ fn check_repeated_marks(
 /// rust-works/jiraiya#181).
 fn check_block_mark_combination(
     node_type: &str,
-    marks: &[crate::atlassian::adf::AdfMark],
+    marks: &[&crate::atlassian::adf::AdfMark],
     path: &[usize],
     out: &mut Vec<AdfSchemaViolation>,
 ) {
@@ -1627,20 +1638,59 @@ mod tests {
 
     #[test]
     fn only_the_first_repeated_mark_is_reported() {
+        let link = |href: &str| mark("link", Some(serde_json::json!({"href": href})));
+        let colour = |c: &str| mark("textColor", Some(serde_json::json!({"color": c})));
         let node = text_with_marks(
             "x",
             vec![
-                mark("em", None),
-                mark("strong", None),
-                mark("strong", None),
-                mark("em", None),
+                colour("#111111"),
+                link("https://a.example/"),
+                link("https://b.example/"),
+                colour("#222222"),
             ],
         );
         let v = run_inline("paragraph", node);
         assert!(
-            matches!(&v[..], [AdfSchemaViolation::RepeatedMark { mark_type, .. }] if mark_type == "strong"),
+            matches!(&v[..], [AdfSchemaViolation::RepeatedMark { mark_type, .. }] if mark_type == "link"),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn an_identical_repeat_is_kept_once() {
+        // Both products store it once.
+        let colour = || mark("textColor", Some(serde_json::json!({"color": "#111111"})));
+        let node = text_with_marks(
+            "x",
+            vec![mark("em", None), mark("em", None), colour(), colour()],
+        );
+        assert!(run_inline("paragraph", node).is_empty());
+        assert!(run_block(block("codeBlock", vec![breakout(), breakout()])).is_empty());
+        // Confluence answers two equal alignments or indentations with a 500.
+        for m in [align(), indent()] {
+            let mark_type = m.mark_type.clone();
+            let v = run_block(block("paragraph", vec![m.clone(), m]));
+            assert!(
+                matches!(&v[..], [AdfSchemaViolation::RepeatedMark { mark_type: t, .. }] if *t == mark_type),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_marks_are_not_also_reported_as_combined_or_repeated() {
+        let v = run_block(block("bulletList", vec![align(), indent(), indent()]));
+        assert_eq!(
+            disallowed(&v),
+            vec![
+                ("alignment", "bulletList"),
+                ("indentation", "bulletList"),
+                ("indentation", "bulletList")
+            ]
+        );
+        assert_eq!(v.len(), 3);
+        let v = run_block_under("listItem", block("paragraph", vec![align(), indent()]));
+        assert_eq!(v.len(), 2, "{v:?}");
     }
 
     #[test]
