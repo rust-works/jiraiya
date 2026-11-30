@@ -1301,6 +1301,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worklog_command_execute_list_drives_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        mount_worklogs_with_an_unrenderable_comment(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        WorklogCommand {
+            command: WorklogSubcommands::List(ListCommand {
+                key: "PROJ-1".to_string(),
+                limit: 50,
+                output: OutputFormat::Yaml,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn worklog_command_execute_add_drives_create_client() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
