@@ -11,31 +11,96 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::error::AtlassianError;
 
-/// A single hit from a Confluence CQL search (`GET /wiki/rest/api/content/search`).
+/// A single hit from a Confluence CQL search (`GET /wiki/rest/api/search`).
 ///
-/// See [`ConfluenceSearchResults`] for the paginated wrapper.
-#[derive(Debug, Clone, Serialize)]
+/// See [`ConfluenceSearchResults`] for the paginated wrapper. `id`, `title`
+/// and `space_key` predate the other fields, which were added after them.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfluenceSearchResult {
-    /// Page ID.
+    /// Content ID; for a space, its key.
     pub id: String,
-    /// Page title.
+    /// Title; for a space, its name.
     pub title: String,
-    /// Space key (e.g., "ENG").
+    /// Space key (e.g., "ENG"), or empty when Confluence names none.
     pub space_key: String,
+    /// What the hit is: `page`, `blogpost`, `attachment`, `comment`,
+    /// `folder`, `space`, `user`, ...
+    #[serde(rename = "type")]
+    pub content_type: String,
+    /// Absolute link to the hit in the Confluence web UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Text around the match, as plain text. Absent when Confluence gives
+    /// none, or when no excerpt was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    /// When the hit last changed (ISO 8601).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    /// ID of what the hit sits under: the page holding a comment or
+    /// attachment, or a page's or folder's parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Title of what the hit sits under (see `parent_id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_title: Option<String>,
 }
 
 /// Paginated wrapper around [`ConfluenceSearchResult`] hits from
-/// `GET /wiki/rest/api/content/search`.
-#[derive(Debug, Clone, Serialize)]
+/// `GET /wiki/rest/api/search`.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfluenceSearchResults {
-    /// Matching pages.
+    /// Matching content.
     pub results: Vec<ConfluenceSearchResult>,
-    /// The number of results returned. Confluence's content search reports
-    /// no count of every match.
+    /// The number of results returned.
     pub total: u32,
     /// Whether more content matches than was returned: the limit cut the
     /// results short.
     pub has_more: bool,
+    /// Confluence's count of every match (`totalSize`), which can exceed
+    /// `total` when the limit cut the results short. Absent when Confluence
+    /// does not report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_size: Option<u32>,
+}
+
+/// The excerpt a Confluence search returns with each hit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchExcerpt {
+    /// The text around the match.
+    #[default]
+    Highlight,
+    /// The start of the indexed text.
+    Indexed,
+    /// No excerpt.
+    None,
+}
+
+impl SearchExcerpt {
+    /// The value of the search endpoint's `excerpt` parameter. The
+    /// `_unescaped` variants keep the text plain: the others HTML-escape it.
+    pub(crate) fn api_value(self) -> &'static str {
+        match self {
+            Self::Highlight => "highlight_unescaped",
+            Self::Indexed => "indexed_unescaped",
+            Self::None => "none",
+        }
+    }
+}
+
+impl std::str::FromStr for SearchExcerpt {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "highlight" => Ok(Self::Highlight),
+            "indexed" => Ok(Self::Indexed),
+            "none" => Ok(Self::None),
+            other => anyhow::bail!(
+                "Invalid excerpt \"{other}\"; expected \"highlight\", \"indexed\" or \"none\""
+            ),
+        }
+    }
 }
 
 /// A single user hit from `GET /wiki/rest/api/search/user`.
@@ -131,39 +196,120 @@ pub(crate) struct ConfluenceGroupPickerResponse {
     pub(crate) links: Option<ConfluenceSearchLinks>,
 }
 
-#[derive(Deserialize)]
-#[allow(dead_code)]
-pub(crate) struct ConfluenceContentSearchResponse {
-    pub(crate) results: Vec<ConfluenceContentSearchEntry>,
-    #[serde(default)]
-    pub(crate) size: u32,
-    #[serde(rename = "_links", default)]
-    pub(crate) links: Option<ConfluenceSearchLinks>,
-}
-
 #[derive(Deserialize, Default)]
 pub(crate) struct ConfluenceSearchLinks {
     pub(crate) next: Option<String>,
 }
 
+/// A page of `GET /wiki/rest/api/search` (Confluence v1 `searchByCQL`).
 #[derive(Deserialize)]
-pub(crate) struct ConfluenceContentSearchEntry {
-    pub(crate) id: String,
-    pub(crate) title: String,
+pub(crate) struct ConfluenceCqlSearchResponse {
     #[serde(default)]
-    pub(crate) space: Option<ConfluenceSearchSpace>,
+    pub(crate) results: Vec<ConfluenceCqlSearchEntry>,
+    /// Confluence's count of every match, not only this page's.
+    #[serde(rename = "totalSize", default)]
+    pub(crate) total_size: Option<u32>,
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceCqlSearchLinks>,
+}
+
+/// `_links` of a [`ConfluenceCqlSearchResponse`]: the cursor link to the next
+/// page, and the base that each result's relative `url` hangs off.
+#[derive(Deserialize, Default)]
+pub(crate) struct ConfluenceCqlSearchLinks {
+    pub(crate) next: Option<String>,
+    pub(crate) base: Option<String>,
+}
+
+/// One result of `GET /wiki/rest/api/search`. Content hits carry `content`,
+/// space hits `space`, and user hits `user`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ConfluenceCqlSearchEntry {
+    pub(crate) content: Option<ConfluenceCqlSearchContent>,
+    pub(crate) space: Option<ConfluenceCqlSearchSpace>,
+    pub(crate) user: Option<ConfluenceCqlSearchUser>,
+    /// The hit's title; may hold `@@@hl@@@` highlight markers.
+    pub(crate) title: Option<String>,
+    pub(crate) excerpt: Option<String>,
+    /// Relative to the response's `_links.base`.
+    pub(crate) url: Option<String>,
+    /// `content`, `space` or `user`.
+    pub(crate) entity_type: Option<String>,
+    pub(crate) last_modified: Option<String>,
+    pub(crate) result_global_container: Option<ConfluenceCqlSearchContainer>,
+}
+
+/// The `content` of a [`ConfluenceCqlSearchEntry`], with the `space`,
+/// `ancestors` and `container` expansions the search requests.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ConfluenceCqlSearchContent {
+    pub(crate) id: String,
+    #[serde(rename = "type")]
+    pub(crate) content_type: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) space: Option<ConfluenceCqlSearchSpace>,
+    /// From the root down to the direct parent.
+    pub(crate) ancestors: Vec<ConfluenceCqlSearchParent>,
+    /// The page holding a comment or attachment, or the space holding a page
+    /// (which has a name, not a title).
+    pub(crate) container: Option<ConfluenceCqlSearchParent>,
     #[serde(rename = "_expandable")]
     pub(crate) expandable: Option<ConfluenceExpandable>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ConfluenceSearchSpace {
-    pub(crate) key: Option<String>,
+/// An ancestor or container of a content hit.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ConfluenceCqlSearchParent {
+    #[serde(deserialize_with = "deserialize_id_string")]
+    pub(crate) id: Option<String>,
+    pub(crate) title: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// A space, as a search hit or as a content hit's expanded space.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ConfluenceCqlSearchSpace {
+    pub(crate) key: Option<String>,
+    pub(crate) name: Option<String>,
+}
+
+/// A user search hit.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ConfluenceCqlSearchUser {
+    pub(crate) account_id: Option<String>,
+    pub(crate) display_name: Option<String>,
+}
+
+/// `resultGlobalContainer`: the space a hit is in, as a title and a
+/// `/spaces/<KEY>` path.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ConfluenceCqlSearchContainer {
+    pub(crate) display_url: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 pub(crate) struct ConfluenceExpandable {
     pub(crate) space: Option<String>,
+}
+
+/// Reads an ID that Confluence sends as a string or a number (a space
+/// container's ID is numeric).
+fn deserialize_id_string<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::String(id)) => Some(id),
+            Some(serde_json::Value::Number(id)) => Some(id.to_string()),
+            _ => None,
+        },
+    )
 }
 
 // ── Confluence user search API response structs ───────────────────

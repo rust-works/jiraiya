@@ -390,6 +390,8 @@ mod tests {
             id: id.to_string(),
             title: "Title".to_string(),
             space_key: "ENG".to_string(),
+            content_type: "page".to_string(),
+            ..ConfluenceSearchResult::default()
         }
     }
 
@@ -560,10 +562,12 @@ mod tests {
             results: vec![sample_confluence_result("r1")],
             total: 1,
             has_more: false,
+            total_size: Some(1),
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 1);
         assert!(out.contains("\"id\":\"r1\""));
+        assert!(out.contains("\"type\":\"page\""));
     }
 
     #[test]

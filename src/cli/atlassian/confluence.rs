@@ -64,7 +64,7 @@ pub enum ConfluenceSubcommands {
     Write(write::WriteCommand),
     /// Interactive fetch-edit-push cycle for a Confluence page.
     Edit(edit::EditCommand),
-    /// Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool).
+    /// Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool).
     Search(search::SearchCommand),
     /// Creates a new Confluence page (mirrors the `confluence_create` MCP tool).
     Create(create::CreateCommand),
@@ -210,6 +210,9 @@ mod tests {
                 cql: Some("space = ENG".to_string()),
                 space: None,
                 title: None,
+                text: None,
+                types: vec![],
+                excerpt: crate::atlassian::confluence_types::SearchExcerpt::Highlight,
                 limit: 25,
                 output: OutputFormat::Table,
             }),

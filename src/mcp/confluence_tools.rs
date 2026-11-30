@@ -26,7 +26,7 @@ use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceContentType,
     ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition, PageStatus, PageSummaryPage,
-    PAGE_CONTENT_TYPE,
+    SearchExcerpt, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -88,7 +88,7 @@ pub struct ConfluenceReadParams {
 }
 
 /// Parameters for the `confluence_search` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceSearchParams {
     /// Raw Confluence CQL query (e.g., `space = ENG AND title ~ "architecture"`).
     /// When provided it is used verbatim, and the convenience filters below
@@ -101,10 +101,25 @@ pub struct ConfluenceSearchParams {
     pub space: Option<String>,
     /// Convenience filter: words in the page title, matched by Confluence's
     /// `title ~` text search — whole words, not parts of words. End a word
-    /// with `*` for a prefix (e.g. `chil*`). ANDed with `space` when `cql` is
-    /// not provided.
+    /// with `*` for a prefix (e.g. `chil*`). ANDed with the other filters
+    /// when `cql` is not provided.
     #[serde(default)]
     pub title: Option<String>,
+    /// Convenience filter: words anywhere in the title, body or labels
+    /// (Confluence's `text ~` full-text search). ANDed with the other filters
+    /// when `cql` is not provided.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Convenience filter: the content types to find, e.g. `["page",
+    /// "blogpost"]` (also `attachment`, `comment`, `folder`, `space`).
+    /// Defaults to pages. Cannot be combined with `cql`.
+    #[serde(default, rename = "type")]
+    pub types: Option<Vec<String>>,
+    /// Excerpt returned with each hit: `highlight` (the text around the
+    /// match; the default), `indexed` (the start of the indexed text) or
+    /// `none`. Applies to `cql` searches too.
+    #[serde(default)]
+    pub excerpt: Option<String>,
     /// Maximum number of results. Defaults to 20.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -1961,17 +1976,22 @@ impl JiraiyaServer {
         Ok(whole_document_result(rendered))
     }
 
-    /// Tool: search Confluence pages by CQL.
+    /// Tool: search Confluence content by CQL.
     #[tool(
-        description = "Search Confluence pages using CQL (Confluence Query Language), e.g. \
+        description = "Search Confluence using CQL (Confluence Query Language), e.g. \
                        `space = ENG AND title ~ \"architecture\"`. Provide either a raw `cql` \
-                       string, or the convenience filters `space` / `title` (ANDed together, \
-                       pages only, and not combinable with `cql`) — one of the two is required. \
-                       `title` is Confluence's word search: it matches whole words, not parts of \
-                       words; end a word with `*` for a prefix (`chil*`). An empty string counts \
-                       as not given. \
-                       Returns YAML with matching page IDs, titles, and space keys — feed an ID \
-                       into `confluence_read` for the body. Use \
+                       string, or the convenience filters `space` / `title` / `text` / `type` \
+                       (ANDed together, pages unless `type` says otherwise, and not combinable \
+                       with `cql`) — one of the two is required. `title` is Confluence's word \
+                       search: it matches whole words, not parts of words; end a word with `*` \
+                       for a prefix (`chil*`). `text` searches the title, body and labels. An \
+                       empty string counts as not given. \
+                       Returns YAML: per hit its `type` (`page`, `blogpost`, `attachment`, \
+                       `comment`, `folder`, `space`, ...), `id`, `title`, `space_key`, `url`, an \
+                       `excerpt` (`excerpt`: `highlight`, `indexed` or `none`), \
+                       `last_modified`, and `parent_id`/`parent_title`; then `total` (returned), \
+                       `total_size` (every match) and `has_more`. Feed a page ID into \
+                       `confluence_read` for the body. Use \
                        `confluence_children`/`confluence_space_pages` instead when you want to \
                        enumerate a known page tree or space rather than query by text. \
                        Mirrors `jiraiya confluence search`."
@@ -1981,20 +2001,33 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceSearchParams>,
     ) -> Result<CallToolResult, McpError> {
         // Reuse the CLI's CQL builder so both surfaces assemble identical
-        // queries from a raw `cql` or the space/title filters.
+        // queries from a raw `cql` or the filters.
+        let types = params.types.unwrap_or_default();
         let cql = crate::cli::atlassian::confluence::search::build_cql_from_filters(
             params.cql.as_deref(),
-            params.space.as_deref(),
-            params.title.as_deref(),
+            crate::cli::atlassian::confluence::search::SearchFilters {
+                space: params.space.as_deref(),
+                title: params.title.as_deref(),
+                text: params.text.as_deref(),
+                types: &types,
+            },
         )
         .map_err(|err| McpError::invalid_params(err.to_string(), None))?
         .ok_or_else(|| {
             McpError::invalid_params(
-                "Provide a raw `cql` query, or at least one filter (`space`, `title`)".to_string(),
+                "Provide a raw `cql` query, or at least one filter (`space`, `title`, `text`, \
+                 `type`)"
+                    .to_string(),
                 None,
             )
         })?;
-        let yaml = run_confluence_search(&cql, params.limit.unwrap_or(20))
+        let excerpt = match params.excerpt.as_deref().map(str::trim) {
+            None | Some("") => SearchExcerpt::default(),
+            Some(value) => value
+                .parse()
+                .map_err(|err: anyhow::Error| McpError::invalid_params(err.to_string(), None))?,
+        };
+        let yaml = run_confluence_search(&cql, params.limit.unwrap_or(20), excerpt)
             .await
             .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -3243,9 +3276,9 @@ fn format_label(format: &ContentFormat) -> &'static str {
     }
 }
 
-async fn run_confluence_search(cql: &str, limit: u32) -> Result<String> {
+async fn run_confluence_search(cql: &str, limit: u32, excerpt: SearchExcerpt) -> Result<String> {
     let (client, _instance_url) = create_client()?;
-    let result = client.search_confluence(cql, limit).await?;
+    let result = client.search_confluence(cql, limit, excerpt).await?;
     serialize_search_results(&result)
 }
 
@@ -4037,14 +4070,21 @@ mod tests {
                 id: "12345".to_string(),
                 title: "Architecture".to_string(),
                 space_key: "ENG".to_string(),
+                content_type: "page".to_string(),
+                excerpt: Some("The architecture".to_string()),
+                ..ConfluenceSearchResult::default()
             }],
             total: 1,
             has_more: false,
+            total_size: Some(3),
         };
         let yaml = serialize_search_results(&results).unwrap();
         assert!(yaml.contains("12345"));
         assert!(yaml.contains("ENG"));
         assert!(yaml.contains("total: 1"));
+        assert!(yaml.contains("total_size: 3"));
+        assert!(yaml.contains("type: page"));
+        assert!(yaml.contains("excerpt: The architecture"));
     }
 
     // ── render_content_item ────────────────────────────────────────
@@ -4321,13 +4361,11 @@ mod tests {
         let _lock = env_lock();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [{
-                        "id": "12345",
-                        "title": "Arch",
-                        "space": {"key": "ENG"}
+                        "content": {"id": "12345", "type": "page", "title": "Arch", "space": {"key": "ENG"}}
                     }],
                     "totalSize": 1
                 })),
@@ -4336,7 +4374,9 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let yaml = run_confluence_search("space = ENG", 20).await.unwrap();
+        let yaml = run_confluence_search("space = ENG", 20, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
         assert!(yaml.contains("12345"));
         assert!(yaml.contains("Arch"));
     }
@@ -4346,13 +4386,15 @@ mod tests {
         let _lock = env_lock();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("bad cql"))
             .mount(&server)
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let err = run_confluence_search("bogus", 20).await.unwrap_err();
+        let err = run_confluence_search("bogus", 20, SearchExcerpt::Highlight)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("400"));
     }
 
@@ -5316,7 +5358,7 @@ mod tests {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"results": [], "totalSize": 0})),
@@ -5329,9 +5371,7 @@ mod tests {
         let result = server
             .confluence_search(Parameters(ConfluenceSearchParams {
                 cql: Some("type = page".to_string()),
-                space: None,
-                title: None,
-                limit: None,
+                ..ConfluenceSearchParams::default()
             }))
             .await
             .unwrap();
@@ -5343,10 +5383,14 @@ mod tests {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .and(wiremock::matchers::query_param(
                 "cql",
                 r#"type = "page" AND space = "ENG" AND title ~ "auth""#,
+            ))
+            .and(wiremock::matchers::query_param(
+                "excerpt",
+                "highlight_unescaped",
             ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -5363,11 +5407,75 @@ mod tests {
                 cql: None,
                 space: Some("ENG".to_string()),
                 title: Some("auth".to_string()),
-                limit: None,
+                excerpt: Some(String::new()),
+                ..ConfluenceSearchParams::default()
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_search_handler_sends_text_type_and_excerpt() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .and(wiremock::matchers::query_param(
+                "cql",
+                r#"type IN ("page", "blogpost") AND text ~ "rollout""#,
+            ))
+            .and(wiremock::matchers::query_param("excerpt", "none"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "content": {"id": "7", "type": "blogpost", "title": "Rollout"},
+                        "url": "/spaces/ENG/blog/7",
+                        "lastModified": "2026-11-30T03:07:42.000Z"
+                    }],
+                    "totalSize": 9,
+                    "_links": {"base": "https://example.atlassian.net/wiki"}
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        // The parameters as an MCP client sends them.
+        let params: ConfluenceSearchParams = serde_json::from_value(serde_json::json!({
+            "text": "rollout",
+            "type": ["page", "blogpost"],
+            "excerpt": "none"
+        }))
+        .unwrap();
+        let result = make_server()
+            .confluence_search(Parameters(params))
+            .await
+            .unwrap();
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("type: blogpost"), "{text}");
+        assert!(text.contains("total_size: 9"), "{text}");
+        assert!(
+            text.contains("url: https://example.atlassian.net/wiki/spaces/ENG/blog/7"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_search_handler_rejects_an_unknown_excerpt() {
+        let _lock = env_lock();
+        clear_env();
+        let err = make_server()
+            .confluence_search(Parameters(ConfluenceSearchParams {
+                text: Some("rollout".to_string()),
+                excerpt: Some("full".to_string()),
+                ..ConfluenceSearchParams::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("Invalid excerpt"), "{}", err.message);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5377,24 +5485,48 @@ mod tests {
         let _lock = env_lock();
         clear_env();
         let server = make_server();
+        let cql = || Some("type = page".to_string());
         let cases = [
-            (Some("type = page"), Some("ENG"), None, "cannot be combined"),
             (
-                Some("type = page"),
-                None,
-                Some("auth"),
+                ConfluenceSearchParams {
+                    cql: cql(),
+                    space: Some("ENG".to_string()),
+                    ..ConfluenceSearchParams::default()
+                },
                 "cannot be combined",
             ),
-            (None, None, None, "Provide a raw `cql` query"),
+            (
+                ConfluenceSearchParams {
+                    cql: cql(),
+                    title: Some("auth".to_string()),
+                    ..ConfluenceSearchParams::default()
+                },
+                "cannot be combined",
+            ),
+            (
+                ConfluenceSearchParams {
+                    cql: cql(),
+                    text: Some("auth".to_string()),
+                    ..ConfluenceSearchParams::default()
+                },
+                "cannot be combined",
+            ),
+            (
+                ConfluenceSearchParams {
+                    cql: cql(),
+                    types: Some(vec!["blogpost".to_string()]),
+                    ..ConfluenceSearchParams::default()
+                },
+                "cannot be combined",
+            ),
+            (
+                ConfluenceSearchParams::default(),
+                "Provide a raw `cql` query",
+            ),
         ];
-        for (cql, space, title, message) in cases {
+        for (params, message) in cases {
             let err = server
-                .confluence_search(Parameters(ConfluenceSearchParams {
-                    cql: cql.map(str::to_string),
-                    space: space.map(str::to_string),
-                    title: title.map(str::to_string),
-                    limit: None,
-                }))
+                .confluence_search(Parameters(params))
                 .await
                 .unwrap_err();
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
@@ -5437,9 +5569,8 @@ mod tests {
         let result = server
             .confluence_search(Parameters(ConfluenceSearchParams {
                 cql: Some("type = page".to_string()),
-                space: None,
-                title: None,
                 limit: Some(5),
+                ..ConfluenceSearchParams::default()
             }))
             .await;
         assert!(result.is_err());
