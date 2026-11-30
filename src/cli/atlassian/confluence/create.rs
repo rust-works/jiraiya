@@ -304,8 +304,8 @@ fn print_template_dry_run(
         println!("  Parent ID:  {parent}");
     }
     println!("  Status:     {}", PageStatus::Current.as_str());
-    if !page.template.labels.is_empty() {
-        println!("  Labels:     {}", page.template.labels.join(", "));
+    if !page.labels.is_empty() {
+        println!("  Labels:     {}", page.labels.join(", "));
     }
     println!(
         "\nADF body:\n{}",
@@ -1626,7 +1626,7 @@ mod tests {
             values: BTreeMap::new(),
         };
         let mut unlabelled = page;
-        unlabelled.template.labels.clear();
+        unlabelled.labels.clear();
         print_template_dry_run(&create, &unlabelled, "98765").unwrap();
     }
 }

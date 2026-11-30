@@ -14,7 +14,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_template::{TemplateFormat, TemplateKind};
+use crate::atlassian::confluence_template::{variable_values, TemplateFormat, TemplateKind};
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
@@ -97,7 +97,7 @@ async fn create_from_template(
         .as_deref()
         .context("`title` is required with `template_id`")?;
     check_page_title(title)?;
-    let values = params.variables.clone().unwrap_or_default();
+    let values = variable_values(params.variables.clone().unwrap_or_default())?;
     let parent_id = create.parent_id.as_deref();
 
     let (client, _url) = create_client()?;
@@ -125,11 +125,11 @@ async fn create_from_template(
         PageStatus::Current,
         &page.adf,
     )?;
-    if !page.template.labels.is_empty() {
+    if !page.labels.is_empty() {
         // A key of the preview's mapping, so that it stays one YAML document.
         preview.push_str(
             &serde_norway::to_string(&TemplateLabels {
-                template_labels: &page.template.labels,
+                template_labels: &page.labels,
             })
             .context("Failed to serialize the template's labels")?,
         );
@@ -218,7 +218,8 @@ impl JiraiyaServer {
                        lists blueprint templates (those that come with Confluence and its apps) \
                        instead. Returns YAML: per template its `id`, `name`, `description`, \
                        `template_type` (`page` or `blueprint`), `space_key` (absent for a \
-                       global template) and `labels` (given to a page created from it); then \
+                       global template) and `labels` (a non-global one as `prefix:name`; a \
+                       page created from the template is given the global ones); then \
                        `next_cursor` when there are more. Pass `next_cursor` back as `cursor` \
                        for the next response. `limit` defaults to 25; `0` returns every one. \
                        Read a template's body with `confluence_template_read`, and create a \
@@ -483,7 +484,7 @@ mod tests {
         let guard = EnvGuard::take();
         let _home = guard.set_credentials(&server.uri());
         let result = JiraiyaServer::new()
-            .confluence_create(Parameters(template_create(Some(&[("who", "Ann")]))))
+            .confluence_create(Parameters(template_create(Some(&[(" who ", "Ann")]))))
             .await
             .unwrap();
         assert_eq!(text(&result), "54321");
@@ -591,6 +592,10 @@ mod tests {
         assert_eq!(
             err(no_title).await,
             "`title` is required with `template_id`"
+        );
+        assert_eq!(
+            err(template_create(Some(&[("who", "a"), (" who", "b")]))).await,
+            "Template variable \"who\" is given more than once"
         );
         let mut long_title = template_create(None);
         long_title.create.title = Some("x".repeat(300));
