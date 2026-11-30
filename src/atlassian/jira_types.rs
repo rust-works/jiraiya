@@ -248,6 +248,17 @@ pub struct JiraWatcherList {
     pub watch_count: u32,
 }
 
+/// What `POST /rest/api/3/issue/{key}/remotelink` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraRemoteLinkWrite {
+    /// The link's ID.
+    pub id: String,
+    /// Whether an existing link with the same global ID was updated (Jira
+    /// answers `200 OK`) rather than a new link created (`201 Created`). An
+    /// update replaces every field of the link.
+    pub updated: bool,
+}
+
 /// Response from `POST /rest/api/3/issue`.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraCreatedIssue {

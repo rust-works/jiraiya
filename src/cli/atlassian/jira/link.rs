@@ -262,7 +262,8 @@ pub struct CreateRemoteLinkCommand {
     pub relationship: Option<String>,
 
     /// Optional global ID. Reusing an existing global ID updates that link
-    /// instead of creating a duplicate.
+    /// instead of creating a duplicate, and the update replaces every field: a
+    /// summary or relationship not given again is removed.
     #[arg(long)]
     pub global_id: Option<String>,
 }
@@ -271,19 +272,38 @@ impl CreateRemoteLinkCommand {
     /// Creates the remote link.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let id = client
-            .create_remote_issue_link(
-                &self.key,
-                &self.url,
-                &self.title,
-                self.summary.as_deref(),
-                self.relationship.as_deref(),
-                self.global_id.as_deref(),
-            )
-            .await?;
-        println!("Added remote link {id} to {}.", self.key);
-        Ok(())
+        run_create_remote_link(&client, &self, &mut io::stdout()).await
     }
+}
+
+/// Creates (or, for an existing global ID, updates) a remote link, and says
+/// which Jira did.
+async fn run_create_remote_link(
+    client: &AtlassianClient,
+    cmd: &CreateRemoteLinkCommand,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let link = client
+        .create_remote_issue_link(
+            &cmd.key,
+            &cmd.url,
+            &cmd.title,
+            cmd.summary.as_deref(),
+            cmd.relationship.as_deref(),
+            cmd.global_id.as_deref(),
+        )
+        .await?;
+    if link.updated {
+        writeln!(
+            writer,
+            "Updated remote link {} on {}: a link with this global ID already existed, and the \
+             update replaced all of its fields.",
+            link.id, cmd.key
+        )?;
+    } else {
+        writeln!(writer, "Added remote link {} to {}.", link.id, cmd.key)?;
+    }
+    Ok(())
 }
 
 /// Deletes a remote (external URL) link from a JIRA issue.
@@ -1266,6 +1286,101 @@ mod tests {
             global_id: None,
         };
         cmd.execute().await.unwrap();
+    }
+
+    fn remote_create_cmd(global_id: Option<&str>) -> CreateRemoteLinkCommand {
+        CreateRemoteLinkCommand {
+            key: "PROJ-1".to_string(),
+            url: "https://example.com/doc".to_string(),
+            title: "Design doc".to_string(),
+            summary: None,
+            relationship: None,
+            global_id: global_id.map(str::to_string),
+        }
+    }
+
+    /// Runs `run_create_remote_link` against a server answering `status`, and
+    /// returns what it printed.
+    async fn remote_create_output(status: u16) -> String {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"globalId": "sys=example/doc"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"id": 10010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        run_create_remote_link(
+            &client,
+            &remote_create_cmd(Some("sys=example/doc")),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Jira answers `201 Created` for a new link.
+    #[tokio::test]
+    async fn remote_create_reports_a_new_link() {
+        assert_eq!(
+            remote_create_output(201).await,
+            "Added remote link 10010 to PROJ-1.\n"
+        );
+    }
+
+    /// Jira answers `200 OK` when the global ID named an existing link, which it
+    /// then replaced: that is not reported as an added link.
+    #[tokio::test]
+    async fn remote_create_reports_an_updated_link() {
+        let out = remote_create_output(200).await;
+        assert!(
+            out.starts_with("Updated remote link 10010 on PROJ-1:"),
+            "{out}"
+        );
+        assert!(out.contains("replaced all of its fields"), "{out}");
+        assert!(!out.contains("Added"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn remote_create_propagates_a_failed_write() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let mut out = Vec::new();
+        let err = run_create_remote_link(&client, &remote_create_cmd(None), &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_create_propagates_a_failed_print() {
+        use crate::test_support::failing_io::FailingWriter;
+        for status in [200, 201] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({"id": 10010})),
+                )
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let err = run_create_remote_link(&client, &remote_create_cmd(None), &mut FailingWriter)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated write failure"));
+        }
     }
 
     #[tokio::test]

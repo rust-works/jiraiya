@@ -43,11 +43,11 @@ use crate::atlassian::jira_types::{
     JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
     JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
     JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
-    JiraRemoteLinkCreateResponse, JiraResolution, JiraSearchResponse, JiraSearchResult, JiraStatus,
-    JiraTransition, JiraTransitionEntry, JiraTransitionToStatus, JiraTransitionsResponse, JiraUser,
-    JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry, JiraUserSearchResult,
-    JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog, JiraWorklogList,
-    JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
+    JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse,
+    JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
+    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
+    JiraUserSearchResult, JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog,
+    JiraWorklogList, JiraWorklogResponse, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
@@ -439,6 +439,15 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     jiff::civil::Date::strptime("%Y-%m-%d", d)
         .with_context(|| format!("{field} must be YYYY-MM-DD, got {d:?}"))?;
     Ok(())
+}
+
+/// The error for a watcher change naming an account ID Jira does not know.
+fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "No Jira user has the account ID `{account_id}`, so the watchers of {key} were not \
+         changed. An account ID is not a name or an email address: `jira user search` \
+         (MCP: `jira_user_search`) finds one"
+    )
 }
 
 /// Builds the `error` string stored on a stub user record when a single
@@ -5082,9 +5091,24 @@ mod tests {
         assert!(err.to_string().contains("400"));
     }
 
+    /// Answers `GET /rest/agile/1.0/sprint/42` with a sprint in `state`.
+    async fn mount_sprint_42(server: &wiremock::MockServer, state: &str) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": 42, "name": "Sprint 5", "state": state}),
+                ),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn update_sprint_success() {
         let server = wiremock::MockServer::start().await;
+        mount_sprint_42(&server, "future").await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
@@ -5115,6 +5139,7 @@ mod tests {
     #[tokio::test]
     async fn update_sprint_all_fields() {
         let server = wiremock::MockServer::start().await;
+        mount_sprint_42(&server, "active").await;
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
@@ -5185,6 +5210,9 @@ mod tests {
             (None, None, Some(""), serde_json::json!({"goal": ""})),
         ] {
             let server = wiremock::MockServer::start().await;
+            if state.is_some() {
+                mount_sprint_42(&server, "active").await;
+            }
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
                 .and(wiremock::matchers::body_json(expected))
@@ -5199,6 +5227,108 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Jira ignores a state or date change to a closed sprint while answering
+    /// with success, so the change is refused before anything is sent.
+    #[tokio::test]
+    async fn update_sprint_refuses_ignored_changes_to_a_closed_sprint() {
+        for (state, start, end, named) in [
+            (
+                None,
+                Some("2026-10-01"),
+                Some("2026-10-10"),
+                "start date, end date",
+            ),
+            (Some("active"), None, None, "state"),
+            (Some("closed"), None, Some("2026-10-10"), "state, end date"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_sprint_42(&server, "closed").await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let err = client
+                .update_sprint(42, Some("Renamed"), state, start, end, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "Sprint 42 is closed: Jira changes only the name and goal of a closed sprint \
+                     and would ignore the new {named}. Nothing was sent"
+                )
+            );
+        }
+    }
+
+    /// The name and goal of a closed sprint can change, and need no read first.
+    #[tokio::test]
+    async fn update_sprint_renames_a_closed_sprint_without_reading_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"name": "Renamed", "goal": "Done"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .update_sprint(42, Some("Renamed"), None, None, None, Some("Done"))
+            .await
+            .unwrap();
+    }
+
+    /// A sprint that cannot be read is not updated.
+    #[tokio::test]
+    async fn update_sprint_reports_a_failed_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .update_sprint(42, None, Some("active"), None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let err = client
+            .update_sprint(42, None, Some("active"), None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to parse sprint response"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -6062,8 +6192,50 @@ mod tests {
             )
             .await
             .unwrap();
-        // Numeric id is normalized to a string.
-        assert_eq!(id, "10010");
+        // Numeric id is normalized to a string; 201 is a new link.
+        assert_eq!(
+            id,
+            JiraRemoteLinkWrite {
+                id: "10010".to_string(),
+                updated: false
+            }
+        );
+    }
+
+    /// Jira answers `200 OK` when the global ID named an existing link, which
+    /// it then replaced.
+    #[tokio::test]
+    async fn create_remote_issue_link_reports_an_update() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/remotelink",
+            ))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"globalId": "sys=example/doc"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 10010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let link = client
+            .create_remote_issue_link(
+                "PROJ-1",
+                "https://x",
+                "t",
+                None,
+                None,
+                Some("sys=example/doc"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(link.id, "10010");
+        assert!(link.updated);
     }
 
     /// JIRA normally returns the new remote-link id as a number, but the
@@ -6088,7 +6260,7 @@ mod tests {
             .create_remote_issue_link("PROJ-1", "https://x", "t", None, None, None)
             .await
             .unwrap();
-        assert_eq!(id, "10010");
+        assert_eq!(id.id, "10010");
     }
 
     /// An id that is neither a string nor a number is a hard error rather than
@@ -7221,6 +7393,51 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.add_watcher("PROJ-1", "abc123").await.unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── add_watcher_if_absent / remove_watcher_if_present ─────────
+
+    /// When Jira will not say whether an account exists (here a 403 from the
+    /// user lookup), an account missing from a complete watcher list is
+    /// reported as not watching rather than as unknown, and a failed add keeps
+    /// Jira's error.
+    #[tokio::test]
+    async fn watcher_changes_without_an_account_answer() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/watchers",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watchCount": 0, "watchers": []})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/user"))
+            .and(wiremock::matchers::query_param("accountId", "abc"))
+            .respond_with(wiremock::ResponseTemplate::new(403))
+            .expect(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert!(!client
+            .remove_watcher_if_present("PROJ-1", "abc")
+            .await
+            .unwrap());
+        let err = client
+            .add_watcher_if_absent("PROJ-1", "abc")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 404"), "{err}");
     }
 
     // ── remove_watcher ────────────────────────────────────────────
@@ -10327,6 +10544,11 @@ impl AtlassianClient {
     /// Jira's `PUT /rest/agile/1.0/sprint/{id}` replaces the whole sprint and
     /// nulls every field absent from the body; the `POST` form is the partial
     /// update.
+    ///
+    /// Jira changes only the name and goal of a closed sprint and ignores the
+    /// rest while still answering with success, so a state or date change is
+    /// checked against the sprint first and refused, with nothing sent, when
+    /// the sprint is closed.
     pub async fn update_sprint(
         &self,
         sprint_id: u64,
@@ -10337,6 +10559,30 @@ impl AtlassianClient {
         goal: Option<&str>,
     ) -> Result<()> {
         let url = format!("{}/rest/agile/1.0/sprint/{}", self.instance_url, sprint_id);
+
+        let ignored_when_closed: Vec<&str> = [
+            (state, "state"),
+            (start_date, "start date"),
+            (end_date, "end date"),
+        ]
+        .iter()
+        .filter_map(|(value, field)| value.map(|_| *field))
+        .collect();
+        if !ignored_when_closed.is_empty() {
+            let response = self.get_json(&url).await?;
+            let sprint: AgileSprintEntry = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse sprint response",
+            )
+            .await?;
+            if sprint.state == "closed" {
+                anyhow::bail!(
+                    "Sprint {sprint_id} is closed: Jira changes only the name and goal of a \
+                     closed sprint and would ignore the new {}. Nothing was sent",
+                    ignored_when_closed.join(", ")
+                );
+            }
+        }
 
         let mut body = serde_json::Map::new();
         if let Some(n) = name {
@@ -10783,8 +11029,11 @@ impl AtlassianClient {
     /// Creates (or, when `global_id` matches an existing link, updates) a
     /// remote (external-URL) link on a JIRA issue.
     ///
-    /// Issues `POST /rest/api/3/issue/{key}/remotelink`. Returns the new/updated
-    /// link's id (normalized to `String`, since JIRA returns it as a number).
+    /// Issues `POST /rest/api/3/issue/{key}/remotelink`. Returns the link's id
+    /// (normalized to `String`, since JIRA returns it as a number) and whether
+    /// Jira updated an existing link (`200 OK`) rather than creating one
+    /// (`201 Created`). An update replaces the whole link: a field left out of
+    /// the request is removed.
     pub async fn create_remote_issue_link(
         &self,
         key: &str,
@@ -10793,7 +11042,7 @@ impl AtlassianClient {
         summary: Option<&str>,
         relationship: Option<&str>,
         global_id: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<JiraRemoteLinkWrite> {
         let endpoint = format!("{}/remotelink", self.issue_url(key)?);
 
         let mut object = serde_json::Map::new();
@@ -10831,13 +11080,12 @@ impl AtlassianClient {
             .post_json(&endpoint, &serde_json::Value::Object(body))
             .await?;
 
-        let created: JiraRemoteLinkCreateResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
-            "Failed to parse remote link create response",
-        )
-        .await?;
+        let response = Self::ensure_success(response).await?;
+        let updated = response.status() == reqwest::StatusCode::OK;
+        let created: JiraRemoteLinkCreateResponse =
+            Self::parse_json(response, "Failed to parse remote link create response").await?;
 
-        Ok(match created.id {
+        let id = match created.id {
             serde_json::Value::String(s) => s,
             serde_json::Value::Number(n) => n.to_string(),
             other => {
@@ -10845,7 +11093,8 @@ impl AtlassianClient {
                     "unexpected remote link id type in create response: {other:?}"
                 ));
             }
-        })
+        };
+        Ok(JiraRemoteLinkWrite { id, updated })
     }
 
     /// Deletes a remote (external-URL) link from a JIRA issue by its link id.
@@ -11509,6 +11758,90 @@ impl AtlassianClient {
         Self::ensure_success(response).await?;
 
         Ok(())
+    }
+
+    /// Adds a watcher unless the account already watches the issue, and
+    /// returns whether the watchers changed.
+    ///
+    /// Jira answers an add for an account it already lists with success, and
+    /// one for an account it does not know with a bare 404, so the watchers are
+    /// read first and a failed add is explained by looking the account up.
+    pub async fn add_watcher_if_absent(&self, key: &str, account_id: &str) -> Result<bool> {
+        let watchers = self.get_watchers(key).await?;
+        if watchers.watchers.iter().any(|w| w.account_id == account_id) {
+            return Ok(false);
+        }
+        match self.add_watcher(key, account_id).await {
+            Ok(()) => Ok(true),
+            Err(err) => Err(self.explain_watcher_failure(err, key, account_id).await),
+        }
+    }
+
+    /// Removes a watcher if the account watches the issue, and returns
+    /// whether the watchers changed.
+    ///
+    /// Jira answers the removal of an account that is not watching with
+    /// success, and that of an account it does not know with a 401 that reads
+    /// like rejected credentials. So the watchers are read first, and an
+    /// account missing from them is looked up instead of removed. When the
+    /// list does not show every watcher (the caller may not be allowed to see
+    /// them all), the removal is sent as asked.
+    pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
+        let watchers = self.get_watchers(key).await?;
+        let listed = watchers.watchers.iter().any(|w| w.account_id == account_id);
+        let complete = watchers.watchers.len() >= watchers.watch_count as usize;
+        if !listed && complete {
+            if self.jira_account_exists(account_id).await? == Some(false) {
+                return Err(unknown_watcher_account(key, account_id));
+            }
+            return Ok(false);
+        }
+        match self.remove_watcher(key, account_id).await {
+            Ok(()) => Ok(true),
+            Err(err) => Err(self.explain_watcher_failure(err, key, account_id).await),
+        }
+    }
+
+    /// Replaces the 401 or 404 of a failed watcher change with an
+    /// unknown-account error when Jira does not know the account; keeps
+    /// Jira's error otherwise.
+    async fn explain_watcher_failure(
+        &self,
+        err: anyhow::Error,
+        key: &str,
+        account_id: &str,
+    ) -> anyhow::Error {
+        let account_suspect = matches!(
+            err.downcast_ref::<AtlassianError>(),
+            Some(AtlassianError::ApiRequestFailed {
+                status: 401 | 404,
+                ..
+            })
+        );
+        if account_suspect && matches!(self.jira_account_exists(account_id).await, Ok(Some(false)))
+        {
+            return unknown_watcher_account(key, account_id);
+        }
+        err
+    }
+
+    /// Whether Jira knows an account ID (`GET /rest/api/3/user?accountId=`):
+    /// `Some(false)` when it answers 404 or 400, `None` when the answer says
+    /// neither (for example, no permission to see users).
+    async fn jira_account_exists(&self, account_id: &str) -> Result<Option<bool>> {
+        let base = format!("{}/rest/api/3/user", self.instance_url);
+        let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
+            .context("Failed to build JIRA user get URL")?;
+        let response = self.get_json(url.as_str()).await?;
+        Self::ensure_credentials_accepted(&response)?;
+        let status = response.status();
+        Ok(if status.is_success() {
+            Some(true)
+        } else if matches!(status.as_u16(), 400 | 404) {
+            Some(false)
+        } else {
+            None
+        })
     }
 
     /// Verifies credentials against the selected service's current-user API.
