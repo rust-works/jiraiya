@@ -360,6 +360,13 @@ ask searches and listings for fewer results with `limit`.
 - **Binary not found.** Confirm it was built with `--features mcp` and that
   the directory it was installed to (usually `~/.cargo/bin`) is on the `PATH`
   your MCP client uses, or give the client an absolute path.
+  `jiraiya-mcp --version` prints the version and the commit it was built
+  from; `jiraiya-mcp --help` lists the environment variables it reads.
+- **The server exits at once with `unexpected argument`.** `jiraiya-mcp` takes
+  no arguments other than `--help` and `--version`, and any other one is an
+  error (exit status 2). Remove the `args` list from the client
+  configuration, and set options such as the profile through its `env` block
+  (`JIRAIYA_PROFILE`, not `--profile`).
 - **Authentication errors.** Call `atlassian_auth_status` to see which
   credentials the server process can see, without resolving secrets. Its
   `instance_url` is the site requests go to and `instance_source` names the

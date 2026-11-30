@@ -169,5 +169,9 @@ as the server asks. If requests time out on a slow connection, raise
   configuration. Restart the client after changing its environment.
 - **A secret command does not run.** A client may start the server with a short
   `PATH`; give the helper's absolute path.
+- **The server exits with `unexpected argument`.** `jiraiya-mcp` accepts only
+  `--help` and `--version`. Remove any `args` from the client configuration
+  and pass settings through its `env` block, for example `JIRAIYA_PROFILE`
+  instead of `--profile`.
 
 See [MCP troubleshooting](mcp.md#troubleshooting) for logging and tracing.
