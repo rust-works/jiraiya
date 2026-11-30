@@ -532,6 +532,32 @@ group or role) or still shows one asked to be removed.
 Jira refuses a role you do not hold, and a group restriction when the site has
 turned off group-level comment visibility.
 
+### Notifications
+
+```bash
+echo "The release is ready for review." | \
+  jiraiya jira notify PROJ-123 --subject "Release 1.2" --to reporter,assignee
+jiraiya jira notify PROJ-123 note.md --subject "Heads up" \
+  --user 123456:00000000-0000-0000-0000-000000000000 --group release-managers
+jiraiya jira notify PROJ-123 note.md --subject "Heads up" --to watchers --dry-run
+```
+
+`jira notify` emails people about an issue without adding a comment, as
+Jira's "share" does. The body is JFM, read from the file or standard input: it
+is sent as text, as written, and as HTML rendered from it. An empty body sends
+only the subject. Name at least one recipient: `--to` takes any of `reporter`,
+`assignee`, `watchers` and `voters` (comma-separated), `--user` an account ID
+(find one with `jira user search`) and `--group` a group name; both repeat.
+A `--user` that is not an account ID is refused before anything is sent.
+
+Jira queues the email and reports no delivery result, so a success means only
+that Jira accepted it. It skips recipients who may not see the issue, and it
+leaves the sender out: a notification to yourself alone, or to a role the
+issue has nobody in, fails with `No recipients were defined for notification`.
+`--dry-run` prints the request (`POST` path and JSON body) and sends nothing.
+It does not ask first: a notification deletes and changes nothing. The MCP
+`jira_notify` tool takes the same options.
+
 ### Deleting issues
 
 ```bash
@@ -1136,6 +1162,7 @@ These commands, and their MCP tools, work with a personal access token:
 | Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                                                         |
 | Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                                               |
 | Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
+| Notifications           | `notify` without `--user` (`--to` and `--group`)                                                                                                                                               |
 | Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
 | Users and watchers      | `user search/get/assignable`, `watcher list/add/remove` (by user name: see below)                                                                                                              |
 | Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
@@ -1155,8 +1182,9 @@ These are refused until each gets its Server/Data Center form:
   use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
   Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
-- **Account and group IDs**: a user field set on `transition execute`, and
-  `filter share add --group-id` (groups have only names there).
+- **Account and group IDs**: a user field set on `transition execute`,
+  `notify --user`, and `filter share add --group-id` (groups have only names
+  there).
 - **Whole share lists**: shares or editors on `filter create/update`, which
   Server and Data Center set one share at a time (`filter share add/remove`).
 

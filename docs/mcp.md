@@ -135,7 +135,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 | `jira_user_assignable` | List the users who can be assigned an issue (`key`) or new issues in `projects`; `query` narrows it, `account_id` checks one.                                                                                                                                  |
 
-### Jira: everything else (84 tools)
+### Jira: everything else (85 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -153,6 +153,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                      |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                        |
 | Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                         |
+| Notify      | `jira_notify` (email the issue's `reporter`, `assignee`, `watchers` or `voters`, `users` by account ID and `groups` by name; JFM `body`; `dry_run`)                                                                                                   |
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update, which return the worklog; `clear_visibility` on update); worklogs carry `author_account_id` |
 | Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_delete`  |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
@@ -202,7 +203,8 @@ authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
 `jira_filter_share_list/add/remove` and `jira_priority_list` with `project`
 (Data Center 9 and later): users are named by user name there, so give a user
 name wherever a tool takes an `account_id`, and read `name` and `key` instead
-of `account_id` in their output. The user guide lists
+of `account_id` in their output. `jira_notify` calls v2 too, but refuses
+`users`, which it names by account ID. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
 ### Confluence (62 tools)
