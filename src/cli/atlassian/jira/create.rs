@@ -1178,7 +1178,9 @@ mod tests {
         ))
         .and(wiremock::matchers::query_param("project", "PROJ"))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .expect(1)
+        // An empty page is not the end, so every page up to the 1000th user
+        // is read.
+        .expect(10)
         .mount(&server)
         .await;
         let mut params = sample_params();

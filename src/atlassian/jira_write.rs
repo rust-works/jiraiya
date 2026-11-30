@@ -1384,7 +1384,7 @@ mod tests {
             .and(query_param("issueKey", "PROJ-1"))
             .and(query_param("query", "Nobody"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
+            .expect(10)
             .mount(&server)
             .await;
         let doc = document("summary: Old summary\nassignee: Nobody\n", "Body\n");
