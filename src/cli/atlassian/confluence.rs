@@ -333,6 +333,37 @@ mod tests {
         std::env::remove_var("ATLASSIAN_API_TOKEN");
     }
 
+    /// Exercises the `Folder` dispatch arm in `ConfluenceCommand::execute`
+    /// with fake credentials pointing at a mock site.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_folder_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "current").await;
+        std::env::set_var("ATLASSIAN_INSTANCE_URL", server.uri());
+        std::env::set_var("ATLASSIAN_EMAIL", "test@example.com");
+        std::env::set_var("ATLASSIAN_API_TOKEN", "fake-token");
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::Folder(folder::FolderCommand {
+                command: folder::FolderSubcommands::Get(folder::GetFolderCommand {
+                    id: "555".to_string(),
+                    output: OutputFormat::Yaml,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let result = cmd.execute().await;
+
+        std::env::remove_var("ATLASSIAN_INSTANCE_URL");
+        std::env::remove_var("ATLASSIAN_EMAIL");
+        std::env::remove_var("ATLASSIAN_API_TOKEN");
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
     #[test]
     fn confluence_subcommands_user_variant() {
         let cmd = ConfluenceCommand {

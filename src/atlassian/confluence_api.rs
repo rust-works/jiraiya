@@ -1395,7 +1395,7 @@ impl ConfluenceApi {
             .client
             .get_json(&url)
             .await
-            .with_context(|| format!("Failed to fetch parent {parent_id}"))?;
+            .context("Failed to fetch the parent")?;
         let status = response.status().as_u16();
         if matches!(status, 403 | 404) {
             let body = response.text().await.unwrap_or_default();

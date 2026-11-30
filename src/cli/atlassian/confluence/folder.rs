@@ -98,19 +98,21 @@ impl CreateFolderCommand {
 
 /// Writes what a folder create would send.
 fn write_create_dry_run(new: &NewFolder, writer: &mut (dyn Write + Send)) -> Result<()> {
-    writeln!(writer, "Dry run — would create folder:")?;
-    writeln!(
-        writer,
-        "  Space:      {} (ID {})",
-        new.space_key, new.space_id
-    )?;
-    writeln!(writer, "  Title:      {}", new.title)?;
-    match &new.parent_id {
-        Some(parent) => writeln!(writer, "  Parent ID:  {parent}")?,
-        None => writeln!(writer, "  Parent:     the space's home page")?,
-    }
-    writeln!(writer, "\nPOST {}", NewFolder::PATH)?;
-    writeln!(writer, "{}", serde_json::to_string_pretty(&new.body())?)?;
+    let parent = match &new.parent_id {
+        Some(parent) => format!("  Parent ID:  {parent}"),
+        None => "  Parent:     the space's home page".to_string(),
+    };
+    let body = serde_json::to_string_pretty(&new.body())?;
+    let lines = [
+        "Dry run — would create folder:".to_string(),
+        format!("  Space:      {} (ID {})", new.space_key, new.space_id),
+        format!("  Title:      {}", new.title),
+        parent,
+        String::new(),
+        format!("POST {}", NewFolder::PATH),
+        body,
+    ];
+    writeln!(writer, "{}", lines.join("\n"))?;
     Ok(())
 }
 
@@ -229,13 +231,13 @@ impl DeleteFolderCommand {
         // The folder is read again just before the delete, so one trashed
         // while the question waited is not sent a second delete.
         let folder = api.delete_folder(id).await?;
-        writeln!(
-            writer,
-            "Moved folder {id} ({}) to the trash on {instance_url}. Its pages and folders moved \
-             up to {}.",
-            folder.title,
-            folder.children_destination()
-        )?;
+        let to = folder.children_destination();
+        let title = &folder.title;
+        let message = format!(
+            "Moved folder {id} ({title}) to the trash on {instance_url}. Its pages and folders \
+             moved up to {to}."
+        );
+        writeln!(writer, "{message}")?;
         Ok(())
     }
 }
@@ -396,6 +398,61 @@ mod tests {
             out.contains("ancestors:\n- id: '100'\n  type: page"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn get_writes_jsonl_as_one_line() {
+        let server = MockServer::start().await;
+        mount_folder(&server, "555", "current").await;
+
+        let mut out = Vec::new();
+        get_command(OutputFormat::Jsonl)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let line: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(line["id"], "555");
+        assert_eq!(line["ancestors"][0]["type"], "page");
+    }
+
+    /// Runs each subcommand through `execute`, the credential entry point,
+    /// against a mock site: a create and a delete as dry runs, so nothing
+    /// reads standard input, and a get.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn execute_dispatches_each_subcommand() {
+        use crate::atlassian::auth::{
+            ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL,
+        };
+
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = MockServer::start().await;
+        mount_folder(&server, "555", "current").await;
+        std::env::set_var(ATLASSIAN_INSTANCE_URL, server.uri());
+        std::env::set_var(ATLASSIAN_EMAIL, "user@test.com");
+        std::env::set_var(ATLASSIAN_API_TOKEN, "fake-token");
+
+        let mut results = Vec::new();
+        for command in [
+            FolderSubcommands::Create(create_command(None, true)),
+            FolderSubcommands::Get(get_command(OutputFormat::Json)),
+            FolderSubcommands::Delete(delete_command(false, true)),
+        ] {
+            results.push(FolderCommand { command }.execute().await);
+        }
+
+        std::env::remove_var(ATLASSIAN_INSTANCE_URL);
+        std::env::remove_var(ATLASSIAN_EMAIL);
+        std::env::remove_var(ATLASSIAN_API_TOKEN);
+        for result in results {
+            result.unwrap();
+        }
+        assert_eq!(posts(&server).await, 0);
     }
 
     #[test]
