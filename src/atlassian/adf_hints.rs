@@ -178,9 +178,6 @@ fn invalid_mark_attr_hint(
     problem: &AttrProblem,
 ) -> Option<&'static str> {
     match (mark_type, attr_name, problem) {
-        ("link", "href", AttrProblem::BadFormat { .. }) => {
-            Some("link.href must be an absolute URL (e.g. https://example.com/page)")
-        }
         ("subsup", "type", AttrProblem::NotInEnum { .. }) => {
             Some("subsup.type must be either 'sub' or 'sup'")
         }
@@ -582,18 +579,6 @@ mod tests {
             inline_index: None,
             path: vec![0],
         }
-    }
-
-    #[test]
-    fn invalid_mark_attr_hint_link_href_bad_format() {
-        let v = ima(
-            "link",
-            "href",
-            AttrProblem::BadFormat {
-                reason: "not a valid URL",
-            },
-        );
-        assert!(hint_for(&v).unwrap().contains("absolute URL"));
     }
 
     #[test]
