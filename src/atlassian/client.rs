@@ -3965,6 +3965,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn search_excerpt_parses_its_names() {
+        for (name, mode) in [
+            ("highlight", SearchExcerpt::Highlight),
+            ("indexed", SearchExcerpt::Indexed),
+            ("none", SearchExcerpt::None),
+        ] {
+            assert_eq!(name.parse::<SearchExcerpt>().unwrap(), mode);
+        }
+        let err = "full".parse::<SearchExcerpt>().unwrap_err();
+        assert!(err.to_string().contains("Invalid excerpt"), "{err}");
+    }
+
+    /// An ancestor's ID comes as a string or a number; anything else is none.
+    #[test]
+    fn search_parent_ids_of_any_shape() {
+        let entry: ConfluenceCqlSearchEntry = serde_json::from_value(serde_json::json!({
+            "content": {
+                "id": "1",
+                "ancestors": [
+                    {"id": "10", "title": "A"},
+                    {"id": 11, "title": "B"},
+                    {"id": null, "title": "C"},
+                    {"id": true, "title": "D"}
+                ]
+            }
+        }))
+        .unwrap();
+        let ids: Vec<_> = entry
+            .content
+            .unwrap()
+            .ancestors
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [Some("10".to_string()), Some("11".to_string()), None, None]
+        );
+    }
+
     #[tokio::test]
     async fn search_confluence_sends_the_excerpt_mode() {
         for (mode, value) in [
@@ -4785,14 +4826,21 @@ mod tests {
     // ── Confluence search pagination ──────────────────────────────
 
     /// A content-search response holding `ids`, linking to `next`.
+    /// The `totalSize` every [`content_page`] reports.
+    const SEARCH_TOTAL_SIZE: u32 = 99;
+
     fn content_page(ids: &[&str], next: Option<&str>) -> serde_json::Value {
         let results: Vec<_> = ids
             .iter()
             .map(|id| serde_json::json!({"content": {"id": id, "type": "page", "title": id}}))
             .collect();
         match next {
-            Some(next) => serde_json::json!({"results": results, "_links": {"next": next}}),
-            None => serde_json::json!({"results": results}),
+            Some(next) => serde_json::json!({
+                "results": results,
+                "totalSize": SEARCH_TOTAL_SIZE,
+                "_links": {"next": next}
+            }),
+            None => serde_json::json!({"results": results, "totalSize": SEARCH_TOTAL_SIZE}),
         }
     }
 
@@ -4869,6 +4917,8 @@ mod tests {
             let ids: Vec<_> = result.results.iter().map(|r| r.id.as_str()).collect();
             assert_eq!(ids, ["1", "2", "3", "4"]);
             assert_eq!(result.total, 4);
+            // The first page's count of every match is kept.
+            assert_eq!(result.total_size, Some(SEARCH_TOTAL_SIZE));
             assert_eq!(
                 requested(&server).await,
                 [
