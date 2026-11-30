@@ -173,9 +173,9 @@ async fn run_execute_transition(
     )?;
 
     // The comment rides in the transition when the screen accepts one, else
-    // it is posted separately after.
+    // it is posted separately (a restricted one before the transition).
     let on_screen = resolved.comment_on_screen;
-    let baseline = TransitionComment::baseline(comment, client, key, on_screen).await?;
+    let before = TransitionComment::before(comment, client, key, on_screen).await?;
     let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
 
     client
@@ -186,9 +186,10 @@ async fn run_execute_transition(
             in_body,
             in_body_visibility,
         )
-        .await?;
+        .await
+        .map_err(|err| before.transition_failed(key, err))?;
 
-    let report = TransitionComment::finish(comment, client, key, on_screen, baseline)
+    let report = TransitionComment::finish(comment, client, key, on_screen, before)
         .await
         .with_context(|| {
             format!("Transitioned {key} to \"{matched_name}\", but its comment needs attention")
@@ -204,13 +205,15 @@ async fn run_execute_transition(
 
 /// How many of the issue's newest comments are searched for the one a
 /// transition added.
-const READ_BACK_COMMENTS: u32 = 20;
+const READ_BACK_COMMENTS: u32 = 100;
 
 /// A comment posted with a transition (`transition execute --comment`, MCP
 /// `jira_transition` `comment`), restricted to a group or project role when
 /// asked. It rides in the transition when the screen accepts a comment, so
 /// it lands atomically and satisfies a mandatory-comment screen; otherwise it
-/// is posted as a separate comment after the transition.
+/// is posted as a separate comment: after the transition, or before it when
+/// restricted, so that a restriction Jira refuses (an unknown role, one the
+/// caller is not in) fails before the issue changes.
 ///
 /// Jira answers a transition with no body, so a restricted comment that rode
 /// in it is found afterwards among the issue's newest comments (newer than
@@ -222,12 +225,34 @@ pub(crate) struct TransitionComment {
     visibility: Option<JiraVisibility>,
 }
 
-/// What is read before a restricted comment rides in a transition, to find it
-/// afterwards: the issue's newest comment then, and the caller's account ID.
+/// What a transition's comment did or read before the transition.
 #[derive(Debug)]
-pub(crate) struct CommentBaseline {
-    newest_id: Option<String>,
-    account_id: String,
+pub(crate) enum CommentBefore {
+    /// Nothing: no comment, or one posted or sent without a read-back.
+    Nothing,
+    /// A restricted comment riding in the transition: the issue's newest
+    /// comment before it and the caller's account ID, to find it afterwards.
+    Baseline {
+        newest_id: Option<String>,
+        account_id: String,
+    },
+    /// A restricted comment the screen does not take, already posted: its ID
+    /// and the line reporting it.
+    Posted { id: String, report: String },
+}
+
+impl CommentBefore {
+    /// `err`, from a transition that failed, saying that its comment was
+    /// already posted when it was.
+    pub(crate) fn transition_failed(&self, key: &str, err: anyhow::Error) -> anyhow::Error {
+        match self {
+            Self::Posted { id, .. } => err.context(format!(
+                "Comment {id} was added to {key} for the transition, but the transition \
+                 failed; remove it with `jira comment delete` if it should not stay"
+            )),
+            _ => err,
+        }
+    }
 }
 
 impl TransitionComment {
@@ -264,16 +289,35 @@ impl TransitionComment {
         }
     }
 
-    /// Before the transition: when a restricted comment rides in it, what is
-    /// needed to find that comment afterwards. Other transitions read nothing.
-    pub(crate) async fn baseline(
+    /// Before the transition: for a restricted comment, posts it when the
+    /// screen does not take a comment, or reads what is needed to find it
+    /// afterwards when it rides in the transition. Anything else does
+    /// nothing here.
+    pub(crate) async fn before(
         comment: Option<&Self>,
         client: &AtlassianClient,
         key: &str,
         on_screen: bool,
-    ) -> Result<Option<CommentBaseline>> {
-        if !on_screen || comment.is_none_or(|c| c.visibility.is_none()) {
-            return Ok(None);
+    ) -> Result<CommentBefore> {
+        let Some((comment, requested)) =
+            comment.and_then(|c| c.visibility.as_ref().map(|v| (c, v)))
+        else {
+            return Ok(CommentBefore::Nothing);
+        };
+        if !on_screen {
+            let posted = async {
+                let created = client
+                    .add_comment(key, &comment.adf, Some(requested))
+                    .await?;
+                let report = comment_added_message(key, &created, Some(requested))?;
+                anyhow::Ok((created.id, report))
+            }
+            .await
+            .context(
+                "the transition's comment, added first, failed, so the issue was not transitioned",
+            )?;
+            let (id, report) = posted;
+            return Ok(CommentBefore::Posted { id, report });
         }
         let account_id = client.get_myself().await?.account_id;
         let newest_id = client
@@ -282,90 +326,81 @@ impl TransitionComment {
             .into_iter()
             .next()
             .map(|c| c.comment.id);
-        Ok(Some(CommentBaseline {
+        Ok(CommentBefore::Baseline {
             newest_id,
             account_id,
-        }))
+        })
     }
 
-    /// After the transition: posts the comment when the screen did not take
-    /// it, or finds a restricted one that rode in the transition, and returns
-    /// the line reporting it with the restriction Jira applied. A restriction
-    /// missing from, or different in, Jira's answer is an error naming the
-    /// comment.
+    /// After the transition: posts an unrestricted comment the screen did not
+    /// take, or finds a restricted one that rode in the transition, and
+    /// returns the line reporting the comment with the restriction Jira
+    /// applied. An unrestricted comment that rode in the transition is not
+    /// read back, so it has no line. A restriction missing from, or different
+    /// in, Jira's answer is an error naming the comment.
     pub(crate) async fn finish(
         comment: Option<&Self>,
         client: &AtlassianClient,
         key: &str,
         on_screen: bool,
-        baseline: Option<CommentBaseline>,
+        before: CommentBefore,
     ) -> Result<Option<String>> {
         let Some(comment) = comment else {
             return Ok(None);
         };
-        let requested = comment.visibility.as_ref();
-        if !on_screen {
-            let created = client.add_comment(key, &comment.adf, requested).await?;
-            return comment_report(key, &created, requested).map(Some);
+        match (before, comment.visibility.as_ref()) {
+            (CommentBefore::Posted { report, .. }, _) => Ok(Some(report)),
+            (
+                CommentBefore::Baseline {
+                    newest_id,
+                    account_id,
+                },
+                Some(requested),
+            ) => {
+                let newest = client.get_newest_comments(key, READ_BACK_COMMENTS).await?;
+                let found = comment
+                    .find_added(&newest, newest_id.as_deref(), &account_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the comment the transition added was not among the issue's \
+                             {READ_BACK_COMMENTS} newest comments, so its restriction to \
+                             {requested} could not be confirmed; check it with `jira comment list`"
+                        )
+                    })?;
+                comment_added_message(key, found, Some(requested)).map(Some)
+            }
+            (CommentBefore::Nothing, _) if !on_screen => {
+                let created = client.add_comment(key, &comment.adf, None).await?;
+                comment_added_message(key, &created, None).map(Some)
+            }
+            _ => Ok(None),
         }
-        let (Some(baseline), Some(requested)) = (baseline, requested) else {
-            return Ok(None);
-        };
-        let newest = client.get_newest_comments(key, READ_BACK_COMMENTS).await?;
-        let found = comment.find_added(&newest, &baseline).ok_or_else(|| {
-            anyhow::anyhow!(
-                "the comment the transition added was not among the issue's \
-                     {READ_BACK_COMMENTS} newest comments, so its restriction to {requested} \
-                     could not be confirmed; check it with `jira comment list`"
-            )
-        })?;
-        comment_report(key, found, Some(requested)).map(Some)
     }
 
-    /// The comment the transition added: newer than the baseline's newest,
-    /// by the caller, with this comment's text.
+    /// The comment the transition added: newer than `newest_before`, by
+    /// `account_id`, with this comment's text.
     fn find_added<'a>(
         &self,
         newest: &'a [JiraAuthoredComment],
-        baseline: &CommentBaseline,
+        newest_before: Option<&str>,
+        account_id: &str,
     ) -> Option<&'a JiraComment> {
         let text = adf_to_plain_text(&self.adf);
         newest
             .iter()
-            .take_while(|c| Some(&c.comment.id) != baseline.newest_id.as_ref())
+            .take_while(|c| Some(c.comment.id.as_str()) != newest_before)
             .find(|c| {
-                c.author_account_id.as_deref() == Some(baseline.account_id.as_str())
+                c.author_account_id.as_deref() == Some(account_id)
                     && comment_text(&c.comment).as_deref() == Some(text.as_str())
             })
             .map(|c| &c.comment)
     }
 }
-
 /// A comment's plain text, or `None` when its body is missing or unreadable.
 fn comment_text(comment: &JiraComment) -> Option<String> {
     let body = comment.body_adf.clone()?;
     let doc: AdfDocument = serde_json::from_value(body).ok()?;
     Some(adf_to_plain_text(&doc))
-}
-
-/// The line reporting a transition's comment, as `comment add` reports one,
-/// refusing a restriction Jira dropped or changed.
-fn comment_report(
-    key: &str,
-    comment: &JiraComment,
-    requested: Option<&JiraVisibility>,
-) -> Result<String> {
-    if let (Some(applied), Some(requested)) = (&comment.visibility, requested) {
-        if !applied.may_be(requested) {
-            anyhow::bail!(
-                "Jira added comment {id} to {key} restricted to {applied}, not to {requested} as \
-                 asked, so people it was meant to be hidden from may read it. Restrict it with \
-                 `jira comment edit` or remove it with `jira comment delete`",
-                id = comment.id
-            );
-        }
-    }
-    comment_added_message(key, comment, requested)
 }
 
 /// Resolves a transition by exact ID or case-insensitive name match.
@@ -1166,7 +1201,7 @@ mod tests {
             .expect(1)
             .mount(server)
             .await;
-        for (max, comments) in [("1", before), ("20", after)] {
+        for (max, comments) in [("1", before), ("100", after)] {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
                 .and(wiremock::matchers::query_param("orderBy", "-created"))
@@ -1296,18 +1331,21 @@ mod tests {
         );
         assert!(
             err.contains(
-                "the comment the transition added was not among the issue's 20 newest comments, \
+                "the comment the transition added was not among the issue's 100 newest comments, \
                  so its restriction to role Administrators could not be confirmed"
             ),
             "{err}"
         );
     }
 
-    /// Mounts a screenless transition and the separate comment POST, which
-    /// must carry the restriction and answers with `created`.
+    /// Mounts a screenless transition, answered with `status` and expected
+    /// `times`, and the separate comment POST, which must carry the
+    /// restriction and answers with `created`.
     async fn mount_screenless_restricted(
         server: &wiremock::MockServer,
         created: serde_json::Value,
+        status: u16,
+        times: u64,
     ) {
         mount_expanded_transitions(server, serde_json::json!({})).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -1317,8 +1355,8 @@ mod tests {
             .and(wiremock::matchers::body_json(serde_json::json!({
                 "transition": {"id": "21"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(204))
-            .expect(1)
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .expect(times)
             .mount(server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -1336,8 +1374,8 @@ mod tests {
     #[tokio::test]
     async fn a_restricted_comment_is_posted_separately_when_screenless() {
         let server = wiremock::MockServer::start().await;
-        mount_screenless_restricted(&server, listed_comment("c1", "me", "note", Some(admins())))
-            .await;
+        let created = listed_comment("c1", "me", "note", Some(admins()));
+        mount_screenless_restricted(&server, created, 204, 1).await;
         let out = run_restricted(&server, "note").await.unwrap();
         assert_eq!(
             out,
@@ -1346,17 +1384,38 @@ mod tests {
         );
     }
 
+    /// The separate restricted comment is posted before the transition, so
+    /// a restriction Jira dropped stops the transition.
     #[tokio::test]
-    async fn a_restriction_jira_dropped_from_the_separate_comment_is_an_error() {
+    async fn a_restriction_jira_dropped_from_the_separate_comment_stops_the_transition() {
         let server = wiremock::MockServer::start().await;
-        mount_screenless_restricted(&server, listed_comment("c1", "me", "note", None)).await;
+        let created = listed_comment("c1", "me", "note", None);
+        mount_screenless_restricted(&server, created, 204, 0).await;
         let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
         assert!(
-            err.starts_with("Transitioned PROJ-1 to \"Resolve\", but its comment needs attention"),
+            err.starts_with(
+                "the transition's comment, added first, failed, so the issue was not transitioned"
+            ),
             "{err}"
         );
         assert!(
             err.contains("did not restrict it to role Administrators"),
+            "{err}"
+        );
+    }
+
+    /// A transition that fails after its restricted comment was posted says
+    /// so.
+    #[tokio::test]
+    async fn a_failed_transition_names_the_comment_posted_before_it() {
+        let server = wiremock::MockServer::start().await;
+        let created = listed_comment("c1", "me", "note", Some(admins()));
+        mount_screenless_restricted(&server, created, 400, 1).await;
+        let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
+        assert!(
+            err.starts_with(
+                "Comment c1 was added to PROJ-1 for the transition, but the transition failed"
+            ),
             "{err}"
         );
     }
