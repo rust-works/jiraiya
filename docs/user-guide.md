@@ -89,8 +89,9 @@ Delete PROJ-123 (Fix login)? [y/N]
   `confluence comment reanchor` read from the site where there is something to
   check. So do dry runs of `jira move`, `jira bulk transition` and
   `jira bulk edit`, which run `--jql` and read the issue types or transitions
-  they resolve names against. The other commands in the table preview without
-  calling the API.
+  they resolve names against, and a dry run of `confluence restriction revoke`
+  for a group, which looks the group up. The other commands in the table
+  preview without calling the API.
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
@@ -844,6 +845,7 @@ jiraiya confluence watcher remove 12345678 --account-id ACCOUNT_ID
 
 jiraiya confluence restriction get 12345678
 jiraiya confluence restriction grant 12345678 --operation update --account-id ACCOUNT_ID
+jiraiya confluence restriction grant 12345678 --operation read --group developers
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
 ```
 
@@ -857,8 +859,15 @@ tries every label and, if any cannot be removed, says which were and which were
 not.
 
 A restriction names an operation, `read` or `update`, and either a user
-(`--account-id`) or a group (`--group`). There is no command that lists all of a
-page's watchers; `watcher status` answers for one user.
+(`--account-id`) or a group (`--group`). Confluence addresses a group in a
+restriction only by its ID, so `--group` takes the group's ID or its name, and
+jiraiya looks a name up first: it must match one group's whole name (an exact
+match wins over one that differs only in case). A value shaped like a group ID
+(a UUID) is looked up as an ID, then as a name. `restriction get` shows each
+group's `id` next to its `name`.
+
+There is no command that lists all of a page's watchers; `watcher status`
+answers for one user.
 
 ### Tasks
 

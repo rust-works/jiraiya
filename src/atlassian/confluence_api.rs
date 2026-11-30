@@ -47,6 +47,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceCreateRequest,
     ConfluenceCreateResponse,
     ConfluenceCreatedComment,
+    ConfluenceGroup,
+    ConfluenceGroupPickerResponse,
+    ConfluenceGroupSearchResults,
     ConfluenceLabel,
     ConfluenceLabelEntry,
     ConfluenceListing,
@@ -99,6 +102,62 @@ const MAX_PAGE_LIMIT: u32 = 250;
 
 /// The most labels Confluence adds in one request.
 const LABELS_PER_REQUEST: usize = 20;
+
+/// The largest page the group picker returns.
+const GROUP_PAGE_LIMIT: usize = 200;
+
+/// Whether `value` has the shape of a group ID: a UUID
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hexadecimal).
+fn looks_like_group_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// The user or group a content restriction applies to, as the restriction
+/// API addresses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestrictionSubject {
+    /// A user, by account ID.
+    User(String),
+    /// A group, resolved to its ID and name.
+    Group(ConfluenceGroup),
+}
+
+impl RestrictionSubject {
+    /// Names the subject in a message: `user ID` or `group NAME (ID)`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::User(account_id) => format!("user {account_id}"),
+            Self::Group(group) => format!("group {} ({})", group.name, group.id),
+        }
+    }
+
+    /// The group, when the subject is one.
+    pub fn group(&self) -> Option<&ConfluenceGroup> {
+        match self {
+            Self::User(_) => None,
+            Self::Group(group) => Some(group),
+        }
+    }
+}
+
+/// A content restriction whose subject has been resolved, ready to grant or
+/// revoke with [`ConfluenceApi::grant_restriction`] or
+/// [`ConfluenceApi::revoke_restriction`].
+#[derive(Debug, Clone)]
+pub struct ResolvedRestriction {
+    /// The `byOperation` URL that grants or revokes it.
+    url: String,
+    /// The user or group it applies to.
+    pub subject: RestrictionSubject,
+}
 
 /// The page size to ask for to honour `limit`, where 0 asks for everything.
 const fn page_limit(limit: u32) -> u32 {
@@ -846,27 +905,49 @@ impl ConfluenceApi {
         .await
     }
 
-    /// Builds the `byOperation` restriction URL for a user or group subject.
+    /// `{content}/restriction/byOperation/{operation}`, after checking the
+    /// page ID and that `operation` is `read` or `update`.
+    fn restriction_operation_url(&self, content_id: &str, operation: &str) -> Result<String> {
+        if !matches!(operation, "read" | "update") {
+            anyhow::bail!("Invalid operation {operation:?}: must be \"read\" or \"update\"");
+        }
+        Ok(format!(
+            "{}/restriction/byOperation/{operation}",
+            self.content_url(content_id)?
+        ))
+    }
+
+    /// Resolves the page, operation and user or group of a restriction to the
+    /// URL that grants or revokes it.
     ///
-    /// `operation` must be `read` or `update`, and exactly one of `account_id`
-    /// / `group` must be `Some`.
-    fn restriction_subject_url(
+    /// Exactly one of `account_id` / `group` must be `Some`. `group` is a group
+    /// ID or name: a name is looked up with [`Self::resolve_group`], since
+    /// Confluence addresses a group in a restriction only by its ID
+    /// (`byGroupId/{groupId}`). The page ID, operation and subject are checked
+    /// before any request is sent.
+    pub async fn resolve_restriction(
         &self,
         content_id: &str,
         operation: &str,
         account_id: Option<&str>,
         group: Option<&str>,
-    ) -> Result<String> {
-        if !matches!(operation, "read" | "update") {
-            anyhow::bail!("Invalid operation {operation:?}: must be \"read\" or \"update\"");
-        }
-        let base = format!(
-            "{}/restriction/byOperation/{operation}",
-            self.content_url(content_id)?
-        );
+    ) -> Result<ResolvedRestriction> {
+        let base = self.restriction_operation_url(content_id, operation)?;
         match (account_id, group) {
-            (Some(acc), None) => Ok(format!("{base}/user?accountId={}", query_value(acc))),
-            (None, Some(g)) => Ok(format!("{base}/group/{}", path_segment("group name", g)?)),
+            (Some(acc), None) => Ok(ResolvedRestriction {
+                url: format!("{base}/user?accountId={}", query_value(acc)),
+                subject: RestrictionSubject::User(acc.to_string()),
+            }),
+            (None, Some(g)) => {
+                if g.trim().is_empty() {
+                    anyhow::bail!("Invalid group: the group name or ID must not be empty");
+                }
+                let group = self.resolve_group(g).await?;
+                Ok(ResolvedRestriction {
+                    url: format!("{base}/byGroupId/{}", path_segment("group ID", &group.id)?),
+                    subject: RestrictionSubject::Group(group),
+                })
+            }
             (Some(_), Some(_)) => {
                 anyhow::bail!("Specify a user (--account-id) or a group (--group), not both")
             }
@@ -876,50 +957,195 @@ impl ConfluenceApi {
         }
     }
 
-    /// Fails where [`Self::revoke_content_restriction`] would before sending
-    /// anything: for an unusable page ID, operation or subject.
-    pub(crate) fn check_restriction_subject(
-        &self,
-        content_id: &str,
-        operation: &str,
-        account_id: Option<&str>,
-        group: Option<&str>,
-    ) -> Result<()> {
-        self.restriction_subject_url(content_id, operation, account_id, group)
-            .map(drop)
+    /// Grants a resolved restriction.
+    ///
+    /// `PUT /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user?accountId=…|byGroupId/…}`.
+    pub async fn grant_restriction(&self, restriction: &ResolvedRestriction) -> Result<()> {
+        let response = self
+            .client
+            .put_json(&restriction.url, &serde_json::json!({}))
+            .await?;
+        AtlassianClient::ensure_success(response).await?;
+        Ok(())
+    }
+
+    /// Revokes a resolved restriction.
+    ///
+    /// `DELETE /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user?accountId=…|byGroupId/…}`.
+    pub async fn revoke_restriction(&self, restriction: &ResolvedRestriction) -> Result<()> {
+        let response = self.client.delete(&restriction.url).await?;
+        AtlassianClient::ensure_success(response).await?;
+        Ok(())
     }
 
     /// Grants a user or group a restriction for an operation (`read`/`update`)
-    /// on a Confluence page.
+    /// on a Confluence page, and returns the subject it resolved.
     ///
-    /// `PUT /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user|group}/…`.
+    /// See [`Self::resolve_restriction`] and [`Self::grant_restriction`].
     pub async fn grant_content_restriction(
         &self,
         content_id: &str,
         operation: &str,
         account_id: Option<&str>,
         group: Option<&str>,
-    ) -> Result<()> {
-        let url = self.restriction_subject_url(content_id, operation, account_id, group)?;
-        let response = self.client.put_json(&url, &serde_json::json!({})).await?;
-        AtlassianClient::ensure_success(response).await?;
-        Ok(())
+    ) -> Result<RestrictionSubject> {
+        let restriction = self
+            .resolve_restriction(content_id, operation, account_id, group)
+            .await?;
+        self.grant_restriction(&restriction).await?;
+        Ok(restriction.subject)
     }
 
-    /// Revokes a user's or group's restriction for an operation on a page.
+    /// Revokes a user's or group's restriction for an operation on a page,
+    /// and returns the subject it resolved.
     ///
-    /// `DELETE /wiki/rest/api/content/{id}/restriction/byOperation/{op}/{user|group}/…`.
+    /// See [`Self::resolve_restriction`] and [`Self::revoke_restriction`].
     pub async fn revoke_content_restriction(
         &self,
         content_id: &str,
         operation: &str,
         account_id: Option<&str>,
         group: Option<&str>,
-    ) -> Result<()> {
-        let url = self.restriction_subject_url(content_id, operation, account_id, group)?;
-        let response = self.client.delete(&url).await?;
-        AtlassianClient::ensure_success(response).await?;
-        Ok(())
+    ) -> Result<RestrictionSubject> {
+        let restriction = self
+            .resolve_restriction(content_id, operation, account_id, group)
+            .await?;
+        self.revoke_restriction(&restriction).await?;
+        Ok(restriction.subject)
+    }
+
+    /// Searches groups by name: `GET /wiki/rest/api/group/picker`.
+    ///
+    /// Confluence matches `query` anywhere in a name, ignoring case; an empty
+    /// query matches every group. `limit` caps the results, 0 meaning
+    /// unlimited. Follows `_links.next` until the limit is reached or there is
+    /// no next page.
+    pub async fn search_groups(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<ConfluenceGroupSearchResults> {
+        let wanted = if limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        // One more than is wanted, so a full result can tell whether there are more.
+        let page_size = wanted.saturating_add(1).min(GROUP_PAGE_LIMIT);
+        let mut url = format!(
+            "{}/wiki/rest/api/group/picker?query={}&limit={page_size}",
+            self.client.instance_url(),
+            query_value(query)
+        );
+        let mut groups = Vec::new();
+        let mut visited = HashSet::new();
+        let mut has_more = false;
+        loop {
+            let response = self
+                .client
+                .get_json(&url)
+                .await
+                .context("Failed to search Confluence groups")?;
+            let page: ConfluenceGroupPickerResponse = AtlassianClient::parse_json(
+                AtlassianClient::ensure_success(response).await?,
+                "Failed to parse Confluence group search response",
+            )
+            .await?;
+            for group in page.results {
+                if groups.len() == wanted {
+                    has_more = true;
+                    break;
+                }
+                groups.push(group);
+            }
+            let Some(next) = page.links.and_then(|l| l.next) else {
+                break;
+            };
+            if has_more || groups.len() == wanted {
+                has_more = true;
+                break;
+            }
+            url = confluence_next_url(self.client.instance_url(), &next);
+            if !visited.insert(url.clone()) {
+                anyhow::bail!(
+                    "Incomplete listing of Confluence groups: Confluence repeated a next-page link"
+                );
+            }
+        }
+        let total = u32::try_from(groups.len()).unwrap_or(u32::MAX);
+        Ok(ConfluenceGroupSearchResults {
+            groups,
+            total,
+            has_more,
+        })
+    }
+
+    /// Looks a group up by ID: `GET /wiki/rest/api/group/by-id?id=`. Returns
+    /// `None` when no group has that ID.
+    pub async fn get_group_by_id(&self, id: &str) -> Result<Option<ConfluenceGroup>> {
+        let url = format!(
+            "{}/wiki/rest/api/group/by-id?id={}",
+            self.client.instance_url(),
+            query_value(id)
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the Confluence group")?;
+        if response.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence group response",
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Resolves a group ID or name to the group.
+    ///
+    /// A value shaped like a group ID (a UUID) is looked up by ID first; when
+    /// no group has that ID, or the value is not ID-shaped, it is taken as a
+    /// name. A name must match exactly one group: an exact match wins over one
+    /// that differs only in case, and no match or several are errors.
+    pub async fn resolve_group(&self, value: &str) -> Result<ConfluenceGroup> {
+        let id_shaped = looks_like_group_id(value);
+        if id_shaped {
+            if let Some(group) = self.get_group_by_id(value).await? {
+                return Ok(group);
+            }
+        }
+        let found = self.search_groups(value, 0).await?.groups;
+        let exact: Vec<&ConfluenceGroup> = found.iter().filter(|g| g.name == value).collect();
+        let matches = if exact.is_empty() {
+            let lower = value.to_lowercase();
+            found
+                .iter()
+                .filter(|g| g.name.to_lowercase() == lower)
+                .collect()
+        } else {
+            exact
+        };
+        match matches.as_slice() {
+            [group] => Ok((*group).clone()),
+            [] => {
+                let what = if id_shaped { "ID or name" } else { "name" };
+                anyhow::bail!("No Confluence group has the {what} {value:?}.")
+            }
+            several => {
+                let listed: Vec<String> = several
+                    .iter()
+                    .map(|g| format!("{} ({})", g.name, g.id))
+                    .collect();
+                anyhow::bail!(
+                    "{} Confluence groups are named {value:?}: {}. Pass the group's ID instead.",
+                    several.len(),
+                    listed.join(", ")
+                )
+            }
+        }
     }
 
     /// Fetches a page's metadata after a move.
@@ -5802,24 +6028,352 @@ mod tests {
             .is_ok());
     }
 
+    /// Each request `server` received, as `METHOD path?query`.
+    async fn sent(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            })
+            .collect()
+    }
+
+    const GROUP_ID: &str = "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a";
+
+    /// Answers every group search with `groups` (as `[id, name]` pairs).
+    async fn mount_group_picker(server: &wiremock::MockServer, groups: &[[&str; 2]]) {
+        let results: Vec<_> = groups
+            .iter()
+            .map(|[id, name]| serde_json::json!({"id": id, "name": name, "type": "group"}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": results })),
+            )
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
-    async fn revoke_content_restriction_group_deletes_by_operation() {
+    async fn revoke_content_restriction_group_name_deletes_by_group_id() {
         let server = wiremock::MockServer::start().await;
+        mount_group_picker(&server, &[[GROUP_ID, "devs"], ["other-id", "devs-old"]]).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/read/group/devs",
-            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let api = ConfluenceApi::new(client);
-        assert!(api
+        let subject = api_for(&server)
             .revoke_content_restriction("12345", "read", None, Some("devs"))
             .await
-            .is_ok());
+            .unwrap();
+        assert_eq!(
+            subject,
+            RestrictionSubject::Group(ConfluenceGroup {
+                id: GROUP_ID.to_string(),
+                name: "devs".to_string(),
+            })
+        );
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /wiki/rest/api/group/picker?query=devs&limit=200".to_string(),
+                format!(
+                    "DELETE /wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{GROUP_ID}"
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_content_restriction_group_id_is_checked_then_put_by_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/by-id"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": GROUP_ID, "name": "devs", "type": "group"}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let subject = api_for(&server)
+            .grant_content_restriction("12345", "update", None, Some(GROUP_ID))
+            .await
+            .unwrap();
+        assert_eq!(subject.label(), format!("group devs ({GROUP_ID})"));
+        assert_eq!(
+            sent(&server).await,
+            [
+                format!("GET /wiki/rest/api/group/by-id?id={GROUP_ID}"),
+                format!(
+                    "PUT /wiki/rest/api/content/12345/restriction/byOperation/update/byGroupId/{GROUP_ID}"
+                ),
+            ]
+        );
+    }
+
+    /// An ID-shaped value no group has is tried as a name.
+    #[tokio::test]
+    async fn resolve_group_falls_back_from_an_unknown_id_to_a_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/by-id"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        mount_group_picker(&server, &[["real-id", GROUP_ID]]).await;
+
+        let group = api_for(&server).resolve_group(GROUP_ID).await.unwrap();
+        assert_eq!(group.id, "real-id");
+        assert_eq!(
+            sent(&server).await,
+            [
+                format!("GET /wiki/rest/api/group/by-id?id={GROUP_ID}"),
+                format!("GET /wiki/rest/api/group/picker?query={GROUP_ID}&limit=200"),
+            ]
+        );
+
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/by-id"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        mount_group_picker(&server, &[]).await;
+        let err = api_for(&server).resolve_group(GROUP_ID).await.unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "No Confluence group has the ID or name \"{GROUP_ID}\""
+            )),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_group_by_id_surfaces_other_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(&server)
+            .await;
+        let err = api_for(&server).resolve_group(GROUP_ID).await.unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_group_matches_whole_names_preferring_exact_case() {
+        let server = wiremock::MockServer::start().await;
+        mount_group_picker(
+            &server,
+            &[
+                ["1", "Devs"],
+                ["2", "devs"],
+                ["3", "devs-team"],
+                ["4", "web-devs"],
+            ],
+        )
+        .await;
+        let api = api_for(&server);
+        assert_eq!(api.resolve_group("devs").await.unwrap().id, "2");
+        assert_eq!(api.resolve_group("Devs").await.unwrap().id, "1");
+        // No exact match: the one that differs only in case.
+        assert_eq!(api.resolve_group("WEB-DEVS").await.unwrap().id, "4");
+        // A substring of names is not a name.
+        let err = api.resolve_group("dev").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No Confluence group has the name \"dev\""),
+            "{err}"
+        );
+        // Two that differ from it only in case.
+        let err = api.resolve_group("DEVS").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("2 Confluence groups are named \"DEVS\": Devs (1), devs (2)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_restriction_rejects_an_empty_group_without_sending() {
+        let server = wiremock::MockServer::start().await;
+        let api = api_for(&server);
+        for group in ["", "  "] {
+            let err = api
+                .resolve_restriction("12345", "read", None, Some(group))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Invalid group"), "{err}");
+        }
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[test]
+    fn group_id_shape() {
+        assert!(looks_like_group_id(GROUP_ID));
+        assert!(looks_like_group_id("5F0C2E1A-3B4D-4C6E-8F9A-0B1C2D3E4F5A"));
+        for not_id in [
+            "devs",
+            "",
+            "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5",
+            "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a8",
+            "5f0c2e1ax3b4d-4c6e-8f9a-0b1c2d3e4f5a",
+            "gf0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a",
+        ] {
+            assert!(!looks_like_group_id(not_id), "{not_id}");
+        }
+    }
+
+    #[test]
+    fn restriction_subject_labels() {
+        let user = RestrictionSubject::User("acc".to_string());
+        assert_eq!(user.label(), "user acc");
+        assert_eq!(user.group(), None);
+        let group = ConfluenceGroup {
+            id: "g-1".to_string(),
+            name: "devs".to_string(),
+        };
+        let subject = RestrictionSubject::Group(group.clone());
+        assert_eq!(subject.label(), "group devs (g-1)");
+        assert_eq!(subject.group(), Some(&group));
+    }
+
+    #[tokio::test]
+    async fn search_groups_follows_next_links_up_to_the_limit() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .and(wiremock::matchers::query_param("start", "2"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "3", "name": "jira-developers"}],
+                    "_links": {"context": "/wiki"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"id": "1", "name": "jira-users"},
+                        {"id": "2", "name": "jira-admins"}
+                    ],
+                    "_links": {
+                        "next": "/rest/api/group/picker?next=true&query=jira&limit=2&start=2"
+                    }
+                })),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let api = api_for(&server);
+
+        let all = api.search_groups("jira", 0).await.unwrap();
+        let names: Vec<_> = all.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["jira-users", "jira-admins", "jira-developers"]);
+        assert_eq!(all.total, 3);
+        assert!(!all.has_more);
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /wiki/rest/api/group/picker?query=jira&limit=200",
+                "GET /wiki/rest/api/group/picker?next=true&query=jira&limit=2&start=2",
+            ]
+        );
+
+        // Cut short inside a page, and at the end of a page with a next link.
+        for limit in [1, 2] {
+            let some = api.search_groups("jira", limit).await.unwrap();
+            assert_eq!(some.groups.len(), limit as usize);
+            assert_eq!(some.total, limit);
+            assert!(some.has_more, "{limit}");
+        }
+        // Exactly everything there is.
+        let three = api.search_groups("jira", 3).await.unwrap();
+        assert_eq!(three.total, 3);
+        assert!(!three.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_groups_sends_the_query_and_stops_on_a_repeated_link() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "name": "a"}],
+                    "_links": {"next": "/rest/api/group/picker?start=1"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let err = api_for(&server)
+            .search_groups("a&b c", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("repeated a next-page link"),
+            "{err}"
+        );
+        assert_eq!(
+            sent(&server).await[0],
+            "GET /wiki/rest/api/group/picker?query=a%26b%20c&limit=200"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_groups_surfaces_api_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(401).set_body_string("Unauthorized"))
+            .mount(&server)
+            .await;
+        let err = api_for(&server).search_groups("", 25).await.unwrap_err();
+        assert!(err.to_string().contains("401"), "{err}");
+        assert_eq!(
+            sent(&server).await,
+            ["GET /wiki/rest/api/group/picker?query=&limit=26"]
+        );
+    }
+
+    /// The restriction listing carries each group's ID next to its name, and
+    /// `get_content_restrictions` passes it through.
+    #[tokio::test]
+    async fn get_content_restrictions_keeps_group_ids() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "operation": "update",
+                        "restrictions": {"group": {"results": [
+                            {"type": "group", "name": "devs", "id": GROUP_ID}
+                        ]}}
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let value = api_for(&server)
+            .get_content_restrictions("12345")
+            .await
+            .unwrap();
+        let group = &value["results"][0]["restrictions"]["group"]["results"][0];
+        assert_eq!(group["name"], "devs");
+        assert_eq!(group["id"], GROUP_ID);
     }
 
     #[tokio::test]
