@@ -59,14 +59,25 @@ pub enum BlogSubcommands {
     Delete(DeleteBlogCommand),
     /// Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool).
     ///
-    /// A blog post's title is checked against the blog posts of the space
-    /// published on the date it would be: today, in the site's time zone.
+    /// Its title and body become version 1. A published blog post is
+    /// refused: publish its unpublished changes in the Confluence editor, as
+    /// the draft the API returns for it can be out of date. So is a draft
+    /// whose title another blog post of the space published on the same date
+    /// holds: the date it would be published on, today in the site's time
+    /// zone. When that date cannot be told, the title is not checked, with a
+    /// warning.
     Publish(PublishBlogCommand),
     /// Restores a blog post from the trash, or restores an earlier version (mirrors the `confluence_blog_restore` MCP tool).
     ///
-    /// A blog post's title is checked against the blog posts of the space
-    /// published on its own date. A version whose body lacks the highlight of
-    /// an open inline comment is refused unless `--detach-comments` is given.
+    /// Without `--version`, a trashed blog post returns as it was, at its old
+    /// version. One whose title another blog post of the space published on
+    /// the same date has taken since is refused: Confluence would restore it,
+    /// leaving two blog posts with that title on that date. With `--version`,
+    /// Confluence makes a new version holding that version's body, keeping the
+    /// current title unless `--restore-title` is given. A version whose body
+    /// lacks the highlight of an open inline comment would detach the comment
+    /// from the text, so it is refused (dry run included) unless
+    /// `--detach-comments` is given; `--force` does not skip this check.
     Restore(RestoreBlogCommand),
 }
 
@@ -454,12 +465,7 @@ impl From<DeleteBlogCommand> for DeleteCommand {
 }
 
 /// Publishes a Confluence draft blog post that has never been published, as
-/// version 1.
-///
-/// A published blog post is refused: publish its unpublished changes in the
-/// Confluence editor, as the draft the API returns for it can be out of date.
-/// So is a draft whose title another blog post of the space published today
-/// (in the site's time zone) holds.
+/// version 1. Its help is on [`BlogSubcommands::Publish`].
 #[derive(Parser)]
 pub struct PublishBlogCommand {
     /// Confluence blog post ID (e.g., 12345678).
@@ -487,17 +493,7 @@ impl From<PublishBlogCommand> for PublishCommand {
 }
 
 /// Restores a Confluence blog post from the trash, or restores an earlier
-/// version.
-///
-/// Without `--version`, a trashed blog post returns as it was, at its old
-/// version; one whose title another blog post of the space has taken on its
-/// date since is refused (Confluence would restore it, leaving two blog posts
-/// with that title on that date). With `--version`, Confluence makes a new
-/// version holding that version's body, keeping the current title unless
-/// `--restore-title` is given. A version whose body lacks the highlight of an
-/// open inline comment would detach the comment from the text, so it is
-/// refused (dry run included) unless `--detach-comments` is given; `--force`
-/// does not skip this check.
+/// version. Its help is on [`BlogSubcommands::Restore`].
 #[derive(Parser)]
 pub struct RestoreBlogCommand {
     /// Confluence blog post ID (e.g., 12345678).

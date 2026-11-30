@@ -127,7 +127,7 @@ Commands:
   user         Confluence user operations
   group        Confluence group operations
   space        Confluence space operations
-  blog         Lists, reads, edits, writes, creates and deletes Confluence blog posts
+  blog         Lists, reads, edits, writes, creates, deletes, publishes and restores Confluence blog posts
   watcher      Manages watchers on Confluence pages
   restriction  Manages read/update restrictions on Confluence pages
   task         Lists, completes and reopens Confluence tasks (action items)
@@ -252,9 +252,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence blog - Lists, reads, edits, writes, creates and deletes Confluence blog posts
+jiraiya confluence blog - Lists, reads, edits, writes, creates, deletes, publishes and restores Confluence blog posts
 
-Lists, reads, edits, writes, creates and deletes Confluence blog posts
+Lists, reads, edits, writes, creates, deletes, publishes and restores Confluence blog posts
 
 Usage: blog <COMMAND>
 

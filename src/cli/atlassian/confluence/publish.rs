@@ -7,7 +7,7 @@ use clap::Parser;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::ConfluenceContentType;
-use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Publishes a Confluence draft that has never been published, as version 1.
@@ -55,9 +55,7 @@ impl PublishCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let update = api.plan_publish_of(content_type, &self.id).await?;
-        if let Some(unchecked) = &update.unchecked {
-            eprintln!("warning: {unchecked}");
-        }
+        print_write_warnings(update.unchecked.as_slice());
         let what = format!(
             "{content_type} {} ({}) as version {}",
             self.id, update.title, update.version
