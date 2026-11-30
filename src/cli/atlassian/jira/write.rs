@@ -69,7 +69,9 @@ pub struct WriteCommand {
     /// fields (labels, components, versions) take comma-separated values
     /// (`Labels=a,b,c`) or a list (`Labels=[a, b]`). An empty VALUE clears
     /// the field. Overrides values
-    /// from the frontmatter `custom_fields:` map for the same name.
+    /// from the frontmatter `custom_fields:` map for the same name. Setting
+    /// the description this way needs `--no-content` (or no FILE), since a
+    /// document's body is the description.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
@@ -286,6 +288,13 @@ impl WriteCommand {
         let explicit = self
             .explicit_fields(&client, scalars, &mut editmeta)
             .await?;
+        // Issue #187: one of the two would be silently lost.
+        if explicit.contains_key("description") {
+            anyhow::bail!(
+                "--set-field sets the description, which the document body already supplies; \
+                 edit the body, or pass --no-content to set the description with --set-field"
+            );
+        }
         let plan = plan_document_fields(
             &client,
             &self.key,
@@ -1225,5 +1234,88 @@ mod tests {
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("collides"), "unexpected error: {msg}");
+    }
+
+    // ── the description given twice (issue #187) ──────────────────────
+
+    /// Mounts an edit screen that has the system description field.
+    async fn mount_description_editmeta(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/editmeta",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "fields": {
+                        "description": {
+                            "name": "Description",
+                            "schema": {"type": "string", "system": "description"}
+                        }
+                    }
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn document_with_set_field_description_is_rejected() {
+        // `--set-field Description=...` used to replace the document body
+        // silently, and the dry run showed the body that would not be written.
+        for dry_run in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_jfm_file(&dir, "from the body");
+            let server = wiremock::MockServer::start().await;
+            mount_issue(&server, "T").await;
+            mount_description_editmeta(&server).await;
+
+            let mut c = cmd("PROJ-1");
+            c.file = Some(path);
+            c.set_fields = vec!["Description=from set-field".to_string()];
+            c.dry_run = dry_run;
+            let err = c
+                .execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("which the document body already supplies"),
+                "dry_run={dry_run}: {err}"
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert!(requests
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::GET));
+        }
+    }
+
+    #[tokio::test]
+    async fn set_field_description_without_a_document_is_written() {
+        let server = wiremock::MockServer::start().await;
+        mount_description_editmeta(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "description": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "from set-field"}]
+                        }]
+                    }
+                }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.set_fields = vec!["Description=from set-field".to_string()];
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
     }
 }
