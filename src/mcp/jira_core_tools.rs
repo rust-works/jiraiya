@@ -1153,7 +1153,10 @@ async fn run_jira_transition(
     // The list path stays lean; only the execute path needs screen fields.
     if list || transition.is_none() {
         if visibility.is_some() {
-            anyhow::bail!("`visibility` applies only to a transition's `comment`, not to `list`");
+            anyhow::bail!(
+                "`visibility` restricts the comment of a transition being executed: give \
+                 `transition` (and not `list: true`)"
+            );
         }
         let transitions = client.get_transitions(key).await?;
         return yaml_result(&transitions);
@@ -1178,10 +1181,10 @@ async fn run_jira_transition(
     )?;
 
     // The comment rides in the transition when the screen accepts one, else
-    // it is posted separately after.
+    // it is posted separately (a restricted one before the transition).
     let comment = comment.as_ref();
     let on_screen = resolved.comment_on_screen;
-    let baseline = TransitionComment::baseline(comment, client, key, on_screen).await?;
+    let before = TransitionComment::before(comment, client, key, on_screen).await?;
     let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
 
     client
@@ -1201,9 +1204,10 @@ async fn run_jira_transition(
                 name = matched.name,
                 id = matched.id,
             )
-        })?;
+        })
+        .map_err(|err| before.transition_failed(key, err))?;
 
-    let report = TransitionComment::finish(comment, client, key, on_screen, baseline)
+    let report = TransitionComment::finish(comment, client, key, on_screen, before)
         .await
         .with_context(|| {
             format!(
@@ -5411,7 +5415,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1/comment"))
-            .and(query_param("maxResults", "20"))
+            .and(query_param("maxResults", "100"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "comments": [{
                     "id": "10",
@@ -5516,7 +5520,7 @@ mod tests {
                 false,
                 "give the comment too",
             ),
-            (None, None, admins_param(), true, "not to `list`"),
+            (None, None, admins_param(), true, "give `transition`"),
             (
                 Some("Resolve"),
                 Some("done"),

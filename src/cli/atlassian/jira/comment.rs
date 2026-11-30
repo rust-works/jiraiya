@@ -259,10 +259,11 @@ async fn run_add_comment(
     Ok(())
 }
 
-/// What `comment add` (and the MCP `jira_comment` add) reports: the new
-/// comment's ID and the restriction Jira says it applied. A restriction that
-/// was asked for but is missing from Jira's answer is an error, since the
-/// comment is then visible to everyone who can see the issue.
+/// What `comment add` (and the MCP `jira_comment` add, and a transition's
+/// comment) reports: the new comment's ID and the restriction Jira says it
+/// applied. A restriction that was asked for but is missing from Jira's
+/// answer is an error, since the comment is then visible to everyone who can
+/// see the issue, and so is one other than the restriction asked for.
 pub(crate) fn comment_added_message(
     key: &str,
     created: &JiraComment,
@@ -270,6 +271,11 @@ pub(crate) fn comment_added_message(
 ) -> Result<String> {
     let id = &created.id;
     match (&created.visibility, requested) {
+        (Some(applied), Some(requested)) if !applied.may_be(requested) => anyhow::bail!(
+            "Jira added comment {id} to {key} restricted to {applied}, not to {requested} as \
+             asked, so people it was meant to be hidden from may read it. Restrict it with \
+             `jira comment edit` or remove it with `jira comment delete`"
+        ),
         (Some(applied), _) => Ok(format!(
             "Comment {id} added to {key} (restricted to {applied})."
         )),
@@ -939,6 +945,29 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("comment 10010"), "{err}");
+    }
+
+    #[test]
+    fn added_message_fails_when_jira_applied_another_restriction() {
+        let developers = JiraReportedVisibility {
+            ty: "role".to_string(),
+            value: Some("Developers".to_string()),
+            identifier: Some("Developers".to_string()),
+        };
+        let err = comment_added_message(
+            "PROJ-1",
+            &created_comment(Some(developers)),
+            Some(&role_visibility()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "Jira added comment 10010 to PROJ-1 restricted to role Developers, not to role \
+                 Administrators as asked"
+            ),
+            "{err}"
+        );
     }
 
     #[test]

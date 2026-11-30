@@ -404,12 +404,15 @@ accepts a comment, which satisfies a screen that requires one; otherwise it is
 added as a separate comment after the transition, and the output names it.
 The [comment visibility flags](#comments) (`--visibility-type` with
 `--visibility-value` or `--visibility-id`) restrict that comment on either path,
-and the output reports the restriction Jira applied. Jira's answer to a
-transition does not include its comment, so a restricted comment that travelled
-with the transition is looked up among the issue's newest comments afterwards
-(one by you, with the same text, newer than the newest before). A restriction
-Jira dropped or changed, or a comment that cannot be found, is an error that says
-the issue was transitioned.
+and the output reports the restriction Jira applied. A restricted comment the
+screen does not accept is added just before the transition instead, so a
+restriction Jira refuses (an unknown role, or one you are not in) fails before
+the issue changes. Jira's answer to a transition does not include its comment,
+so a restricted comment that travelled with the transition is looked up among
+the issue's 100 newest comments afterwards (one by you, with the same text,
+newer than the newest before); an unrestricted one is not looked up and the
+output does not name it. A restriction Jira dropped or changed, or a comment
+that cannot be found, is an error that says whether the issue was transitioned.
 
 ### Comments
 
