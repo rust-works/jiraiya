@@ -369,11 +369,11 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
         ("jira_watcher_list", serde_json::json!({"key": "PROJ-1"})),
         (
             "jira_watcher_add",
-            serde_json::json!({"key": "PROJ-1", "account_id": "abc"}),
+            serde_json::json!({"key": "PROJ-1", "account_id": "0123456789abcdef01234567"}),
         ),
         (
             "jira_watcher_remove",
-            serde_json::json!({"key": "PROJ-1", "account_id": "abc", "confirm": true}),
+            serde_json::json!({"key": "PROJ-1", "account_id": "0123456789abcdef01234567", "confirm": true}),
         ),
         ("jira_worklog_list", serde_json::json!({"key": "PROJ-1"})),
         (

@@ -1292,6 +1292,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_jira_users_unauthorized_fails_the_batch() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/user"))
+            .respond_with(wiremock::ResponseTemplate::new(401).set_body_string("Unauthorized"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let ids = ["0123456789abcdef01234567".to_string(), "carol2".to_string()];
+        assert!(client.get_jira_users(&ids).await.is_err());
+    }
+
+    #[tokio::test]
     async fn get_jira_users_batch_survives_one_bad_id() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
