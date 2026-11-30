@@ -13,7 +13,7 @@ use std::ops::Range;
 use super::{
     escape_list_marker, is_directive_block, is_horizontal_rule, is_leaf_block, is_list_start,
     is_table_separator, split_leading_item_ids, starts_nested_list, trailing_attrs,
-    try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji_shortcode,
+    try_dispatch_inline_directive, try_parse_bracketed_span, try_parse_emoji,
     try_parse_inline_image, try_parse_link, MAX_NESTING_DEPTH,
 };
 use crate::atlassian::attrs::parse_attrs;
@@ -95,7 +95,7 @@ impl InlineBuf {
             if literal[i] {
                 let escape = match byte {
                     b':' => {
-                        try_parse_emoji_shortcode(&text, i).is_some()
+                        try_parse_emoji(&text, i).is_some()
                             || try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
                     }
                     b']' => in_brackets,

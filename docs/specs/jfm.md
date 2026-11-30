@@ -950,6 +950,16 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   `:status[[A] B]{color=green}`, but `:status[A\] B]{color=green}`
 - An emoji whose short name is not a `:name:` shortcode is written
   `:emoji:{shortName="..."}`
+- A `:name:` shortcode (the name being letters, digits, `_`, `+` and `-`) is
+  an emoji when nothing glues it to the text around it: the character before
+  its opening `:` and the one after its closing `:` are not a letter, digit,
+  `_` or `:`. So `Nice :smile:!` and `(:smile:)` hold an emoji, while
+  `std::string::String`, `a::b::c`, `a:smile:b` and `Hello:smile:` are text.
+  Shortcodes written back to back, `:fire::smile:`, form one run, which is
+  bounded as a whole and gives an emoji for each
+- A shortcode, or a run of them, followed by attributes with a `shortName` is
+  an emoji wherever it stands. That is how emoji are written, so one written
+  right after a word reads back: `Hello:smile:{shortName=":smile:"}`
 - The content of `:span` is markdown, and may hold several runs:
   `:span[red and **bold**]{color=#ff0000}`
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
@@ -1522,7 +1532,7 @@ Most are added only where the text would otherwise be read as markup:
 | Unpaired `[` `]` in a span       | `1\] item`               | Span or comment ending early      |
 | `{` right after a directive      | `\{`                     | Taken for the directive's attrs   |
 | `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
-| `:name:`                         | `\:name:`                | Emoji shortcode parsing           |
+| `:name:` that would be an emoji  | `\:name:`                | Emoji shortcode parsing           |
 | `http://` `https://`             | `\http://`               | Auto-link / inlineCard detection  |
 | `<` before `scheme:`             | `\<mailto:`              | Autolink                          |
 | Trailing double-spaces           | `\ ` (last space)        | `hardBreak` misinterpretation     |
