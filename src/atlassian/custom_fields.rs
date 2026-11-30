@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::document::CustomFieldSection;
+use crate::atlassian::jira_label::check_label;
 use crate::atlassian::jira_types::{EditMeta, EditMetaField};
 
 #[cfg(test)]
@@ -24,10 +25,11 @@ use crate::atlassian::jira_types::TEXTAREA_CUSTOM_TYPE as CUSTOM_TEXTAREA;
 /// API-ready custom field map keyed by stable field ID.
 ///
 /// - **Scalars** are dispatched by schema: option/radiobutton fields become
-///   `{"value": "..."}`, textfield/number/date pass through, rich-text
-///   fields are rejected (must use a body section instead). Array fields
-///   take a YAML sequence or a comma-separated string (elements trimmed,
-///   empties dropped).
+///   `{"value": "..."}`, text passes through, numbers are parsed, and dates
+///   (`YYYY-MM-DD`) and datetimes are checked before anything is sent;
+///   rich-text fields take JFM. Array fields take a YAML sequence or a
+///   comma-separated string (elements trimmed, empties dropped); a label
+///   cannot contain spaces.
 /// - **Sections** must reference rich-text fields; their markdown is
 ///   converted to validated ADF via [`markdown_to_validated_adf`].
 ///
@@ -337,8 +339,10 @@ pub(crate) fn accepts_document_value(field: &EditMetaField) -> bool {
 /// A text value (every `--set-field` value is one) is read by the field's
 /// type: a number field parses it as a number, an array field reads `[a, b]`
 /// as a list and anything else as comma-separated values, an issue-link field
-/// reads `{...}` as a ready-made payload and anything else as a key, and text,
-/// date and option fields take it as written.
+/// reads `{...}` as a ready-made payload and anything else as a key, a date
+/// field takes `YYYY-MM-DD`, a datetime field a date and time with an offset
+/// (sent in JIRA's own form), and text and option fields take it as written.
+/// A labels field rejects a label containing whitespace, as JIRA would.
 fn scalar_to_api_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
@@ -401,9 +405,13 @@ fn scalar_to_api_value(
                     field.name
                 ),
             };
+            let labels = is_labels_field(field);
             let items: Vec<serde_json::Value> = elements
                 .into_iter()
                 .map(|s| {
+                    if labels {
+                        check_label(&s)?;
+                    }
                     validate_option_value(field, id, &s)?;
                     Ok(wrap(s))
                 })
@@ -428,7 +436,9 @@ fn scalar_to_api_value(
             }),
             _ => yaml_to_json(value),
         },
-        ("string" | "date" | "datetime", _) => yaml_to_json(value),
+        ("date", _) => date_value(value, field),
+        ("datetime", _) => datetime_value(value, field),
+        ("string", _) => yaml_to_json(value),
         (other, _) => Err(anyhow!(
             "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, and arrays of options, strings/labels, components, or versions",
             field.name
@@ -500,6 +510,96 @@ fn number_from_text(text: &str) -> Option<serde_json::Value> {
         .filter(|n| n.is_finite())
         .and_then(serde_json::Number::from_f64)
         .map(serde_json::Value::Number)
+}
+
+/// The schema `custom` type of a labels custom field.
+const LABELS_CUSTOM_TYPE: &str = "com.atlassian.jira.plugin.system.customfieldtypes:labels";
+
+/// Whether `field` holds JIRA labels: the system `labels` field or a labels
+/// custom field. Their values cannot contain spaces.
+fn is_labels_field(field: &EditMetaField) -> bool {
+    field.schema.system.as_deref() == Some("labels")
+        || field.schema.custom.as_deref() == Some(LABELS_CUSTOM_TYPE)
+}
+
+/// The text of a date or datetime value, or `None` for a value that clears
+/// the field (null or empty text).
+fn date_text<'a>(
+    value: &'a serde_norway::Value,
+    field: &EditMetaField,
+    expected: &str,
+) -> Result<Option<&'a str>> {
+    match value {
+        serde_norway::Value::Null => Ok(None),
+        serde_norway::Value::String(s) if s.trim().is_empty() => Ok(None),
+        serde_norway::Value::String(s) => Ok(Some(s.trim())),
+        _ => Err(anyhow!(
+            "expected {expected} for date field '{}', got {}",
+            field.name,
+            yaml_as_string(value).unwrap_or_else(|_| "a structured value".to_string())
+        )),
+    }
+}
+
+/// A date field's value: a calendar date written `YYYY-MM-DD`, the only form
+/// JIRA documents (it answers anything else with HTTP 400 `The … must be of
+/// the format "yyyy-MM-dd"`). Null or empty text clears the field.
+fn date_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
+    const EXPECTED: &str = "a date written YYYY-MM-DD (e.g. 2026-12-24)";
+    let Some(text) = date_text(value, field, EXPECTED)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let shaped = text.len() == 10
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if shaped && text.parse::<jiff::civil::Date>().is_ok() {
+        return Ok(serde_json::Value::String(text.to_string()));
+    }
+    bail!(
+        "expected {EXPECTED} for date field '{}', got '{text}'",
+        field.name
+    )
+}
+
+/// A datetime field's value: an ISO 8601 date and time with a UTC offset
+/// (`2026-12-24T10:00:00+11:00`, `2026-12-24T10:00Z`), sent in the form JIRA
+/// documents, `2026-12-24T10:00:00.000+1100`, with the same offset. Null or
+/// empty text clears the field.
+fn datetime_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<serde_json::Value> {
+    use jiff::fmt::temporal::{Pieces, PiecesOffset};
+
+    const EXPECTED: &str =
+        "a date and time with a UTC offset (e.g. 2026-12-24T10:00:00+11:00 or 2026-12-24T10:00Z)";
+    let Some(text) = date_text(value, field, EXPECTED)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let reject = || {
+        anyhow!(
+            "expected {EXPECTED} for datetime field '{}', got '{text}'",
+            field.name
+        )
+    };
+    let pieces = Pieces::parse(text).map_err(|_| reject())?;
+    let time = pieces.time().ok_or_else(reject)?;
+    let seconds = match pieces.offset() {
+        Some(PiecesOffset::Zulu) => 0,
+        Some(PiecesOffset::Numeric(offset)) => offset.offset().seconds(),
+        _ => return Err(reject()),
+    };
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let minutes = seconds.unsigned_abs() / 60;
+    Ok(serde_json::Value::String(format!(
+        "{}T{:02}:{:02}:{:02}.{:03}{sign}{:02}{:02}",
+        pieces.date(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+        time.millisecond(),
+        minutes / 60,
+        minutes % 60
+    )))
 }
 
 /// Validates a supplied option string against a field's enumerated
@@ -732,6 +832,8 @@ mod tests {
             if accepted {
                 let value = match kind {
                     "number" => serde_norway::Value::Number(1.into()),
+                    "date" => serde_norway::Value::String("2026-12-24".to_string()),
+                    "datetime" => serde_norway::Value::String("2026-12-24T10:00Z".to_string()),
                     _ => serde_norway::Value::String("PROJ-1".to_string()),
                 };
                 scalar_to_api_value(&value, field, "f").unwrap();
@@ -1908,6 +2010,131 @@ content:
         assert_eq!(
             resolve_set_field("Points=", &editmeta).unwrap(),
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn date_fields_take_a_calendar_date_written_yyyy_mm_dd() {
+        let editmeta = meta(&[
+            ("duedate", "Due date", "date", None),
+            ("customfield_2", "Start date", "date", None),
+        ]);
+        for (arg, sent) in [
+            ("Due date=2026-12-24", serde_json::json!("2026-12-24")),
+            ("Start date= 2024-02-29 ", serde_json::json!("2024-02-29")),
+            ("Due date=", serde_json::Value::Null),
+            ("Due date= ", serde_json::Value::Null),
+        ] {
+            assert_eq!(resolve_set_field(arg, &editmeta).unwrap(), sent, "{arg}");
+        }
+        for arg in [
+            "Due date=24/12/2026",
+            "Start date=tomorrow",
+            "Due date=2026-02-30",
+            "Due date=20261224",
+            "Due date=2026-1-2",
+            "Due date=+002026-12-24",
+            "Due date=2026-12-24T10:00:00Z",
+        ] {
+            let err = format!("{:#}", resolve_set_field(arg, &editmeta).unwrap_err());
+            assert!(err.contains("written YYYY-MM-DD"), "{arg}: {err}");
+            assert!(err.contains("date field '"), "{arg}: {err}");
+        }
+        // A document value that is not text is rejected too; YAML null clears.
+        for (yaml, ok) in [("20261224", false), ("[2026-12-24]", false), ("null", true)] {
+            let scalars = BTreeMap::from([(
+                "Due date".to_string(),
+                serde_norway::from_str(yaml).unwrap(),
+            )]);
+            assert_eq!(
+                resolve_custom_fields(&scalars, &[], &editmeta).is_ok(),
+                ok,
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_fields_are_sent_in_jira_form_with_their_offset() {
+        let editmeta = meta(&[("customfield_3", "Go live", "datetime", None)]);
+        for (arg, sent) in [
+            (
+                "Go live=2026-12-24T10:00:00+11:00",
+                "2026-12-24T10:00:00.000+1100",
+            ),
+            (
+                "Go live=2026-12-24T10:00:00.123+1100",
+                "2026-12-24T10:00:00.123+1100",
+            ),
+            ("Go live=2026-12-24T10:00Z", "2026-12-24T10:00:00.000+0000"),
+            (
+                "Go live=2026-12-24T10:00:00-05:30",
+                "2026-12-24T10:00:00.000-0530",
+            ),
+        ] {
+            assert_eq!(
+                resolve_set_field(arg, &editmeta).unwrap(),
+                serde_json::json!(sent),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            resolve_set_field("Go live=", &editmeta).unwrap(),
+            serde_json::Value::Null
+        );
+        for arg in [
+            "Go live=2026-12-24T10:00:00",
+            "Go live=2026-12-24",
+            "Go live=tomorrow 10am",
+            "Go live=2026-02-30T10:00:00Z",
+        ] {
+            let err = format!("{:#}", resolve_set_field(arg, &editmeta).unwrap_err());
+            assert!(err.contains("with a UTC offset"), "{arg}: {err}");
+        }
+    }
+
+    #[test]
+    fn labels_with_whitespace_are_rejected() {
+        let custom_labels = meta_with_schema(
+            "customfield_4",
+            "Tags",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("string".to_string()),
+                custom: Some(LABELS_CUSTOM_TYPE.to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        for (arg, editmeta) in [
+            ("Labels=a b", labels_meta()),
+            ("Labels=[ok, \"two words\"]", labels_meta()),
+            ("Tags=x,y z", custom_labels.clone()),
+        ] {
+            let err = format!("{:#}", resolve_set_field(arg, &editmeta).unwrap_err());
+            assert!(err.contains("cannot contain spaces"), "{arg}: {err}");
+        }
+        let err = format!(
+            "{:#}",
+            resolve_set_field("Labels=[a, \"\"]", &labels_meta()).unwrap_err()
+        );
+        assert!(err.contains("must not be empty"), "{err}");
+        assert_eq!(
+            resolve_set_field("Tags=x,y", &custom_labels).unwrap(),
+            serde_json::json!(["x", "y"])
+        );
+        // Other string arrays are not labels and keep their spaces.
+        let other = meta_with_schema(
+            "customfield_5",
+            "Notes",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("string".to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        assert_eq!(
+            resolve_set_field("Notes=a b", &other).unwrap(),
+            serde_json::json!(["a b"])
         );
     }
 

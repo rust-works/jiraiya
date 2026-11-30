@@ -791,6 +791,7 @@ mod tests {
             )
             .mount(server)
             .await;
+        crate::test_support::mount_project_priorities(server, "PROJ", &["High", "Medium"]).await;
     }
 
     /// Names of the fields in the one PUT the server received.

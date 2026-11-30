@@ -21,8 +21,11 @@ use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
     JiraCreateFrontmatter,
 };
+use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{EditMeta, JiraCreatedIssue, JiraField};
-use crate::atlassian::jira_write::{matching_ids, resolve_assignee, FRONTMATTER_KEYS};
+use crate::atlassian::jira_write::{
+    matching_ids, resolve_assignee, site_spelling, FRONTMATTER_KEYS,
+};
 
 // ── override warnings ───────────────────────────────────────────────────────
 
@@ -131,7 +134,7 @@ pub struct ResolvedJiraCreate {
 impl ResolvedJiraCreate {
     /// Whether the create has to read the site before it can be sent.
     pub fn needs_lookup(&self) -> bool {
-        self.has_custom_values() || self.assignee.is_some()
+        self.has_custom_values() || self.assignee.is_some() || self.priority.is_some()
     }
 
     /// Whether the document has a body, which is the description.
@@ -238,6 +241,7 @@ pub fn resolve_jira_create(
 ) -> Result<ResolvedJiraCreate> {
     let (fm_yaml, raw_body) = split_frontmatter(document)?;
     let fm = parse_jira_create_frontmatter(fm_yaml)?;
+    check_labels(&fm.labels).context("Invalid frontmatter `labels`")?;
 
     let (body_md, custom_sections) = split_custom_sections(&raw_body);
     let adf = markdown_to_validated_adf(&body_md)?;
@@ -450,6 +454,8 @@ pub async fn plan_create_fields(
         }
     }
 
+    check_priority(client, create, &mut plan).await?;
+
     if let Some(screen) = &screen {
         plan_document_custom_fields(client, create, screen, &explicit, &mut plan).await?;
     }
@@ -490,6 +496,41 @@ impl CreateFields {
         self.fields.insert(id, value);
         Ok(())
     }
+}
+
+/// Checks the document's `priority`, when it is sent, against the project's
+/// priorities, and sends it as the site spells it. JIRA matches the name
+/// case-sensitively and rejects the create with `The priority selected is
+/// invalid.` The create screen is not consulted: a priority can be set on a
+/// project whose screen does not list it.
+async fn check_priority(
+    client: &AtlassianClient,
+    create: &ResolvedJiraCreate,
+    plan: &mut CreateFields,
+) -> Result<()> {
+    let Some(requested) = create.priority.as_deref() else {
+        return Ok(());
+    };
+    if !plan.fields.contains_key("priority") {
+        return Ok(());
+    }
+    let names: Vec<String> = client
+        .get_priorities(Some(&create.project))
+        .await
+        .context("Failed to read the priorities, to check `priority`")?
+        .into_iter()
+        .map(|priority| priority.name)
+        .collect();
+    let found = site_spelling(requested, &names).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`priority: {requested}` is not a priority of project {}; use one of: {}",
+            create.project,
+            names.join(", ")
+        )
+    })?;
+    plan.fields
+        .insert("priority".to_string(), serde_json::json!({ "name": found }));
+    Ok(())
 }
 
 /// Adds the document's `custom_fields:` and body sections to `plan`.
@@ -1035,6 +1076,7 @@ mod tests {
             )
             .mount(&server)
             .await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Major", "Minor"]).await;
         server
     }
 
@@ -1239,6 +1281,7 @@ mod tests {
             serde_json::json!({"summary": {"name": "Summary", "schema": {"type": "string"}}}),
         )
         .await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Major"]).await;
         let plan = plan_create_fields(&client(&server), &create).await.unwrap();
         assert_eq!(
             serde_json::to_value(&plan.fields).unwrap(),
@@ -1330,7 +1373,8 @@ mod tests {
 
     #[tokio::test]
     async fn plan_without_site_values_reads_nothing() {
-        let create = resolve("priority: Major\n").unwrap();
+        let create = resolve("labels: [a]\n").unwrap();
+        assert!(!create.needs_lookup());
         let server = wiremock::MockServer::start().await;
         plan_create_fields(&client(&server), &create).await.unwrap();
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1419,5 +1463,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("no parent page"), "{err}");
+    }
+
+    // ── priority and labels (issue #135) ──────────────────────────────
+
+    #[tokio::test]
+    async fn a_priority_is_checked_against_the_project_and_sent_as_spelled_there() {
+        let create = resolve("priority: major\n").unwrap();
+        assert!(create.needs_lookup());
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Blocker", "Major"]).await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"priority": {"name": "Major"}})
+        );
+        // Only the priorities are read: the create screen is not needed.
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.url.path().contains("createmeta")),
+            "{requests:?}"
+        );
+
+        let create = resolve("priority: High\n").unwrap();
+        let error = plan_create_fields(&client(&server), &create)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`priority: High` is not a priority of project PROJ; use one of: Blocker, Major"
+        );
+    }
+
+    #[test]
+    fn labels_with_spaces_are_rejected_before_any_read() {
+        for labels in ["[a, two words]", "['']"] {
+            let error = resolve(&format!("labels: {labels}\n")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Invalid frontmatter `labels`"),
+                "{error:#}"
+            );
+        }
     }
 }

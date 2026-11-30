@@ -181,6 +181,46 @@ pub(crate) async fn mount_create_screen(
         .await;
 }
 
+/// The project ID that [`mount_project_priorities`] gives its project.
+pub(crate) const PRIORITIES_PROJECT_ID: &str = "10002";
+
+/// Mocks the two reads a project's priorities come from: project `project`
+/// has ID [`PRIORITIES_PROJECT_ID`], and its priority scheme has `names`.
+pub(crate) async fn mount_project_priorities(
+    server: &wiremock::MockServer,
+    project: &str,
+    names: &[&str],
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/rest/api/3/project/{project}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": PRIORITIES_PROJECT_ID, "key": project, "name": project
+            })),
+        )
+        .mount(server)
+        .await;
+    let values: Vec<serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| serde_json::json!({"id": (i + 1).to_string(), "name": name}))
+        .collect();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/api/3/priority/search"))
+        .and(wiremock::matchers::query_param(
+            "projectId",
+            PRIORITIES_PROJECT_ID,
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"isLast": true, "values": values})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Process-wide mutex serialising every test in the crate that mutates the
 /// global `HOME` environment variable, or any credential env var whose
 /// resolution depends on it (`dirs::home_dir()` /

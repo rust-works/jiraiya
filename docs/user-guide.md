@@ -210,8 +210,11 @@ assigns automatically.
   and use a document for longer text.
 - **Shape.** The value is sent in the form the field's type takes: option fields
   as `{"value": …}`, components and versions as `{"name": …}`, a parent or
-  issue link as `{"key": …}`, number and date fields as they are. A value outside
-  a field's listed options is rejected before the request.
+  issue link as `{"key": …}`, a number as a number. A date field takes
+  `YYYY-MM-DD`; a date-time field takes a date and time with a UTC offset
+  (`2026-12-24T10:00+11:00`, or `Z`), sent as `2026-12-24T10:00:00.000+1100`.
+  A value outside a field's listed options, a date in another form, and a label
+  containing a space are rejected before the request.
 - **Lists.** Array fields (labels, components, versions, multi-selects) take a
   YAML flow list or a comma-separated string: `Labels=a,b,c` and `Labels=[a, b, c]`
   are the same. `Labels=["a,b"]` keeps a comma inside one value. The value

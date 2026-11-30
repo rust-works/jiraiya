@@ -1721,6 +1721,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
             .await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["High", "Medium"]).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let issue = edit_issue();
         let original = issue_to_jfm_document(&issue, &server.uri())
@@ -1737,6 +1738,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
             .map(|r| {
                 let body: serde_json::Value = r.body_json().unwrap();
                 body["fields"].clone()

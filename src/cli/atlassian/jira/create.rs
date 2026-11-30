@@ -236,8 +236,8 @@ where
             // The rest of the input can still be checked offline.
             Err(err) => {
                 eprintln!(
-                    "warning: the site was not read ({err:#}); the assignee and custom fields \
-                     were not validated"
+                    "warning: the site was not read ({err:#}); the priority, assignee and custom \
+                     fields were not validated"
                 );
                 None
             }
@@ -1096,6 +1096,7 @@ mod tests {
             )
             .mount(&server)
             .await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Major"]).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "fields": {
