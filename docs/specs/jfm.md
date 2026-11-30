@@ -81,7 +81,7 @@ Blog post body here.
 | `instance`   | Yes      | Atlassian Cloud instance URL (informational; see note below)              |
 | `key`        | No       | JIRA issue key (e.g., `PROJ-123`). Absent when creating a new issue.      |
 | `project`    | No       | Project key (e.g., `PROJ`). Used for issue creation when `key` is absent. |
-| `summary`    | Yes      | Issue title/summary                                                       |
+| `summary`    | Yes      | Issue title/summary, read as written (`summary: 2024` is `2024`)          |
 | `status`     | No       | Issue status (read-only; change it with a transition)                     |
 | `issue_type` | No       | Issue type (Bug, Story, Task, etc.)                                       |
 | `parent`     | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
@@ -121,9 +121,10 @@ space root.
 > **not** used to route requests — the target instance is resolved from
 > `--instance <URL>` (when given), otherwise from the
 > `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. A write
-> refuses a document that names an issue or page on another site. A
-> Confluence create refuses a document from another site when it would use the
-> document's `parent_id`, and otherwise creates it with a warning. A JIRA
+> refuses a document that names an issue or page on another site. A create
+> refuses a document from another site when it would use the document's parent
+> (a Confluence `parent_id`, a JIRA `parent`), and otherwise creates it with a
+> warning. A JIRA
 > document carries it in the canonical format above (the read → edit → write
 > round-trip, and `read` populates it); a Confluence document may leave it out.
 > **`jira create` is lenient**: it treats every frontmatter field — `instance`
@@ -358,7 +359,8 @@ what it can for a new issue:
 | `labels`                       | Applied                                                                           |
 | `custom_fields`, body sections | Resolved against the create screen (see below)                                    |
 | `key`, `status`                | Not applied, with a warning: a new issue has its own key and its first status     |
-| `instance`, `type`             | Not sent (`type`, when present, must be `jira`)                                   |
+| `instance`                     | Not sent. From another site, a `parent` is refused; otherwise a warning           |
+| `type`                         | Not sent; when present, must be `jira`                                            |
 | any other key                  | Rejected; put other fields under `custom_fields:`                                 |
 
 An empty value is the same as an absent one. A document read with

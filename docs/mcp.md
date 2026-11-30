@@ -342,7 +342,9 @@ A file that cannot be read is reported by its resolved, absolute path.
 `document`: a `content` that opens with a JFM frontmatter block is refused,
 since its `parent_id`, `space_key` and `title` would otherwise be dropped. A
 `document` whose `instance` names another site is refused when it gives the
-parent, and otherwise created with a [warning](#warnings).
+parent, and otherwise created with a [warning](#warnings). So is a
+`jira_create` `document` that gives the `parent`, since an issue key names an
+issue only on its own site.
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
