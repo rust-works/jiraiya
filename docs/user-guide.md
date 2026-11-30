@@ -945,7 +945,9 @@ lists only the users Jira accepts as the assignee: of an issue with `--issue`,
 or of a new issue in a project with `--project` (a key, case-sensitive; several
 comma-separated keys list the users who can be assigned issues in those
 projects). Without `--query` it lists all of them. `--account-id` checks one
-account, which is listed only if it can be assigned. Jira looks at no more than
+account, which is listed only if it can be assigned. Jira leaves app accounts out
+of the list even when they can be assigned, so check one by `--account-id` and
+assign it with `jira write --assignee <account ID>`. Jira looks at no more than
 the first thousand users and filters each page after taking it, so the command
 reads on past a page with fewer users than it asked for, and stops at a page
 that adds no new user.
@@ -954,7 +956,8 @@ A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. When no single one
 matches, the error says so and names the `user assignable` command that lists
-them.
+them. An app account is not found by name this way; give its account ID to
+`--assignee`.
 
 ### History and development information
 

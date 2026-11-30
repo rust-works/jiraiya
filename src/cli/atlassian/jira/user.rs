@@ -146,7 +146,8 @@ pub struct UserAssignableCommand {
     #[arg(long, conflicts_with = "account_id")]
     pub query: Option<String>,
 
-    /// Checks one account: it is listed only if it can be assigned.
+    /// Checks one account: it is listed only if it can be assigned. This is
+    /// how to check an app account, which Jira leaves out of the list.
     #[arg(long = "account-id", value_name = "ID")]
     pub account_id: Option<String>,
 

@@ -541,8 +541,9 @@ pub struct JiraUserAssignableParams {
     /// `account_id`), every assignable user is listed.
     #[serde(default)]
     pub query: Option<String>,
-    /// Checks one account: it is listed only if it can be assigned. Not with
-    /// `query`.
+    /// Checks one account: it is listed only if it can be assigned. This is
+    /// how to check an app account, which Jira leaves out of the list. Not
+    /// with `query`.
     #[serde(default)]
     pub account_id: Option<String>,
     /// Maximum number of results (`0` = unlimited). Defaults to 25.
@@ -1997,7 +1998,9 @@ impl JiraiyaServer {
                        issue in a project (`projects: [KEY]`; several keys list the users who \
                        can be assigned issues in those projects). Unlike `jira_user_search`, \
                        it leaves out the accounts Jira would refuse, such as users without \
-                       permission to be assigned there and deactivated accounts. Returns YAML like \
+                       permission to be assigned there and deactivated accounts. Jira also \
+                       leaves out app accounts, even ones that can be assigned; check one by \
+                       `account_id`. Returns YAML like \
                        `jira_user_search`: each entry has `account_id`, `display_name`, \
                        `email_address` (often redacted), `active` and `account_type`; pass an \
                        `account_id` to `jira_write`'s `assignee`. `query` narrows the list \
