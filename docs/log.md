@@ -17,7 +17,12 @@ types:
 - **`kind: "http"`**: one per outbound request, recorded inside the client's
   retry loop so retries and transport failures appear too. It holds the
   service (`jira` or `confluence`), method, URL (secret-bearing query values
-  redacted; see [Redaction](#redaction)), status, elapsed time, and any error.
+  redacted; see [Redaction](#redaction)), status, elapsed time, any error, and
+  `auth_principal`: who the request was sent as, which is the account email
+  for an API token or `pat` for a personal access token, never the secret.
+  With `JIRAIYA_LOG_HEADERS=1` it also holds `request_headers` and
+  `response_headers`, and with `JIRAIYA_LOG_BODIES=1` `request_body` and
+  `response_body` (see [Headers and bodies](#headers-and-bodies)).
 
 Every `http` record shares an `invocation_id` with the invocation that issued
 it, so `--id <invocation_id>` pulls a run and all of its requests. The
@@ -49,7 +54,7 @@ These are read from the process environment only, not from `settings.json`.
 |--------------------------|---------------------------------------------------------------------------------------------------------------------------------|
 | `JIRAIYA_LOG_FILE`       | Override the log path.                                                                                                          |
 | `JIRAIYA_LOG_DISABLE=1`  | Disable logging entirely.                                                                                                       |
-| `JIRAIYA_LOG_BODIES=1`   | Record request and response bodies (off by default; they are large and contain your Jira/Confluence content).                   |
+| `JIRAIYA_LOG_BODIES=1`   | Record request and response bodies, redacted and cut to 64 KiB (off by default; they contain your Jira/Confluence content).     |
 | `JIRAIYA_LOG_HEADERS=1`  | Record request and response headers, with sensitive ones redacted.                                                              |
 | `JIRAIYA_LOG_MAX_SIZE`   | Rotate on write once the file would exceed this size, e.g. `10mb` (Unix only; see [Rotation](#automatic-size-capped-rotation)). |
 | `JIRAIYA_LOG_KEEP_FILES` | Number of rotated files to keep when rotation is on (default `3`).                                                              |
@@ -214,7 +219,8 @@ No secret material is written, on any code path:
   `auth_principal` identity is kept. A header is redacted when its name is on
   a fixed list (`Authorization`, `Cookie`, and others) or contains `auth`,
   `token`, `key`, `secret`, `cookie`, `password`, `session`, `signature` or
-  `credential` (case-insensitive).
+  `credential` (case-insensitive), or when the client marked its value
+  sensitive, as it does the credentials it sends.
 - URL query and fragment parameters whose keys look secret-bearing have their
   **values** replaced with `REDACTED`: keys ending in `token`, `secret`,
   `password`, `passwd`, `signature`, `apikey`, `api_key` or `api-key`; the
@@ -222,6 +228,9 @@ No secret material is written, on any code path:
   signed-URL families. Host, path and parameter names are kept, so `--url`
   filtering still works.
 - Request and response bodies are recorded only with `JIRAIYA_LOG_BODIES=1`.
+  In a JSON body, the value of any key that looks secret-bearing (by the URL
+  rules above, or naming an authorization, cookie or credential) is replaced
+  with `REDACTED`, at any depth.
 - In the `JIRAIYA_*` environment snapshot, any variable whose name contains
   `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `PASSWD` is redacted, and other
   values get the URL redaction above.
@@ -236,6 +245,27 @@ Credentials themselves never reach the log. Your Jira and Confluence
 descriptions, page bodies and comments as sent and received. `RUST_LOG=debug`
 tracing on stderr may also include content; take care when redirecting it to
 a file or pasting it into a bug report.
+
+## Headers and bodies
+
+`JIRAIYA_LOG_HEADERS=1` records each request's headers as sent and the
+response's headers as received, with a repeated header's values joined by
+`, ` and sensitive values redacted (see [Redaction](#redaction)).
+
+`JIRAIYA_LOG_BODIES=1` records each request's body and its response's body:
+
+- A text body (`text/*`, JSON, XML or form data, or a body with no type that
+  is valid UTF-8) is recorded as text, with secret-looking JSON values
+  redacted, and cut to 64 KiB with a note of its full size.
+- Any other body, such as a downloaded attachment, is recorded as a summary of
+  its size and type, for example `<5120 bytes of image/png, not recorded>`.
+- An attachment upload is streamed from the file as it is sent, so its body is
+  recorded as `<streamed body, not recorded>`.
+- A request with no body, such as a `GET`, has no `request_body`.
+
+To record a response body, the client reads it in full before handing it on,
+so with `JIRAIYA_LOG_BODIES=1` the `elapsed_ms` of a request includes
+receiving its body.
 
 ## Schema and compatibility
 

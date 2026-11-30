@@ -16,7 +16,8 @@
 //!   `auth_principal` identity is kept. Headers are redacted centrally
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
 //!   are redacted (`redact_url`) before writing, and request/response bodies
-//!   are opt-in via `JIRAIYA_LOG_BODIES=1`.
+//!   are opt-in via `JIRAIYA_LOG_BODIES=1`, with secret-looking JSON values
+//!   redacted and each body cut to [`MAX_LOGGED_BODY_BYTES`].
 //! - **Never from unit tests.** Under `cfg(test)` [`record`] keeps records in
 //!   memory instead of writing the file, so the test suite cannot reach the
 //!   developer's real log (rust-works/jiraiya#225).
@@ -293,7 +294,12 @@ fn bodies_enabled_with(env: &impl EnvSource) -> bool {
 
 /// Whether (redacted) headers may be recorded (`JIRAIYA_LOG_HEADERS=1`).
 pub fn headers_enabled() -> bool {
-    truthy_var(&SystemEnv, "JIRAIYA_LOG_HEADERS")
+    headers_enabled_with(&SystemEnv)
+}
+
+/// [`headers_enabled`], reading through an injected [`EnvSource`] (STYLE-0028).
+fn headers_enabled_with(env: &impl EnvSource) -> bool {
+    truthy_var(env, "JIRAIYA_LOG_HEADERS")
 }
 
 /// The default location of an jiraiya runtime file: `state_dir` (falling
@@ -782,86 +788,34 @@ pub fn record_invocation(outcome: InvocationOutcome) {
     record(&rec);
 }
 
-/// Optional, non-secret extras for an HTTP record. Bodies/headers are gated and
-/// redacted centrally in [`record_http_with`], so callers may pass them freely.
+/// Optional, non-secret extras for an HTTP record. Bodies/headers are gated,
+/// redacted and bounded centrally in [`record_http_with`], so callers may pass
+/// them freely.
 #[derive(Debug, Clone, Default)]
 pub struct HttpExtra {
     /// Non-secret identity used (never the secret).
     pub auth_principal: Option<String>,
-    /// Raw request headers (redacted + gated before writing).
+    /// Raw request headers (redacted + gated before writing); see
+    /// [`header_fields`].
     pub request_headers: BTreeMap<String, String>,
     /// Raw response headers (redacted + gated before writing).
     pub response_headers: BTreeMap<String, String>,
-    /// Request body (gated before writing).
+    /// Request body as text (redacted, bounded + gated before writing); see
+    /// [`body_text`].
     pub request_body: Option<String>,
-    /// Response body (gated before writing).
+    /// Response body as text (redacted, bounded + gated before writing).
     pub response_body: Option<String>,
     /// Free-form correlation tags.
     pub context: BTreeMap<String, String>,
 }
 
-/// Appends one `kind: "http"` record with method/url/status/elapsed/error.
-pub fn record_http(
-    service: &str,
-    method: &str,
-    url: &str,
-    started: Instant,
-    status: Option<u16>,
-    error: Option<&str>,
-) {
-    record_http_with(
-        service,
-        method,
-        url,
-        started,
-        status,
-        error,
-        HttpExtra::default(),
-    );
-}
-
-/// Appends one `kind: "http"` record from a `reqwest` send result, mapping
-/// `Ok` → status code and `Err` → error message.
-///
-/// Collapses the `match result { Ok → status, Err → error }` shape the REST
-/// clients previously each open-coded around [`record_http`] (#1152).
-pub fn record_http_result(
-    service: &str,
-    method: &str,
-    url: &str,
-    started: Instant,
-    result: &reqwest::Result<reqwest::Response>,
-) {
-    match result {
-        Ok(response) => {
-            record_http(
-                service,
-                method,
-                url,
-                started,
-                Some(response.status().as_u16()),
-                None,
-            );
-        }
-        Err(error) => {
-            record_http(
-                service,
-                method,
-                url,
-                started,
-                None,
-                Some(&error.to_string()),
-            );
-        }
-    }
-}
-
 /// Appends one `kind: "http"` record with extra, non-secret fields.
 ///
 /// Headers and bodies are dropped unless their opt-in env var is set, headers
-/// are always redacted, and URL query/fragment values under secret-looking
-/// keys are replaced with `REDACTED` (`redact_url`) — so no secret can be
-/// written here under any caller.
+/// are always redacted, bodies are redacted and bounded (`apply_extra`),
+/// and URL query/fragment values under secret-looking keys are replaced with
+/// `REDACTED` (`redact_url`) — so no secret can be written here under any
+/// caller.
 #[allow(clippy::too_many_arguments)]
 pub fn record_http_with(
     service: &str,
@@ -885,17 +839,160 @@ pub fn record_http_with(
     rec.status_code = status;
     rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     rec.error = error.map(str::to_string);
+    apply_extra(&mut rec, extra, &SystemEnv);
+    record(&rec);
+}
+
+/// Copies `extra` onto `rec`: the principal and context always; the headers,
+/// redacted, only with `JIRAIYA_LOG_HEADERS`; the bodies, redacted and
+/// bounded, only with `JIRAIYA_LOG_BODIES`. Reads the gates through `env`
+/// (STYLE-0028).
+fn apply_extra(rec: &mut LogRecord, extra: HttpExtra, env: &impl EnvSource) {
     rec.auth_principal = extra.auth_principal;
     rec.context = extra.context;
-    if headers_enabled() {
+    if headers_enabled_with(env) {
         rec.request_headers = redact_headers(&extra.request_headers);
         rec.response_headers = redact_headers(&extra.response_headers);
     }
-    if bodies_enabled() {
-        rec.request_body = extra.request_body;
-        rec.response_body = extra.response_body;
+    if bodies_enabled_with(env) {
+        rec.request_body = extra.request_body.map(|body| bound_body(redact_body(body)));
+        rec.response_body = extra
+            .response_body
+            .map(|body| bound_body(redact_body(body)));
     }
-    record(&rec);
+}
+
+/// The most of a body a record keeps, in bytes. A longer body is cut, with a
+/// note of its full size.
+pub const MAX_LOGGED_BODY_BYTES: usize = 64 * 1024;
+
+/// What a record shows for a body streamed while it was sent (a multipart
+/// upload), which is not held anywhere to record.
+pub const STREAMED_BODY: &str = "<streamed body, not recorded>";
+
+/// The text a record keeps for a body sent or received with `content_type`.
+///
+/// A text body (`text/*`, JSON, XML, form data, or no type at all when the
+/// bytes are UTF-8) is kept as text, to be redacted and bounded centrally. Any
+/// other body, such as a downloaded attachment, is summarised by its size and
+/// type and never stored.
+pub fn body_text(bytes: &[u8], content_type: Option<&str>) -> String {
+    let text = match content_type {
+        Some(content_type) if !is_text_type(content_type) => None,
+        _ => std::str::from_utf8(bytes).ok(),
+    };
+    match text {
+        Some(text) => text.to_string(),
+        None => format!(
+            "<{} bytes of {}, not recorded>",
+            bytes.len(),
+            content_type.unwrap_or("binary data")
+        ),
+    }
+}
+
+/// Whether a `Content-Type` names text that may be recorded.
+fn is_text_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/")
+        || essence.ends_with("/json")
+        || essence.ends_with("+json")
+        || essence.ends_with("/xml")
+        || essence.ends_with("+xml")
+        || essence == "application/x-www-form-urlencoded"
+}
+
+/// Replaces, in a JSON body, the value of every key that looks secret-bearing
+/// with `REDACTED`, at any depth. A body that is not JSON, or has no such key,
+/// is returned unchanged.
+fn redact_body(body: String) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    if !redact_json(&mut value) {
+        return body;
+    }
+    serde_json::to_string(&value).unwrap_or(body)
+}
+
+/// Redacts secret-looking keys of `value` in place, reporting whether any were.
+fn redact_json(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut redacted = false;
+            for (key, field) in map.iter_mut() {
+                if sensitive_body_key(key) {
+                    *field = serde_json::Value::String("REDACTED".to_string());
+                    redacted = true;
+                } else {
+                    redacted |= redact_json(field);
+                }
+            }
+            redacted
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |redacted, item| redact_json(item) | redacted),
+        _ => false,
+    }
+}
+
+/// Whether a JSON key looks secret-bearing: by the URL query rules
+/// ([`sensitive_query_key`]), or naming an authorization, cookie or
+/// credential.
+fn sensitive_body_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    sensitive_query_key(&lower)
+        || ["authorization", "cookie", "credential"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
+/// Cuts `body` to [`MAX_LOGGED_BODY_BYTES`] at a character boundary, noting
+/// the full size, or returns it whole when it fits.
+fn bound_body(body: String) -> String {
+    if body.len() <= MAX_LOGGED_BODY_BYTES {
+        return body;
+    }
+    let mut end = MAX_LOGGED_BODY_BYTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}…[truncated: {} bytes in total]",
+        &body[..end],
+        body.len()
+    )
+}
+
+/// The headers of `headers` as name/value text for [`HttpExtra`].
+///
+/// A repeated header's values are joined with `, `, and a value marked
+/// sensitive (as the `Authorization` the clients send is) is replaced with
+/// `REDACTED`, whatever its name. [`redact_headers`] then redacts by name as
+/// well.
+pub fn header_fields(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        let text = if value.is_sensitive() {
+            "REDACTED".to_string()
+        } else {
+            String::from_utf8_lossy(value.as_bytes()).into_owned()
+        };
+        fields
+            .entry(name.as_str().to_string())
+            .and_modify(|joined| {
+                joined.push_str(", ");
+                joined.push_str(&text);
+            })
+            .or_insert(text);
+    }
+    fields
 }
 
 /// Header names whose values must never be written (compared lowercased).
@@ -1982,5 +2079,161 @@ mod tests {
         assert_eq!(contents.lines().count(), 2);
         let back: LogRecord = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
         assert_eq!(back.invocation_id, "file-test");
+    }
+
+    // --- rust-works/jiraiya#150: headers, bodies and the principal ---
+
+    /// An extra carrying every optional field, including an `Authorization`
+    /// header and a JSON body with a secret in it.
+    fn full_extra() -> HttpExtra {
+        HttpExtra {
+            auth_principal: Some("user@example.com".to_string()),
+            request_headers: BTreeMap::from([
+                ("authorization".to_string(), "Basic c2VjcmV0".to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
+            ]),
+            response_headers: BTreeMap::from([
+                ("set-cookie".to_string(), "session=abc".to_string()),
+                ("x-arequestid".to_string(), "42".to_string()),
+            ]),
+            request_body: Some(r#"{"fields":{"summary":"S"},"apiToken":"hunter2"}"#.to_string()),
+            response_body: Some(r#"{"key":"PROJ-1"}"#.to_string()),
+            context: BTreeMap::from([("tag".to_string(), "t".to_string())]),
+        }
+    }
+
+    #[test]
+    fn extras_without_the_variables_keep_only_principal_and_context() {
+        let mut rec = LogRecord::default();
+        apply_extra(
+            &mut rec,
+            full_extra(),
+            &crate::test_support::env::MapEnv::new(),
+        );
+        assert_eq!(rec.auth_principal.as_deref(), Some("user@example.com"));
+        assert_eq!(rec.context["tag"], "t");
+        assert!(rec.request_headers.is_empty());
+        assert!(rec.response_headers.is_empty());
+        assert!(rec.request_body.is_none());
+        assert!(rec.response_body.is_none());
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !line.contains("hunter2") && !line.contains("c2VjcmV0"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn headers_are_recorded_redacted_only_with_log_headers() {
+        let mut rec = LogRecord::default();
+        let env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_HEADERS", "1");
+        apply_extra(&mut rec, full_extra(), &env);
+        assert_eq!(rec.request_headers["authorization"], "REDACTED");
+        assert_eq!(rec.request_headers["content-type"], "application/json");
+        assert_eq!(rec.response_headers["set-cookie"], "REDACTED");
+        assert_eq!(rec.response_headers["x-arequestid"], "42");
+        assert!(rec.request_body.is_none() && rec.response_body.is_none());
+    }
+
+    #[test]
+    fn bodies_are_recorded_redacted_only_with_log_bodies() {
+        let mut rec = LogRecord::default();
+        let env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_BODIES", "yes");
+        apply_extra(&mut rec, full_extra(), &env);
+        let request: serde_json::Value =
+            serde_json::from_str(rec.request_body.as_deref().unwrap()).unwrap();
+        assert_eq!(request["apiToken"], "REDACTED");
+        assert_eq!(request["fields"]["summary"], "S");
+        assert_eq!(rec.response_body.as_deref(), Some(r#"{"key":"PROJ-1"}"#));
+        assert!(rec.request_headers.is_empty() && rec.response_headers.is_empty());
+    }
+
+    #[test]
+    fn json_bodies_have_secret_values_redacted_at_any_depth() {
+        let body = r#"{"a":[{"password":"p","x":1},{"Authorization":"Bearer t"}],
+            "nested":{"client_secret":{"deep":"s"},"sessionCookie":"c","credentials":["k"]},
+            "key":"PROJ-1","author":"me","nextPageToken":"n"}"#;
+        let out: serde_json::Value = serde_json::from_str(&redact_body(body.to_string())).unwrap();
+        assert_eq!(out["a"][0]["password"], "REDACTED");
+        assert_eq!(out["a"][0]["x"], 1);
+        assert_eq!(out["a"][1]["Authorization"], "REDACTED");
+        assert_eq!(out["nested"]["client_secret"], "REDACTED");
+        assert_eq!(out["nested"]["sessionCookie"], "REDACTED");
+        assert_eq!(out["nested"]["credentials"], "REDACTED");
+        // An issue key or an author is not a secret; a page token is redacted
+        // by the same suffix rule as a URL query, in the safe direction.
+        assert_eq!(out["key"], "PROJ-1");
+        assert_eq!(out["author"], "me");
+        assert_eq!(out["nextPageToken"], "REDACTED");
+    }
+
+    #[test]
+    fn bodies_without_secrets_or_not_json_are_kept_byte_for_byte() {
+        let spaced = "{ \"key\" : \"PROJ-1\" }";
+        assert_eq!(redact_body(spaced.to_string()), spaced);
+        let text = "token=abc is not JSON";
+        assert_eq!(redact_body(text.to_string()), text);
+        assert_eq!(redact_body("[1,2]".to_string()), "[1,2]");
+    }
+
+    #[test]
+    fn long_bodies_are_cut_at_a_character_boundary() {
+        let short = "x".repeat(MAX_LOGGED_BODY_BYTES);
+        assert_eq!(bound_body(short.clone()), short);
+
+        // `é` is two bytes, so the limit falls inside one of them.
+        let long = format!("x{}", "é".repeat(MAX_LOGGED_BODY_BYTES));
+        let total = long.len();
+        let cut = bound_body(long);
+        let (kept, note) = cut.split_once('…').unwrap();
+        assert_eq!(kept.len(), MAX_LOGGED_BODY_BYTES - 1);
+        assert_eq!(note, format!("[truncated: {total} bytes in total]"));
+    }
+
+    #[test]
+    fn body_text_keeps_text_and_summarises_the_rest() {
+        assert_eq!(
+            body_text(br#"{"a":1}"#, Some("application/json")),
+            r#"{"a":1}"#
+        );
+        assert_eq!(
+            body_text(b"<p/>", Some("application/xhtml+xml; charset=utf-8")),
+            "<p/>"
+        );
+        assert_eq!(
+            body_text(b"a=1", Some("application/x-www-form-urlencoded")),
+            "a=1"
+        );
+        assert_eq!(body_text(b"hi", Some("Text/Plain")), "hi");
+        assert_eq!(body_text(b"<x/>", Some("application/xml")), "<x/>");
+        assert_eq!(body_text(b"{}", Some("application/vnd.api+json")), "{}");
+        assert_eq!(body_text(b"plain", None), "plain");
+        assert_eq!(
+            body_text(b"\x89PNG", Some("image/png")),
+            "<4 bytes of image/png, not recorded>"
+        );
+        assert_eq!(
+            body_text(b"\xff\xfe", None),
+            "<2 bytes of binary data, not recorded>"
+        );
+        // Text that is not UTF-8 is not recorded either.
+        assert_eq!(
+            body_text(b"\xff", Some("text/plain")),
+            "<1 bytes of text/plain, not recorded>"
+        );
+    }
+
+    #[test]
+    fn header_fields_join_repeats_and_redact_sensitive_values() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.append("accept", HeaderValue::from_static("a/b"));
+        headers.append("accept", HeaderValue::from_static("c/d"));
+        let mut secret = HeaderValue::from_static("hidden");
+        secret.set_sensitive(true);
+        headers.append("x-benign-name", secret);
+        let fields = header_fields(&headers);
+        assert_eq!(fields["accept"], "a/b, c/d");
+        assert_eq!(fields["x-benign-name"], "REDACTED");
     }
 }

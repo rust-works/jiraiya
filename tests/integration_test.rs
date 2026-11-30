@@ -296,6 +296,115 @@ async fn issue_reads_and_writes_are_logged() {
     );
 }
 
+/// `JIRAIYA_LOG_HEADERS` and `JIRAIYA_LOG_BODIES` add each request's headers
+/// and bodies to its record, with the credentials redacted; every record names
+/// who sent it, never with the token (rust-works/jiraiya#150).
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_and_bodies_are_logged_when_asked_and_never_the_token() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "key": "PROJ-1", "fields": {"summary": "Old"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/rest/api/3/issue/PROJ-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let document = dir.path().join("issue.md");
+    fs::write(
+        &document,
+        "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: New\n---\n\nBody\n",
+    )
+    .unwrap();
+    let records = |asked: bool| -> Vec<serde_json::Value> {
+        let log = dir.path().join(format!("log-{asked}.jsonl"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+        command
+            .args(["jira", "write", "PROJ-1"])
+            .arg(&document)
+            .arg("--force")
+            .env("JIRAIYA_LOG_FILE", &log)
+            .env("HOME", dir.path())
+            .env("ATLASSIAN_EMAIL", "user@test.com")
+            .env("ATLASSIAN_API_TOKEN", "token-secret")
+            .env("ATLASSIAN_INSTANCE_URL", server.uri())
+            .env_remove("ATLASSIAN_PAT")
+            .env_remove("JIRAIYA_INSTANCE")
+            .env_remove("JIRAIYA_PROFILE")
+            .env_remove("JIRAIYA_LOG_DISABLE")
+            .env_remove("JIRAIYA_LOG_HEADERS")
+            .env_remove("JIRAIYA_LOG_BODIES");
+        if asked {
+            command
+                .env("JIRAIYA_LOG_HEADERS", "1")
+                .env("JIRAIYA_LOG_BODIES", "1");
+        }
+        let output = command.output().expect("failed to run binary");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let contents = fs::read_to_string(&log).unwrap();
+        // Neither the token nor the Basic credentials made of it.
+        assert!(!contents.contains("token-secret"), "{contents}");
+        assert!(
+            !contents.contains("dXNlckB0ZXN0LmNvbTp0b2tlbi1zZWNyZXQ"),
+            "{contents}"
+        );
+        contents
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["kind"] == "http")
+            .collect()
+    };
+
+    let plain = records(false);
+    assert_eq!(plain.len(), 2, "{plain:?}");
+    for record in &plain {
+        assert_eq!(record["auth_principal"], "user@test.com", "{record}");
+        for field in [
+            "request_headers",
+            "response_headers",
+            "request_body",
+            "response_body",
+        ] {
+            assert!(record.get(field).is_none(), "{field}: {record}");
+        }
+    }
+
+    let full = records(true);
+    assert_eq!(full.len(), 2, "{full:?}");
+    let read = &full[0];
+    assert_eq!(read["method"], "GET");
+    assert_eq!(read["auth_principal"], "user@test.com");
+    assert_eq!(read["request_headers"]["authorization"], "REDACTED");
+    assert_eq!(read["response_headers"]["content-type"], "application/json");
+    assert!(read.get("request_body").is_none(), "{read}");
+    let answer: serde_json::Value =
+        serde_json::from_str(read["response_body"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["key"], "PROJ-1");
+
+    let write = &full[1];
+    assert_eq!(write["method"], "PUT");
+    assert_eq!(write["status_code"], 204);
+    assert_eq!(write["request_headers"]["authorization"], "REDACTED");
+    assert_eq!(write["request_headers"]["content-type"], "application/json");
+    let sent: serde_json::Value =
+        serde_json::from_str(write["request_body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["fields"]["summary"], "New");
+    assert_eq!(write["response_body"], "");
+}
+
 /// An unusable instance URL is refused, naming the fix, before any request is
 /// sent: no scheme, a browser address on a Cloud site, and `http://` (#154).
 #[test]

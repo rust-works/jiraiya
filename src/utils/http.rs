@@ -155,17 +155,62 @@ pub(crate) struct WaitTooLong {
     pub(crate) limit: Duration,
 }
 
+/// Whether the log callback is shown each attempt's bodies. Capturing them
+/// costs something: the request body is copied, and a successful response's
+/// body is read in full before the response is returned (rust-works/jiraiya#150).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Capture {
+    /// Show the request and response bodies.
+    pub(crate) bodies: bool,
+}
+
+/// The body of a request as the log callback sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentBody<'a> {
+    /// A body held in memory, such as JSON.
+    Bytes(&'a [u8]),
+    /// A body streamed while it is sent, such as a multipart upload, which
+    /// is not held anywhere to show.
+    Streamed,
+}
+
+/// What the log callback is told about one attempt. Each part is present when
+/// the attempt got far enough to have it; bodies only when the [`Capture`]
+/// asked for them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attempt<'a> {
+    /// When the request was sent.
+    pub(crate) started: Instant,
+    /// The response status, if a response arrived.
+    pub(crate) status: Option<u16>,
+    /// Why the request, or reading its response, failed.
+    pub(crate) error: Option<&'a reqwest::Error>,
+    /// The request headers as built, credentials included: redact them.
+    pub(crate) request_headers: Option<&'a HeaderMap>,
+    /// The request body, when it had one.
+    pub(crate) request_body: Option<SentBody<'a>>,
+    /// The response headers.
+    pub(crate) response_headers: Option<&'a HeaderMap>,
+    /// The response body.
+    pub(crate) response_body: Option<&'a [u8]>,
+}
+
 /// Drives an Atlassian request through the shared retry loop.
 ///
 /// Retries what [`is_transient`] recognises: a 429, and a 503 (or, for a
 /// read, a 502 or 504) carrying `Retry-After`.
-pub(crate) async fn send_with_retry<B, L>(build: B, log: L) -> Result<Response, RetryError>
+pub(crate) async fn send_with_retry<B, L>(
+    build: B,
+    capture: Capture,
+    log: L,
+) -> Result<Response, RetryError>
 where
     B: Fn() -> reqwest::RequestBuilder + Send + Sync,
-    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+    L: Fn(&Attempt<'_>) + Send + Sync,
 {
     retry_loop(
         || std::future::ready(Ok::<_, RetryError>(build())),
+        capture,
         log,
         is_transient,
     )
@@ -177,18 +222,19 @@ where
 /// does.
 pub(crate) async fn send_with_retry_rebuilt<B, F, L>(
     build: B,
+    capture: Capture,
     log: L,
 ) -> Result<Response, RetryError>
 where
     B: Fn() -> F + Send + Sync,
     F: Future<Output = anyhow::Result<RequestBuilder>> + Send,
-    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+    L: Fn(&Attempt<'_>) + Send + Sync,
 {
     let build = || {
         let request = build();
         async { request.await.map_err(RetryError::Build) }
     };
-    retry_loop(build, log, is_transient).await
+    retry_loop(build, capture, log, is_transient).await
 }
 
 /// Whether Atlassian's answer is worth retrying, when it says when to retry
@@ -210,28 +256,83 @@ fn is_transient(method: &Method, status: u16, headers: &HeaderMap, _body: &[u8])
     }
 }
 
+/// A request body copied for the log before sending consumes it.
+enum CopiedBody {
+    /// A body held in memory.
+    Bytes(Vec<u8>),
+    /// A streamed body, which has nothing to copy.
+    Streamed,
+}
+
+/// The parts of a request kept for the log before sending consumes it.
+#[derive(Default)]
+struct SentParts {
+    /// The headers, unless the request could not be built.
+    headers: Option<HeaderMap>,
+    /// The body, when bodies are captured and the request has one.
+    body: Option<CopiedBody>,
+}
+
+impl SentParts {
+    /// Copies the headers, and the body if `capture` asks for it, out of
+    /// `request`.
+    fn of(request: &reqwest::Request, capture: Capture) -> Self {
+        let body = request.body().filter(|_| capture.bodies).map(|body| {
+            body.as_bytes().map_or(CopiedBody::Streamed, |bytes| {
+                CopiedBody::Bytes(bytes.to_vec())
+            })
+        });
+        Self {
+            headers: Some(request.headers().clone()),
+            body,
+        }
+    }
+
+    /// An attempt carrying these parts, with nothing yet known of the answer.
+    fn attempt(&self, started: Instant) -> Attempt<'_> {
+        Attempt {
+            started,
+            status: None,
+            error: None,
+            request_headers: self.headers.as_ref(),
+            request_body: self.body.as_ref().map(|body| match body {
+                CopiedBody::Bytes(bytes) => SentBody::Bytes(bytes),
+                CopiedBody::Streamed => SentBody::Streamed,
+            }),
+            response_headers: None,
+            response_body: None,
+        }
+    }
+}
+
 /// The loop behind [`send_with_retry`] and [`send_with_retry_rebuilt`], and
 /// the one place a REST request is sent.
 ///
 /// `build` is called once per attempt to produce a fresh [`RequestBuilder`],
-/// so bodies are always replayable; `log` receives the send result of every
-/// attempt for the request log, called before any body is read. Transport
-/// errors are returned to the caller without retry. A successful response is
-/// returned untouched, without ever reading its body. On a non-success
-/// response, the body is buffered once (every caller reads a non-2xx body
-/// downstream anyway) and passed to `is_retryable` with the method, status
-/// and headers; a `true` verdict below the retry ceiling waits per
-/// [`retry_wait`] and retries, unless the server asks for too long a wait
-/// (then a 429 fails with [`RetryError::WaitTooLong`]).
-/// Otherwise the response is reconstructed from its captured status,
-/// version, headers, URL, and buffered body and returned — callers see an
-/// ordinary [`Response`] whose body reads exactly as it would have
-/// unbuffered.
-async fn retry_loop<B, F, L, P>(build: B, log: L, is_retryable: P) -> Result<Response, RetryError>
+/// so bodies are always replayable; `log` is told about every attempt for
+/// the request log, with its headers, and with its bodies when `capture`
+/// asks for them.
+/// Transport errors are returned to the caller without retry. A successful
+/// response is returned untouched, without ever reading its body, unless
+/// `capture` asks for bodies. Otherwise the body is buffered once (every
+/// caller reads a non-2xx body downstream anyway); a non-success response's
+/// method, status, headers and body go to `is_retryable`, and a `true`
+/// verdict below the retry ceiling waits per [`retry_wait`] and retries,
+/// unless the server asks for too long a wait (then a 429 fails with
+/// [`RetryError::WaitTooLong`]). A buffered response is reconstructed from
+/// its captured status, version, headers, URL, and body and returned —
+/// callers see an ordinary [`Response`] whose body reads exactly as it would
+/// have unbuffered.
+async fn retry_loop<B, F, L, P>(
+    build: B,
+    capture: Capture,
+    log: L,
+    is_retryable: P,
+) -> Result<Response, RetryError>
 where
     B: Fn() -> F + Send + Sync,
     F: Future<Output = Result<RequestBuilder, RetryError>> + Send,
-    L: Fn(Instant, &reqwest::Result<Response>) + Send + Sync,
+    L: Fn(&Attempt<'_>) + Send + Sync,
     P: Fn(&Method, u16, &HeaderMap, &[u8]) -> bool + Send + Sync,
 {
     let mut attempt = 0;
@@ -241,24 +342,62 @@ where
         let method = request
             .as_ref()
             .map_or(Method::GET, |request| request.method().clone());
+        let sent = request
+            .as_ref()
+            .map(|request| SentParts::of(request, capture))
+            .unwrap_or_default();
         let started = Instant::now();
         let result = match request {
             Ok(request) => RequestBuilder::from_parts(client, request).send().await,
             Err(error) => Err(error),
         };
-        log(started, &result);
-        let response = result?;
-        if response.status().is_success() {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                log(&Attempt {
+                    error: Some(&error),
+                    ..sent.attempt(started)
+                });
+                return Err(error.into());
+            }
+        };
+        let status = response.status();
+        if status.is_success() && !capture.bodies {
+            log(&Attempt {
+                status: Some(status.as_u16()),
+                response_headers: Some(response.headers()),
+                ..sent.attempt(started)
+            });
             return Ok(response);
         }
 
-        let status = response.status();
         let version = response.version();
         let url = response.url().clone();
         let headers = response.headers().clone();
-        let body = response.bytes().await?;
+        let answered = Attempt {
+            status: Some(status.as_u16()),
+            response_headers: Some(&headers),
+            ..sent.attempt(started)
+        };
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                log(&Attempt {
+                    error: Some(&error),
+                    ..answered
+                });
+                return Err(error.into());
+            }
+        };
+        log(&Attempt {
+            response_body: capture.bodies.then_some(&body[..]),
+            ..answered
+        });
 
-        if is_retryable(&method, status.as_u16(), &headers, &body) && attempt < MAX_RETRIES {
+        if !status.is_success()
+            && is_retryable(&method, status.as_u16(), &headers, &body)
+            && attempt < MAX_RETRIES
+        {
             let wait = retry_wait(
                 &headers,
                 attempt,
@@ -286,25 +425,37 @@ where
             }
         }
 
-        let mut builder = http::Response::builder()
-            .status(status)
-            .version(version)
-            .url(url);
-        if let Some(header_map) = builder.headers_mut() {
-            header_map.extend(
-                headers
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
-        }
-        // Rebuilding from status/version/headers/url the HTTP library already
-        // parsed successfully out of a real response cannot fail.
-        #[allow(clippy::expect_used)]
-        let rebuilt = builder
-            .body(body)
-            .expect("rebuilding a response from its own already-valid parts cannot fail");
-        return Ok(Response::from(rebuilt));
+        return Ok(rebuild_response(status, version, url, &headers, body));
     }
+}
+
+/// A [`Response`] made from the parts of one whose body was already read, so
+/// that the caller reads `body` exactly as it would have read the original.
+fn rebuild_response(
+    status: reqwest::StatusCode,
+    version: reqwest::Version,
+    url: reqwest::Url,
+    headers: &HeaderMap,
+    body: impl Into<reqwest::Body>,
+) -> Response {
+    let mut builder = http::Response::builder()
+        .status(status)
+        .version(version)
+        .url(url);
+    if let Some(header_map) = builder.headers_mut() {
+        header_map.extend(
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+    }
+    // Rebuilding from status/version/headers/url the HTTP library already
+    // parsed successfully out of a real response cannot fail.
+    #[allow(clippy::expect_used)]
+    let rebuilt = builder
+        .body(body)
+        .expect("rebuilding a response from its own already-valid parts cannot fail");
+    Response::from(rebuilt)
 }
 
 /// How long to wait before retry `attempt` (0-based), or, when `Retry-After`
@@ -469,7 +620,8 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resp = send_with_retry(
             || client.get(&url),
-            |_started, _result| {
+            Capture::default(),
+            |_a| {
                 calls.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -494,7 +646,8 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let resp = send_with_retry(
             || client.get(&url),
-            |_s, _r| {
+            Capture::default(),
+            |_a| {
                 calls.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -513,7 +666,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let resp = send_with_retry(|| client.post(&url).body("b"), |_s, _r| {})
+        let resp = send_with_retry(|| client.post(&url).body("b"), Capture::default(), |_a| {})
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
@@ -535,9 +688,13 @@ mod tests {
             let url = format!("{}/x", server.uri());
             let method = Method::from_bytes(verb.as_bytes()).unwrap();
             let started = tokio::time::Instant::now();
-            let resp = send_with_retry(|| client.request(method.clone(), &url), |_s, _r| {})
-                .await
-                .unwrap();
+            let resp = send_with_retry(
+                || client.request(method.clone(), &url),
+                Capture::default(),
+                |_a| {},
+            )
+            .await
+            .unwrap();
             assert_eq!(resp.status().as_u16(), 200, "{verb}");
             assert_eq!(requests(&server).await, 2, "{verb}");
             assert!(started.elapsed() >= Duration::from_secs(30), "{verb}");
@@ -554,7 +711,7 @@ mod tests {
             .await;
             let client = reqwest::Client::new();
             let url = format!("{}/x", server.uri());
-            let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+            let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
                 .await
                 .unwrap();
             assert_eq!(resp.status().as_u16(), 200, "{status}");
@@ -587,9 +744,13 @@ mod tests {
             let client = reqwest::Client::new();
             let url = format!("{}/x", server.uri());
             let method = Method::from_bytes(verb.as_bytes()).unwrap();
-            let resp = send_with_retry(|| client.request(method.clone(), &url), |_s, _r| {})
-                .await
-                .unwrap();
+            let resp = send_with_retry(
+                || client.request(method.clone(), &url),
+                Capture::default(),
+                |_a| {},
+            )
+            .await
+            .unwrap();
             assert!(resp.status().is_server_error(), "{verb}");
             assert_eq!(requests(&server).await, 1, "{verb}");
         }
@@ -608,7 +769,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let error = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let error = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap_err();
         // `RetryError` holds errors that cannot be compared, so compare the
@@ -651,7 +812,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 503);
@@ -670,7 +831,7 @@ mod tests {
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
         let started = tokio::time::Instant::now();
-        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
@@ -691,7 +852,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 500);
@@ -708,7 +869,8 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let result = send_with_retry(
             || client.get(&url),
-            |_s, _r| {
+            Capture::default(),
+            |_a| {
                 calls.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -724,7 +886,8 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let result = send_with_retry(
             || client.get("not a url"),
-            |_s, _r| {
+            Capture::default(),
+            |_a| {
                 calls.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -749,7 +912,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 429);
@@ -770,7 +933,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let url = format!("{}/x", server.uri());
-        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+        let resp = send_with_retry(|| client.get(&url), Capture::default(), |_a| {})
             .await
             .unwrap();
         let body = resp.text().await.unwrap();
@@ -959,5 +1122,168 @@ mod tests {
             retry_notice(status(504), Duration::from_millis(9_970), 2),
             "Gateway Timeout (504). Retrying in 10s (attempt 3)..."
         );
+    }
+
+    // ── what the log is shown (rust-works/jiraiya#150) ─────────────────────────────────────
+
+    /// What one attempt showed the log, owned so a test can keep it.
+    #[derive(Debug, Default, Clone, PartialEq)]
+    struct Seen {
+        status: Option<u16>,
+        error: bool,
+        request_header: Option<String>,
+        request_body: Option<String>,
+        response_header: Option<String>,
+        response_body: Option<Vec<u8>>,
+    }
+
+    impl Seen {
+        fn of(attempt: &Attempt<'_>) -> Self {
+            let header = |headers: Option<&HeaderMap>, name: &str| {
+                headers
+                    .and_then(|headers| header_str(headers, name))
+                    .map(str::to_string)
+            };
+            Self {
+                status: attempt.status,
+                error: attempt.error.is_some(),
+                request_header: header(attempt.request_headers, "x-sent"),
+                request_body: attempt.request_body.map(|body| match body {
+                    SentBody::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    SentBody::Streamed => "(streamed)".to_string(),
+                }),
+                response_header: header(attempt.response_headers, "x-answer"),
+                response_body: attempt.response_body.map(<[u8]>::to_vec),
+            }
+        }
+    }
+
+    /// A server answering `/x` with `status`, a header and a body.
+    async fn answering(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path("/x"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("x-answer", "yes")
+                    .set_body_string("answer"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn captured_bodies_reach_the_log_and_the_caller_still_reads_the_body() {
+        let server = answering(200).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let resp = send_with_retry(
+            || client.post(&url).header("x-sent", "1").body("question"),
+            Capture { bodies: true },
+            |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.headers()["x-answer"], "yes");
+        assert_eq!(resp.text().await.unwrap(), "answer");
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [Seen {
+                status: Some(200),
+                error: false,
+                request_header: Some("1".to_string()),
+                request_body: Some("question".to_string()),
+                response_header: Some("yes".to_string()),
+                response_body: Some(b"answer".to_vec()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_capture_the_log_sees_headers_but_no_bodies() {
+        for status in [200, 404] {
+            let server = answering(status).await;
+            let client = reqwest::Client::new();
+            let url = format!("{}/x", server.uri());
+            let seen = std::sync::Mutex::new(Vec::new());
+            let resp = send_with_retry(
+                || client.post(&url).header("x-sent", "1").body("question"),
+                Capture::default(),
+                |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.text().await.unwrap(), "answer");
+            assert_eq!(
+                seen.into_inner().unwrap(),
+                [Seen {
+                    status: Some(status),
+                    request_header: Some("1".to_string()),
+                    response_header: Some("yes".to_string()),
+                    ..Seen::default()
+                }],
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_request_body_is_shown_as_streamed() {
+        let server = answering(201).await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let seen = std::sync::Mutex::new(Vec::new());
+        send_with_retry_rebuilt(
+            || async {
+                let chunks: Vec<Result<&'static [u8], std::io::Error>> = vec![Ok(b"part")];
+                Ok(client
+                    .post(&url)
+                    .body(reqwest::Body::wrap_stream(futures::stream::iter(chunks))))
+            },
+            Capture { bodies: true },
+            |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
+        )
+        .await
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].request_body.as_deref(), Some("(streamed)"));
+        assert_eq!(seen[0].response_body.as_deref(), Some(&b"answer"[..]));
+    }
+
+    /// A body cut short after its headers is a read error, which is logged
+    /// with the status that came before it and returned.
+    #[tokio::test]
+    async fn a_body_that_fails_to_read_is_logged_with_its_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        for (status, capture) in [(200, true), (404, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/x", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\n\r\nshort");
+                socket.write_all(head.as_bytes()).await.unwrap();
+            });
+            let client = reqwest::Client::new();
+            let seen = std::sync::Mutex::new(Vec::new());
+            let result = send_with_retry(
+                || client.get(&url),
+                Capture { bodies: capture },
+                |attempt| seen.lock().unwrap().push(Seen::of(attempt)),
+            )
+            .await;
+            server.await.unwrap();
+            assert!(matches!(result, Err(RetryError::Send(_))), "{result:?}");
+            let seen = seen.into_inner().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].status, Some(status));
+            assert!(seen[0].error);
+            assert_eq!(seen[0].response_body, None);
+        }
     }
 }
