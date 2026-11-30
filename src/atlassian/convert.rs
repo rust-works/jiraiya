@@ -2161,6 +2161,19 @@ fn escape_bare_urls(text: &str) -> String {
     result
 }
 
+/// Escapes the `<` of what could be read as an autolink, `<scheme:`, so that
+/// it stays text.  The `>` need not be in `text`: what follows may hold it.
+fn escape_autolinks(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for (i, ch) in text.char_indices() {
+        if ch == '<' && autolink_scheme_len(&text[i + 1..]).is_some() {
+            result.push('\\');
+        }
+        result.push(ch);
+    }
+    result
+}
+
 /// Escapes emoji shortcode patterns (`:name:`) in plain text so they are not
 /// parsed as emoji nodes during round-trip.  Only the leading colon is
 /// backslash-escaped, which is enough to prevent the parser from matching the
@@ -2517,6 +2530,18 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     chars.next();
                 }
                 plain_start = chars.peek().map_or(text.len(), |&(idx, _)| idx);
+            }
+            '<' => {
+                if let Some((end, uri)) = try_parse_autolink(text, i) {
+                    flush_plain(text, plain_start, i, &mut nodes);
+                    nodes.push(AdfNode::text_with_marks(uri, vec![AdfMark::link(uri)]));
+                    while chars.peek().is_some_and(|&(idx, _)| idx < end) {
+                        chars.next();
+                    }
+                    plain_start = end;
+                    continue;
+                }
+                chars.next();
             }
             '!' if try_parse_inline_image(text, i).is_some() => {
                 // Images at block level are handled by try_image.  An inline
@@ -3126,6 +3151,36 @@ fn with_outer_marks(nodes: Vec<AdfNode>, outer: &[AdfMark]) -> Vec<AdfNode> {
             node
         })
         .collect()
+}
+
+/// Tries to parse a CommonMark autolink, `<scheme:...>`, starting at position
+/// `i`, returning the index past its `>` and the URI between the brackets.
+///
+/// The scheme is an ASCII letter followed by 1 to 31 letters, digits, `+`, `.`
+/// or `-`, and the URI holds no space, ASCII control character, `<` or `>`.
+/// A backslash inside it is part of the URI, as in CommonMark.
+fn try_parse_autolink(text: &str, i: usize) -> Option<(usize, &str)> {
+    let rest = text[i..].strip_prefix('<')?;
+    let uri_len = rest.find('>')?;
+    let uri = &rest[..uri_len];
+    let scheme_len = autolink_scheme_len(uri)?;
+    if uri[scheme_len..]
+        .chars()
+        .any(|c| c == ' ' || c == '<' || c.is_ascii_control())
+    {
+        return None;
+    }
+    Some((i + 1 + uri_len + 1, uri))
+}
+
+/// The length of the scheme that starts `text`, if it is one an autolink can
+/// have and a `:` follows it.
+fn autolink_scheme_len(text: &str) -> Option<usize> {
+    let len = text
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')))?;
+    let starts_with_letter = text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    (starts_with_letter && (2..=32).contains(&len) && text.as_bytes()[len] == b':').then_some(len)
 }
 
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
@@ -5501,6 +5556,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
         let escaped = escape_backticks(&escaped);
         let escaped = escape_tilde_runs(&escaped, false);
         let escaped = escape_bare_urls(&escaped);
+        let escaped = escape_autolinks(&escaped);
         output.syntax("***");
         output.literal(&escaped);
         output.syntax("***");
@@ -5528,6 +5584,7 @@ fn render_marked_text(text: &str, marks: &[AdfMark], output: &mut InlineBuf) {
     // fast path and from corrupting an auto-detected bare URL inside the
     // link display text (issue #551).
     let escaped = escape_bare_urls(&escaped);
+    let escaped = escape_autolinks(&escaped);
     // Brackets of the text must not end the `[…]` of a link (issue #493), nor
     // that of a bracketed or `:span` wrapper (issue #8).
     let bracketed = marks
@@ -25584,6 +25641,285 @@ C
         assert_eq!(attrs["href"], "<x>");
         let written = adf_to_markdown(&markdown_to_adf(md).unwrap()).unwrap();
         assert_eq!(written.trim(), md);
+    }
+
+    // ── Issue rust-works/jiraiya#123: titles in parentheses, autolinks ──
+
+    /// Converts `md` to ADF, which must validate, and that back to JFM, which
+    /// must convert to the same ADF again: a JFM → ADF → JFM round trip.
+    /// Returns the ADF and the JFM written.
+    fn jfm_round_trip(md: &str) -> (AdfDocument, String) {
+        let doc = markdown_to_adf(md).unwrap();
+        crate::atlassian::adf_validated::validate(&doc).unwrap_or_else(|e| panic!("{md}: {e}"));
+        let written = adf_to_markdown(&doc).unwrap();
+        assert_eq!(
+            markdown_to_adf(&written).unwrap(),
+            doc,
+            "{md:?} was written {written:?}"
+        );
+        (doc, written)
+    }
+
+    /// The `href` and `title` of the link mark on `node`, if it has one.
+    fn link_href_and_title(node: &AdfNode) -> Option<(String, Option<String>)> {
+        let mark = node
+            .marks
+            .iter()
+            .flatten()
+            .find(|m| m.mark_type == "link")?;
+        let attrs = mark.attrs.as_ref()?;
+        let text = |key: &str| attrs.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        Some((text("href")?, text("title")))
+    }
+
+    #[test]
+    fn a_title_in_parentheses_is_the_link_title() {
+        for (md, href, title) in [
+            (
+                "[t](https://example.com (title))",
+                "https://example.com",
+                "title",
+            ),
+            (
+                "[t](https://example.com   (two words) )",
+                "https://example.com",
+                "two words",
+            ),
+            (
+                "[t](<https://example.com/a b> (title))",
+                "https://example.com/a b",
+                "title",
+            ),
+            (
+                "[t](https://example.com/a_(b) (title))",
+                "https://example.com/a_(b)",
+                "title",
+            ),
+            (
+                r"[t](https://example.com (a \(b\) c))",
+                "https://example.com",
+                "a (b) c",
+            ),
+            (
+                "[t](https://example.com (it's \"quoted\"))",
+                "https://example.com",
+                "it's \"quoted\"",
+            ),
+        ] {
+            let (doc, written) = jfm_round_trip(md);
+            let node = &doc.content[0].content.as_ref().unwrap()[0];
+            assert_eq!(node.text.as_deref(), Some("t"), "{md}");
+            assert_eq!(
+                link_href_and_title(node),
+                Some((href.to_string(), Some(title.to_string()))),
+                "{md}"
+            );
+            // Jira keeps a title, so JFM holds the link as JSON, as it does
+            // one with a quoted title.
+            assert!(written.contains(":adf-unsupported["), "{md}: {written}");
+        }
+        // The same link as with a quoted title.
+        assert_eq!(
+            markdown_to_adf("[t](https://example.com (title))").unwrap(),
+            markdown_to_adf("[t](https://example.com \"title\")").unwrap()
+        );
+        // An image in a paragraph is read as a link, and keeps the title.
+        let nodes = first_paragraph_nodes("see ![a](https://example.com/a.png (t))");
+        assert_eq!(
+            link_href_and_title(&nodes[1]),
+            Some((
+                "https://example.com/a.png".to_string(),
+                Some("t".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn parentheses_that_hold_no_title_are_part_of_the_url() {
+        for (md, href) in [
+            // No space before the parenthesis.
+            (
+                "[t](https://example.com/a_(b))",
+                "https://example.com/a_(b)",
+            ),
+            // Something after it.
+            ("[t](a (b) c)", "a (b) c"),
+            // A parenthesis inside it that is not escaped.
+            ("[t](a (b (c)))", "a (b (c))"),
+            // No URL before it.
+            ("[t]((title))", "(title)"),
+            // An empty title is none.
+            ("[t](https://example.com ())", "https://example.com"),
+        ] {
+            let (doc, _) = jfm_round_trip(md);
+            let node = &doc.content[0].content.as_ref().unwrap()[0];
+            assert_eq!(
+                link_href_and_title(node),
+                Some((href.to_string(), None)),
+                "{md}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_title_in_parentheses_is_dropped_with_a_warning() {
+        let (doc, warnings) =
+            warnings::collect_sync(|| markdown_to_adf("![a](https://example.com/a.png (t))"));
+        let doc = doc.unwrap();
+        let media = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(
+            media.attrs.as_ref().unwrap()["url"],
+            "https://example.com/a.png"
+        );
+        assert_eq!(
+            warnings,
+            [
+                "An image has no title in ADF, so \"t\" is dropped from the image \
+              https://example.com/a.png"
+            ]
+        );
+        // On a linked image, the outer title is the link's.
+        let (doc, _) = jfm_round_trip("[![a](https://example.com/a.png)](https://example.com (t))");
+        let media = &doc.content[0].content.as_ref().unwrap()[0];
+        assert_eq!(
+            link_href_and_title(media),
+            Some(("https://example.com".to_string(), Some("t".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_url_with_a_space_before_a_parenthesis_is_written_to_come_back() {
+        for (href, md) in [
+            ("https://example.com/a (b)", r"https://example.com/a \(b\)"),
+            ("a (b) c", r"a \(b\) c"),
+            ("https://example.com/a_(b)", "https://example.com/a_(b)"),
+        ] {
+            let content = vec![AdfNode::text_with_marks("x", vec![AdfMark::link(href)])];
+            assert_eq!(paragraph_jfm(content), format!("[x]({md})\n"), "{href:?}");
+        }
+    }
+
+    #[test]
+    fn a_uri_in_angle_brackets_is_a_link_to_it() {
+        for uri in [
+            "https://example.com/a",
+            "https://example.com/a?b=c&d=(e)",
+            "HTTPS://EXAMPLE.COM/A",
+            "mailto:a@example.com",
+            "tel:+1-555-0100",
+            "a+b.c-d:x",
+            "made-up:",
+            // Escapes are not read inside one.
+            r"https://example.com/a\*b",
+        ] {
+            let md = format!("see <{uri}> now");
+            let (doc, written) = jfm_round_trip(&md);
+            let nodes = doc.content[0].content.as_ref().unwrap();
+            let texts: Vec<_> = nodes.iter().map(|n| n.text.as_deref().unwrap()).collect();
+            assert_eq!(texts, ["see ", uri, " now"], "{md}");
+            assert_eq!(
+                link_href_and_title(&nodes[1]),
+                Some((uri.to_string(), None)),
+                "{md}"
+            );
+            assert!(!written.contains(":card"), "{md}: {written}");
+        }
+    }
+
+    #[test]
+    fn an_autolink_is_read_wherever_inline_text_is() {
+        let linked = |doc: &AdfDocument| {
+            let mut found = Vec::new();
+            let mut stack: Vec<&AdfNode> = doc.content.iter().collect();
+            while let Some(node) = stack.pop() {
+                found.extend(link_href_and_title(node).map(|(href, _)| href));
+                stack.extend(node.content.iter().flatten());
+            }
+            found
+        };
+        for md in [
+            "# Head <https://example.com/a>",
+            "- item <https://example.com/a>",
+            "| h |\n|---|\n| <https://example.com/a> |",
+            "**<https://example.com/a>**",
+            "> <https://example.com/a>",
+        ] {
+            let (doc, _) = jfm_round_trip(md);
+            assert_eq!(linked(&doc), ["https://example.com/a"], "{md}");
+        }
+        // In bold, the link keeps the bold.
+        let nodes = first_paragraph_nodes("**<https://example.com/a>**");
+        assert_eq!(mark_types(&nodes[0]), ["strong", "link"]);
+        // A link cannot hold another: the autolink is the link.
+        let nodes = first_paragraph_nodes("[a <https://example.com/in>](https://example.com/out)");
+        let texts: Vec<_> = nodes.iter().map(|n| n.text.as_deref().unwrap()).collect();
+        assert_eq!(
+            texts,
+            [
+                "[a ",
+                "https://example.com/in",
+                "](https://example.com/out)"
+            ]
+        );
+    }
+
+    #[test]
+    fn angle_brackets_that_hold_no_uri_are_text() {
+        for md in [
+            // A scheme of one letter, one that starts with a digit, one of 33.
+            "<a:b>",
+            "<1ab:c>",
+            "<abcdefghijklmnopqrstuvwxyzabcdefg:x>",
+            // No scheme, or none closed.
+            "<foo>",
+            "<ab:c",
+            // A space, a control character or `<` before the `>`.
+            "<ab:c d>",
+            "<ab:c\td>",
+            "<ab:<c>",
+            // Escaped.
+            r"\<ab:c>",
+            r"<ab\:c>",
+        ] {
+            let nodes = first_paragraph_nodes(md);
+            assert!(
+                nodes.iter().all(|n| link_href_and_title(n).is_none()),
+                "{md:?}: {nodes:?}"
+            );
+        }
+        // An unbracketed URL is still a smart link.
+        let nodes = first_paragraph_nodes("<https://example.com/a b>");
+        assert_eq!(nodes[1].node_type, "inlineCard");
+    }
+
+    #[test]
+    fn text_shaped_like_an_autolink_is_escaped() {
+        for (text, md) in [
+            ("<foo:bar>", r"\<foo:bar>"),
+            ("a <mailto:x> b", r"a \<mailto:x> b"),
+            // Whether or not it is closed, as what follows may close it.
+            ("<ab:", r"\<ab:"),
+            // The bare URL's escape already keeps it text.
+            ("<https://example.com>", r"<\https://example.com>"),
+            // No scheme: left as it is.
+            ("<a:b> and <1a:b> and a<b", "<a:b> and <1a:b> and a<b"),
+        ] {
+            assert_eq!(
+                paragraph_jfm(vec![AdfNode::text(text)]),
+                format!("{md}\n"),
+                "{text:?}"
+            );
+        }
+        // Across nodes, and as the text of a link.
+        paragraph_jfm(vec![
+            AdfNode::text("<ab:"),
+            AdfNode::text_with_marks("c", vec![AdfMark::strong()]),
+            AdfNode::text(">"),
+        ]);
+        paragraph_jfm(vec![AdfNode::text_with_marks(
+            "<foo:bar>",
+            vec![AdfMark::link("https://example.com")],
+        )]);
     }
 
     /// Reads `adf` to JFM, converts that back, and validates the result: an

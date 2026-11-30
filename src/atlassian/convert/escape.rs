@@ -449,7 +449,11 @@ pub(super) fn link_destination(
     in_brackets: bool,
 ) -> String {
     let inside = |open: &str| wrappers.iter().any(|(o, _)| o == open);
-    let parens = !pairs_balance(url, '(', ')');
+    // `url (b)` would be read as a title, so its parentheses are all escaped.
+    let parens = !pairs_balance(url, '(', ')')
+        || url
+            .char_indices()
+            .any(|(at, ch)| ch == '(' && url[..at].ends_with(char::is_whitespace));
     let asterisks = inside("*") || (inside("**") && url.contains("**"));
     let underscores = inside("_");
     let tildes = inside("~~") && url.contains("~~");
@@ -481,9 +485,10 @@ pub(super) fn link_destination(
 }
 
 /// Splits what is between the parentheses of a link or image, as written, into
-/// the destination and the title of `url "title"` or `url 'title'`.  Without a
-/// title all of it is the destination.  A destination written in angle
-/// brackets, `<url>`, is returned without them, as in CommonMark.
+/// the destination and the title of `url "title"`, `url 'title'` or
+/// `url (title)`.  Without a title all of it is the destination.  A
+/// destination written in angle brackets, `<url>`, is returned without them,
+/// as in CommonMark.
 pub(super) fn split_destination(written: &str) -> (&str, Option<&str>) {
     let (destination, title) = split_title(written);
     (strip_angle_brackets(destination), title)
@@ -505,27 +510,41 @@ fn strip_angle_brackets(destination: &str) -> &str {
 fn split_title(written: &str) -> (&str, Option<&str>) {
     let whole = (written, None);
     let trimmed = written.trim_end();
-    let Some(quote) = trimmed.chars().last().filter(|&c| matches!(c, '"' | '\'')) else {
+    let Some(last) = trimmed.chars().last() else {
         return whole;
+    };
+    let opener = match last {
+        '"' | '\'' => last,
+        ')' => '(',
+        _ => return whole,
     };
     let close = trimmed.len() - 1;
     if is_escaped(trimmed, close) {
         return whole;
     }
-    // A title holds its own quote only escaped, so it opens at the last bare one.
+    // A title holds its own quote, or a parenthesis, only escaped, so it opens
+    // at the last bare one.
     let Some(open) = trimmed[..close]
-        .rmatch_indices(quote)
+        .rmatch_indices(opener)
         .map(|(at, _)| at)
         .find(|&at| !is_escaped(trimmed, at))
     else {
         return whole;
     };
+    if opener == '(' && has_unescaped(&trimmed[open + 1..close], ')') {
+        return whole;
+    }
     let before = &trimmed[..open];
     let destination = before.trim();
     if destination.is_empty() || !before.ends_with(char::is_whitespace) {
         return whole;
     }
     (destination, Some(&trimmed[open + 1..close]))
+}
+
+/// Whether `text` holds `ch` other than escaped.
+fn has_unescaped(text: &str, ch: char) -> bool {
+    text.match_indices(ch).any(|(at, _)| !is_escaped(text, at))
 }
 
 /// Resolves the backslash escapes of a link destination: as in CommonMark, a

@@ -577,10 +577,23 @@ ADF v1.
 ### Links
 
 `[text](url)` is a link. A title may follow the URL, in double or single
-quotes: `[text](url "title")` sets the link mark's `title`. A quote of the
-title's own kind is written `\"` or `\'`, and an empty title is none. In a URL
-that holds a space followed by a quote, write the quote as `\"`, or it opens a
-title.
+quotes or in parentheses: `[text](url "title")`, `[text](url 'title')` and
+`[text](url (title))` set the link mark's `title`. A quote of the title's own
+kind is written `\"` or `\'`, a parenthesis in a parenthesised title `\(` or
+`\)`, and an empty title is none. In a URL that holds a space followed by a
+quote or a `(`, write it as `\"` or `\(` (and the `)` as `\)`), or it opens a
+title; ADF to JFM conversion does this.
+
+`<scheme:...>` is an autolink, as in CommonMark: `<https://example.com/a>` is
+the text `https://example.com/a`, linked to it. The scheme is an ASCII letter
+followed by 1 to 31 letters, digits, `+`, `.` or `-` (`mailto:`, `tel:` and any
+other scheme count), and the URI holds no space, `<`, `>` or control
+character. A backslash inside it is part of the URI. Unlike a bare
+`https://...` URL, which is a smart link card (see [Smart Link
+Cards](#smart-link-cards)), an autolink is a link. JFM does not read CommonMark's
+email autolinks: write `<user@example.com>` as
+`[user@example.com](mailto:user@example.com)`. Text that starts like an autolink
+is written `\<scheme:` so that it stays text.
 
 A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 `[]()` names nothing, and stays as written.
@@ -641,7 +654,7 @@ their own use, are not carried.
 
 Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
 text with one of these is written as JSON, including a title written as
-`[text](url "title")`. Confluence discards a link's title, and a page write,
+`[text](url "title")` or `[text](url (title))`. Confluence discards a link's title, and a page write,
 create or comment whose body has one warns that it will not be stored.
 
 ### Unsupported Node Handling
@@ -939,8 +952,9 @@ CommonMark, a backslash before ASCII punctuation stands for that character:
 `[x](https://example.com/a\)b)`. A destination may also be written in angle
 brackets, `[x](<https://example.com/p>)`, which are not part of the URL. ADF to
 JFM conversion adds a backslash only where the character would otherwise end
-the destination or the formatting around the link, or before a `<` that starts
-the URL.
+the destination or the formatting around the link, before a `<` that starts
+the URL, and before a quote or the parentheses that a space would make a title
+(`[x](https://example.com/a \(b\))`).
 
 ### Leaf Block Directives
 
@@ -1036,7 +1050,8 @@ hard break is still the paragraph's text.
 What the conversion drops is reported as a warning, which does not stop the
 conversion:
 
-- an image's title (`![alt](url "title")`), which ADF has no place for;
+- an image's title (`![alt](url "title")` or `![alt](url (title))`), which ADF
+  has no place for;
 - the address of an image inside a link, which keeps only its alt text;
 - a link on an inline node that cannot carry one, such as a mention;
 - a `:::tr` row with no cells, which Confluence refuses.
@@ -1475,6 +1490,7 @@ Most are added only where the text would otherwise be read as markup:
 | `:name[` of a known directive    | `\:status[x]`            | Spurious status, card, mention, … |
 | `:name:`                         | `\:name:`                | Emoji shortcode parsing           |
 | `http://` `https://`             | `\http://`               | Auto-link / inlineCard detection  |
+| `<` before `scheme:`             | `\<mailto:`              | Autolink                          |
 | Trailing double-spaces           | `\ ` (last space)        | `hardBreak` misinterpretation     |
 | `\` in text                      | `\\`                     | Silent backslash consumption      |
 | Literal newline in text          | `\n` (two characters)    | Paragraph splitting               |
