@@ -2505,6 +2505,26 @@ fn a_code_block_in_a_nested_list_keeps_its_container_open() {
     report.assert_clean();
 }
 
+/// A list marker that continues an item's text after a hard break opens no
+/// item, so the code under it keeps the item's column and its `:::`.
+#[test]
+fn a_marker_continuing_an_items_text_opens_no_item() {
+    let jfm = ":::panel{type=info}\n- a\\\n  - b\n    ```\n  :::\n    ```\n:::\n";
+    assert_eq!(
+        read(jfm),
+        json!([{"type": "panel", "attrs": {"panelType": "info"}, "content": [
+            {"type": "bulletList", "content": [{"type": "listItem", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "- b"}
+                ]},
+                {"type": "codeBlock", "content": [{"type": "text", "text": ":::"}]}
+            ]}]}
+        ]}])
+    );
+}
+
 /// Lines of code that close, open or end something when they are read as
 /// anything but code.
 const NESTED_CODE_LINES: &[&str] = &[
@@ -2522,15 +2542,25 @@ const NESTED_CODE_LINES: &[&str] = &[
     "",
 ];
 
-/// A list of up to three items, each holding up to three blocks: paragraphs,
-/// code blocks, and lists down to `depth` more levels.
+/// Text after a hard break that is a list marker, a fence or a directive fence
+/// when it is not read as text.
+const AFTER_HARD_BREAK: &[&str] = &["- b", "1. c", "```", "```x", ":::", "x"];
+
+/// A list of up to three items, each holding up to three blocks: paragraphs
+/// (some with a hard break before a line of code's text), code blocks, and
+/// lists down to `depth` more levels.
 fn random_list(rng: &mut Rng, depth: usize) -> AdfNode {
     let items = (0..=rng.below(3))
         .map(|_| {
             let blocks = (0..=rng.below(3))
-                .map(|_| match rng.below(if depth > 0 { 4 } else { 2 }) {
+                .map(|_| match rng.below(if depth > 0 { 5 } else { 3 }) {
                     0 => text_paragraph("p"),
-                    1 => {
+                    1 => AdfNode::paragraph(vec![
+                        AdfNode::text("p"),
+                        AdfNode::hard_break(),
+                        AdfNode::text(rng.pick(AFTER_HARD_BREAK)),
+                    ]),
+                    2 => {
                         let lines = (0..=rng.below(3))
                             .map(|_| *rng.pick(NESTED_CODE_LINES))
                             .collect::<Vec<_>>();
