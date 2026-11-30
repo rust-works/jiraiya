@@ -106,16 +106,43 @@ pub(crate) enum FenceLine {
 /// line of code.
 ///
 /// Fences opened inside list items, at any depth, are followed too, as the
-/// list parser reads them: each list level indents its items' lines two
-/// columns past its marker, whatever the marker's width, so a code block's
-/// lines belong to the innermost item whose column they reach.  A fence that is
+/// list parser reads them: an item's lines start two columns past the column
+/// its marker starts at, whatever the marker's width, so a code block's lines
+/// belong to the innermost item whose column they reach.  Lines that continue a
+/// paragraph after a hard break are text, markers and all.  A fence that is
 /// never closed is treated as plain text, so that a stray fence does not hide
 /// the closing line of the container around it.
 #[derive(Debug, Default)]
 pub(crate) struct FenceScanner {
     /// The column each open list item's lines start at, innermost last.
     items: Vec<usize>,
-    after_hard_break: bool,
+    /// The paragraph the previous line ended with a hard break in, if it did.
+    after_hard_break: Option<HardBreak>,
+}
+
+/// A paragraph whose last line ended with a hard break, which the next line
+/// may continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardBreak {
+    /// The text on a list item's marker line, whose lines start at `column`.
+    /// A line that reaches the column continues it, list markers and all,
+    /// unless it opens a fence.
+    ItemText { column: usize },
+    /// Any other paragraph, starting at `column`.  A line indented two more
+    /// continues it, whatever it holds.
+    Paragraph { column: usize },
+}
+
+impl HardBreak {
+    /// Whether `line`, indented `indent` spaces, is more text of the paragraph.
+    fn continued_by(self, line: &str, indent: usize) -> bool {
+        match self {
+            Self::ItemText { column } => {
+                indent >= column && CodeFence::open_at(line, indent).is_none()
+            }
+            Self::Paragraph { column } => indent >= column + 2,
+        }
+    }
 }
 
 /// A fenced code block found by [`FenceScanner::skip_block`].
@@ -140,7 +167,15 @@ impl FenceScanner {
     ) -> Option<FencedBlock> {
         let line = lines[idx].as_ref();
         let indent = leading_spaces(line);
-        let continues_text = std::mem::take(&mut self.after_hard_break);
+        let ends_in_hard_break =
+            !line.trim().is_empty() && (line.ends_with('\\') || line.ends_with("  "));
+        if let Some(paragraph) = self.after_hard_break.take() {
+            if !line.trim().is_empty() && paragraph.continued_by(line, indent) {
+                // More text: its markers and fences are text too.
+                self.after_hard_break = ends_in_hard_break.then_some(paragraph);
+                return None;
+            }
+        }
 
         let (marker_end, markers) = skip_list_markers(line);
         if !line.trim().is_empty() {
@@ -156,9 +191,7 @@ impl FenceScanner {
         // fence to continue.
         let content_indent = self.items.last().copied();
         let nested = markers > 0 || content_indent.is_some();
-        // An indented line after a hard break is the rest of a paragraph.
-        let is_text_continuation = continues_text && !nested && indent >= 2;
-        if !is_text_continuation && (nested || indent <= MAX_FENCE_INDENT) {
+        if nested || indent <= MAX_FENCE_INDENT {
             if let Some((fence, _)) = CodeFence::open_at(line, marker_end) {
                 let content_indent = content_indent.unwrap_or(0);
                 if let Some(block) = fence.find_end(lines, idx + 1, content_indent) {
@@ -166,7 +199,11 @@ impl FenceScanner {
                 }
             }
         }
-        self.after_hard_break = line.ends_with('\\') || line.ends_with("  ");
+        let paragraph = match content_indent {
+            Some(column) if markers > 0 => HardBreak::ItemText { column },
+            _ => HardBreak::Paragraph { column: indent },
+        };
+        self.after_hard_break = ends_in_hard_break.then_some(paragraph);
         None
     }
 }
@@ -230,6 +267,10 @@ fn skip_list_markers(line: &str) -> (usize, usize) {
     let mut markers = 0;
     loop {
         let rest = &line[offset..];
+        // `- - -` is one item holding the text `- -`, not two.
+        if markers > 0 && is_only_marks(rest) {
+            return (offset, markers);
+        }
         let marker_len =
             if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
                 2
@@ -245,6 +286,15 @@ fn skip_list_markers(line: &str) -> (usize, usize) {
         offset += leading_spaces(&line[offset..]);
         markers += 1;
     }
+}
+
+/// Whether `text` is nothing but dashes or asterisks (more than one of either)
+/// and spaces, which the list parser does not read as a list.
+fn is_only_marks(text: &str) -> bool {
+    b"-*".iter().any(|&mark| {
+        text.bytes().filter(|&b| b == mark).count() > 1
+            && text.bytes().all(|b| b == mark || b.is_ascii_whitespace())
+    })
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -395,6 +445,32 @@ mod tests {
             classify_lines(&lines),
             [Open, Content, Text, Open, Content, Close]
         );
+    }
+
+    /// `- - -` is an item holding `- -`, so the lines under it belong to the
+    /// one item at column 2.
+    #[test]
+    fn a_line_of_dashes_opens_one_item() {
+        let lines = ["- - -", "    ```", "    x", "     ```", "  :::"];
+        assert_eq!(classify_lines(&lines), [Text, Open, Content, Close, Text]);
+    }
+
+    /// After a hard break on a marker line, a line at the item's column is
+    /// more of its text, list marker and all, but a fence is still a fence.
+    #[test]
+    fn a_marker_after_a_hard_break_in_an_items_text_is_text() {
+        let lines = ["- a\\", "  - b", "    ```", "  :::", "    ```"];
+        assert_eq!(classify_lines(&lines), [Text, Text, Open, Content, Close]);
+        let lines = ["- a  ", "  ```", "  :::", "  ```"];
+        assert_eq!(classify_lines(&lines), [Text, Open, Content, Close]);
+    }
+
+    /// A hard break in a later paragraph of an item is continued by a line
+    /// indented two more, whatever it holds.
+    #[test]
+    fn a_fence_after_a_hard_break_in_an_items_paragraph_is_text() {
+        let lines = ["- a", "  p\\", "    ```", "  :::", "  ```"];
+        assert_eq!(classify_lines(&lines), [Text, Text, Text, Text, Text]);
     }
 
     #[test]
