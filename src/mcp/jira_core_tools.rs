@@ -1465,7 +1465,8 @@ impl JiraiyaServer {
                        by the person's account ID (`assignee_account_id`, \
                        `reporter_account_id`), which `jira_write`'s `assignee`, the watcher \
                        tools and `jira_user_get` take; editing `assignee_account_id` reassigns \
-                       the issue on write. A user-valued field in `fields` is a display name \
+                       the issue on write, and editing `reporter_account_id` changes its \
+                       reporter. A user-valued field in `fields` is a display name \
                        in JFM; with `format = \"adf\"` it is Jira's raw user object, which \
                        carries its `accountId`. `fields` adds fields by ID or name \
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
@@ -3375,6 +3376,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_create_document_sets_the_reporter_by_account_id() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string"}},
+                "reporter": {"name": "Reporter", "schema": {"type": "user"}}
+            }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "A task",
+                    "description": adf_paragraph("Body"),
+                    "reporter": {"accountId": "123456:00000000-0000-0000-0000-00000000000b"}
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let document = "---\ntype: jira\nproject: PROJ\nsummary: A task\nreporter: Bob\n\
+            reporter_account_id: 123456:00000000-0000-0000-0000-00000000000b\n---\n\nBody\n";
+        let yaml = run_jira_create(
+            &mock_client(&server.uri()),
+            &jira_create_doc_params(document, None),
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
+        assert!(!yaml.contains("warning"), "{yaml}");
+    }
+
+    #[tokio::test]
     async fn run_jira_create_with_custom_fields_resolves_via_createmeta() {
         // Issue #1052: a custom field passed by human name is resolved to its
         // id via createmeta and shaped for the API ({"value": ...} for an
@@ -3992,6 +4038,67 @@ mod tests {
         let content = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n---\n\nBody\n";
         let report = write_content(&server, content, false).await.unwrap();
         assert!(report.starts_with("Updated PROJ-1.\n"), "{report}");
+    }
+
+    /// A document for PROJ-1 that gives it a reporter by account ID.
+    const REPORTER_DOCUMENT: &str = "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\n\
+        reporter: Bob\nreporter_account_id: 123456:00000000-0000-0000-0000-00000000000b\n---\n\n\
+        Body\n";
+
+    #[tokio::test]
+    async fn run_jira_write_sets_the_reporter_from_reporter_account_id() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "description": adf_paragraph("Body"),
+                    "reporter": {"accountId": "123456:00000000-0000-0000-0000-00000000000b"}
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let preview = write_content(&server, REPORTER_DOCUMENT, true)
+            .await
+            .unwrap();
+        assert!(
+            preview.contains(
+                r#"reporter_account_id: (none) -> "123456:00000000-0000-0000-0000-00000000000b""#
+            ),
+            "{preview}"
+        );
+        let report = write_content(&server, REPORTER_DOCUMENT, false)
+            .await
+            .unwrap();
+        assert!(report.starts_with("Updated PROJ-1.\n"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_names_the_permission_when_the_reporter_is_refused() {
+        let server = MockServer::start().await;
+        mount_write_target(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": [],
+                "errors": {"reporter": "Field 'reporter' cannot be set. It is not on the \
+                                        appropriate screen, or unknown."}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = write_content(&server, REPORTER_DOCUMENT, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs the Modify Reporter project permission"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

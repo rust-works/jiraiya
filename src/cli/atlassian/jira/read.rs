@@ -12,7 +12,8 @@ use crate::cli::atlassian::helpers::{create_client, run_read, run_read_jira_with
 ///
 /// In JFM output, `assignee` and `reporter` are display names, each followed
 /// by the person's account ID (`assignee_account_id`, `reporter_account_id`);
-/// editing `assignee_account_id` reassigns the issue on `jira write`. A
+/// editing `assignee_account_id` reassigns the issue on `jira write`, and
+/// editing `reporter_account_id` changes its reporter. A
 /// user-valued field from `--fields` is a display name in JFM; with
 /// `--format adf` it is Jira's raw user object, which carries its `accountId`.
 #[derive(Parser)]

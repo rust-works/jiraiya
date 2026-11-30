@@ -211,6 +211,7 @@ impl CreateCommand {
             parent: None,
             assignee: None,
             assignee_account_id: None,
+            reporter_account_id: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
             set_fields: BTreeMap::new(),
@@ -247,9 +248,10 @@ where
         // The rest of the input can still be checked offline.
         Some(Err(err)) => {
             let unchecked = match (lookup, names_site) {
-                (true, false) => "the priority, assignee and custom fields were",
+                (true, false) => "the priority, assignee, reporter and custom fields were",
                 (true, true) => {
-                    "the priority, assignee, custom fields and the document's `instance` were"
+                    "the priority, assignee, reporter, custom fields and the document's \
+                     `instance` were"
                 }
                 (false, _) => "the document's `instance` was",
             };
@@ -275,6 +277,7 @@ where
         ("parent", &params.parent),
         ("assignee", &params.assignee),
         ("assignee_account_id", &params.assignee_account_id),
+        ("reporter_account_id", &params.reporter_account_id),
     ] {
         if let Some(value) = value {
             unchecked.insert(name.to_string(), value.clone().into());
@@ -905,6 +908,7 @@ mod tests {
             parent: None,
             assignee: None,
             assignee_account_id: None,
+            reporter_account_id: None,
             custom_scalars: BTreeMap::new(),
             custom_sections: Vec::new(),
             set_fields: BTreeMap::new(),
@@ -1171,6 +1175,40 @@ mod tests {
         params.priority = Some("Major".to_string());
         params.assignee = Some("Alice".to_string());
         params.labels = vec!["a".to_string()];
+
+        run_create(&mock_client(&server.uri()), &params)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_create_sends_the_documents_reporter_by_account_id() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string"}},
+                "reporter": {"name": "Reporter", "schema": {"type": "user"}}
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"reporter": {"accountId": "123456:00000000-0000-0000-0000-00000000000b"}}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut params = sample_params();
+        params.reporter_account_id =
+            Some("123456:00000000-0000-0000-0000-00000000000b".to_string());
 
         run_create(&mock_client(&server.uri()), &params)
             .await
@@ -1597,6 +1635,15 @@ mod tests {
         params.assignee = None;
         params.assignee_account_id =
             Some("123456:00000000-0000-0000-0000-00000000000a".to_string());
+        dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
+            .await
+            .unwrap();
+
+        // A reporter needs the create screen, which cannot be read.
+        params.parent = None;
+        params.priority = None;
+        params.reporter_account_id =
+            Some("123456:00000000-0000-0000-0000-00000000000b".to_string());
         dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
             .await
             .unwrap();

@@ -402,36 +402,7 @@ async fn plan_standard_fields(
         }
     }
 
-    let reporter_changes: Vec<String> = [
-        ("reporter", &wanted.reporter, &current.reporter),
-        (
-            "reporter_account_id",
-            &wanted.reporter_account_id,
-            &current.reporter_account_id,
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(name, requested, existing)| {
-        let requested = requested.as_deref().unwrap_or_default().trim();
-        let existing = existing.as_deref().unwrap_or_default();
-        (!requested.is_empty() && requested != existing).then(|| format!("`{name}`"))
-    })
-    .collect();
-    if !reporter_changes.is_empty() && explicit.contains_key("reporter") {
-        plan.overridden("reporter");
-    } else if !reporter_changes.is_empty() {
-        plan.warnings.push(format!(
-            "{} {} read-only in a document, so the reporter stays {}; set it with `jira write \
-             --reporter <account ID>` (MCP: the `reporter` parameter of `jira_write`)",
-            reporter_changes.join(" and "),
-            if reporter_changes.len() == 1 {
-                "is"
-            } else {
-                "are"
-            },
-            preview_optional(current.reporter.as_deref().unwrap_or_default())
-        ));
-    }
+    plan_reporter(document, current, explicit, plan)?;
 
     if let Some(project) = wanted.project.as_deref().filter(|p| !p.trim().is_empty()) {
         let existing = current.key.rsplit_once('-').map_or("", |(p, _)| p);
@@ -678,6 +649,66 @@ async fn plan_assignee(
     Ok(())
 }
 
+/// Plans the reporter from `reporter_account_id`.
+///
+/// A changed account ID is sent as written, as for the assignee. An emptied
+/// one is taken as absent, so a document cannot clear the reporter. A changed
+/// `reporter` name is never looked up: the reporter need not be a user who can
+/// be assigned the issue, so there is no search to scope it to, and the change
+/// is reported instead.
+fn plan_reporter(
+    document: &JiraDocument,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    plan: &mut FieldPlan,
+) -> Result<()> {
+    let wanted = &document.frontmatter;
+    let name = wanted.reporter.as_deref().unwrap_or_default().trim();
+    let existing = current.reporter.as_deref().unwrap_or_default();
+    let name_changed = !name.is_empty() && name != existing;
+    let id = wanted
+        .reporter_account_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let existing_id = current.reporter_account_id.as_deref().unwrap_or_default();
+    let id_changed = !id.is_empty() && id != existing_id;
+
+    if (id_changed || name_changed) && explicit.contains_key("reporter") {
+        plan.overridden(if id_changed {
+            "reporter_account_id"
+        } else {
+            "reporter"
+        });
+        return Ok(());
+    }
+    if id_changed {
+        check_account_id("reporter_account_id", id)?;
+        if name_changed {
+            plan.warnings.push(
+                "the document's `reporter` was not looked up: its `reporter_account_id` changed \
+                 too, and the reporter is set to that account ID"
+                    .to_string(),
+            );
+        }
+        plan.set(
+            "reporter",
+            "reporter_account_id",
+            serde_json::json!({ "accountId": id }),
+            preview_optional(existing_id),
+            preview_str(id),
+        );
+    } else if name_changed {
+        plan.warnings.push(format!(
+            "`reporter` is not looked up by name, so the reporter stays {}; give the new \
+             reporter's account ID in `reporter_account_id` (find it with `jira user search`, \
+             MCP: `jira_user_search`)",
+            preview_optional(existing)
+        ));
+    }
+    Ok(())
+}
+
 /// Fails unless `id`, the value of the frontmatter key `key`, looks like an
 /// Atlassian account ID: letters, digits, `:`, `-` and `_`, with at least one
 /// digit (`123456:00000000-0000-0000-0000-000000000000`, or the older
@@ -688,10 +719,17 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'));
     if !charset || !id.chars().any(|c| c.is_ascii_digit()) {
+        // Only the assignee is also looked up by its display name.
+        let instead = match key {
+            "assignee_account_id" => {
+                "Give the person's display name in `assignee` and remove `assignee_account_id`, \
+                 or find"
+            }
+            _ => "Find",
+        };
         bail!(
-            "`{key}` {id:?} is not an account ID. Give the person's display name in \
-             `assignee` and remove `{key}`, or find the account ID with `jira user search` \
-             (MCP: `jira_user_search`)"
+            "`{key}` {id:?} is not an account ID. {instead} the account ID with `jira user \
+             search` (MCP: `jira_user_search`)"
         );
     }
     Ok(())
@@ -1743,60 +1781,171 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_changed_reporter_is_reported_and_not_sent() {
+    async fn a_changed_reporter_account_id_sets_the_reporter_without_a_lookup() {
         let server = MockServer::start().await;
-        let doc = document(
-            &format!(
-                "summary: Old summary\nreporter: Bob Example\nreporter_account_id: {BOB_ID}\n"
-            ),
-            "Body\n",
-        );
-        let changed = plan(&server, &doc).await.unwrap();
-        assert!(changed.fields.is_empty(), "{:?}", changed.fields);
-        assert_eq!(
-            changed.warnings,
-            ["`reporter` and `reporter_account_id` are read-only in a document, so the reporter \
-              stays \"Rita Example\"; set it with `jira write --reporter <account ID>` (MCP: \
-              the `reporter` parameter of `jira_write`)"]
-        );
-        // The account ID alone changed.
+        // A read document with only the account ID edited.
         let doc = document(
             &format!(
                 "summary: Old summary\nreporter: Rita Example\nreporter_account_id: {BOB_ID}\n"
             ),
             "Body\n",
         );
-        let changed = plan(&server, &doc).await.unwrap();
-        assert_eq!(changed.warnings.len(), 1, "{:?}", changed.warnings);
-        assert!(
-            changed.warnings[0].starts_with("`reporter_account_id` is read-only"),
-            "{:?}",
-            changed.warnings
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"reporter": {"accountId": BOB_ID}})
         );
-        // An explicit reporter overrides the document's.
-        let explicit = BTreeMap::from([(
-            "reporter".to_string(),
-            serde_json::json!({"accountId": BOB_ID}),
-        )]);
-        let overridden = plan_document_fields(
+        assert_eq!(
+            plan.changes["reporter"].to_string(),
+            format!(r#"reporter_account_id: "{RITA_ID}" -> "{BOB_ID}""#)
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_reporter_account_id_wins_over_a_changed_name_with_a_warning() {
+        let server = MockServer::start().await;
+        let doc = document(
+            &format!("summary: Old summary\nreporter: Carol\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            plan.fields["reporter"],
+            serde_json::json!({"accountId": BOB_ID})
+        );
+        assert_eq!(
+            plan.warnings,
+            [
+                "the document's `reporter` was not looked up: its `reporter_account_id` changed \
+              too, and the reporter is set to that account ID"
+            ]
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_issue_without_a_reporter_gets_one_by_account_id() {
+        let server = MockServer::start().await;
+        let mut no_reporter = issue();
+        no_reporter.reporter = None;
+        no_reporter.reporter_account_id = None;
+        let doc = document(
+            &format!("summary: Old summary\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let plan = plan_document_fields(
             &client(&server.uri()),
             "PROJ-1",
             &on_site(&doc, &server),
-            &issue(),
-            &explicit,
+            &no_reporter,
+            &BTreeMap::new(),
             &mut None,
         )
         .await
         .unwrap();
         assert_eq!(
-            overridden.warnings,
-            ["the document's `reporter` was not applied: an explicitly supplied value overrides \
-              it"]
+            plan.changes["reporter"].to_string(),
+            format!(r#"reporter_account_id: (none) -> "{BOB_ID}""#)
         );
-        // An emptied reporter is not a change either.
-        let doc = document("summary: Old summary\nreporter: ''\n", "Body\n");
-        let emptied = plan(&server, &doc).await.unwrap();
-        assert!(emptied.warnings.is_empty(), "{:?}", emptied.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_changed_reporter_name_alone_is_reported_and_not_sent() {
+        let server = MockServer::start().await;
+        for id in [format!("reporter_account_id: {RITA_ID}\n"), String::new()] {
+            let doc = document(
+                &format!("summary: Old summary\nreporter: Bob Example\n{id}"),
+                "Body\n",
+            );
+            let plan = plan(&server, &doc).await.unwrap();
+            assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+            assert_eq!(
+                plan.warnings,
+                [
+                    "`reporter` is not looked up by name, so the reporter stays \"Rita Example\"; \
+                  give the new reporter's account ID in `reporter_account_id` (find it with \
+                  `jira user search`, MCP: `jira_user_search`)"
+                ]
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_or_emptied_reporter_is_not_a_change() {
+        let server = MockServer::start().await;
+        for lines in [
+            format!("reporter: Rita Example\nreporter_account_id: {RITA_ID}\n"),
+            "reporter: ''\nreporter_account_id: ''\n".to_string(),
+            "reporter:\nreporter_account_id:\n".to_string(),
+            format!("reporter_account_id: '  {RITA_ID}  '\n"),
+        ] {
+            let doc = document(&format!("summary: Old summary\n{lines}"), "Body\n");
+            let plan = plan(&server, &doc).await.unwrap();
+            assert!(plan.fields.is_empty(), "{lines:?}: {:?}", plan.fields);
+            assert!(plan.warnings.is_empty(), "{lines:?}: {:?}", plan.warnings);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_reporter_overrides_the_document() {
+        let server = MockServer::start().await;
+        let explicit = BTreeMap::from([(
+            "reporter".to_string(),
+            serde_json::json!({"accountId": ALICE_ID}),
+        )]);
+        for (lines, overridden) in [
+            (
+                format!("reporter: Carol\nreporter_account_id: {BOB_ID}\n"),
+                "reporter_account_id",
+            ),
+            ("reporter: Carol\n".to_string(), "reporter"),
+        ] {
+            let doc = document(&format!("summary: Old summary\n{lines}"), "Body\n");
+            let plan = plan_document_fields(
+                &client(&server.uri()),
+                "PROJ-1",
+                &on_site(&doc, &server),
+                &issue(),
+                &explicit,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                plan.fields["reporter"],
+                serde_json::json!({"accountId": ALICE_ID})
+            );
+            assert_eq!(
+                plan.warnings,
+                [format!(
+                    "the document's `{overridden}` was not applied: an explicitly supplied value \
+                     overrides it"
+                )]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reporter_account_id_that_is_not_one_is_refused_before_any_request() {
+        let server = MockServer::start().await;
+        for id in ["Bob Example", "Bob", "bob@example.com"] {
+            let doc = document(
+                &format!("summary: Old summary\nreporter_account_id: {id}\n"),
+                "Body\n",
+            );
+            let err = plan(&server, &doc).await.unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "`reporter_account_id` {id:?} is not an account ID. Find the account ID with \
+                     `jira user search` (MCP: `jira_user_search`)"
+                )
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
