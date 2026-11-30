@@ -5119,8 +5119,10 @@ impl ConfluenceApi {
     /// case, and compares the titles found again, so that a looser CQL match
     /// is not taken for a clash.
     ///
-    /// The search index can lag a folder made a moment ago. A create then
-    /// still meets Confluence's own refusal.
+    /// The search index lags a folder created or restored in the last
+    /// half-minute or so (15 to 25 seconds when tried), and the search misses
+    /// it. A create then still meets Confluence's own refusal; a restore does
+    /// not, and would make the duplicate.
     async fn folder_title_holder(
         &self,
         space_key: &str,
