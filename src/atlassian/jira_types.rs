@@ -258,6 +258,20 @@ pub struct JiraWatcherList {
     pub watch_count: u32,
 }
 
+/// Result from `GET /rest/api/3/issue/{key}/votes`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraVotes {
+    /// Total number of votes on the issue.
+    pub votes: u32,
+
+    /// Whether the current user has voted for the issue.
+    pub has_voted: bool,
+
+    /// The voters, which Jira lists only to users allowed to see them; it may
+    /// be shorter than `votes`.
+    pub voters: Vec<JiraUser>,
+}
+
 /// What `POST /rest/api/3/issue/{key}/remotelink` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JiraRemoteLinkWrite {

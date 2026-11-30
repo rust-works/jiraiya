@@ -51,8 +51,8 @@ use crate::atlassian::jira_types::{
     JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
     JiraVersionDetails, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse,
     JiraVersionRelease, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
-    JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse,
-    RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
+    JiraWorklogResponse, RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -640,6 +640,34 @@ fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
          watchers of {key} were not changed. An account ID is not a name or an email address: \
          `jira user search` (MCP: `jira_user_search`) finds one"
     )
+}
+
+/// The Jira site option that turns issue voting on.
+const VOTING_OPTION: &str = "the \"Allow users to vote on issues\" option";
+
+/// The explanation of a vote change Jira refused with a 404, which it
+/// answers for a resolved issue and when voting is turned off. `verb` is
+/// `add` or `withdraw`.
+fn vote_refused(key: &str, verb: &str) -> String {
+    format!(
+        "Jira refused to {verb} your vote on {key}. It refuses to change a vote on a resolved \
+         issue, and every vote when voting is turned off for the site ({VOTING_OPTION}); Jira \
+         Server and Data Center also refuse a vote on an issue you reported"
+    )
+}
+
+/// Adds `explanation` to a 404 from Jira's votes API, whose own message does
+/// not always say why; other errors are returned unchanged.
+fn with_vote_hint(err: anyhow::Error, explanation: String) -> anyhow::Error {
+    let not_found = matches!(
+        err.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 404, .. })
+    );
+    if not_found {
+        err.context(explanation)
+    } else {
+        err
+    }
 }
 
 /// A comment as the CLI and MCP report it, from Jira's comment object.
@@ -10681,6 +10709,287 @@ mod tests {
         assert!(err.to_string().contains("404"));
     }
 
+    // ── votes ──────────────────────────────────────────────────────
+
+    const VOTES_PATH: &str = "/rest/api/3/issue/PROJ-1/votes";
+
+    /// Answers `GET .../PROJ-1/votes` with `votes` and `hasVoted`.
+    async fn mount_votes(server: &wiremock::MockServer, votes: u32, has_voted: bool) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "votes": votes,
+                    "hasVoted": has_voted,
+                    "voters": []
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Answers `method` on the votes endpoint with `status` and `body`,
+    /// `expected` times.
+    async fn mount_vote_write(
+        server: &wiremock::MockServer,
+        method: &str,
+        status: u16,
+        body: &str,
+        expected: u64,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method(method))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .expect(expected)
+            .mount(server)
+            .await;
+    }
+
+    fn vote_client(server: &wiremock::MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_votes_reads_count_flag_and_voters() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "self": "https://example.atlassian.net/rest/api/3/issue/PROJ-1/votes",
+                    "votes": 3,
+                    "hasVoted": true,
+                    "voters": [
+                        {"accountId": "abc", "displayName": "Alice", "active": true},
+                        {"accountId": "no-name"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let votes = vote_client(&server).get_votes("PROJ-1").await.unwrap();
+        assert_eq!(votes.votes, 3);
+        assert!(votes.has_voted);
+        // A voter Jira sends without a display name is skipped, not an error.
+        assert_eq!(votes.voters.len(), 1);
+        assert_eq!(votes.voters[0].account_id, "abc");
+    }
+
+    #[tokio::test]
+    async fn get_votes_defaults_missing_fields() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let votes = vote_client(&server).get_votes("PROJ-1").await.unwrap();
+        assert_eq!(votes.votes, 0);
+        assert!(!votes.has_voted);
+        assert!(votes.voters.is_empty());
+    }
+
+    /// A 404 names voting being turned off as a cause, and keeps Jira's own
+    /// message.
+    #[tokio::test]
+    async fn get_votes_explains_a_404() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string(
+                r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."],"errors":{}}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let err = vote_client(&server).get_votes("PROJ-1").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Jira could not read the votes on PROJ-1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Allow users to vote on issues"),
+            "{message}"
+        );
+        assert!(message.contains("Issue does not exist"), "{message}");
+    }
+
+    /// Errors other than a 404 are not given the voting explanation.
+    #[tokio::test]
+    async fn get_votes_keeps_other_errors_unchanged() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let err = vote_client(&server).get_votes("PROJ-1").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("500"), "{message}");
+        assert!(!message.contains("vote"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn get_votes_rejects_a_bad_key_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let err = vote_client(&server).get_votes("../x").await.unwrap_err();
+        assert!(err.to_string().contains("issue key"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_votes_fails_on_a_body_that_is_not_json() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(VOTES_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let err = vote_client(&server).get_votes("PROJ-1").await.unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to parse votes response"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_vote_posts_to_the_votes_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        mount_vote_write(&server, "POST", 204, "", 1).await;
+        vote_client(&server).add_vote("PROJ-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_vote_explains_a_refusal() {
+        let server = wiremock::MockServer::start().await;
+        mount_vote_write(
+            &server,
+            "POST",
+            404,
+            r#"{"errorMessages":["You cannot vote or change your vote on resolved issues."],"errors":{}}"#,
+            1,
+        )
+        .await;
+        let err = vote_client(&server).add_vote("PROJ-1").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Jira refused to add your vote on PROJ-1"),
+            "{message}"
+        );
+        assert!(message.contains("resolved issues"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn remove_vote_deletes_on_the_votes_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        mount_vote_write(&server, "DELETE", 204, "", 1).await;
+        vote_client(&server).remove_vote("PROJ-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_vote_explains_a_refusal() {
+        let server = wiremock::MockServer::start().await;
+        mount_vote_write(&server, "DELETE", 404, "{}", 1).await;
+        let err = vote_client(&server)
+            .remove_vote("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Jira refused to withdraw your vote on PROJ-1"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_vote_if_absent_votes_when_not_voted() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 0, false).await;
+        mount_vote_write(&server, "POST", 204, "", 1).await;
+        assert!(vote_client(&server)
+            .add_vote_if_absent("PROJ-1")
+            .await
+            .unwrap());
+    }
+
+    /// Jira answers a repeated vote with success; nothing is sent.
+    #[tokio::test]
+    async fn add_vote_if_absent_sends_nothing_when_already_voted() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        mount_vote_write(&server, "POST", 204, "", 0).await;
+        assert!(!vote_client(&server)
+            .add_vote_if_absent("PROJ-1")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn add_vote_if_absent_propagates_errors() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 0, false).await;
+        mount_vote_write(&server, "POST", 404, "{}", 1).await;
+        let err = vote_client(&server)
+            .add_vote_if_absent("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Jira refused to add your vote"));
+
+        let server = wiremock::MockServer::start().await;
+        let err = vote_client(&server)
+            .add_vote_if_absent("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Jira could not read the votes"));
+    }
+
+    #[tokio::test]
+    async fn remove_vote_if_present_withdraws_a_vote() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 2, true).await;
+        mount_vote_write(&server, "DELETE", 204, "", 1).await;
+        assert!(vote_client(&server)
+            .remove_vote_if_present("PROJ-1")
+            .await
+            .unwrap());
+    }
+
+    /// Jira answers the withdrawal of a vote that is not there with success;
+    /// nothing is sent.
+    #[tokio::test]
+    async fn remove_vote_if_present_sends_nothing_without_a_vote() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 2, false).await;
+        mount_vote_write(&server, "DELETE", 204, "", 0).await;
+        assert!(!vote_client(&server)
+            .remove_vote_if_present("PROJ-1")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn remove_vote_if_present_propagates_errors() {
+        let server = wiremock::MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        mount_vote_write(&server, "DELETE", 404, "{}", 1).await;
+        let err = vote_client(&server)
+            .remove_vote_if_present("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Jira refused to withdraw your vote"));
+
+        let server = wiremock::MockServer::start().await;
+        let err = vote_client(&server)
+            .remove_vote_if_present("PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Jira could not read the votes"));
+    }
+
     #[tokio::test]
     async fn get_myself_success() {
         let server = wiremock::MockServer::start().await;
@@ -16531,6 +16840,88 @@ impl AtlassianClient {
             return unknown_watcher_account(key, account_id);
         }
         err
+    }
+
+    /// Reads the votes on a JIRA issue: the count, whether the current user
+    /// has voted, and the voters the caller may see.
+    pub async fn get_votes(&self, key: &str) -> Result<JiraVotes> {
+        let url = format!("{}/votes", self.issue_url(key)?);
+        let response = Self::ensure_success(self.get_json(&url).await?)
+            .await
+            .map_err(|err| {
+                with_vote_hint(
+                    err,
+                    format!(
+                        "Jira could not read the votes on {key}: the issue does not exist or \
+                         you may not see it, or voting is turned off for the site ({VOTING_OPTION})"
+                    ),
+                )
+            })?;
+        let json: serde_json::Value =
+            Self::parse_json(response, "Failed to parse votes response").await?;
+
+        let voters = json["voters"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<JiraUser>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(JiraVotes {
+            votes: json["votes"].as_u64().unwrap_or(0) as u32,
+            has_voted: json["hasVoted"].as_bool().unwrap_or(false),
+            voters,
+        })
+    }
+
+    /// Adds the current user's vote to a JIRA issue. Jira answers success
+    /// when the user has already voted.
+    pub async fn add_vote(&self, key: &str) -> Result<()> {
+        let url = format!("{}/votes", self.issue_url(key)?);
+        let response = self.post_json(&url, &serde_json::json!({})).await?;
+        Self::ensure_success(response)
+            .await
+            .map_err(|err| with_vote_hint(err, vote_refused(key, "add")))?;
+        Ok(())
+    }
+
+    /// Withdraws the current user's vote from a JIRA issue. Jira answers
+    /// success when the user has not voted.
+    pub async fn remove_vote(&self, key: &str) -> Result<()> {
+        let url = format!("{}/votes", self.issue_url(key)?);
+        let response = self.delete(&url).await?;
+        Self::ensure_success(response)
+            .await
+            .map_err(|err| with_vote_hint(err, vote_refused(key, "withdraw")))?;
+        Ok(())
+    }
+
+    /// Adds the current user's vote unless it is already there, and returns
+    /// whether the votes changed.
+    ///
+    /// Jira answers a repeated vote with success, so `hasVoted` is read first
+    /// and nothing is sent when it is already set.
+    pub async fn add_vote_if_absent(&self, key: &str) -> Result<bool> {
+        if self.get_votes(key).await?.has_voted {
+            return Ok(false);
+        }
+        self.add_vote(key).await?;
+        Ok(true)
+    }
+
+    /// Withdraws the current user's vote if there is one, and returns whether
+    /// the votes changed.
+    ///
+    /// Jira answers the withdrawal of a vote that is not there with success,
+    /// so `hasVoted` is read first and nothing is sent when it is not set.
+    pub async fn remove_vote_if_present(&self, key: &str) -> Result<bool> {
+        if !self.get_votes(key).await?.has_voted {
+            return Ok(false);
+        }
+        self.remove_vote(key).await?;
+        Ok(true)
     }
 
     /// Whether Jira knows an account ID (`GET /rest/api/3/user?accountId=`):
