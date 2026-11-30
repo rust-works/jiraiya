@@ -54,6 +54,9 @@ impl WorklogCommand {
 }
 
 /// Lists worklogs on a JIRA issue.
+///
+/// The table names each worklog's author; JSON and YAML output give the
+/// display name (`author`) and the account ID (`author_account_id`).
 #[derive(Parser)]
 pub struct ListCommand {
     /// JIRA issue key (e.g., PROJ-123).
@@ -694,6 +697,7 @@ mod tests {
         JiraWorklog {
             id: id.to_string(),
             author: author.to_string(),
+            author_account_id: None,
             time_spent: time_spent.to_string(),
             time_spent_seconds: seconds,
             started: started.to_string(),
@@ -898,7 +902,10 @@ mod tests {
                     "worklogs": [
                         {
                             "id": "10001",
-                            "author": {"displayName": "Alice"},
+                            "author": {
+                                "displayName": "Alice",
+                                "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                            },
                             "timeSpent": "2h",
                             "timeSpentSeconds": 7200,
                             "started": "2026-04-16T09:00:00.000+0000",
@@ -971,6 +978,16 @@ mod tests {
         let (out, warnings) = list_worklogs(&server, OutputFormat::Json).await;
         let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
         let unrendered = &listed["worklogs"][0];
+        // Issue #361: each author comes with their account ID; the table
+        // (above) does not show it.
+        assert_eq!(
+            unrendered["author_account_id"],
+            "123456:00000000-0000-0000-0000-00000000000a"
+        );
+        assert!(
+            listed["worklogs"][1]["author_account_id"].is_null(),
+            "{out}"
+        );
         assert!(unrendered.get("comment").is_none(), "{out}");
         assert!(unrendered["comment_unrendered"]
             .as_str()

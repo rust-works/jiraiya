@@ -1643,6 +1643,9 @@ pub struct JiraWorklog {
     pub id: String,
     /// Author display name.
     pub author: String,
+    /// Author account ID, when Jira gives one (not for an anonymous or
+    /// deleted author).
+    pub author_account_id: Option<String>,
     /// Time spent in human-readable format (e.g., "2h 30m").
     pub time_spent: String,
     /// Time spent in seconds.

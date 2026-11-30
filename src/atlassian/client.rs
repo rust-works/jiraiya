@@ -12723,7 +12723,10 @@ mod tests {
             "worklogs": [
                 {
                     "id": "100",
-                    "author": {"displayName": "Alice"},
+                    "author": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
                     "timeSpent": "2h",
                     "timeSpentSeconds": 7200,
                     "started": "2026-04-16T09:00:00.000+0000",
@@ -12757,6 +12760,12 @@ mod tests {
         assert_eq!(result.total, 2);
         assert_eq!(result.worklogs.len(), 2);
         assert_eq!(result.worklogs[0].author, "Alice");
+        // Issue #361: the author comes with their account ID, when Jira gives one.
+        assert_eq!(
+            result.worklogs[0].author_account_id.as_deref(),
+            Some("123456:00000000-0000-0000-0000-00000000000a")
+        );
+        assert_eq!(result.worklogs[1].author_account_id, None);
         assert_eq!(result.worklogs[0].time_spent, "2h");
         assert_eq!(result.worklogs[0].time_spent_seconds, 7200);
         assert_eq!(
@@ -15007,9 +15016,11 @@ impl AtlassianClient {
                 )
             }
         };
+        let (author, author_account_id) = author_names(w.author);
         JiraWorklog {
             id: w.id,
-            author: w.author.and_then(|a| a.display_name).unwrap_or_default(),
+            author,
+            author_account_id,
             time_spent: w.time_spent.unwrap_or_default(),
             time_spent_seconds: w.time_spent_seconds,
             started: w.started.unwrap_or_default(),

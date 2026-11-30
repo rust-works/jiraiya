@@ -2042,7 +2042,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Resolve one or more Atlassian `account_id`s (for example an \
                        `assignee_account_id` from `jira_read`, an `author_account_id` from \
-                       `jira_comment` or `jira_changelog`, or `jira_watcher_list`) to user \
+                       `jira_comment`, `jira_changelog` or `jira_worklog_list`, or \
+                       `jira_watcher_list`) to user \
                        records — the reverse of `jira_user_search`. Returns YAML with one entry \
                        per requested ID: `account_id`, `display_name`, `email_address` (often \
                        redacted by GDPR), `active`, and `account_type`. Pass every ID you need \
