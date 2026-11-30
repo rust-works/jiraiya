@@ -837,6 +837,8 @@ Each command reads the page first. `--dry-run` says what it would do, and
 jiraiya confluence blog list --space ENG                  # every space's without --space
 jiraiya confluence blog list --space ENG --status trashed --sort -created-date
 jiraiya confluence blog read 23456789 --out-file post.md
+jiraiya confluence blog read 23456789 --version 2          # an older version
+jiraiya confluence blog edit 23456789                     # in your editor
 jiraiya confluence blog write 23456789 post.md --dry-run
 jiraiya confluence blog write 23456789 post.md            # asks first
 jiraiya confluence blog create post.md --space ENG --title "Release notes"
@@ -853,8 +855,22 @@ the same way. A blog post has no parent page: `blog create` refuses a document
 with a `parent_id`. `blog list` cannot list drafts. A draft blog post that has
 never been published is discarded with `blog delete --draft`, as a draft page
 is with `delete --draft`: it is deleted permanently, and `blog delete` without
-`--draft` refuses it. Comments, labels, attachments and history for blog posts
-are not supported yet.
+`--draft` refuses it.
+
+The history, comment and label commands take `--blog` to work on a blog post
+instead of a page; `attachment list` finds a blog post's attachments by itself:
+
+```bash
+jiraiya confluence history 23456789 --blog
+jiraiya confluence comment list 23456789 --blog
+jiraiya confluence comment add 23456789 note.md --blog
+jiraiya confluence comment add-inline 23456789 note.md --blog --anchor-text "release"
+jiraiya confluence label add 23456789 --blog --labels news
+```
+
+Replies, edits, deletes, `resolve` and `reopen` take a comment ID, so they need
+no `--blog`. `compare`, `restore`, `comment audit`, `comment reanchor` and
+`download` work on pages only.
 
 ### Searching
 
@@ -911,6 +927,7 @@ drafts.
 jiraiya confluence history 12345678
 jiraiya confluence history 12345678 --since 5                      # version 5 onwards
 jiraiya confluence history 12345678 --since 2027-01-01T00:00:00Z
+jiraiya confluence history 23456789 --blog                         # a blog post
 ```
 
 `confluence compare` compares two versions section by section (headings divide
@@ -967,7 +984,8 @@ version of the page can be selected; the whole history is listed to find it.
 
 ### Comments
 
-Pages have footer comments and inline comments, which are anchored to text.
+Pages and blog posts have footer comments and inline comments, which are
+anchored to text. `list`, `add` and `add-inline` take `--blog` for a blog post.
 
 ```bash
 jiraiya confluence comment list 12345678                   # --kind footer|inline|all
@@ -1022,6 +1040,7 @@ text, so that the comments stay attached.
 jiraiya confluence label list 12345678
 jiraiya confluence label add 12345678 --labels architecture,reviewed
 jiraiya confluence label remove 12345678 --labels draft
+jiraiya confluence label list 23456789 --blog              # a blog post
 
 jiraiya confluence watcher status 12345678                 # you, or --account-id ID
 jiraiya confluence watcher add 12345678
