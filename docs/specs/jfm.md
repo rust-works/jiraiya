@@ -445,10 +445,13 @@ frontmatter value was ignored.
 ### Issue Keys
 
 An issue key is a project key, a hyphen and a number (`PROJ-123`). jiraiya
-does not check the shape of a key itself: it passes the key to Jira as written,
-so whatever Jira accepts works, including a key in any letter case
-(`proj-123`) and the issue's numeric ID (`123456`). The `key` that `jira read`
-writes into the frontmatter is the issue's key as Jira reports it.
+does not check the shape of a key itself. A command that takes an issue key as
+an argument or parameter (`jira read PROJ-123`, the `key` of an MCP tool)
+passes it to Jira as written, so whatever Jira accepts works there, including a
+key in any letter case (`proj-123`) and the issue's numeric ID (`123456`). The
+`key` that `jira read` writes into the frontmatter is the issue's key as Jira
+reports it; when `jira create` has no `project`, it takes the project from the
+part of the frontmatter `key` before the first hyphen.
 
 ### Parsing Rules
 

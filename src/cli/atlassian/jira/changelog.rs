@@ -13,8 +13,7 @@ use crate::cli::atlassian::helpers::create_client;
 
 /// Shows change history for one or more JIRA issues.
 ///
-/// Change authors are returned as Atlassian account IDs — resolve them to
-/// display names with `jiraiya jira user get`. The help shown for the command
+/// Change authors are display names, not account IDs. The help shown for the command
 /// is the `Changelog` variant's, in `jira.rs`.
 #[derive(Parser)]
 pub struct ChangelogCommand {

@@ -839,8 +839,8 @@ jiraiya jira user get --account-id ACCOUNT_ID           # repeat for several
 ```
 
 Jira matches the query against the start of each word of a display name
-(`al` finds "Alice Smith", `lic` does not) and against email addresses; it is
-not a substring search on the name.
+(`al` finds "Alice Smith", `lic` does not), and a full email address also finds
+its user; it is not a substring search on the name.
 
 ### History and development information
 

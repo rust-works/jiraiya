@@ -3109,7 +3109,7 @@ Searches JIRA users by the start of a word in their display name, or by email (m
 Usage: search [OPTIONS] --query <QUERY>
 
 Options:
-      --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not) and against email addresses; it is not a general substring search
+      --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not); a full email address also finds its user. It is not a general substring search
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')

@@ -40,8 +40,8 @@ impl UserCommand {
 #[derive(Parser)]
 pub struct UserSearchCommand {
     /// Search text. Jira matches it against the start of each word of a display
-    /// name (`al` finds "Alice Smith", `lic` does not) and against email
-    /// addresses; it is not a general substring search.
+    /// name (`al` finds "Alice Smith", `lic` does not); a full email address
+    /// also finds its user. It is not a general substring search.
     #[arg(long)]
     pub query: String,
 
