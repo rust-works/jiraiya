@@ -13,7 +13,7 @@ use rmcp::{
 use serde::Deserialize;
 
 use super::error::tool_error;
-use super::jira_filter_share_tools::{share_specs, FilterShareTarget};
+use super::jira_filter_share_tools::{share_specs, FilterShareTarget, TargetList};
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
@@ -162,8 +162,8 @@ pub(crate) async fn filter_create_yaml(
     client: &AtlassianClient,
     params: &FilterCreateParams,
 ) -> Result<String> {
-    let shares = share_specs("share", Some(&params.share))?.unwrap_or_default();
-    let editors = share_specs("editors", Some(&params.editors))?.unwrap_or_default();
+    let shares = share_specs(TargetList::Share, Some(&params.share))?.unwrap_or_default();
+    let editors = share_specs(TargetList::Editors, Some(&params.editors))?.unwrap_or_default();
     let filter = client
         .create_filter(
             &params.name,
@@ -182,8 +182,8 @@ pub(crate) async fn filter_update_yaml(
     params: FilterUpdateParams,
 ) -> Result<String> {
     let update = FilterUpdate {
-        share_permissions: share_specs("share", params.share.as_deref())?,
-        edit_permissions: share_specs("editors", params.editors.as_deref())?,
+        share_permissions: share_specs(TargetList::Share, params.share.as_deref())?,
+        edit_permissions: share_specs(TargetList::Editors, params.editors.as_deref())?,
         name: params.name,
         jql: params.jql,
         description: params.description,

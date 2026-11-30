@@ -169,17 +169,19 @@ impl std::str::FromStr for FilterShareSpec {
     /// group name or account ID may hold more.
     fn from_str(spec: &str) -> std::result::Result<Self, Self::Err> {
         let bad = || format!("Invalid share target {spec:?}: use {SHARE_SPEC_FORMS}.");
+        let spec = spec.trim();
         match spec {
             "authenticated" => return Ok(Self::Authenticated),
             "global" => return Ok(Self::Global),
             _ => {}
         }
         let (kind, value) = spec.split_once(':').ok_or_else(bad)?;
+        let value = value.trim();
         if value.is_empty() {
             return Err(bad());
         }
-        match kind {
-            "project" => match value.split_once(':') {
+        match kind.trim() {
+            "project" => match value.split_once(':').map(|(p, r)| (p.trim(), r.trim())) {
                 None => Ok(Self::Project {
                     project: value.to_string(),
                     role: None,
@@ -455,8 +457,13 @@ impl FilterSharePermission {
                     project_id: project_id.clone(),
                     role_id: role_id.clone(),
                 }),
-                (Some(project_id), None) => Some(ResolvedShare::Project(project_id.clone())),
-                (None, _) => None,
+                // A role named without its ID must not widen to the project.
+                (Some(project_id), None)
+                    if self.share_type == "project" && self.role_name.is_none() =>
+                {
+                    Some(ResolvedShare::Project(project_id.clone()))
+                }
+                _ => None,
             },
             "group" => self
                 .group_id
@@ -665,12 +672,19 @@ impl AtlassianClient {
 
     /// Lists who besides its owner can edit a filter: the `editPermissions`
     /// of `GET /rest/api/3/filter/{id}`, which `GET .../permission` leaves
-    /// out.
+    /// out. Fails when the response has no `editPermissions` at all, since
+    /// writing back a list that was never read would drop every editor.
     pub async fn get_filter_edit_permissions(&self, filter_id: &str) -> Result<FilterShareList> {
         let filter = self.get_filter(filter_id).await?;
+        let permissions = filter.edit_permissions.ok_or_else(|| {
+            anyhow!(
+                "Jira did not return filter {filter_id}'s edit permissions, so jiraiya cannot \
+                 read or change them."
+            )
+        })?;
         Ok(FilterShareList {
             filter_id: filter_id.to_string(),
-            permissions: filter.edit_permissions.unwrap_or_default(),
+            permissions,
         })
     }
 
@@ -696,8 +710,10 @@ impl AtlassianClient {
 
     /// Lets `spec` edit a filter, keeping its other edit permissions, and
     /// returns them all. Jira has no endpoint for one edit permission, so
-    /// this reads the filter's list and writes it back with `spec` added.
-    /// Every logged-in user and everyone are refused before any request.
+    /// this reads the filter's list and writes it back with `spec` added (Jira
+    /// folds a duplicate into one). The read and the write are not atomic: an
+    /// edit permission another client adds between them is lost. Every
+    /// logged-in user and everyone are refused before any request.
     pub async fn add_filter_edit_permission(
         &self,
         filter_id: &str,
@@ -1395,6 +1411,11 @@ pub(crate) mod tests {
             ),
             ("project:PROJ:Role: two", project("PROJ", Some("Role: two"))),
             (
+                " project : PROJ : Developers ",
+                project("PROJ", Some("Developers")),
+            ),
+            ("group: devs", FilterShareSpec::Group("devs".to_string())),
+            (
                 "group:jira:devs",
                 FilterShareSpec::Group("jira:devs".to_string()),
             ),
@@ -1420,6 +1441,8 @@ pub(crate) mod tests {
             "project::Developers",
             "project:PROJ:",
             "group:",
+            "group:  ",
+            "project: :Developers",
             "team:x",
             "Authenticated",
         ] {
@@ -1523,8 +1546,20 @@ pub(crate) mod tests {
 
     #[test]
     fn resolved_refuses_a_permission_without_its_ids() {
-        for share_type in ["project", "group", "user", "project-unknown"] {
-            let err = permission(share_type).resolved().unwrap_err();
+        let mut role_without_id = permission("project");
+        role_without_id.project_id = Some("10001".to_string());
+        role_without_id.role_name = Some("Developers".to_string());
+        let mut legacy_role_without_id = permission("projectRole");
+        legacy_role_without_id.project_id = Some("10001".to_string());
+        for permission in [
+            permission("project"),
+            permission("group"),
+            permission("user"),
+            permission("project-unknown"),
+            role_without_id,
+            legacy_role_without_id,
+        ] {
+            let err = permission.resolved().unwrap_err();
             assert!(
                 err.to_string().starts_with("permission 1 (")
                     && err
@@ -1590,7 +1625,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn get_filter_edit_permissions_without_the_field_is_empty() {
+    async fn get_filter_edit_permissions_without_the_field_fails() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/filter/10000"))
@@ -1600,11 +1635,15 @@ pub(crate) mod tests {
             )
             .mount(&server)
             .await;
-        let list = client(&server)
+        let err = client(&server)
             .get_filter_edit_permissions("10000")
             .await
-            .unwrap();
-        assert!(list.permissions.is_empty());
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Jira did not return filter 10000's edit permissions, so jiraiya cannot read or \
+             change them."
+        );
     }
 
     #[tokio::test]
