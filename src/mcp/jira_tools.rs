@@ -306,8 +306,8 @@ pub struct BoardListParams {
     /// located in another project whose filter covers this one.
     #[serde(default)]
     pub project: Option<String>,
-    /// Filter by board type: `scrum`, `kanban`, or a comma-separated list
-    /// (e.g. `scrum,kanban`).
+    /// Filter by board type: `scrum`, `kanban`, `simple`, or a
+    /// comma-separated list (e.g. `scrum,kanban`). Any other type is an error.
     #[serde(default)]
     pub board_type: Option<String>,
     /// Maximum number of boards to return. `0` means unlimited (default 50).
@@ -334,17 +334,29 @@ pub struct BoardIssuesParams {
     pub fields: Option<Vec<String>>,
 }
 
+/// The board types Jira's board list accepts; it rejects any other value
+/// with "Illegal value … for param type".
+const BOARD_TYPES: [&str; 3] = ["scrum", "kanban", "simple"];
+
 /// Splits a `board_type` filter on commas, as `jira board list --type` does,
-/// trimming each item and dropping empty ones.
-fn board_types(board_type: Option<&str>) -> Vec<&str> {
-    board_type
-        .map(|t| {
-            t.split(',')
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+/// trimming each item, dropping empty ones and lowercasing the rest (Jira
+/// matches types case-insensitively). A type Jira would reject is an error
+/// here too, so a call served from the cache treats it as Jira does.
+fn board_types(board_type: Option<&str>) -> Result<Vec<String>> {
+    let types: Vec<String> = board_type
+        .into_iter()
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if let Some(bad) = types.iter().find(|t| !BOARD_TYPES.contains(&t.as_str())) {
+        anyhow::bail!(
+            "Unknown board type `{bad}`: expected {} (or a comma-separated list)",
+            BOARD_TYPES.map(|t| format!("`{t}`")).join(", ")
+        );
+    }
+    Ok(types)
 }
 
 /// Lists boards as `jira board list` does.
@@ -361,7 +373,7 @@ pub(crate) async fn board_list_yaml(
     board_type: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let types = board_types(board_type);
+    let types = board_types(board_type)?;
     let view = if let Some(project) = project {
         let types = (!types.is_empty()).then(|| types.join(","));
         client
@@ -377,7 +389,9 @@ pub(crate) async fn board_list_yaml(
         let matching: Vec<&AgileBoard> = cached
             .boards
             .iter()
-            .filter(|b| types.is_empty() || types.contains(&b.board_type.as_str()))
+            .filter(|b| {
+                types.is_empty() || types.iter().any(|t| b.board_type.eq_ignore_ascii_case(t))
+            })
             .collect();
         let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
         let has_more = matching.len() > effective_limit;
@@ -2226,8 +2240,9 @@ impl JiraiyaServer {
     #[tool(
         description = "List JIRA agile boards, optionally only those relevant to a project (key \
                        or ID; Jira's `projectKeyOrId`, which includes boards located elsewhere \
-                       whose filter covers the project) and/or of a board type (`scrum`, \
-                       `kanban`, or a comma-separated list). Returns YAML: `boards`, `total` \
+                       whose filter covers the project; an unknown project is an error) and/or \
+                       of a board type (`scrum`, `kanban`, `simple`, or a comma-separated list). \
+                       Returns YAML: `boards`, `total` \
                        (how many boards match) and `has_more` (the limit cut the list). Mirrors \
                        `jiraiya jira board list`."
     )]
@@ -4164,12 +4179,28 @@ mod tests {
     }
 
     #[test]
-    fn board_types_split_on_commas_trimmed() {
-        assert!(board_types(None).is_empty());
-        assert_eq!(board_types(Some("scrum")), ["scrum"]);
-        assert_eq!(board_types(Some("scrum,kanban")), ["scrum", "kanban"]);
-        assert_eq!(board_types(Some(" scrum , kanban ")), ["scrum", "kanban"]);
-        assert!(board_types(Some(" , ,")).is_empty());
+    fn board_types_split_on_commas_trimmed_and_lowercased() {
+        assert!(board_types(None).unwrap().is_empty());
+        assert_eq!(board_types(Some("scrum")).unwrap(), ["scrum"]);
+        assert_eq!(
+            board_types(Some("scrum,kanban")).unwrap(),
+            ["scrum", "kanban"]
+        );
+        assert_eq!(
+            board_types(Some(" Scrum , KANBAN,simple ")).unwrap(),
+            ["scrum", "kanban", "simple"]
+        );
+        assert!(board_types(Some(" , ,")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn board_types_reject_a_type_jira_would() {
+        let err = board_types(Some("scrum,kanbn")).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Unknown board type `kanbn`: expected `scrum`, `kanban`, `simple` \
+             (or a comma-separated list)"
+        );
     }
 
     #[tokio::test]
@@ -4203,8 +4234,8 @@ mod tests {
         assert!(!yaml.contains("Alpha") && !yaml.contains("Gamma"), "{yaml}");
         assert!(yaml.contains("total: 1\nhas_more: false"), "{yaml}");
 
-        // A comma-separated list matches any listed type, spaces or not.
-        for types in ["scrum,kanban", " scrum , kanban "] {
+        // A comma-separated list matches any listed type, spaces, case or not.
+        for types in ["scrum,kanban", " scrum , kanban ", "Scrum,KANBAN"] {
             let yaml = board_list_yaml(&client, &cache, None, Some(types), 0)
                 .await
                 .unwrap();
@@ -4330,6 +4361,54 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_rejects_an_unknown_type_before_any_request() {
+        // Jira rejects an unknown type; the cached path does the same rather
+        // than list nothing for it.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+        for project in [None, Some("PROJ")] {
+            let err = board_list_yaml(&client, &cache, project, Some("scrum,kanbn"), 50)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Unknown board type `kanbn`"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_reports_jiras_error_for_an_unknown_project() {
+        // As for `jira board list --project`, Jira's answer for a project it
+        // cannot find is the error, not an empty list.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("projectKeyOrId", "99999"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": ["No project could be found with id '99999'."],
+                "errors": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+        let err = board_list_yaml(&client, &cache, Some("99999"), None, 0)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("400"), "{err}");
+        assert!(err.contains("No project could be found"), "{err}");
     }
 
     #[tokio::test]
