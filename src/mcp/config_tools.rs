@@ -30,7 +30,14 @@ impl JiraiyaServer {
                        configuration_state reports presence only and does not reflect it. Checks local configuration only; it does NOT call the Atlassian \
                        API, read secret files, or run credential helpers to validate the credentials (unlike `jiraiya auth status`, \
                        which signs in and prints the authenticated user). Takes no arguments. \
-                       Read-only. Output is YAML."
+                       Read-only. Output is YAML.",
+        annotations(
+            title = "Show credential status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn atlassian_auth_status(
         &self,

@@ -2080,7 +2080,14 @@ impl JiraiyaServer {
         description = "List the attachments on a JIRA issue without downloading them. Returns \
                        YAML metadata (id, filename, mime_type, size, content_url) for each; the \
                        `id` is what `jira_attachment_delete` takes. Mirrors `jiraiya jira \
-                       attachment list`."
+                       attachment list`.",
+        annotations(
+            title = "List Jira attachments",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_attachment_list(
         &self,
@@ -2106,7 +2113,14 @@ impl JiraiyaServer {
                        omitted, files are written to a fresh temp directory. The result gives \
                        the absolute `output_dir`, so the assistant can then read the files via \
                        the filesystem tool. Fails without downloading if a file is already there, \
-                       unless `overwrite` is true. Mirrors `jiraiya jira attachment download`."
+                       unless `overwrite` is true. Mirrors `jiraiya jira attachment download`.",
+        annotations(
+            title = "Download Jira attachments",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_attachment_download(
         &self,
@@ -2137,7 +2151,14 @@ impl JiraiyaServer {
                        resolves as for `jira_attachment_download`; if it is omitted, files are \
                        written to a fresh temp directory. \
                        Fails without downloading if a file is already there, unless `overwrite` \
-                       is true. Mirrors `jiraiya jira attachment images`."
+                       is true. Mirrors `jiraiya jira attachment images`.",
+        annotations(
+            title = "Download Jira image attachments",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_attachment_images(
         &self,
@@ -2162,7 +2183,14 @@ impl JiraiyaServer {
                        working directory. Each is streamed from disk and rides a single \
                        multipart request. Returns YAML \
                        metadata (id, filename, mime_type, size, content_url) for each created \
-                       attachment. Mirrors `jiraiya jira attachment upload`."
+                       attachment. Mirrors `jiraiya jira attachment upload`.",
+        annotations(
+            title = "Upload Jira attachments",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_attachment_upload(
         &self,
@@ -2184,7 +2212,14 @@ impl JiraiyaServer {
                        has no trash). You must explicitly pass `confirm: true` for the deletion \
                        to proceed; otherwise the tool returns an error without contacting the \
                        API. Returns YAML `{status: ok}` on success. Mirrors `jiraiya \
-                       jira attachment delete --force`."
+                       jira attachment delete --force`.",
+        annotations(
+            title = "Delete Jira attachment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_attachment_delete(
         &self,
@@ -2217,7 +2252,14 @@ impl JiraiyaServer {
                        of a board type (`scrum`, `kanban`, `simple`, or a comma-separated list). \
                        Returns YAML: `boards`, `total` \
                        (how many boards match) and `has_more` (the limit cut the list). Mirrors \
-                       `jiraiya jira board list`."
+                       `jiraiya jira board list`.",
+        annotations(
+            title = "List Jira boards",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_board_list(
         &self,
@@ -2247,7 +2289,14 @@ impl JiraiyaServer {
                        (IDs or names, e.g. `[\"duedate\", \"Story Points\"]`) to add to each \
                        issue under `custom_fields`. Returns YAML. \
                        To scope to a single sprint's issues instead, use `jira_sprint_issues`. \
-                       Mirrors `jiraiya jira board issues`."
+                       Mirrors `jiraiya jira board issues`.",
+        annotations(
+            title = "List Jira board issues",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_board_issues(
         &self,
@@ -2274,7 +2323,14 @@ impl JiraiyaServer {
         description = "List a JIRA Software board's backlog in rank order: the incomplete \
                        issues not in an active or future sprint. Accepts an optional JQL filter \
                        (an ORDER BY replaces the rank order). Returns YAML. Mirrors `jiraiya \
-                       jira board backlog`."
+                       jira board backlog`.",
+        annotations(
+            title = "List Jira board backlog",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_board_backlog(
         &self,
@@ -2300,7 +2356,14 @@ impl JiraiyaServer {
         description = "Read a JIRA agile board's configuration: its columns (with the status IDs \
                        mapped to each and any min/max), saved filter ID, kanban sub-query, \
                        estimation field and rank field. Returns YAML. Mirrors `jiraiya jira \
-                       board config`."
+                       board config`.",
+        annotations(
+            title = "Show Jira board configuration",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_board_config(
         &self,
@@ -2322,7 +2385,14 @@ impl JiraiyaServer {
                        or `after` another issue. Sends at most 50 issues per request. Returns \
                        YAML `{succeeded, failed, issues: [{issue, ok, errors}]}`; check `failed`, \
                        since Jira can move some issues and not others. Mirrors `jiraiya jira \
-                       board add`."
+                       board add`.",
+        annotations(
+            title = "Move Jira issues onto board",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_board_add(
         &self,
@@ -2353,7 +2423,14 @@ impl JiraiyaServer {
                        backlog and can be ranked `before` or `after` another issue. Sends at \
                        most 50 issues per request. Returns YAML `{succeeded, failed, issues: \
                        [{issue, ok, errors}]}`; check `failed`. Mirrors `jiraiya jira backlog \
-                       add`."
+                       add`.",
+        annotations(
+            title = "Move Jira issues to backlog",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_backlog_add(
         &self,
@@ -2381,7 +2458,14 @@ impl JiraiyaServer {
                        exactly one), keeping the order of `issue_keys`. Sends at most 50 issues \
                        per request. Returns YAML `{succeeded, failed, issues: [{issue, ok, \
                        errors}]}`; check `failed`, since Jira can rank some issues and not \
-                       others. Mirrors `jiraiya jira rank`."
+                       others. Mirrors `jiraiya jira rank`.",
+        annotations(
+            title = "Rank Jira issues",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_issue_rank(
         &self,
@@ -2401,7 +2485,14 @@ impl JiraiyaServer {
     /// Tool: read one sprint.
     #[tool(
         description = "Read one JIRA sprint by ID: name, state, dates and goal. Returns YAML. \
-                       Mirrors `jiraiya jira sprint read`."
+                       Mirrors `jiraiya jira sprint read`.",
+        annotations(
+            title = "Read Jira sprint",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_read(
         &self,
@@ -2421,7 +2512,14 @@ impl JiraiyaServer {
         description = "List sprints on an agile board, optionally filtered by state \
                        (`active`, `future`, `closed`, or a comma-separated list). Returns YAML: `sprints`, `total` (how \
                        many sprints match: Jira's count, or the number returned if Jira \
-                       gives none) and `has_more` (the limit cut the list). Mirrors `jiraiya jira sprint list`."
+                       gives none) and `has_more` (the limit cut the list). Mirrors `jiraiya jira sprint list`.",
+        annotations(
+            title = "List Jira sprints",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_list(
         &self,
@@ -2449,7 +2547,14 @@ impl JiraiyaServer {
                        `[\"duedate\", \"Story Points\"]`) to add to each issue under \
                        `custom_fields`. Returns YAML. For every issue on a board \
                        regardless of sprint, use `jira_board_issues` instead. \
-                       Mirrors `jiraiya jira sprint issues`."
+                       Mirrors `jiraiya jira sprint issues`.",
+        annotations(
+            title = "List Jira sprint issues",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_issues(
         &self,
@@ -2476,7 +2581,14 @@ impl JiraiyaServer {
         description = "Add one or more issues to a JIRA sprint by issue key. Sends at most 50 \
                        issues per request. Returns YAML `{succeeded, failed, issues: [{issue, ok, \
                        errors}]}`; check `failed`, since Jira can add some issues and not others. \
-                       Mirrors `jiraiya jira sprint add`."
+                       Mirrors `jiraiya jira sprint add`.",
+        annotations(
+            title = "Add issues to Jira sprint",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_add(
         &self,
@@ -2494,7 +2606,14 @@ impl JiraiyaServer {
     /// Tool: create a sprint.
     #[tool(
         description = "Create a new sprint on a JIRA agile board. Returns YAML for the created \
-                       sprint. Mirrors `jiraiya jira sprint create`."
+                       sprint. Mirrors `jiraiya jira sprint create`.",
+        annotations(
+            title = "Create Jira sprint",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_create(
         &self,
@@ -2523,7 +2642,14 @@ impl JiraiyaServer {
                        Only the supplied fields change; at least one is required. Jira changes \
                        only the name and goal of a closed sprint, so a state or date change to a \
                        closed sprint is refused without sending anything. Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira sprint update`."
+                       `{status: ok}`. Mirrors `jiraiya jira sprint update`.",
+        annotations(
+            title = "Update Jira sprint",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_update(
         &self,
@@ -2551,7 +2677,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a JIRA sprint (by `sprint_id`). Irreversible: pass `confirm: true` \
                        to authorise — without it the tool refuses and makes no API call. Returns \
-                       YAML `{status: ok}`. Mirrors `jiraiya jira sprint delete`."
+                       YAML `{status: ok}`. Mirrors `jiraiya jira sprint delete`.",
+        annotations(
+            title = "Delete Jira sprint",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_sprint_delete(
         &self,
@@ -2572,7 +2705,14 @@ impl JiraiyaServer {
     #[tool(
         description = "List versions for a JIRA project, optionally filtered by `released` \
                        and `archived` flags. Returns YAML. Mirrors `jiraiya jira \
-                       version list`."
+                       version list`.",
+        annotations(
+            title = "List Jira versions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_list(
         &self,
@@ -2591,7 +2731,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Create a new version in a JIRA project. Dates must be `YYYY-MM-DD` and \
                        are validated client-side. Returns YAML for the created version. \
-                       Mirrors `jiraiya jira version create`."
+                       Mirrors `jiraiya jira version create`.",
+        annotations(
+            title = "Create Jira version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_create(
         &self,
@@ -2621,7 +2768,14 @@ impl JiraiyaServer {
         description = "Mark a JIRA project version as released (by `version_id` from \
                        `jira_version_list`). Optional `release_date` (`YYYY-MM-DD`, validated \
                        client-side). Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira version release`."
+                       jira version release`.",
+        annotations(
+            title = "Release Jira version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_release(
         &self,
@@ -2640,7 +2794,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Archive a JIRA project version (by `version_id` from `jira_version_list`). \
                        Returns YAML `{status: ok}`. Mirrors `jiraiya jira version \
-                       archive`."
+                       archive`.",
+        annotations(
+            title = "Archive Jira version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_archive(
         &self,
@@ -2659,7 +2820,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Rename a JIRA project version (by `version_id` from `jira_version_list`), \
                        optionally updating its `description`. Returns YAML `{status: ok}`. \
-                       Mirrors `jiraiya jira version rename`."
+                       Mirrors `jiraiya jira version rename`.",
+        annotations(
+            title = "Rename Jira version",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_rename(
         &self,
@@ -2687,7 +2855,14 @@ impl JiraiyaServer {
                        `move_affected_issues_to` (target version ids). Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. Returns YAML `{status: ok}`. Mirrors `jiraiya jira \
-                       version delete`."
+                       version delete`.",
+        annotations(
+            title = "Delete Jira version",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_version_delete(
         &self,
@@ -2714,7 +2889,14 @@ impl JiraiyaServer {
     /// Tool: list a project's components.
     #[tool(
         description = "List a JIRA project's components. Returns YAML. Mirrors `jiraiya \
-                       jira component list`."
+                       jira component list`.",
+        annotations(
+            title = "List Jira components",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_component_list(
         &self,
@@ -2733,7 +2915,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Create a JIRA project component (`project`, `name`, optional \
                        `description`). Returns YAML for the created component. Mirrors \
-                       `jiraiya jira component create`."
+                       `jiraiya jira component create`.",
+        annotations(
+            title = "Create Jira component",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_component_create(
         &self,
@@ -2758,7 +2947,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Update a JIRA component's `name` and/or `description` (by `component_id` \
                        from `jira_component_list`; supply at least one field). Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira component update`."
+                       `{status: ok}`. Mirrors `jiraiya jira component update`.",
+        annotations(
+            title = "Update Jira component",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_component_update(
         &self,
@@ -2785,7 +2981,14 @@ impl JiraiyaServer {
                        Optionally reassign referencing issues via `move_issues_to`. \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira component delete`."
+                       `jiraiya jira component delete`.",
+        annotations(
+            title = "Delete Jira component",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_component_delete(
         &self,
@@ -2811,7 +3014,14 @@ impl JiraiyaServer {
     /// Tool: list watchers on an issue.
     #[tool(
         description = "List watchers on a JIRA issue. Returns YAML with watch_count and an \
-                       array of watcher accounts. Mirrors `jiraiya jira watcher list`."
+                       array of watcher accounts. Mirrors `jiraiya jira watcher list`.",
+        annotations(
+            title = "List Jira watchers",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_watcher_list(
         &self,
@@ -2832,7 +3042,14 @@ impl JiraiyaServer {
                        with `jira_user_search`) as a watcher on a JIRA issue. \
                        Returns YAML `{status: ok, changed}`; `changed: false` means the user \
                        already watched the issue. An account ID Jira does not know is an \
-                       error. Mirrors `jiraiya jira watcher add`."
+                       error. Mirrors `jiraiya jira watcher add`.",
+        annotations(
+            title = "Add Jira watcher",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_watcher_add(
         &self,
@@ -2855,7 +3072,14 @@ impl JiraiyaServer {
                        `confirm: true` for the removal to proceed; otherwise the tool \
                        refuses with an error. Returns YAML `{status: ok, changed}`; \
                        `changed: false` means the user was not watching the issue. An account \
-                       ID Jira does not know is an error. Mirrors `jiraiya jira watcher remove`."
+                       ID Jira does not know is an error. Mirrors `jiraiya jira watcher remove`.",
+        annotations(
+            title = "Remove Jira watcher",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_watcher_remove(
         &self,
@@ -2876,7 +3100,14 @@ impl JiraiyaServer {
     #[tool(
         description = "List inward and outward links on a JIRA issue. Returns YAML with one \
                        entry per link (id, link_type, direction, linked_issue_key, \
-                       linked_issue_summary). Mirrors `jiraiya jira link list`."
+                       linked_issue_summary). Mirrors `jiraiya jira link list`.",
+        annotations(
+            title = "List Jira issue links",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_list(
         &self,
@@ -2896,7 +3127,14 @@ impl JiraiyaServer {
         description = "List the configured JIRA issue link-type catalogue (id, name, inward, \
                        outward). Global per JIRA instance — returns the configured types, not \
                        the ones used in any particular issue. Returns YAML. Mirrors `jiraiya \
-                       jira link types`."
+                       jira link types`.",
+        annotations(
+            title = "List Jira link types",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_types(
         &self,
@@ -2920,7 +3158,14 @@ impl JiraiyaServer {
                        otherwise the tool refuses with an error. Returns YAML \
                        `{status: ok}`. Set `dry_run: true` to preview the request that would be \
                        sent (method, path) without removing the link — no `confirm` needed for a \
-                       dry-run. Mirrors `jiraiya jira link remove`."
+                       dry-run. Mirrors `jiraiya jira link remove`.",
+        annotations(
+            title = "Remove Jira issue link",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_remove(
         &self,
@@ -2941,7 +3186,14 @@ impl JiraiyaServer {
                        to non-JIRA resources (Confluence pages, Bitbucket PRs, external \
                        trackers). Read-only. Returns YAML with one entry per remote link \
                        (id, optional global_id, optional relationship, object.{url, title, \
-                       summary, icon}). Mirrors `jiraiya jira link remote list`."
+                       summary, icon}). Mirrors `jiraiya jira link remote list`.",
+        annotations(
+            title = "List Jira remote links",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_remote_list(
         &self,
@@ -2965,7 +3217,14 @@ impl JiraiyaServer {
                        replaces every field: a `summary` or `relationship` left out is removed). \
                        Returns YAML `{status: ok, id, updated}`; `updated: true` means an \
                        existing link was replaced. Set `dry_run: true` to preview the request \
-                       without creating it. Mirrors `jiraiya jira link remote create`."
+                       without creating it. Mirrors `jiraiya jira link remote create`.",
+        annotations(
+            title = "Add Jira remote link",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_remote_create(
         &self,
@@ -2997,7 +3256,14 @@ impl JiraiyaServer {
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. Set `dry_run: true` to preview the request without deleting \
                        (and without requiring `confirm`). Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira link remote delete`."
+                       `jiraiya jira link remote delete`.",
+        annotations(
+            title = "Delete Jira remote link",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_remote_delete(
         &self,
@@ -3028,7 +3294,14 @@ impl JiraiyaServer {
                        use `jira_link_parent` instead. Returns YAML `{status: ok}`. \
                        Set `dry_run: true` to preview the request that would be sent (method, \
                        path, body) without creating the link. \
-                       Mirrors `jiraiya jira link create`."
+                       Mirrors `jiraiya jira link create`.",
+        annotations(
+            title = "Link Jira issues",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_create(
         &self,
@@ -3061,7 +3334,14 @@ impl JiraiyaServer {
                        be removed). Returns YAML `{status: ok}`. Set `dry_run: true` to \
                        preview the request that would be sent (method, path, body) without \
                        changing the parent; it does not check that the parent can be \
-                       removed. Mirrors `jiraiya jira link parent`."
+                       removed. Mirrors `jiraiya jira link parent`.",
+        annotations(
+            title = "Set or remove Jira issue parent",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_link_parent(
         &self,
@@ -3092,7 +3372,14 @@ impl JiraiyaServer {
                        `jira_worklog_update` takes back. A worklog whose comment cannot be \
                        rendered as JFM has `comment_unrendered` (why) instead of `comment`, \
                        and is named in the result's `warnings`: it has a comment, and \
-                       updating its `comment` replaces it."
+                       updating its `comment` replaces it.",
+        annotations(
+            title = "List Jira worklogs",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_worklog_list(
         &self,
@@ -3117,7 +3404,14 @@ impl JiraiyaServer {
                        `notify_users: false` skips the watcher email. `visibility` ({type: \
                        role|group, value: NAME} or {type: group, identifier: GROUP_ID}) \
                        restricts the worklog. Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira worklog add`."
+                       jira worklog add`.",
+        annotations(
+            title = "Add Jira worklog",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_worklog_add(
         &self,
@@ -3153,7 +3447,14 @@ impl JiraiyaServer {
                        fields keep their current value. `adjust_estimate` (`auto` by default, \
                        `leave`, or `new`) sets how the remaining estimate changes, and \
                        `notify_users: false` skips the watcher email. Returns YAML `{status: \
-                       ok}`. Mirrors `jiraiya jira worklog edit`."
+                       ok}`. Mirrors `jiraiya jira worklog edit`.",
+        annotations(
+            title = "Update Jira worklog",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_worklog_update(
         &self,
@@ -3187,7 +3488,14 @@ impl JiraiyaServer {
                        `adjust_estimate` changes that (`leave`, `new` with `new_estimate`, \
                        `manual` with `increase_by`). `notify_users: false` skips the watcher \
                        email. Returns YAML `{status: ok}`. Mirrors `jiraiya jira worklog \
-                       delete`."
+                       delete`.",
+        annotations(
+            title = "Delete Jira worklog",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_worklog_delete(
         &self,
@@ -3218,7 +3526,14 @@ impl JiraiyaServer {
                        other labels untouched, unlike `jira_edit` with a full `labels` array). \
                        JIRA labels cannot contain spaces. Reads the issue's labels first, to \
                        report what changed; returns YAML `{status: ok, key, added, \
-                       already_present}`. Mirrors `jiraiya jira label add`."
+                       already_present}`. Mirrors `jiraiya jira label add`.",
+        annotations(
+            title = "Add Jira labels",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_label_add(
         &self,
@@ -3240,7 +3555,14 @@ impl JiraiyaServer {
                        issue's labels first, to report what changed (nothing is sent when it \
                        has none of them); returns YAML \
                        `{status: ok, key, removed, not_present}`. Mirrors `jiraiya jira label \
-                       remove`."
+                       remove`.",
+        annotations(
+            title = "Remove Jira labels",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_label_remove(
         &self,
@@ -3264,7 +3586,14 @@ impl JiraiyaServer {
                        The `schema_type` is `\"richtext\"` for ADF-required custom fields \
                        (e.g. Acceptance Criteria); `schema_custom`, when present, holds \
                        the raw plugin URI (e.g. \
-                       `com.atlassian.jira.plugin.system.customfieldtypes:textarea`)."
+                       `com.atlassian.jira.plugin.system.customfieldtypes:textarea`).",
+        annotations(
+            title = "List Jira fields",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_field_list(
         &self,
@@ -3287,7 +3616,14 @@ impl JiraiyaServer {
                        contexts is an error that lists them. Returns YAML: each option's \
                        `id`, `value` and `disabled` (kept on issues, not offered for new \
                        values), and for a cascading-select child option its parent's \
-                       `parent_id` and `parent_value`. Mirrors `jiraiya jira field options`."
+                       `parent_id` and `parent_value`. Mirrors `jiraiya jira field options`.",
+        annotations(
+            title = "List Jira field options",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_field_options(
         &self,
@@ -3308,7 +3644,14 @@ impl JiraiyaServer {
     #[tool(
         description = "List JIRA projects. Returns YAML: `projects`, `total` (how many \
                        projects there are) and `has_more` (the limit cut the list). Mirrors \
-                       `jiraiya jira project list`."
+                       `jiraiya jira project list`.",
+        annotations(
+            title = "List Jira projects",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_project_list(
         &self,
@@ -3331,7 +3674,14 @@ impl JiraiyaServer {
                        (resolving option/select/cascading-select), and any default. Collapses the \
                        create→HTTP 400→`jira_field_list`→`jira_field_options` recovery loop into a \
                        single pre-flight call. Returns YAML. Mirrors `jiraiya jira \
-                       project create-meta`."
+                       project create-meta`.",
+        annotations(
+            title = "Show Jira create fields",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_project_create_meta(
         &self,
@@ -3350,7 +3700,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Show one JIRA project: ID, key, name, description, project type, style \
                        (`classic` company-managed or `next-gen` team-managed), lead and issue \
-                       types. Returns YAML. Mirrors `jiraiya jira project read`."
+                       types. Returns YAML. Mirrors `jiraiya jira project read`.",
+        annotations(
+            title = "Read Jira project",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_project_read(
         &self,
@@ -3370,7 +3727,14 @@ impl JiraiyaServer {
         description = "List the issue types you may create in a JIRA project (ID, name, \
                        subtask flag, hierarchy level): the names `jira_create` and \
                        `jira_project_create_meta` take. Returns YAML. Mirrors `jiraiya jira \
-                       project issue-types`."
+                       project issue-types`.",
+        annotations(
+            title = "List Jira project issue types",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_project_issue_types(
         &self,
@@ -3390,7 +3754,14 @@ impl JiraiyaServer {
         description = "List a JIRA project's statuses, grouped by issue type, each with its ID \
                        and status category (`new`, `indeterminate`, `done`): the names JQL \
                        `status = ...` takes. Returns YAML. Mirrors `jiraiya jira project \
-                       statuses`."
+                       statuses`.",
+        annotations(
+            title = "List Jira project statuses",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_project_statuses(
         &self,
@@ -3412,7 +3783,14 @@ impl JiraiyaServer {
         description = "List JIRA issue priorities (ID, name, description, default flag), or \
                        only those of one `project`: the names the Priority field and the \
                        `priority:` frontmatter take. Returns YAML. Mirrors `jiraiya jira \
-                       priority list`."
+                       priority list`.",
+        annotations(
+            title = "List Jira priorities",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_priority_list(
         &self,
@@ -3431,7 +3809,14 @@ impl JiraiyaServer {
     #[tool(
         description = "List JIRA issue resolutions (ID, name, description, default flag): the \
                        names `jira_transition`'s `resolution` takes. Returns YAML. Mirrors \
-                       `jiraiya jira resolution list`."
+                       `jiraiya jira resolution list`.",
+        annotations(
+            title = "List Jira resolutions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_resolution_list(
         &self,
@@ -3454,7 +3839,14 @@ impl JiraiyaServer {
                        per change (author, timestamp, items). The author is an Atlassian \
                        account ID — resolve it to a display name with `jira_user_get`. \
                        Reads one issue per call: call it once per issue for several. \
-                       Mirrors `jiraiya jira changelog`."
+                       Mirrors `jiraiya jira changelog`.",
+        annotations(
+            title = "Show Jira issue changelog",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_changelog(
         &self,
@@ -3480,7 +3872,14 @@ impl JiraiyaServer {
                        `delete_subtasks: true`, names the sub-tasks that would go too). Jira refuses to delete an issue that \
                        has sub-tasks unless `delete_subtasks: true` is also passed, which \
                        deletes them with it. Returns YAML `{status: ok}` on success. Mirrors \
-                       `jiraiya jira delete`."
+                       `jiraiya jira delete`.",
+        annotations(
+            title = "Delete Jira issue",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_delete(
         &self,

@@ -467,7 +467,14 @@ impl JiraiyaServer {
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
                        `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
                        defaults to true. \
-                       Mirrors `jiraiya jira move`."
+                       Mirrors `jiraiya jira move`.",
+        annotations(
+            title = "Move Jira issues",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_move(
         &self,
@@ -492,7 +499,14 @@ impl JiraiyaServer {
                        `jira_bulk_transition_list`). Requires `confirm: true`; `dry_run: \
                        true` returns the request instead. Returns YAML {operation, \
                        issue_count, task_id}, plus `progress` and any `failure` when `wait: \
-                       true` (it waits up to 60 s). Mirrors `jiraiya jira bulk transition`."
+                       true` (it waits up to 60 s). Mirrors `jiraiya jira bulk transition`.",
+        annotations(
+            title = "Bulk-transition Jira issues",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_transition(
         &self,
@@ -514,7 +528,14 @@ impl JiraiyaServer {
                        in bulk, grouped by workflow: YAML [{issues, transitions: [{id, name, \
                        to_status}], filtered}]. `filtered: true` means some of the workflow's \
                        transitions are left out because they need field input. Mirrors \
-                       `jiraiya jira bulk transitions`."
+                       `jiraiya jira bulk transitions`.",
+        annotations(
+            title = "List Jira bulk transitions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_transition_list(
         &self,
@@ -546,7 +567,14 @@ impl JiraiyaServer {
                        the fields. Requires `confirm: true`; `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
                        and any `failure` when `wait: true` (it waits up to 60 s). Mirrors \
-                       `jiraiya jira bulk edit`."
+                       `jiraiya jira bulk edit`.",
+        annotations(
+            title = "Bulk-edit Jira issues",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_edit(
         &self,
@@ -567,7 +595,14 @@ impl JiraiyaServer {
         description = "List the fields a set of JIRA issues (`keys` or `jql`) can be bulk \
                        edited in, optionally only those matching `search`: YAML [{id, name, \
                        type, required, multi_select_options, unavailable}]. Use the `id` as a \
-                       `fieldId` in `jira_bulk_edit`. Mirrors `jiraiya jira bulk fields`."
+                       `fieldId` in `jira_bulk_edit`. Mirrors `jiraiya jira bulk fields`.",
+        annotations(
+            title = "List Jira bulk-editable fields",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_fields(
         &self,
@@ -589,7 +624,14 @@ impl JiraiyaServer {
                        (ENQUEUED, RUNNING, COMPLETE, FAILED, CANCELLED, ...), \
                        progress_percent, total_issue_count, processed_issue_ids, \
                        failed_issues, invalid_or_inaccessible_issue_count, created, started, \
-                       updated}. Mirrors `jiraiya jira bulk status`."
+                       updated}. Mirrors `jiraiya jira bulk status`.",
+        annotations(
+            title = "Show Jira bulk task status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_status(
         &self,

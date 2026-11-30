@@ -214,7 +214,14 @@ impl JiraiyaServer {
                        `owner_account_id`; or `mine: true` for the filters you own, or \
                        `favourite: true` for your favourites (one of the three). `limit` \
                        defaults to 50; `0` means unlimited. Returns YAML. Run one with \
-                       `jira_search` `filter_id`. Mirrors `jiraiya jira filter list`."
+                       `jira_search` `filter_id`. Mirrors `jiraiya jira filter list`.",
+        annotations(
+            title = "List Jira filters",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_list(
         &self,
@@ -233,7 +240,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Get one saved JIRA filter by `filter_id`: name, description, JQL, owner, \
                        whether it is a favourite, and its URL. Returns YAML. Mirrors \
-                       `jiraiya jira filter show`."
+                       `jiraiya jira filter show`.",
+        annotations(
+            title = "Get Jira filter",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_get(
         &self,
@@ -253,7 +267,14 @@ impl JiraiyaServer {
         description = "Create a saved JIRA filter from `name` (unique among your filters) and \
                        `jql`, with optional `description` and `favourite: true`. It gets your \
                        account's default share scope. Returns YAML for the new filter. Mirrors \
-                       `jiraiya jira filter create`."
+                       `jiraiya jira filter create`.",
+        annotations(
+            title = "Create Jira filter",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_create(
         &self,
@@ -273,7 +294,14 @@ impl JiraiyaServer {
         description = "Change a saved JIRA filter's `name`, `jql` and/or `description` (by \
                        `filter_id`; supply at least one; the others are kept). Only the owner \
                        can. Returns YAML for the updated filter. Mirrors \
-                       `jiraiya jira filter update`."
+                       `jiraiya jira filter update`.",
+        annotations(
+            title = "Update Jira filter",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_update(
         &self,
@@ -293,7 +321,14 @@ impl JiraiyaServer {
         description = "Delete a saved JIRA filter (by `filter_id`). Only the owner or a Jira \
                        administrator can. Irreversible: pass `confirm: true` to authorise — \
                        without it the tool refuses and makes no API call. Returns YAML \
-                       `{status: ok}`. Mirrors `jiraiya jira filter delete`."
+                       `{status: ok}`. Mirrors `jiraiya jira filter delete`.",
+        annotations(
+            title = "Delete Jira filter",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_delete(
         &self,
@@ -313,7 +348,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Add a saved JIRA filter (by `filter_id`) to your favourites, or remove \
                        it with `favourite: false`. Returns YAML for the filter. Mirrors \
-                       `jiraiya jira filter favourite` / `unfavourite`."
+                       `jiraiya jira filter favourite` / `unfavourite`.",
+        annotations(
+            title = "Favourite or unfavourite Jira filter",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_favourite(
         &self,

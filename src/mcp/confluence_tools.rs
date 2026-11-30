@@ -2066,7 +2066,14 @@ impl JiraiyaServer {
                        comments use `confluence_comment_audit` / `confluence_comment_reanchor`. \
                        Any author/version metadata is returned as Atlassian account IDs — resolve them to \
                        display names with `confluence_user_get`. \
-                       Mirrors `jiraiya confluence read`."
+                       Mirrors `jiraiya confluence read`.",
+        annotations(
+            title = "Read Confluence page",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_read(
         &self,
@@ -2100,7 +2107,14 @@ impl JiraiyaServer {
                        `confluence_read` for the body. Use \
                        `confluence_children`/`confluence_space_pages` instead when you want to \
                        enumerate a known page tree or space rather than query by text. \
-                       Mirrors `jiraiya confluence search`."
+                       Mirrors `jiraiya confluence search`.",
+        annotations(
+            title = "Search Confluence",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_search(
         &self,
@@ -2163,7 +2177,14 @@ impl JiraiyaServer {
                        the request that would be sent (method, path, body) without creating the \
                        page. \
                        Returns the new page's ID. \
-                       Mirrors `jiraiya confluence create` (and its `--dry-run`)."
+                       Mirrors `jiraiya confluence create` (and its `--dry-run`).",
+        annotations(
+            title = "Create Confluence page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_create(
         &self,
@@ -2203,7 +2224,14 @@ impl JiraiyaServer {
                        Set `dry_run: true` first when uncertain about required fields or \
                        formatting — validates the input, reads the page, and returns the \
                        request that would be sent (method, path, body) without updating it. \
-                       Mirrors `jiraiya confluence write --force` (and `--dry-run`)."
+                       Mirrors `jiraiya confluence write --force` (and `--dry-run`).",
+        annotations(
+            title = "Overwrite Confluence page",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_write(
         &self,
@@ -2241,7 +2269,14 @@ impl JiraiyaServer {
                        deletions. Set `dry_run: true` (no `confirm` needed) to read the page and \
                        return what the delete would do (`outcome`) and the requests it would send, \
                        or the reason it would be refused, without deleting anything. Mirrors \
-                       `jiraiya confluence delete --force` (and `--draft`, `--dry-run`)."
+                       `jiraiya confluence delete --force` (and `--draft`, `--dry-run`).",
+        annotations(
+            title = "Delete Confluence page",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_delete(
         &self,
@@ -2263,7 +2298,14 @@ impl JiraiyaServer {
                        the page, check its title and return the request that would be sent \
                        (method, path, body) without publishing. Mirrors \
                        `jiraiya confluence publish --force` (and \
-                       `--dry-run`)."
+                       `--dry-run`).",
+        annotations(
+            title = "Publish Confluence draft",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_publish(
         &self,
@@ -2292,7 +2334,14 @@ impl JiraiyaServer {
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
                        restoring anything. Mirrors `jiraiya confluence restore --force` (and \
-                       `--dry-run`)."
+                       `--dry-run`).",
+        annotations(
+            title = "Restore Confluence page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_restore(
         &self,
@@ -2309,14 +2358,23 @@ impl JiraiyaServer {
     }
 
     /// Tool: move/reparent a Confluence page.
-    #[tool(description = "Move or reparent a Confluence page. \
+    #[tool(
+        description = "Move or reparent a Confluence page. \
                        `position` is `\"append\"` (default — target becomes new parent), \
                        `\"before\"`, or `\"after\"` (sibling reorder relative to target). \
                        The page goes to the target's space: a target in another space is \
                        refused, and nothing moved, unless `allow_cross_space` is true. \
                        Returns the moved page's metadata as YAML (id, title, space_key, \
                        previous_space_key when the space changed, parent_id, ancestors). \
-                       Mirrors `jiraiya confluence move`.")]
+                       Mirrors `jiraiya confluence move`.",
+        annotations(
+            title = "Move Confluence page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn confluence_move(
         &self,
         Parameters(params): Parameters<ConfluenceMoveParams>,
@@ -2333,7 +2391,14 @@ impl JiraiyaServer {
                        copy only. Returns YAML with the new page's id and title; if \
                        Confluence changed the title, as it does one already taken, \
                        `requested_title` is the one asked for. Mirrors `jiraiya \
-                       confluence copy`."
+                       confluence copy`.",
+        annotations(
+            title = "Copy Confluence page",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_copy(
         &self,
@@ -2353,7 +2418,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Report whether a user watches a Confluence page (`account_id` defaults \
                        to the authenticated user). Returns YAML `{watching: bool}`. Mirrors \
-                       `jiraiya confluence watcher status`."
+                       `jiraiya confluence watcher status`.",
+        annotations(
+            title = "Check Confluence page watcher",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_watcher_status(
         &self,
@@ -2376,7 +2448,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Add a watcher to a Confluence page (`account_id` defaults to the \
                        authenticated user). Returns YAML `{watching: true}`. Mirrors \
-                       `jiraiya confluence watcher add`."
+                       `jiraiya confluence watcher add`.",
+        annotations(
+            title = "Add Confluence page watcher",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_watcher_add(
         &self,
@@ -2398,7 +2477,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Remove a watcher from a Confluence page (`account_id` defaults to the \
                        authenticated user). Requires `confirm: true`. Returns YAML \
-                       `{watching: false}`. Mirrors `jiraiya confluence watcher remove`."
+                       `{watching: false}`. Mirrors `jiraiya confluence watcher remove`.",
+        annotations(
+            title = "Remove Confluence page watcher",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_watcher_remove(
         &self,
@@ -2425,7 +2511,14 @@ impl JiraiyaServer {
         description = "Show the read/update restrictions on a Confluence page. Returns the raw \
                        restriction JSON as YAML (the model is deeply nested — user/group arrays \
                        per operation; each group has its `id` and `name`). Mirrors \
-                       `jiraiya confluence restriction get`."
+                       `jiraiya confluence restriction get`.",
+        annotations(
+            title = "Show Confluence page restrictions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_restriction_get(
         &self,
@@ -2450,7 +2543,14 @@ impl JiraiyaServer {
                        looked up, and must match exactly one group (find it with \
                        `confluence_group_search`). Returns YAML `{status: ok}`, plus \
                        `group: {id, name}` for a group. Mirrors \
-                       `jiraiya confluence restriction grant`."
+                       `jiraiya confluence restriction grant`.",
+        annotations(
+            title = "Grant Confluence page restriction",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_restriction_grant(
         &self,
@@ -2481,7 +2581,14 @@ impl JiraiyaServer {
                        looked up, and must match exactly one group. Revoking can widen who \
                        sees or edits the page: requires `confirm: true`. Returns YAML \
                        `{status: ok}`, plus `group: {id, name}` for a group. Mirrors \
-                       `jiraiya confluence restriction revoke`."
+                       `jiraiya confluence restriction revoke`.",
+        annotations(
+            title = "Revoke Confluence page restriction",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_restriction_revoke(
         &self,
@@ -2517,7 +2624,14 @@ impl JiraiyaServer {
                        downloaded or any children could not be listed. \
                        Returns a YAML summary of the downloaded pages. To read a single \
                        page's body instead (no files written), use `confluence_read`. \
-                       Mirrors `jiraiya confluence download`."
+                       Mirrors `jiraiya confluence download`.",
+        annotations(
+            title = "Download Confluence pages",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_download(
         &self,
@@ -2537,7 +2651,14 @@ impl JiraiyaServer {
                        optional recursion with a max depth, so this is the tool for walking a page \
                        hierarchy. To enumerate EVERY page in a space (flat, with status/sort \
                        filters and cursor pagination) use `confluence_space_pages` instead. Mirrors \
-                       `jiraiya confluence children`."
+                       `jiraiya confluence children`.",
+        annotations(
+            title = "List Confluence child pages",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_children(
         &self,
@@ -2569,7 +2690,14 @@ impl JiraiyaServer {
                        `version` for content. `since` filters to versions at or \
                        after a numeric version (\"5\") or ISO 8601 date \
                        (\"2026-01-01T00:00:00Z\"). `limit` defaults to 20; `0` means \
-                       unlimited. Mirrors `jiraiya confluence history`."
+                       unlimited. Mirrors `jiraiya confluence history`.",
+        annotations(
+            title = "List Confluence version history",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_history(
         &self,
@@ -2608,7 +2736,14 @@ impl JiraiyaServer {
                        Comment authors are returned as Atlassian account IDs \
                        (e.g. `557058:...`) — resolve them to display names with \
                        `confluence_user_get` (pass every distinct author ID in one \
-                       call). Mirrors `jiraiya confluence comment list`."
+                       call). Mirrors `jiraiya confluence comment list`.",
+        annotations(
+            title = "List Confluence comments",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_list(
         &self,
@@ -2638,7 +2773,14 @@ impl JiraiyaServer {
                        For inline (anchored) comments, use \
                        `confluence_comment_add_inline`. Returns YAML with the content's `id` \
                        and the new comment's `comment_id`. Mirrors \
-                       `jiraiya confluence comment add`."
+                       `jiraiya confluence comment add`.",
+        annotations(
+            title = "Add Confluence comment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_add(
         &self,
@@ -2676,7 +2818,14 @@ impl JiraiyaServer {
                        (1-based) to pick which occurrence. Errors if the anchor \
                        does not match or `match_index` is out of range. Returns YAML with \
                        the content's `id` and the new comment's `comment_id`. Mirrors \
-                       `jiraiya confluence comment add-inline`."
+                       `jiraiya confluence comment add-inline`.",
+        annotations(
+            title = "Add Confluence inline comment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_add_inline(
         &self,
@@ -2711,7 +2860,14 @@ impl JiraiyaServer {
                        `content_path` (a filesystem path the server reads) — not both. Pass \
                        the comment's `version` as `expected_version` to fail instead of \
                        overwriting a change made since you read it. Returns YAML. Mirrors \
-                       `jiraiya confluence comment edit`."
+                       `jiraiya confluence comment edit`.",
+        annotations(
+            title = "Edit Confluence comment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_edit(
         &self,
@@ -2739,11 +2895,20 @@ impl JiraiyaServer {
     }
 
     /// Deletes a Confluence comment.
-    #[tool(description = "Delete a Confluence comment (by `comment_id` from \
+    #[tool(
+        description = "Delete a Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). `kind` must be \"footer\" or \"inline\". \
                        Irreversible: pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Returns YAML. Mirrors `jiraiya \
-                       confluence comment delete`.")]
+                       confluence comment delete`.",
+        annotations(
+            title = "Delete Confluence comment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn confluence_comment_delete(
         &self,
         Parameters(params): Parameters<ConfluenceCommentDeleteParams>,
@@ -2762,7 +2927,14 @@ impl JiraiyaServer {
         description = "Resolve an inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only, and only the comment \
                        that starts a thread, not a reply. Returns YAML. Mirrors \
-                       `jiraiya confluence comment resolve`."
+                       `jiraiya confluence comment resolve`.",
+        annotations(
+            title = "Resolve Confluence inline comment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_resolve(
         &self,
@@ -2781,7 +2953,14 @@ impl JiraiyaServer {
         description = "Reopen a resolved inline Confluence comment (by `comment_id` from \
                        `confluence_comment_list`). Inline comments only, and only the comment \
                        that starts a thread, not a reply. Returns YAML. Mirrors \
-                       `jiraiya confluence comment reopen`."
+                       `jiraiya confluence comment reopen`.",
+        annotations(
+            title = "Reopen Confluence inline comment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_reopen(
         &self,
@@ -2807,7 +2986,14 @@ impl JiraiyaServer {
                        inline thread leaves it resolved. Returns YAML with the new comment's `id` (absent, with a note in \
                        `message`, if Confluence did not name it) and the \
                        `parent_comment_id` it was attached to. Mirrors \
-                       `jiraiya confluence comment reply`."
+                       `jiraiya confluence comment reply`.",
+        annotations(
+            title = "Reply to Confluence comment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_reply(
         &self,
@@ -2839,7 +3025,14 @@ impl JiraiyaServer {
                        limits the walk, which costs a request per reply and stops at \
                        `limit`. Each reply's \
                        `parent_comment_id` names the comment it answers. `limit` of 0 \
-                       returns every reply. Mirrors `jiraiya confluence comment replies`."
+                       returns every reply. Mirrors `jiraiya confluence comment replies`.",
+        annotations(
+            title = "List Confluence comment replies",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_replies(
         &self,
@@ -2873,7 +3066,14 @@ impl JiraiyaServer {
                        (`ok`/`torn`/`mark_lost`/`drifted`), the original vs. \
                        current anchored text, and a `suggested_new_anchor` for drifted comments. \
                        Read-only — fix drift with `confluence_comment_reanchor`. Mirrors \
-                       `jiraiya confluence comment audit`."
+                       `jiraiya confluence comment audit`.",
+        annotations(
+            title = "Audit Confluence inline comments",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_audit(
         &self,
@@ -2898,7 +3098,14 @@ impl JiraiyaServer {
                        block boundary. Operates entirely on ADF — it never round-trips through JFM, \
                        which would discard the annotation marks. Set `dry_run: true` to validate \
                        and preview the move without writing. Mirrors \
-                       `jiraiya confluence comment reanchor`."
+                       `jiraiya confluence comment reanchor`.",
+        annotations(
+            title = "Re-anchor Confluence inline comment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_comment_reanchor(
         &self,
@@ -2920,10 +3127,19 @@ impl JiraiyaServer {
     }
 
     /// Lists labels on a Confluence page or blog post.
-    #[tool(description = "List labels on a Confluence page, or a blog post with \
+    #[tool(
+        description = "List labels on a Confluence page, or a blog post with \
                        `blog: true` (auto-paginated). \
                        `limit` of 0 returns every label. Mirrors \
-                       `jiraiya confluence label list`.")]
+                       `jiraiya confluence label list`.",
+        annotations(
+            title = "List Confluence labels",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn confluence_label_list(
         &self,
         Parameters(params): Parameters<ConfluenceLabelListParams>,
@@ -2945,7 +3161,14 @@ impl JiraiyaServer {
     #[tool(
         description = "Add one or more labels to a Confluence page, or a blog post with \
                        `blog: true`. Mirrors \
-                       `jiraiya confluence label add`."
+                       `jiraiya confluence label add`.",
+        annotations(
+            title = "Add Confluence labels",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_label_add(
         &self,
@@ -2970,7 +3193,14 @@ impl JiraiyaServer {
                        with `blog: true`. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
                        removal to proceed; otherwise the tool refuses with an error. \
-                       Mirrors `jiraiya confluence label remove`."
+                       Mirrors `jiraiya confluence label remove`.",
+        annotations(
+            title = "Remove Confluence labels",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_label_remove(
         &self,
@@ -2995,7 +3225,14 @@ impl JiraiyaServer {
         description = "Search Confluence users by display name. Confluence cannot search \
                        by email: use `jira_user_search` for that. `limit` of 0 \
                        returns every match; defaults to 25. Mirrors \
-                       `jiraiya confluence user search`."
+                       `jiraiya confluence user search`.",
+        annotations(
+            title = "Search Confluence users",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_user_search(
         &self,
@@ -3014,7 +3251,14 @@ impl JiraiyaServer {
                        ignoring case; omit it to list every group. Returns YAML with `groups` \
                        (`id`, `name`), `total` and `has_more`. A restriction's `group` takes \
                        either the ID or the exact name. `limit` caps the results (0 = \
-                       unlimited); defaults to 25. Mirrors `jiraiya confluence group search`."
+                       unlimited); defaults to 25. Mirrors `jiraiya confluence group search`.",
+        annotations(
+            title = "Search Confluence groups",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_group_search(
         &self,
@@ -3045,7 +3289,14 @@ impl JiraiyaServer {
                        `account_type`. Pass every distinct author ID from a batch in one call. \
                        Unknown, anonymised, or permission-denied IDs come back as a stub record \
                        with an `error` field (the batch never fails). Mirrors \
-                       `jiraiya confluence user get`."
+                       `jiraiya confluence user get`.",
+        annotations(
+            title = "Get Confluence users",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_user_get(
         &self,
@@ -3070,7 +3321,14 @@ impl JiraiyaServer {
                        Fails without uploading if the page already has an attachment with \
                        that name in any case: `confluence_attachment_update` adds a version. \
                        Returns YAML describing the new attachment. Mirrors \
-                       `jiraiya confluence attachment upload`."
+                       `jiraiya confluence attachment upload`.",
+        annotations(
+            title = "Upload Confluence attachment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_attachment_upload(
         &self,
@@ -3103,7 +3361,14 @@ impl JiraiyaServer {
                        or new name. \
                        Optional `comment` / `minor_edit` as with upload. Returns YAML describing \
                        the updated attachment. Mirrors `jiraiya confluence attachment \
-                       update`."
+                       update`.",
+        annotations(
+            title = "Upload new Confluence attachment version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_attachment_update(
         &self,
@@ -3130,7 +3395,14 @@ impl JiraiyaServer {
         description = "List attachments on a Confluence page (one page per call). \
                        Pass the returned `next_cursor` back as `cursor` to fetch the next \
                        page. `limit` defaults to 25; `0` returns every attachment. Mirrors \
-                       `jiraiya confluence attachment list`."
+                       `jiraiya confluence attachment list`.",
+        annotations(
+            title = "List Confluence attachments",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_attachment_list(
         &self,
@@ -3158,7 +3430,14 @@ impl JiraiyaServer {
                        `output_path` is omitted, the file is written to a fresh temp \
                        directory; the assistant can then read it via the filesystem tool. Fails without downloading if the \
                        destination file exists, unless `overwrite` is true. Mirrors \
-                       `jiraiya confluence attachment download`."
+                       `jiraiya confluence attachment download`.",
+        annotations(
+            title = "Download Confluence attachment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_attachment_download(
         &self,
@@ -3187,7 +3466,14 @@ impl JiraiyaServer {
                        `status` (common values: `current`, `archived`). Filters \
                        combine as AND. Pass the returned `next_cursor` back as \
                        `cursor` to fetch the next page. `limit` defaults to 25; `0` \
-                       returns every space. Mirrors `jiraiya confluence space list`."
+                       returns every space. Mirrors `jiraiya confluence space list`.",
+        annotations(
+            title = "List Confluence spaces",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_space_list(
         &self,
@@ -3225,7 +3511,14 @@ impl JiraiyaServer {
                        passed through to the Confluence v2 API verbatim. Pass the \
                        returned `next_cursor` back as `cursor` to fetch the next \
                        page. `limit` defaults to 25; `0` returns every page. \
-                       Mirrors `jiraiya confluence space pages`."
+                       Mirrors `jiraiya confluence space pages`.",
+        annotations(
+            title = "List Confluence space pages",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_space_pages(
         &self,
@@ -3259,7 +3552,14 @@ impl JiraiyaServer {
                        `assignedTo`, `dueAt`, `pageId` or `blogPostId`, `spaceId` and \
                        `localId` (the `taskItem` in the page). Pass the returned `next_cursor` \
                        back as `cursor` for the next page. `limit` defaults to 25; `0` returns \
-                       every task. Mirrors `jiraiya confluence task list`."
+                       every task. Mirrors `jiraiya confluence task list`.",
+        annotations(
+            title = "List Confluence tasks",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_task_list(
         &self,
@@ -3276,9 +3576,18 @@ impl JiraiyaServer {
     }
 
     /// Shows one Confluence task.
-    #[tool(description = "Fetch one Confluence task by `task_id` (the `id` from \
+    #[tool(
+        description = "Fetch one Confluence task by `task_id` (the `id` from \
                        `confluence_task_list`). Returns the same fields as the listing. \
-                       Mirrors `jiraiya confluence task get`.")]
+                       Mirrors `jiraiya confluence task get`.",
+        annotations(
+            title = "Get Confluence task",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn confluence_task_get(
         &self,
         Parameters(params): Parameters<ConfluenceTaskGetParams>,
@@ -3302,7 +3611,14 @@ impl JiraiyaServer {
                        write would hit the version check (or, forced, put the old task state \
                        back). Nothing is sent when the task already has that status. Returns \
                        YAML `{task, changed}`. Needs permission to edit the containing page. \
-                       Mirrors `jiraiya confluence task complete` / `task reopen`."
+                       Mirrors `jiraiya confluence task complete` / `task reopen`.",
+        annotations(
+            title = "Complete or reopen Confluence task",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_task_update(
         &self,
@@ -3323,7 +3639,14 @@ impl JiraiyaServer {
         description = "Delete a Confluence attachment by ID. Requires `confirm: true`. \
                        Set `purge: true` to permanently purge instead of moving to trash \
                        (requires space admin). Mirrors \
-                       `jiraiya confluence attachment delete --force`."
+                       `jiraiya confluence attachment delete --force`.",
+        annotations(
+            title = "Delete Confluence attachment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_attachment_delete(
         &self,
@@ -3357,7 +3680,14 @@ impl JiraiyaServer {
                        \n\nDetail levels: `summary` (counts only), `outline` (default — \
                        per-section change kind + drill-in cursors), `full` (embeds per-section \
                        deltas, budget-truncated). \
-                       \n\nMirrors `jiraiya confluence compare run`."
+                       \n\nMirrors `jiraiya confluence compare run`.",
+        annotations(
+            title = "Compare Confluence page versions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_compare(
         &self,
@@ -3372,11 +3702,20 @@ impl JiraiyaServer {
     }
 
     /// Drills into a single section diff using a cursor from a prior compare call.
-    #[tool(description = "Drill into a section diff using a cursor returned by \
+    #[tool(
+        description = "Drill into a section diff using a cursor returned by \
                        `confluence_compare` (outline mode). Stateless: the cursor encodes \
                        the page ID and version pair. Output formats: \"unified\" (default), \
                        \"side_by_side\", \"markdown_inline\". Mirrors \
-                       `jiraiya confluence compare section`.")]
+                       `jiraiya confluence compare section`.",
+        annotations(
+            title = "Compare Confluence page section",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn confluence_compare_section(
         &self,
         Parameters(params): Parameters<ConfluenceCompareSectionParams>,

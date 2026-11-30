@@ -543,6 +543,105 @@ mod tests {
         }
     }
 
+    /// The tools that never leave the machine, so the only ones whose
+    /// `openWorldHint` is `false`.
+    const OFFLINE_TOOLS: [&str; 3] = ["atlassian_convert", "atlassian_auth_status", "log_search"];
+
+    /// Every tool carries all five MCP annotations, and they agree with what
+    /// its name and parameters say it does (#177): a new tool cannot ship
+    /// without them, nor a delete or a `confirm` tool without
+    /// `destructiveHint`.
+    #[test]
+    fn every_tool_is_annotated() {
+        let server = JiraiyaServer::new();
+        let tools = server.tool_router.list_all();
+        let mut titles = std::collections::HashSet::new();
+        let (mut read_only, mut destructive) = (0, 0);
+
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no annotations"));
+            let title = annotations
+                .title
+                .as_deref()
+                .unwrap_or_else(|| panic!("{name} has no title"));
+            assert!(!title.trim().is_empty(), "{name} has an empty title");
+            assert!(titles.insert(title), "{name} repeats the title {title:?}");
+            let hint = |value: Option<bool>, field: &str| {
+                value.unwrap_or_else(|| panic!("{name} does not set {field}"))
+            };
+            let is_read_only = hint(annotations.read_only_hint, "readOnlyHint");
+            let is_destructive = hint(annotations.destructive_hint, "destructiveHint");
+            let is_idempotent = hint(annotations.idempotent_hint, "idempotentHint");
+            let is_open_world = hint(annotations.open_world_hint, "openWorldHint");
+
+            if is_read_only {
+                read_only += 1;
+                assert!(
+                    !is_destructive && is_idempotent,
+                    "{name} is read-only, so it is neither destructive nor non-idempotent"
+                );
+            }
+            if is_destructive {
+                destructive += 1;
+            }
+
+            let words: Vec<&str> = name.split('_').collect();
+            let deletes = words
+                .iter()
+                .any(|word| matches!(*word, "delete" | "remove" | "revoke" | "purge" | "discard"));
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            let takes_confirm = schema["properties"].get("confirm").is_some();
+            assert!(
+                !(deletes || takes_confirm) || (is_destructive && !is_read_only),
+                "{name} deletes or takes `confirm`, so it is destructive and not read-only"
+            );
+            assert!(
+                !matches!(
+                    words.last().copied(),
+                    Some("list" | "get" | "read" | "search" | "status")
+                ) || is_read_only,
+                "{name} reads by its name, so it is read-only"
+            );
+            assert_eq!(
+                is_open_world,
+                !OFFLINE_TOOLS.contains(&name),
+                "{name} has the wrong openWorldHint"
+            );
+        }
+        // Guard against the counts silently collapsing.
+        assert!(read_only >= 60, "{read_only} read-only tools");
+        assert!(destructive >= 30, "{destructive} destructive tools");
+    }
+
+    /// The annotations reach `tools/list` under the protocol's camelCase
+    /// names.
+    #[test]
+    fn annotations_serialise_with_the_protocols_names() {
+        let server = JiraiyaServer::new();
+        let tool =
+            |name: &str| serde_json::to_value(server.tool_router.get(name).unwrap()).unwrap();
+
+        let read = tool("jira_read");
+        assert_eq!(
+            read["annotations"],
+            serde_json::json!({
+                "title": "Read Jira issue",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true,
+            })
+        );
+        let delete = tool("confluence_delete");
+        assert_eq!(delete["annotations"]["readOnlyHint"], false);
+        assert_eq!(delete["annotations"]["destructiveHint"], true);
+        assert_eq!(tool("log_search")["annotations"]["openWorldHint"], false);
+    }
+
     #[test]
     fn tool_router_registers_confluence_tools() {
         let server = JiraiyaServer::new();

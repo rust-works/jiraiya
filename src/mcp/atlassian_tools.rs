@@ -63,7 +63,14 @@ impl JiraiyaServer {
                        body (after any frontmatter); pass \
                        `validate: false` to get the ADF unchecked. Output is the converted \
                        document (JSON for to-adf, markdown for from-adf). Mirrors \
-                       `jiraiya convert to-adf` / `from-adf`."
+                       `jiraiya convert to-adf` / `from-adf`.",
+        annotations(
+            title = "Convert between JFM and ADF",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn atlassian_convert(
         &self,

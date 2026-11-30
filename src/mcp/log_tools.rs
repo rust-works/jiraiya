@@ -102,7 +102,14 @@ impl JiraiyaServer {
                        RFC3339 timestamp), `method`, `status` \
                        (`200`/`5xx`/`4xx,5xx`), `service`, `command`, `url`, `grep` (regex), \
                        `fuzzy`/`query` (mini-language), `id`. `format` is `oneline` (default), \
-                       `json` (verbatim NDJSON), or `full`; `limit` keeps the most recent N."
+                       `json` (verbatim NDJSON), or `full`; `limit` keeps the most recent N.",
+        annotations(
+            title = "Search the request log",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn log_search(
         &self,

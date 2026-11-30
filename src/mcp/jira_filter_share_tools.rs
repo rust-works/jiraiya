@@ -200,7 +200,14 @@ impl JiraiyaServer {
                        permission's `id`, `type` and its project, role, group or user. An empty \
                        list means only the owner can see it. Jira renumbers the IDs whenever \
                        the shares change. Returns YAML. Mirrors \
-                       `jiraiya jira filter share list`."
+                       `jiraiya jira filter share list`.",
+        annotations(
+            title = "List Jira filter shares",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_share_list(
         &self,
@@ -223,7 +230,14 @@ impl JiraiyaServer {
                        `jira_user_search`), `authenticated: true` (every logged-in user) or \
                        `global: true` (everyone; most sites refuse it). Only the owner can. \
                        Returns YAML for all of the filter's share permissions, renumbered. \
-                       Mirrors `jiraiya jira filter share add`."
+                       Mirrors `jiraiya jira filter share add`.",
+        annotations(
+            title = "Share Jira filter",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_share_add(
         &self,
@@ -239,13 +253,22 @@ impl JiraiyaServer {
     }
 
     /// Tool: remove one of a filter's share permissions.
-    #[tool(description = "Remove one share permission (`permission_id`, from \
+    #[tool(
+        description = "Remove one share permission (`permission_id`, from \
                        `jira_filter_share_list`) from a saved JIRA filter (`filter_id`). Only \
                        the owner can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
                        YAML `{status: ok, shared_with, removed}`. Mirrors \
-                       `jiraiya jira filter share remove`.")]
+                       `jiraiya jira filter share remove`.",
+        annotations(
+            title = "Remove Jira filter share",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn jira_filter_share_remove(
         &self,
         Parameters(params): Parameters<FilterShareRemoveParams>,
@@ -265,7 +288,14 @@ impl JiraiyaServer {
         description = "Read your default share scope for new saved JIRA filters and dashboards \
                        (`GLOBAL`, `AUTHENTICATED` or `PRIVATE`), or set it with `scope`: \
                        `global`, `authenticated` or `private`. Returns YAML `{scope}`. Mirrors \
-                       `jiraiya jira filter share default`."
+                       `jiraiya jira filter share default`.",
+        annotations(
+            title = "Show or set default filter share scope",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_filter_share_default(
         &self,

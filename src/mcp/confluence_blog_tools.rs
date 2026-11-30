@@ -246,7 +246,14 @@ impl JiraiyaServer {
                        `deleted`; drafts cannot be listed) and `sort` (e.g. `-created-date`), \
                        passed through to the Confluence v2 API. Pass the returned `next_cursor` \
                        back as `cursor` for the next response. `limit` defaults to 25; `0` returns \
-                       every blog post. Mirrors `jiraiya confluence blog list`."
+                       every blog post. Mirrors `jiraiya confluence blog list`.",
+        annotations(
+            title = "List Confluence blog posts",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_blog_list(
         &self,
@@ -278,7 +285,14 @@ impl JiraiyaServer {
                        When `output_file` is set, the content is written to that path and a \
                        short YAML summary is returned; an existing file is refused unless \
                        `overwrite` is true. Use `confluence_read` for a page. Mirrors \
-                       `jiraiya confluence blog read`."
+                       `jiraiya confluence blog read`.",
+        annotations(
+            title = "Read Confluence blog post",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_blog_read(
         &self,
@@ -315,7 +329,14 @@ impl JiraiyaServer {
                        day, so a published blog post's title is looked up among the blog posts \
                        of the day. Set `dry_run: true` to validate, make the same checks and \
                        return the request that would be sent without creating it. \
-                       Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`."
+                       Returns the new blog post's ID. Mirrors `jiraiya confluence blog create`.",
+        annotations(
+            title = "Create Confluence blog post",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_blog_create(
         &self,
@@ -341,7 +362,14 @@ impl JiraiyaServer {
                        `version` is an optimistic lock (`ignore_version: true` overwrites a newer \
                        version). A draft is updated as a draft. Set `dry_run: true` to validate, \
                        read the blog post and return the request that would be sent. Mirrors \
-                       `jiraiya confluence blog write --force`."
+                       `jiraiya confluence blog write --force`.",
+        annotations(
+            title = "Overwrite Confluence blog post",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_blog_write(
         &self,
@@ -382,7 +410,14 @@ impl JiraiyaServer {
                        and return what the delete would do (`outcome`) and the requests it would \
                        send, or the reason it would be refused, without deleting anything. \
                        Mirrors `jiraiya confluence blog delete --force` (and `--draft`, \
-                       `--dry-run`)."
+                       `--dry-run`).",
+        annotations(
+            title = "Delete Confluence blog post",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn confluence_blog_delete(
         &self,

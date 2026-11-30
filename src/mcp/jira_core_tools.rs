@@ -1353,7 +1353,14 @@ impl JiraiyaServer {
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
-                       Mirrors `jiraiya jira read`."
+                       Mirrors `jiraiya jira read`.",
+        annotations(
+            title = "Read Jira issue",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_read(
         &self,
@@ -1380,7 +1387,8 @@ impl JiraiyaServer {
     }
 
     /// Tool: search JIRA issues by JQL.
-    #[tool(description = "Search JIRA issues using a JQL query (e.g. \
+    #[tool(
+        description = "Search JIRA issues using a JQL query (e.g. \
                        `project = PROJ AND status = Open ORDER BY created DESC`; dates are \
                        `YYYY-MM-DD`). Returns matching issues as YAML. Provide a raw `jql` \
                        string, the convenience filters `project` / `assignee` / `status` (ANDed \
@@ -1391,7 +1399,15 @@ impl JiraiyaServer {
                        \"Story Points\"]`), returned under its `custom_fields`. `count: true` \
                        returns only Jira's estimate of the number of matches (`count:`), which \
                        needs a restricted query. To list issues on a board or sprint instead, use \
-                       `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.")]
+                       `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.",
+        annotations(
+            title = "Search Jira issues",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     pub async fn jira_search(
         &self,
         Parameters(params): Parameters<JiraSearchParams>,
@@ -1431,7 +1447,14 @@ impl JiraiyaServer {
                        body) without creating the issue (mirrors the CLI's \
                        `jiraiya jira create --dry-run`). Returns the new issue key and \
                        self URL as YAML. Creates a single issue; to create several issues at once \
-                       (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`."
+                       (and optionally link them, e.g. epic decomposition) use `jira_bulk_create`.",
+        annotations(
+            title = "Create Jira issue",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_create(
         &self,
@@ -1458,7 +1481,14 @@ impl JiraiyaServer {
                        the first failure. NOTE: JIRA has no transaction — nothing is rolled \
                        back; the report always shows exactly what succeeded so you can retry \
                        only the remainder. To link existing issues only, pass an empty `issues` \
-                       array and reference real keys in `links`."
+                       array and reference real keys in `links`.",
+        annotations(
+            title = "Bulk-create Jira issues",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_bulk_create(
         &self,
@@ -1512,7 +1542,14 @@ impl JiraiyaServer {
                        supplied. Set `dry_run: true` first when uncertain about required fields \
                        or formatting — validates the input and returns the request that would be \
                        sent (method, path, body) without updating the issue. Mirrors the CLI's \
-                       `jiraiya jira write --dry-run`."
+                       `jiraiya jira write --dry-run`.",
+        annotations(
+            title = "Update Jira issue",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_write(
         &self,
@@ -1558,7 +1595,14 @@ impl JiraiyaServer {
                        canonical surface. Set `dry_run: true` to preview the request (method, \
                        path, body) without updating. Returns `{status: ok, key, \
                        updated_fields}` as YAML. Mirrors the CLI's `jiraiya jira \
-                       write --set-field`."
+                       write --set-field`.",
+        annotations(
+            title = "Edit Jira issue fields",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_edit(
         &self,
@@ -1591,7 +1635,14 @@ impl JiraiyaServer {
                        (set fields with `jira_edit` before or after it). Optionally pass \
                        `comment` (JFM markdown): it rides in the transition when the screen accepts \
                        a comment (satisfying a mandatory-comment screen), otherwise it is posted \
-                       separately after the transition succeeds."
+                       separately after the transition succeeds.",
+        annotations(
+            title = "Transition Jira issue",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_transition(
         &self,
@@ -1619,7 +1670,14 @@ impl JiraiyaServer {
                        Returns YAML with `{id, name, to_status, has_screen}` for each transition. \
                        Faster and lighter than `jira_read` when you only need the transition ids \
                        and names to feed into `jira_transition`. Equivalent to `jira_transition` \
-                       with `list = true`, but exposed as a single-purpose tool for discoverability."
+                       with `list = true`, but exposed as a single-purpose tool for discoverability.",
+        annotations(
+            title = "List Jira issue transitions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_transition_list(
         &self,
@@ -1645,7 +1703,14 @@ impl JiraiyaServer {
                        Listed comment authors \
                        are Atlassian account IDs — resolve them to display names with \
                        `jira_user_get`. To change the text of an existing comment use \
-                       `jira_comment_edit` (it needs the comment id from the `list` output)."
+                       `jira_comment_edit` (it needs the comment id from the `list` output).",
+        annotations(
+            title = "List or add Jira comments",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_comment(
         &self,
@@ -1683,7 +1748,14 @@ impl JiraiyaServer {
                        `clear_visibility: true` removes it; without either the current one is \
                        kept. JIRA enforces stricter permissions on edit than on add (often \
                        only the original author can edit) — when JIRA refuses, its error message \
-                       is surfaced verbatim. Returns the updated comment metadata as YAML."
+                       is surfaced verbatim. Returns the updated comment metadata as YAML.",
+        annotations(
+            title = "Edit Jira comment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_comment_edit(
         &self,
@@ -1713,7 +1785,14 @@ impl JiraiyaServer {
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. To change a comment's text instead of removing it use \
                        `jira_comment_edit`. Mirrors `jiraiya jira comment delete`. \
-                       Returns a short status line."
+                       Returns a short status line.",
+        annotations(
+            title = "Delete Jira comment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_comment_delete(
         &self,
@@ -1730,7 +1809,14 @@ impl JiraiyaServer {
     /// Tool: fetch development status (PRs, branches, repositories) for an issue.
     #[tool(
         description = "Fetch development status for a JIRA issue by key (e.g. `PROJ-123`): \
-                       linked pull requests, branches, and repositories as YAML. Read-only."
+                       linked pull requests, branches, and repositories as YAML. Read-only.",
+        annotations(
+            title = "Show Jira development status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_dev(
         &self,
@@ -1751,7 +1837,14 @@ impl JiraiyaServer {
                        `account_id` as input to `jira_write`'s `assignee` or `reporter` \
                        parameter. `limit` defaults to 25; pass `0` for unlimited. Atlassian \
                        matches substrings on display name and email — try a shorter or alternate \
-                       spelling if the first attempt returns nothing."
+                       spelling if the first attempt returns nothing.",
+        annotations(
+            title = "Search Jira users",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_user_search(
         &self,
@@ -1775,7 +1868,14 @@ impl JiraiyaServer {
                        author ID from a batch in one call. Unknown, anonymised, or \
                        permission-denied IDs come back as a stub record with an `error` field \
                        (the batch never fails); deactivated accounts resolve normally with \
-                       `active: false`. Mirrors `jiraiya jira user get`."
+                       `active: false`. Mirrors `jiraiya jira user get`.",
+        annotations(
+            title = "Get Jira users",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     pub async fn jira_user_get(
         &self,
