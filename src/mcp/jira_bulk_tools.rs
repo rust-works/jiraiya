@@ -1,7 +1,9 @@
-//! MCP tool handlers for Jira bulk operations: `jira_move`,
-//! `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`,
-//! `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`,
-//! `jira_bulk_unwatch` and `jira_bulk_status`.
+//! MCP tool handlers for Jira bulk operations.
+//!
+//! The tools are `jira_move`, `jira_bulk_transition`,
+//! `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`,
+//! `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch` and
+//! `jira_bulk_status`.
 //!
 //! Each handler builds a client and delegates to a `*_yaml` helper, which
 //! tests drive against a `wiremock` server. The engine is
@@ -805,7 +807,7 @@ impl JiraiyaServer {
             title = "Bulk-delete Jira issues",
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = false,
+            idempotent_hint = true,
             open_world_hint = true
         )
     )]
@@ -871,7 +873,7 @@ impl JiraiyaServer {
         annotations(
             title = "Bulk-unwatch Jira issues",
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -1696,9 +1698,12 @@ mod tests {
             )
         };
         let (f, t) = (Some(false), Some(true));
-        assert_eq!(hints("jira_bulk_delete"), (f, t, f, t));
+        // As `jira_delete`, `jira_watcher_add` and `jira_watcher_remove` are:
+        // a delete or a removal is destructive, and repeating it changes
+        // nothing more.
+        assert_eq!(hints("jira_bulk_delete"), (f, t, t, t));
         assert_eq!(hints("jira_bulk_watch"), (f, f, t, t));
-        assert_eq!(hints("jira_bulk_unwatch"), (f, f, t, t));
+        assert_eq!(hints("jira_bulk_unwatch"), (f, t, t, t));
     }
 
     #[test]
