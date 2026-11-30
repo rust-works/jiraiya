@@ -90,8 +90,8 @@ pub struct SubjectCommand {
     #[arg(long, conflicts_with = "group")]
     pub account_id: Option<String>,
 
-    /// Group ID or name; a name is looked up to find its ID. Mutually
-    /// exclusive with `--account-id`.
+    /// Group ID or name; a name is looked up to find its ID (see
+    /// `confluence group search`). Mutually exclusive with `--account-id`.
     #[arg(long, conflicts_with = "account_id")]
     pub group: Option<String>,
 }

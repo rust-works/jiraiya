@@ -21,7 +21,8 @@ use crate::atlassian::confluence_types::{
     ConfluenceAttachmentPage, ConfluenceSpacePage, PageSummaryPage,
 };
 use crate::atlassian::confluence_types::{
-    ConfluenceSearchResults, ConfluenceUserGetResults, ConfluenceUserSearchResults,
+    ConfluenceGroupSearchResults, ConfluenceSearchResults, ConfluenceUserGetResults,
+    ConfluenceUserSearchResults,
 };
 use crate::atlassian::jira_types::{
     AgileBoardList, AgileSprintList, CreateMeta, JiraDevStatus, JiraDevStatusSummary,
@@ -147,6 +148,12 @@ impl JsonlSerialize for ConfluenceSearchResults {
 impl JsonlSerialize for ConfluenceUserSearchResults {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.users.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceGroupSearchResults {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.groups.iter(), out)
     }
 }
 

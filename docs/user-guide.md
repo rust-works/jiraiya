@@ -32,9 +32,10 @@ format), the [MCP server](mcp.md), [troubleshooting](troubleshooting.md) and
 ### Limits
 
 Commands fetch as many pages of results as `--limit` needs. `--limit 0` fetches
-everything. When `jira search`, `jira board issues`, `jira sprint issues` or
-`confluence search` stops at the limit with more results left, the table ends
-with a line saying so, and YAML or JSON output has `has_more: true`.
+everything. When `jira search`, `jira board issues`, `jira sprint issues`,
+`confluence search` or `confluence group search` stops at the limit with more
+results left, the table ends with a line saying so, and YAML or JSON output has
+`has_more: true`.
 
 | Command                                                                             | Default `--limit` |
 |-------------------------------------------------------------------------------------|-------------------|
@@ -43,7 +44,7 @@ with a line saying so, and YAML or JSON output has `has_more: true`.
 | `jira changelog` (entries per issue)                                                | 50                |
 | `jira comment list`                                                                 | 0 (everything)    |
 | `jira user search`                                                                  | 25                |
-| `confluence search`, `confluence user search`                                       | 25                |
+| `confluence search`, `confluence user search`, `confluence group search`            | 25                |
 | `confluence comment list`, `confluence comment replies`                             | 25                |
 | `confluence history`                                                                | 20                |
 | `confluence space list`, `confluence space pages`, `confluence attachment list`     | 25 per page       |
@@ -898,8 +899,9 @@ A restriction names an operation, `read` or `update`, and either a user
 restriction only by its ID, so `--group` takes the group's ID or its name, and
 jiraiya looks a name up first: it must match one group's whole name (an exact
 match wins over one that differs only in case). A value shaped like a group ID
-(a UUID) is looked up as an ID, then as a name. `restriction get` shows each
-group's `id` next to its `name`.
+(a UUID) is looked up as an ID, then as a name. [`group search`](#groups) lists
+names and IDs, and `restriction get` shows each group's `id` next to its
+`name`.
 
 There is no command that lists all of a page's watchers; `watcher status`
 answers for one user.
@@ -941,6 +943,16 @@ jiraiya confluence user get --account-id ACCOUNT_ID
 ```
 
 To search by email, use `jira user search`.
+
+### Groups
+
+```bash
+jiraiya confluence group search --query dev               # names containing "dev"
+jiraiya confluence group search --limit 0                 # every group
+```
+
+`group search` lists each group's name and ID. The query matches anywhere in a
+name, ignoring case.
 
 ### Bulk download
 
