@@ -159,7 +159,7 @@ impl WriteCommand {
                 let api = ConfluenceApi::new(client);
                 let api = api.content(content_type);
                 let current = api.get_content(&self.id).await?;
-                let mut plan = plan_page_write(
+                let plan = plan_page_write(
                     content,
                     &self.id,
                     &current,
@@ -167,14 +167,14 @@ impl WriteCommand {
                     checks.on_mismatch,
                     checks.on_stale,
                 )?;
+                print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
                     .await?;
-                plan.warnings.extend(
-                    check_write_anchors(&api, &self.id, &current, &content.adf, checks.on_detach)
+                print_write_warnings(
+                    &check_write_anchors(&api, &self.id, &current, &content.adf, checks.on_detach)
                         .await?,
                 );
-                print_write_warnings(&plan.warnings);
                 (plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it

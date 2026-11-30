@@ -694,8 +694,8 @@ async fn apply_page_edit(
         ContentMetadata::Confluence {
             content_type: ConfluenceContentType::BlogPost,
             ..
-        } => "quit and write the kept document with `jiraiya confluence blog write --detach-comments`",
-        _ => "quit and write the kept document with `jiraiya confluence write --detach-comments`",
+        } => "quit and write the kept document with `jiraiya confluence blog write <ID> <FILE> --detach-comments`",
+        _ => "quit and write the kept document with `jiraiya confluence write <ID> <FILE> --detach-comments`",
     };
     plan.warnings.extend(
         check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
@@ -2249,11 +2249,11 @@ mod tests {
         for (content_type, command) in [
             (
                 ConfluenceContentType::Page,
-                "`jiraiya confluence write --detach-comments`",
+                "`jiraiya confluence write <ID> <FILE> --detach-comments`",
             ),
             (
                 ConfluenceContentType::BlogPost,
-                "`jiraiya confluence blog write --detach-comments`",
+                "`jiraiya confluence blog write <ID> <FILE> --detach-comments`",
             ),
         ] {
             let api = commented(content_type);

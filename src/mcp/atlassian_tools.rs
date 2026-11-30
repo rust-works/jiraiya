@@ -40,8 +40,8 @@ pub struct AtlassianConvertParams {
     pub validate: Option<bool>,
     /// When `direction = from-adf`, strip `localId` attributes from output
     /// for better readability. For reading only — do NOT write stripped output
-    /// back to Confluence, as `localId`s anchor inline comments and dropping
-    /// them makes Confluence lose those comments.
+    /// back to Confluence, as `localId`s identify task items and other
+    /// stateful nodes. Inline-comment `annotation-id` spans are kept.
     #[serde(default)]
     pub strip_local_ids: Option<bool>,
 }

@@ -1397,7 +1397,7 @@ Arguments:
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
-      --strip-local-ids  Omit localId attributes from output. For reading only — do NOT write stripped output back to Confluence, as localIds anchor inline comments and dropping them makes Confluence lose those comments
+      --strip-local-ids  Omit localId attributes from output. For reading only — do NOT write stripped output back to Confluence, as localIds identify task items and other stateful nodes. Inline-comment annotation-id spans are kept
   -h, --help             Print help
 
 

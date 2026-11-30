@@ -406,7 +406,17 @@ pub async fn check_write_anchors(
         ContentMetadata::Confluence { content_type, .. } => content_type.noun(),
         ContentMetadata::Jira { .. } => ConfluenceContentType::Page.noun(),
     };
-    let current_body = page_adf(current.body_adf.clone())?;
+    // A body that cannot be read has no anchors to compare; the write itself
+    // does not need it.
+    let current_body = match page_adf(current.body_adf.clone()) {
+        Ok(body) => body,
+        Err(err) => {
+            return Ok(vec![format!(
+                "the current body of {noun} {id} could not be read ({err:#}), so the write was \
+                 not checked for inline comments it detaches or rewords"
+            )]);
+        }
+    };
     let changes = anchor_changes(&current_body, new_body);
     if changes.dropped.is_empty() && changes.reworded.is_empty() {
         return Ok(Vec::new());
@@ -561,10 +571,17 @@ fn anchor_changes(current: &AdfDocument, new: &AdfDocument) -> AnchorChanges {
     changes
 }
 
-/// The distinct `annotation` mark IDs on any node of `doc`, in document order.
+/// The distinct `annotation` mark IDs on the nodes of `doc`, in document
+/// order. A line break's marks are left out: JFM has no syntax for them, so a
+/// document read as JFM and written back never keeps them.
 fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
     fn visit(node: &AdfNode, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-        for mark in node.marks.iter().flatten() {
+        let marks = if node.node_type == "hardBreak" {
+            None
+        } else {
+            node.marks.as_ref()
+        };
+        for mark in marks.into_iter().flatten() {
             if mark.mark_type != "annotation" {
                 continue;
             }
@@ -2110,6 +2127,12 @@ mod tests {
             annotated("c", "x"),
         ]]);
         assert_eq!(annotation_ids(&d), ["x", "m"]);
+
+        // JFM drops a line break's marks, so they are not compared.
+        let mut line_break = AdfNode::hard_break();
+        line_break.marks = Some(vec![AdfMark::annotation("h", "inlineComment")]);
+        let d = doc(vec![vec![annotated("a", "x"), line_break]]);
+        assert_eq!(annotation_ids(&d), ["x"]);
     }
 
     /// A page or blog post whose inline comments are listed from a fixed
@@ -2434,17 +2457,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_body_that_is_not_adf_fails_the_check() {
+    async fn a_page_body_that_is_not_adf_is_not_checked() {
         let api = CommentsApi::new(Vec::new());
         let mut page = item(&commented(), ConfluenceContentType::Page);
         page.body_adf = Some(serde_json::json!({"content": 5}));
-        let err = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
+        let warnings = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
             .await
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            err.to_string().contains("failed to parse page ADF"),
-            "{err}"
+            warnings[0].starts_with(
+                "the current body of page 12345 could not be read (failed to parse page ADF"
+            ),
+            "{warnings:?}"
         );
+        assert_eq!(api.listings(), 0);
     }
 
     #[tokio::test]
