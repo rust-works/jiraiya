@@ -1408,18 +1408,6 @@ pub enum WorklogEstimateMode {
     Manual,
 }
 
-impl WorklogEstimateMode {
-    /// The `adjustEstimate` value.
-    fn as_param(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Leave => "leave",
-            Self::New => "new",
-            Self::Manual => "manual",
-        }
-    }
-}
-
 /// How a worklog write changes the issue's remaining estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorklogEstimate {
@@ -1464,14 +1452,12 @@ impl WorklogEstimate {
         let Some(mode) = mode else {
             return Ok(None);
         };
-        let duration = |value: Option<String>, name: &str| -> anyhow::Result<String> {
+        let duration = |value: Option<String>, mode: &str, name: &str| -> anyhow::Result<String> {
             match value {
                 Some(value) if !value.trim().is_empty() => Ok(value),
                 Some(_) => anyhow::bail!("{name} is blank"),
                 None => anyhow::bail!(
-                    "`--adjust-estimate {}` (MCP `adjust_estimate: {}`) needs {name}",
-                    mode.as_param(),
-                    mode.as_param()
+                    "`--adjust-estimate {mode}` (MCP `adjust_estimate: {mode}`) needs {name}"
                 ),
             }
         };
@@ -1480,6 +1466,7 @@ impl WorklogEstimate {
             WorklogEstimateMode::Leave => Self::Leave,
             WorklogEstimateMode::New => Self::New(duration(
                 new_estimate,
+                "new",
                 "`--new-estimate` (MCP `new_estimate`)",
             )?),
             WorklogEstimateMode::Manual => {
@@ -1489,7 +1476,7 @@ impl WorklogEstimate {
                          available when editing a worklog; use `new`, `leave` or `auto`"
                     );
                 }
-                Self::Manual(duration(amount, &amount_name)?)
+                Self::Manual(duration(amount, "manual", &amount_name)?)
             }
         }))
     }

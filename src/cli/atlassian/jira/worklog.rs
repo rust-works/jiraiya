@@ -1414,7 +1414,7 @@ mod tests {
 
     #[test]
     fn add_parses_every_option() {
-        let WorklogSubcommands::Add(cmd) = parse(&[
+        let cmd = AddCommand::try_parse_from([
             "add",
             "PROJ-1",
             "--time-spent",
@@ -1429,9 +1429,7 @@ mod tests {
             "--visibility-id",
             "0000-group-id",
         ])
-        .unwrap() else {
-            panic!("expected add");
-        };
+        .unwrap();
         assert!(matches!(
             cmd.adjust_estimate,
             Some(CliAdjustEstimate::Manual)
@@ -1482,7 +1480,7 @@ mod tests {
         // An edit has no manual amount and no `manual` mode.
         assert!(parse(&["edit", "PROJ-1", "1", "--adjust-estimate", "manual"]).is_err());
         assert!(parse(&["edit", "PROJ-1", "1", "--reduce-by", "1h"]).is_err());
-        let WorklogSubcommands::Edit(edit) = parse(&[
+        let edit = EditCommand::try_parse_from([
             "edit",
             "PROJ-1",
             "1",
@@ -1492,9 +1490,7 @@ mod tests {
             "3h",
             "--no-notify",
         ])
-        .unwrap() else {
-            panic!("expected edit");
-        };
+        .unwrap();
         assert!(matches!(
             edit.adjust_estimate,
             Some(CliEditAdjustEstimate::New)
@@ -1502,7 +1498,7 @@ mod tests {
         // A delete takes `--increase-by`, not `--reduce-by`, and no restriction.
         assert!(parse(&["delete", "PROJ-1", "1", "--reduce-by", "1h"]).is_err());
         assert!(parse(&["delete", "PROJ-1", "1", "--visibility-type", "role"]).is_err());
-        let WorklogSubcommands::Delete(delete) = parse(&[
+        let delete = DeleteCommand::try_parse_from([
             "delete",
             "PROJ-1",
             "1",
@@ -1511,9 +1507,7 @@ mod tests {
             "--increase-by",
             "1h",
         ])
-        .unwrap() else {
-            panic!("expected delete");
-        };
+        .unwrap();
         assert_eq!(delete.increase_by.as_deref(), Some("1h"));
     }
 
@@ -1539,7 +1533,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_and_edit_refuse_bad_options_before_any_request() {
-        let WorklogSubcommands::Add(add) = parse(&[
+        let add = AddCommand::try_parse_from([
             "add",
             "PROJ-1",
             "--time-spent",
@@ -1547,13 +1541,11 @@ mod tests {
             "--new-estimate",
             "2h",
         ])
-        .unwrap() else {
-            panic!("expected add");
-        };
+        .unwrap();
         let err = add.execute().await.unwrap_err().to_string();
         assert!(err.contains("needs `--adjust-estimate new`"), "{err}");
 
-        let WorklogSubcommands::Edit(edit) = parse(&[
+        let edit = EditCommand::try_parse_from([
             "edit",
             "PROJ-1",
             "1",
@@ -1562,9 +1554,7 @@ mod tests {
             "--visibility-id",
             "10002",
         ])
-        .unwrap() else {
-            panic!("expected edit");
-        };
+        .unwrap();
         let err = edit.execute().await.unwrap_err().to_string();
         assert!(err.contains("a project role is given by name"), "{err}");
     }
@@ -1591,7 +1581,7 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        let WorklogSubcommands::Add(add) = parse(&[
+        let add = AddCommand::try_parse_from([
             "add",
             "PROJ-1",
             "--time-spent",
@@ -1606,9 +1596,7 @@ mod tests {
             "--visibility-value",
             "Developers",
         ])
-        .unwrap() else {
-            panic!("expected add");
-        };
+        .unwrap();
         add.execute().await.unwrap();
         assert_eq!(
             only_query(&server).await.as_deref(),
@@ -1621,7 +1609,7 @@ mod tests {
     #[tokio::test]
     async fn edit_sends_a_restriction_alone_with_its_options() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
-        let WorklogSubcommands::Edit(nothing) = parse(&[
+        let nothing = EditCommand::try_parse_from([
             "edit",
             "PROJ-1",
             "10010",
@@ -1629,9 +1617,7 @@ mod tests {
             "leave",
             "--no-notify",
         ])
-        .unwrap() else {
-            panic!("expected edit");
-        };
+        .unwrap();
         let err = nothing.execute().await.unwrap_err().to_string();
         assert!(err.contains("Nothing to update"), "{err}");
 
@@ -1648,7 +1634,7 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        let WorklogSubcommands::Edit(edit) = parse(&[
+        let edit = EditCommand::try_parse_from([
             "edit",
             "PROJ-1",
             "10010",
@@ -1660,9 +1646,7 @@ mod tests {
             "--visibility-value",
             "team",
         ])
-        .unwrap() else {
-            panic!("expected edit");
-        };
+        .unwrap();
         edit.execute().await.unwrap();
         assert_eq!(
             only_query(&server).await.as_deref(),
@@ -1686,7 +1670,7 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        let WorklogSubcommands::Edit(edit) = parse(&[
+        let edit = EditCommand::try_parse_from([
             "edit",
             "PROJ-1",
             "10010",
@@ -1695,9 +1679,7 @@ mod tests {
             "--new-estimate",
             "1d",
         ])
-        .unwrap() else {
-            panic!("expected edit");
-        };
+        .unwrap();
         edit.execute().await.unwrap();
         assert_eq!(
             only_query(&server).await.as_deref(),
@@ -1738,7 +1720,7 @@ mod tests {
     /// The dry run (and the prompt) say what the options will do.
     #[tokio::test]
     async fn delete_dry_run_names_the_options() {
-        let WorklogSubcommands::Delete(delete) = parse(&[
+        let delete = DeleteCommand::try_parse_from([
             "delete",
             "PROJ-1",
             "100",
@@ -1749,9 +1731,7 @@ mod tests {
             "0m",
             "--no-notify",
         ])
-        .unwrap() else {
-            panic!("expected delete");
-        };
+        .unwrap();
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         delete
@@ -1775,7 +1755,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let WorklogSubcommands::Delete(delete) = parse(&[
+        let delete = DeleteCommand::try_parse_from([
             "delete",
             "PROJ-1",
             "100",
@@ -1786,9 +1766,7 @@ mod tests {
             "1h",
             "--no-notify",
         ])
-        .unwrap() else {
-            panic!("expected delete");
-        };
+        .unwrap();
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         delete
@@ -1806,7 +1784,7 @@ mod tests {
     #[tokio::test]
     async fn delete_refuses_bad_options_before_any_request() {
         let server = wiremock::MockServer::start().await;
-        let WorklogSubcommands::Delete(delete) = parse(&[
+        let delete = DeleteCommand::try_parse_from([
             "delete",
             "PROJ-1",
             "100",
@@ -1814,9 +1792,7 @@ mod tests {
             "--adjust-estimate",
             "manual",
         ])
-        .unwrap() else {
-            panic!("expected delete");
-        };
+        .unwrap();
         let mut input = std::io::Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
         let err = delete
