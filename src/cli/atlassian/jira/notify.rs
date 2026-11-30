@@ -47,7 +47,7 @@ impl NotifyCommand {
     /// Sends the notification.
     pub async fn execute(self) -> Result<()> {
         let input = if reads_no_body(self.file.as_deref(), io::stdin().is_terminal()) {
-            String::new()
+            String::new() // patchcov: coverage ignore-line reason="process-bound: taken only when the real stdin is a terminal, which a test process does not have; reads_no_body is the tested decision"
         } else {
             read_input(self.file.as_deref())?
         };
@@ -236,6 +236,25 @@ mod tests {
             "{err:#}"
         );
         assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_returned() {
+        use crate::test_support::failing_io::FailingWriter;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let n = command(vec![NotifyRole::Reporter], &[], &[])
+            .notification("")
+            .unwrap();
+        for dry_run in [true, false] {
+            let err = run_notify(&cloud(&server), "PROJ-1", &n, dry_run, &mut FailingWriter)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated write failure"), "{err}");
+        }
     }
 
     #[test]
