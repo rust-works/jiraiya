@@ -8,8 +8,8 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, merge_set_field_overrides, on_edit_screen, parse_set_field,
-    resolve_custom_fields,
+    apply_user_field_overrides, check_user_overrides, merge_set_field_overrides, on_edit_screen,
+    parse_set_field, resolve_custom_fields,
 };
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
@@ -118,6 +118,9 @@ impl WriteCommand {
             .map(|s| parse_set_field(s))
             .collect::<Result<Vec<_>>>()?;
 
+        // Checked here so that a dry run, which may build no fields, refuses
+        // them too.
+        check_user_overrides(self.assignee.as_deref(), self.reporter.as_deref())?;
         let user_fields_present = self.assignee.is_some() || self.reporter.is_some();
         let other_fields_present = user_fields_present || !overrides.is_empty();
 
@@ -411,6 +414,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_refuses_a_user_flag_that_is_not_an_account_id() {
+        // Even a dry run that builds no fields checks them, offline
+        // (issue #384).
+        for (assignee, reporter, field) in [
+            (Some("carol2"), None, "assignee"),
+            (None, Some("-1"), "reporter"),
+        ] {
+            let mut c = cmd("PROJ-1");
+            c.no_content = true;
+            c.dry_run = true;
+            c.assignee = assignee.map(String::from);
+            c.reporter = reporter.map(String::from);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let err = rt
+                .block_on(c.dispatch(no_credentials))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(&format!("`{field}` ")) && err.contains("is not an account ID"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn set_field_with_adf_format_errors() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.json");
@@ -679,7 +707,7 @@ mod tests {
     fn dry_run_no_content_with_reporter() {
         let mut c = cmd("PROJ-1");
         c.no_content = true;
-        c.reporter = Some("rep123".to_string());
+        c.reporter = Some("000000000000000000ae0123".to_string());
         c.force = false;
         c.dry_run = true;
 
@@ -1393,7 +1421,7 @@ mod tests {
 
         let mut c = cmd("PROJ-1");
         c.no_content = true;
-        c.assignee = Some("typed-id".to_string());
+        c.assignee = Some("0123456789abcdef01234567".to_string());
         c.set_fields = vec!["assignee=set-id".to_string()];
 
         let err = c

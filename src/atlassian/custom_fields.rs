@@ -917,6 +917,24 @@ pub fn apply_user_field_overrides(
     Ok(())
 }
 
+/// Refuses typed `assignee` and `reporter` values that
+/// [`apply_user_field_overrides`] would refuse, for a caller that checks its
+/// input before it builds any fields, such as a dry run.
+///
+/// # Errors
+///
+/// When either is not an account ID (other than `""`, or `-1` for the
+/// assignee).
+pub fn check_user_overrides(assignee: Option<&str>, reporter: Option<&str>) -> Result<()> {
+    if let Some(value) = assignee {
+        checked_user("assignee", value)?;
+    }
+    if let Some(value) = reporter {
+        checked_user("reporter", value)?;
+    }
+    Ok(())
+}
+
 /// The payload for a typed `assignee` or `reporter` value (see
 /// [`user_field_value`]), refusing one that is not an account ID: only the
 /// empty string, and `-1` for the assignee, are taken as they are.
