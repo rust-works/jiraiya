@@ -62,7 +62,9 @@ macOS (or `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 ```
 
 An `env` block in the client configuration passes environment variables to
-the server, for example to select a profile or turn on tracing:
+the server, for example to select its default profile or turn on tracing. A
+single tool call can choose another profile or site with its
+[`profile` and `instance`](#profile-and-instance) parameters.
 
 ```json
 {
@@ -280,7 +282,7 @@ the site. The user guide lists
 
 | Tool                    | Purpose                                                                                                | CLI equivalent        |
 |-------------------------|--------------------------------------------------------------------------------------------------------|-----------------------|
-| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source. Contacts no server.           | `jiraiya auth status` |
+| `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source, for the server and every profile. Contacts no server. | `jiraiya auth status` |
 | `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.              | `jiraiya convert`     |
 | `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).             | `jiraiya log`         |
 
@@ -368,6 +370,64 @@ a refused `confirm`, invalid content and an invalid or missing argument. A
 call to a tool that does not exist is a JSON-RPC error (`-32602`, `tool not
 found`), as is a malformed request. The [request log](log.md) records every
 failed call with exit code 1 and the error.
+
+### `profile` and `instance`
+
+Every Jira and Confluence tool, and `atlassian_auth_status`, takes two optional
+string parameters that choose the site for that one call. One server can then
+work across several Atlassian sites; you do not need one server per profile.
+
+- `profile` names a [profile](configuration.md#profiles) in
+  `~/.jiraiya/settings.json`. Its credentials and its `ATLASSIAN_INSTANCE_URL`
+  are used for the call. An unknown name is refused before anything is sent,
+  with the same error as `--profile`:
+  `unknown profile 'wrok'; known profiles: oss, work`.
+- `instance` is the site URL to send the call to. It is checked as
+  `--instance` is (an `https://` URL with no path on Atlassian Cloud, and so on).
+  It must also be a site that is already configured: an `ATLASSIAN_INSTANCE_URL`
+  in the server's environment, in `settings.json` or in one of its profiles, or
+  `JIRAIYA_INSTANCE`. URLs are compared as whole origins after normalising (case
+  of the host, default port, trailing slash). Without `profile`, the server's own
+  credentials are sent to that site, as with `--instance`.
+
+`atlassian_auth_status` lists every profile under `profiles`, with the same
+presence flags as the server's own scope. It never resolves a secret, so no
+`_FILE` is read and no `_COMMAND` runs. Called with `profile` or `instance`,
+its first scope reports that selection.
+
+A call that sets either parameter names its selection in a last content
+block, after the tool's own result or error, so results from two sites
+cannot be confused:
+
+```yaml
+target:
+  profile: oss
+  instance_url: https://oss.example.atlassian.net
+```
+
+Its record in the [request log](log.md) carries the same values in
+`context`.
+
+These rules differ from the CLI on purpose. The model chooses the arguments,
+and content it reads can steer them.
+
+- **A selected profile reads only its own `env` map.** The server's process
+  environment (`ATLASSIAN_*` in the client's `env` block) and
+  `JIRAIYA_INSTANCE` are ignored for that call. Otherwise a server started for
+  site A would send profile B's token to site A, or A's token to B's site. On
+  the CLI, the process environment still wins over `--profile`. A profile's
+  secrets still go through `_FILE` and `_COMMAND` as usual (see
+  [secret commands](secret-commands.md)), and its own
+  `JIRAIYA_ALLOW_INSECURE_HTTP` decides whether `http://` is allowed.
+- **An instance that is not configured is refused.** Otherwise a prompt
+  injection such as `instance: https://evil.example` would receive your
+  credentials. Configure a new site as a profile first.
+
+Without either parameter a call uses the server's own selection
+(`JIRAIYA_PROFILE`, `JIRAIYA_INSTANCE`), exactly as before. Resource reads
+(`jira://`, `confluence://`) always use it. The tools that never contact a site,
+`atlassian_convert` and `log_search`, do not take the parameters and refuse them
+as unknown.
 
 ### Unknown parameters
 
@@ -836,7 +896,8 @@ assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
   `instance_url` is the site requests go to and `instance_source` names the
   variable that set it (`JIRAIYA_INSTANCE` overrides
   `ATLASSIAN_INSTANCE_URL`); `instance_url_error`, when present, says why
-  every tool would refuse that URL. Variables exported in your shell
+  every tool would refuse that URL. `profiles` shows what each profile a
+  call can select with `profile` holds. Variables exported in your shell
   are not visible unless the client launched the server from that shell; use
   `settings.json` or the client's `env` block instead.
 - **Every call is logged.** Each tool call writes an invocation record (and
