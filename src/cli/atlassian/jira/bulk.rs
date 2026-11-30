@@ -2086,11 +2086,18 @@ pub(crate) mod tests {
             "--dry-run",
         ])
         .unwrap();
-        let BulkSubcommands::Delete(cmd) = cli.bulk else {
-            panic!("not a delete");
-        };
-        assert_eq!(cmd.selection.jql.as_deref(), Some("project = P"));
-        assert!(cmd.write.force && cmd.write.no_notify && cmd.write.wait && cmd.write.dry_run);
+        assert!(matches!(
+            cli.bulk,
+            BulkSubcommands::Delete(DeleteCommand {
+                selection: IssueSelectionArgs { ref jql, .. },
+                write: BulkWriteArgs {
+                    force: true,
+                    no_notify: true,
+                    wait: true,
+                    dry_run: true,
+                },
+            }) if jql.as_deref() == Some("project = P")
+        ));
         assert!(Cli::try_parse_from(["t", "watch", "P-1", "--force"]).is_err());
         assert!(Cli::try_parse_from(["t", "unwatch", "P-1", "--no-notify"]).is_err());
     }
