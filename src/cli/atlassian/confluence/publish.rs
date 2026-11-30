@@ -22,7 +22,8 @@ pub struct PublishCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be published without publishing it. Reads the page.
+    /// Prints what would be published without publishing it. Reads the page
+    /// and looks its title up in the space.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -87,9 +88,15 @@ mod tests {
         .to_string()
     }
 
-    /// Page 12345 is `status`, titled Plan.
+    /// Page 12345 is `status`, titled Plan, a title no other page holds.
     async fn setup(status: &str) -> (MockServer, ConfluenceApi) {
+        setup_with(status, serde_json::json!([])).await
+    }
+
+    /// [`setup`], with the pages of the space that hold the title `holders`.
+    async fn setup_with(status: &str, holders: serde_json::Value) -> (MockServer, ConfluenceApi) {
         let server = MockServer::start().await;
+        crate::test_support::mount_space_title_holders(&server, "1", holders).await;
         Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/12345"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -191,6 +198,25 @@ mod tests {
             .contains("already published"));
         assert!(out.is_empty());
         assert!(puts(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_draft_whose_title_another_page_holds_is_refused_even_in_a_dry_run() {
+        for dry_run in [true, false] {
+            let (server, api) =
+                setup_with("draft", serde_json::json!([{"id": "555", "title": "PLAN"}])).await;
+            let (result, out) = run(&api, command(true, dry_run), b"").await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "Page 12345 was not published: its title \"Plan\" is taken in space ENG: \
+                     page 555 is titled \"PLAN\""
+                ),
+                "{error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(puts(&server).await.is_empty());
+        }
     }
 
     #[tokio::test]

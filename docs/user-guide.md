@@ -965,11 +965,14 @@ from a document with `status: draft`: its title and body become version 1 of
 the page. A published page is refused. Publish its unpublished changes in the
 Confluence editor: the draft that the API returns for a published page can be
 out of date, and publishing it could replace newer content. A trashed or
-archived page is refused too.
+archived page is refused too, and so is a draft whose title another current or
+archived page of the space holds, as Confluence would refuse to publish it.
 
 `restore` without `--version` restores a trashed page. It returns as it was,
 with its old title, body and version number. A page that is not in the trash is
-refused.
+refused, and so is one whose title another page has taken since it was
+trashed: rename that page first. `--dry-run` makes the same checks (see
+[page titles](specs/jfm.md#page-titles)).
 
 `restore --version` restores an earlier version of a published page on the
 server. Confluence makes a new version holding that version's body exactly,
@@ -1001,7 +1004,10 @@ frontmatter, so `confluence write` refuses to write it to a page, and `blog
 write` refuses a page's document (`--allow-mismatch` writes only the title and
 body either way). `create` and `blog create` refuse each other's documents in
 the same way. A blog post has no parent page: `blog create` refuses a document
-with a `parent_id`. `blog list` cannot list drafts. A draft blog post that has
+with a `parent_id`. A space holds one blog post per title a day, so `blog
+create` and a `blog write` that renames a post look the title up among the blog
+posts of the post's date, dry runs included (see
+[page titles](specs/jfm.md#page-titles)). `blog list` cannot list drafts. A draft blog post that has
 never been published is discarded with `blog delete --draft`, as a draft page
 is with `delete --draft`: it is deleted permanently, and `blog delete` without
 `--draft` refuses it. Its question and dry run say what the delete will do, as

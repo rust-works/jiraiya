@@ -356,8 +356,9 @@ pub struct CreateBlogCommand {
     #[arg(long)]
     pub title: Option<String>,
 
-    /// Shows what would be sent without creating. Reads the space to check
-    /// that it exists.
+    /// Shows what would be sent without creating. Makes the create's checks:
+    /// reads the space, and for a published blog post looks the title up
+    /// among the blog posts of the day.
     #[arg(long)]
     pub dry_run: bool,
 }

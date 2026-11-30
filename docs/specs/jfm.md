@@ -182,13 +182,35 @@ mention the title, so jiraiya checks both first:
   archived pages, compared without letter case or surrounding space. Drafts and
   trashed pages hold none. A create of a published page, and a write that
   changes a published page's title, look the title up in the space first and
-  name the page that holds it. A draft may take any title (publishing it later
-  needs a free one), and a page may change the case of its own title. A copy
-  is not checked: Confluence numbers a copy whose title is taken. Pages and
-  blog posts do not share titles. A blog post's title is not looked up.
-  Confluence refuses a blog post titled like another blog post of the space,
-  at least one of the same date, so a blog post's real create or write may
-  still fail where its dry run passed.
+  name the page that holds it. A draft may take any title, and a page may
+  change the case of its own title. A copy is not checked: Confluence numbers
+  a copy whose title is taken. Pages and blog posts do not share titles.
+- **Publishing and restoring.** Since a draft or a trashed page holds no
+  title, another page can take its title in the meantime, and Confluence then
+  refuses to make it current: publishing the draft fails, and restoring the
+  trashed page fails with an error that does not mention the title.
+  `confluence publish` and `confluence restore` (without `--version`), and
+  their MCP tools, look the title up first, dry run included, and name the
+  page that holds it. Rename the draft, or the page that took the title, first.
+- **Blog posts, one title a day.** A space holds one blog post per title on
+  each publication date, among its current blog posts, compared without letter
+  case or surrounding space. A blog post may take the title of one published
+  on another date. Drafts and trashed blog posts hold none. The date is the
+  day the post was first published in the site's time zone, which its web link
+  shows (`/spaces/ENG/blog/2026/11/30/...`), and a rename keeps it. A write
+  that renames a published blog post looks the title up among the blog posts of
+  the post's own date. A create of a published blog post dates it today in the
+  site's time zone (`defaultTimeZone` of `/wiki/rest/api/settings/systemInfo`)
+  and looks the title up among the blog posts of that date. As a date that
+  might be wrong would refuse a post Confluence accepts, the create does not
+  check the title when the date is uncertain: the site's time zone cannot be
+  read or is not known, the user's own zone (from their profile, when it names
+  one) gives another date, or it is within 5 minutes of midnight. Its dry run
+  then says the title was not checked, and why.
+  The date rule was confirmed on a site whose time zone and user's time zone
+  were the same, so whether Confluence dates a post in the site's zone or the
+  user's is not settled; checking both zones keeps that from causing a false
+  refusal.
 
 #### Drafts and Trashed Pages
 
@@ -385,9 +407,10 @@ against the create screen. For a Confluence page, the space is looked up, the
 title is checked against the space (see [Page Titles](#page-titles)), and the
 parent is read: it must exist, must not be trashed or archived (a draft, a
 folder, a whiteboard or a database will do), and must be in the same space, as
-the page is created in its parent's space. For a blog post, the space is
-looked up. Without credentials it says that these were not checked; the title's
-length is checked either way.
+the page is created in its parent's space. For a published blog post, the
+space is looked up and the title is checked against the blog posts of the day
+(see [Page Titles](#page-titles)). Without credentials it says that these were
+not checked; the title's length is checked either way.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an

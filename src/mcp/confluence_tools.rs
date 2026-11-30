@@ -2257,9 +2257,11 @@ impl JiraiyaServer {
                        publishes: it updates a draft as a draft. A published page is refused: \
                        its unpublished changes must be published in the Confluence editor, as \
                        the draft the API returns for it can be out of date. A trashed or \
-                       archived page is refused too. Set `dry_run: true` to read the page and \
-                       return the request that would be sent (method, path, body) without \
-                       publishing. Mirrors `jiraiya confluence publish --force` (and \
+                       archived page is refused too, and so is a draft whose title another \
+                       current or archived page of the space holds. Set `dry_run: true` to read \
+                       the page, check its title and return the request that would be sent \
+                       (method, path, body) without publishing. Mirrors \
+                       `jiraiya confluence publish --force` (and \
                        `--dry-run`)."
     )]
     pub async fn confluence_publish(
@@ -2279,7 +2281,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Restore a Confluence page. Without `version`, restores a trashed page \
                        (one deleted with `confluence_delete`) as it was, at its old version; a \
-                       page that is not in the trash is refused. With `version`, restores that \
+                       page that is not in the trash, or whose title another page has taken \
+                       since, is refused. With `version`, restores that \
                        earlier version of a published page on the server: Confluence makes a new \
                        version holding that version's body exactly, with `message` as its \
                        message, keeping the current title unless `restore_title: true`. Find \
@@ -3605,10 +3608,13 @@ async fn confluence_create_dry_run(
     let (space_id, warning) = match create_client() {
         Ok((client, instance_url)) => {
             site.check(&instance_url)?;
-            let id = ConfluenceApi::new(client)
+            let check = ConfluenceApi::new(client)
                 .check_new_content(content_type, space_key, title, parent_id, status)
                 .await?;
-            (Some(id), None)
+            let warning = check
+                .unchecked
+                .map(|unchecked| format!("warning: {unchecked}\n"));
+            (Some(check.space_id), warning)
         }
         Err(err) => (
             None,
@@ -10737,6 +10743,15 @@ mod tests {
     /// A server whose page 12345 is `status` (at version 1 as a draft, and
     /// version 3 otherwise), with a body that says `pending`.
     async fn lifecycle_server(status: &str) -> wiremock::MockServer {
+        lifecycle_server_with(status, serde_json::json!([])).await
+    }
+
+    /// [`lifecycle_server`], with the pages of space ENG (ID 1) that hold the
+    /// title `holders`.
+    async fn lifecycle_server_with(
+        status: &str,
+        holders: serde_json::Value,
+    ) -> wiremock::MockServer {
         use wiremock::matchers::{method, path};
         let body = serde_json::json!({
             "version": 1, "type": "doc",
@@ -10745,6 +10760,7 @@ mod tests {
         .to_string();
         let version = if status == "draft" { 1 } else { 3 };
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_space_title_holders(&server, "1", holders).await;
         wiremock::Mock::given(method("GET"))
             .and(path("/wiki/api/v2/pages/12345"))
             .respond_with(
@@ -10819,6 +10835,64 @@ mod tests {
         assert!(yaml.contains("status: current"), "{yaml}");
         assert!(yaml.contains("text: pending"), "{yaml}");
         assert!(received_with(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_and_restore_text_refuse_a_title_another_page_holds() {
+        let holders = serde_json::json!([{"id": "555", "title": "plan", "status": "current"}]);
+        let drafts = lifecycle_server_with("draft", holders.clone()).await;
+        let trashed = lifecycle_server_with("trashed", holders).await;
+        for dry_run in [true, false] {
+            let error = publish_text(&phase2d_mock_api(&drafts), "12345", dry_run)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("Page 12345 was not published: its title \"Plan\" is taken"),
+                "{error}"
+            );
+            let error = restore_text(&phase2d_mock_api(&trashed), &restore_params(None, dry_run))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "Page 12345 was not restored from the trash: its title \"Plan\" is taken"
+                ),
+                "{error}"
+            );
+        }
+        assert!(received_with(&drafts, "PUT").await.is_empty());
+        assert!(received_with(&trashed, "PUT").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_publish_and_restore_handlers_refuse_a_taken_title_in_a_dry_run() {
+        let _lock = env_lock();
+        let holders = serde_json::json!([{"id": "555", "title": "Plan", "status": "archived"}]);
+        let drafts = lifecycle_server_with("draft", holders.clone()).await;
+        let trashed = lifecycle_server_with("trashed", holders).await;
+        let tools = make_server();
+
+        let env = EnvGuard::set(&drafts.uri());
+        let error = tools
+            .confluence_publish(Parameters(ConfluencePublishParams {
+                id: "12345".to_string(),
+                dry_run: true,
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("archived page 555"), "{error:?}");
+        drop(env);
+
+        let _env = EnvGuard::set(&trashed.uri());
+        let error = tools
+            .confluence_restore(Parameters(restore_params(None, true)))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("archived page 555"), "{error:?}");
+        assert!(received_with(&drafts, "PUT").await.is_empty());
+        assert!(received_with(&trashed, "PUT").await.is_empty());
     }
 
     #[tokio::test]

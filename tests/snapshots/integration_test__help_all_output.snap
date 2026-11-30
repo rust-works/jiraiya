@@ -284,7 +284,7 @@ Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
       --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
-      --dry-run          Shows what would be sent without creating. Reads the space to check that it exists
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, and for a published blog post looks the title up among the blog posts of the day
   -h, --help             Print help (see more with '--help')
 
 
@@ -933,7 +933,7 @@ Arguments:
 
 Options:
       --force    Skips the confirmation prompt
-      --dry-run  Prints what would be published without publishing it. Reads the page
+      --dry-run  Prints what would be published without publishing it. Reads the page and looks its title up in the space
   -h, --help     Print help
 
 
@@ -971,7 +971,7 @@ Options:
       --message <MESSAGE>  The message of the new version that `--version` makes
       --restore-title      Also restores the title the version had (with `--version`)
       --force              Skips the confirmation prompt
-      --dry-run            Prints what would be restored without restoring it. Reads the page
+      --dry-run            Prints what would be restored without restoring it. Reads the page, and for a restore from the trash looks its title up in the space
   -h, --help               Print help
 
 
