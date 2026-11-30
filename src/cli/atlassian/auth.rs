@@ -10,6 +10,9 @@ use crate::atlassian::client::{AtlassianClient, AuthService};
 use crate::utils::env::SystemEnv;
 use crate::utils::settings::{active_profile_from, profile_suffix, Settings};
 
+#[cfg(unix)]
+mod hidden_input;
+
 /// Manages Atlassian credentials.
 #[derive(Parser)]
 pub struct AuthCommand {
@@ -220,46 +223,8 @@ fn prompt_secret(message: &str) -> Result<String> {
     io::stdout().flush().context("Failed to flush stdout")?;
 
     #[cfg(unix)]
-    let _hidden = HiddenInput::start();
+    let _hidden = hidden_input::HiddenInput::start();
     read_prompt_input(&mut io::stdin().lock())
-}
-
-/// Turns off the terminal's echo of standard input until dropped, when
-/// standard input is a terminal.
-#[cfg(unix)]
-struct HiddenInput {
-    original: nix::sys::termios::Termios,
-}
-
-#[cfg(unix)]
-impl HiddenInput {
-    fn start() -> Option<Self> {
-        use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg};
-        use std::io::IsTerminal;
-
-        let stdin = io::stdin();
-        if !stdin.is_terminal() {
-            return None;
-        }
-        let original = tcgetattr(&stdin).ok()?;
-        let mut hidden = original.clone();
-        hidden.local_flags.remove(LocalFlags::ECHO);
-        tcsetattr(&stdin, SetArg::TCSANOW, &hidden).ok()?;
-        Some(Self { original })
-    }
-}
-
-#[cfg(unix)]
-impl Drop for HiddenInput {
-    fn drop(&mut self) {
-        let _ = nix::sys::termios::tcsetattr(
-            io::stdin(),
-            nix::sys::termios::SetArg::TCSANOW,
-            &self.original,
-        );
-        // The Enter that ended the secret was not echoed either.
-        println!();
-    }
 }
 
 /// Reads one input line; the injected reader allows the secret boundary to be tested.

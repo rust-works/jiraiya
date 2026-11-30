@@ -133,9 +133,10 @@ it is refused.
 ### What login and logout change
 
 `auth login` prompts for the instance URL and then the email and API token, or
-the PAT. The token is not shown as you type or paste it. Login writes to the active
-profile's `env` map (the base `env` map without a profile), creating the file if
-needed, and does not contact the site.
+the PAT. The token is not shown as you type or paste it, and Ctrl-C at that
+prompt turns the terminal's echo back on before login exits with status 130.
+Login writes to the active profile's `env` map (the base `env` map without a
+profile), creating the file if needed, and does not contact the site.
 
 - It saves `ATLASSIAN_INSTANCE_URL` with `ATLASSIAN_EMAIL` and
   `ATLASSIAN_API_TOKEN`, or with `ATLASSIAN_PAT`.
