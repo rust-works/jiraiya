@@ -60,8 +60,9 @@ pub enum BlogSubcommands {
     /// Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool).
     ///
     /// Its title and body become version 1. A published blog post is
-    /// refused: publish its unpublished changes in the Confluence editor, as
-    /// the draft the API returns for it can be out of date. So is a draft
+    /// refused: the API cannot publish its unpublished changes. Publish them
+    /// in the Confluence editor after checking them there, as a change made
+    /// through the API can leave the editor's draft out of date. So is a draft
     /// whose title another blog post of the space published on the same date
     /// holds: the date it would be published on, today in the site's time
     /// zone. When that date cannot be told, the title is not checked, with a

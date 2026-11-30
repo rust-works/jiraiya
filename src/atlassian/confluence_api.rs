@@ -2598,13 +2598,21 @@ impl ConfluenceApi {
     /// editor's draft (`get-draft=true`), which Confluence does not keep in
     /// step with changes made through the API: it can hold an older title or
     /// body, or text garbled by merging a published change into it, and
-    /// publishing it would silently replace the content with that. Trashed or
-    /// archived content is refused too, and so is a draft whose title is
-    /// taken: by another current or archived page of the space for a page,
-    /// and for a blog post by another blog post of the space published on the
-    /// date the draft would be (today, in the site's time zone). Confluence
-    /// would refuse to publish it. When that date cannot be told, a blog
-    /// post's title is not checked, and [`PageUpdate::unchecked`] says why.
+    /// publishing it would silently replace the content with that. Nothing
+    /// tells such a draft from a current one (rust-works/jiraiya#104): its
+    /// `ncsStepVersion` was seen equal to the published item's when stale
+    /// and higher when untouched, and its `createdAt` follows every change.
+    /// Nor does the API publish the draft itself: v2 publishes only the title
+    /// and body it is sent, and v1's `PUT content/{id}?status=draft`
+    /// publishes the draft's title over the old body.
+    ///
+    /// Trashed or archived content is refused too, and so is a draft whose
+    /// title is taken: by another current or archived page of the space for
+    /// a page, and for a blog post by another blog post of the space
+    /// published on the date the draft would be (today, in the site's time
+    /// zone). Confluence would refuse to publish it. When that date cannot be
+    /// told, a blog post's title is not checked, and
+    /// [`PageUpdate::unchecked`] says why.
     pub async fn plan_publish_of(
         &self,
         content_type: ConfluenceContentType,
@@ -2618,9 +2626,10 @@ impl ConfluenceApi {
             "draft" => {}
             "current" => anyhow::bail!(
                 "{what} {id} is already published, so nothing was published: only a draft that \
-                 has never been published can be. Publish a published {content_type}'s \
-                 unpublished changes in the Confluence editor: the draft the API returns for it \
-                 can be out of date"
+                 has never been published can be. The API cannot publish a published \
+                 {content_type}'s unpublished changes: publish them in the Confluence editor \
+                 after checking them there, as a change made through the API can leave the \
+                 editor's draft out of date"
             ),
             other => {
                 return Err(AtlassianError::PageNotWritable {
@@ -15023,8 +15032,14 @@ mod tests {
         async fn a_published_page_is_not_published_again() {
             let (server, api) =
                 server_with(page("current", 4, "Live", Some(&adf("published")))).await;
-            let error = api.plan_publish("12345").await.unwrap_err();
-            assert!(error.to_string().contains("already published"), "{error}");
+            let error = api.plan_publish("12345").await.unwrap_err().to_string();
+            assert!(error.contains("already published"), "{error}");
+            // The API has no reliable way to publish it (rust-works/jiraiya#104).
+            assert!(
+                error.contains("The API cannot publish a published page's unpublished changes"),
+                "{error}"
+            );
+            assert!(error.contains("after checking them there"), "{error}");
             // Its editor draft is not read.
             assert_eq!(sent(&server, "GET").await.len(), 1);
         }
@@ -15717,9 +15732,11 @@ mod tests {
                 "{error}"
             );
             assert!(
-                error.contains("Publish a published blog post's unpublished changes"),
+                error
+                    .contains("The API cannot publish a published blog post's unpublished changes"),
                 "{error}"
             );
+            assert!(error.contains("after checking them there"), "{error}");
         }
 
         #[tokio::test]

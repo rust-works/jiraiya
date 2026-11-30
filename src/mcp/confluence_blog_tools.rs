@@ -550,12 +550,13 @@ impl JiraiyaServer {
         description = "Publish a Confluence draft blog post that has never been published (one \
                        created with `status: draft`) as version 1. `confluence_blog_write` never \
                        publishes: it updates a draft as a draft. A published blog post is \
-                       refused: its unpublished changes must be published in the Confluence \
-                       editor, as the draft the API returns for it can be out of date. A trashed \
-                       blog post is refused too, and so is a draft whose title another blog post \
-                       of the space published on the same date holds: the date is today's in \
-                       the site's time zone, and when it cannot be told the title is not \
-                       checked and the result says why in a `warning:` line (a dry run lists \
+                       refused: the API cannot publish its unpublished changes. They must be \
+                       published in the Confluence editor after checking them there, as a \
+                       change made through the API can leave the editor's draft out of date. A \
+                       trashed blog post is refused too, and so is a draft whose title another \
+                       blog post of the space published on the same date holds: the date is \
+                       today's in the site's time zone, and when it cannot be told the title is \
+                       not checked and the result says why in a `warning:` line (a dry run lists \
                        it under its YAML's `warnings`). Set \
                        `dry_run: true` to read the blog post, check its title and return the \
                        request that would be sent (method, path, body) without publishing. \
