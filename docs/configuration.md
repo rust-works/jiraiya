@@ -79,6 +79,11 @@ JIRAIYA_PROFILE=work jiraiya confluence search --space ENG
   `profiles.work.env`, exactly where a later `--profile work` looks.
   `auth logout` removes credentials from the active profile only.
 
+The MCP server's Jira and Confluence tools take a `profile` parameter that
+selects a profile for one call. That selection reads only the profile's own
+`env` map: the process environment does not override it. See
+[`profile` and `instance`](mcp.md#profile-and-instance).
+
 For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 `ATLASSIAN_API_TOKEN` with `ATLASSIAN_PAT`, and include any context path in
 `ATLASSIAN_INSTANCE_URL`.
