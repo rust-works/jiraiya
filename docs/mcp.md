@@ -568,7 +568,7 @@ where that call would fail before writing. These read from the site:
 | `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                              |
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
-| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps                                                      |
+| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps; the project's components or versions, for names     |
 | `jira_bulk_delete`            | the issues `jql` matches                                                                                                                            |
 | `jira_bulk_watch`             | the issues `jql` matches                                                                                                                            |
 | `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                            |
@@ -658,12 +658,17 @@ needs Jira's global bulk change permission.
   go to its initial status, and subtasks follow their parent. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the
-  destination lacks must be mapped (the check covers the issues named, not
-  subtasks that move with them). `fields` (`{"Fix versions": "10009"}`) gives
-  values for the fields the destination requires, keyed by name or ID on its
-  create screen: JFM for rich text, comma-separated values for a list field,
-  otherwise sent as written (IDs for versions and components). Issues that have
-  a value keep it, and only required fields some issue leaves empty need one.
+  destination lacks must be mapped. A status the destination also has cannot be
+  mapped elsewhere, since Jira keeps it. Subtasks that move with their parent
+  are not mapped: one in a status the destination lacks goes to its initial
+  status. `fields` (`{"Fix versions": "1.0"}`) gives values for the fields the
+  destination requires, keyed by name or ID on its create screen: JFM for rich
+  text, comma-separated values for a list field. Select options, versions,
+  components and other values the screen lists are named or given by ID, and
+  sent as IDs; other values as written. A field the destination does not
+  require is refused, since Jira ignores it. Issues that have a value keep it,
+  and only required fields some issue leaves empty need one. Subtasks keep their
+  own values: Jira refuses the move if one leaves a required field empty.
 - **`jira_bulk_transition`** resolves `transition` (a name, any case, or ID) in
   each workflow the issues use and transitions them. Only transitions that need
   no field input are offered; `jira_bulk_transition_list` shows them, grouped by
@@ -676,11 +681,11 @@ needs Jira's global bulk change permission.
   empty value (or `[]`) clears a labels, components, versions, multi-select,
   number, date or user field (not the reporter); `add_fields` and
   `remove_fields` work on labels, components and versions. Priorities, issue
-  types and select options are named or given by ID; components and versions
-  are given by ID, or named when `jira_bulk_fields` lists them as `options`;
+  types, select options, components and versions are named or given by ID;
   rich-text fields take JFM. The names are resolved against
   `jira_bulk_fields`, which lists the fields, their IDs and the `options` they
-  offer. Instead of the maps, `edits` takes the API's `editedFieldsInput`
+  offer; it lists none for components and versions, so their names are looked
+  up among the issues' project's components and versions. Instead of the maps, `edits` takes the API's `editedFieldsInput`
   object, for example
   `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`,
   with the fields to change (`actions`) taken from it unless given.
