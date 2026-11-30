@@ -604,6 +604,14 @@ impl ConfluenceApi {
         self.client.require_confluence_cloud(what, gap)
     }
 
+    /// Refuses a command that reads or writes bodies under a personal access
+    /// token, before it sends anything. Its body reads would be refused
+    /// anyway, and a listing it starts with (versions, a space's pages) would
+    /// be sent for nothing first.
+    pub fn require_bodies(&self, what: &'static str) -> Result<()> {
+        self.require_cloud(what, Gap::RichText)
+    }
+
     /// The pages or the blog posts of the site, as an [`AtlassianApi`] that
     /// reads and writes their bodies.
     pub fn content(&self, content_type: ConfluenceContentType) -> ConfluenceContent<'_> {
@@ -1073,6 +1081,7 @@ impl ConfluenceApi {
             Some(included) if !included.has_more() => included.results,
             _ => self.get_space_operations(&space_url).await?,
         };
+        let operations = Some(operations);
 
         Ok(ConfluenceSpaceDetails {
             space: entry.space.into(),
@@ -4309,6 +4318,26 @@ impl ConfluenceApi {
             title: page.title,
             current_version: page.version.map(|v| v.number),
         })
+    }
+
+    /// [`Self::get_metadata_of`] and [`Self::list_versions_of`] together, as
+    /// `history` shows them. On Server and Data Center the current version is
+    /// read once for both.
+    pub async fn get_history_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        since: Option<&SinceFilter>,
+        limit: u32,
+    ) -> Result<(PageMetadata, Vec<PageVersion>, bool)> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_history(content_type, id, since, limit).await;
+        }
+        let metadata = self.get_metadata_of(content_type, id).await?;
+        let (versions, truncated) = self
+            .list_versions_of(content_type, id, since, limit)
+            .await?;
+        Ok((metadata, versions, truncated))
     }
 
     /// Lists version history for a Confluence page, auto-paginated.
@@ -10190,7 +10219,7 @@ mod tests {
         assert_eq!(space.labels[0].prefix, "global");
         assert_eq!(
             space.operations,
-            vec![
+            Some(vec![
                 ConfluenceSpaceOperation {
                     operation: "read".to_string(),
                     target_type: "space".to_string()
@@ -10199,7 +10228,7 @@ mod tests {
                     operation: "create".to_string(),
                     target_type: "page".to_string()
                 },
-            ]
+            ])
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
@@ -10258,8 +10287,9 @@ mod tests {
         let space = api.get_space("ENG").await.unwrap();
         let labels: Vec<&str> = space.labels.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(labels, ["team", "docs"]);
-        assert_eq!(space.operations.len(), 3);
-        assert_eq!(space.operations[2].target_type, "attachment");
+        let operations = space.operations.unwrap();
+        assert_eq!(operations.len(), 3);
+        assert_eq!(operations[2].target_type, "attachment");
     }
 
     #[test]
@@ -10330,7 +10360,7 @@ mod tests {
         assert_eq!(space.created_at, None);
         assert_eq!(space.author_id, None);
         assert!(space.labels.is_empty());
-        assert!(space.operations.is_empty());
+        assert_eq!(space.operations.map(|o| o.len()), Some(0));
     }
 
     #[tokio::test]

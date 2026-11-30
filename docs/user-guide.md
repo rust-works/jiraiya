@@ -1838,7 +1838,7 @@ Some of them answer differently there, because the v1 API does:
   there is no name).
 - **Children.** Only pages hold pages there: no folders, whiteboards or
   databases.
-- **`space get`** takes a space key (v1 has no lookup by space ID). It reports
+- **`space get`** takes a space key (v1 has no lookup by space ID). It shows
   no permitted operations, creator or creation date, since v1 has none to give.
 - **`space pages`** lists only current pages, in the server's order, so a
   `--status` other than `current` and every `--sort` are refused before

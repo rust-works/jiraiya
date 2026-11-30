@@ -745,9 +745,9 @@ pub struct ConfluenceSpaceDetails {
     /// The space's labels.
     pub labels: Vec<ConfluenceLabel>,
     /// What the current user may do in the space. Confluence Server and Data
-    /// Center do not report it, so it is empty and left out there.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub operations: Vec<ConfluenceSpaceOperation>,
+    /// Center do not report it, so it is `None` and left out there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operations: Option<Vec<ConfluenceSpaceOperation>>,
 }
 
 /// A summary record for a Confluence page in a space.

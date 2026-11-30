@@ -248,6 +248,9 @@ pub async fn run_download(
     if params.concurrency == 0 {
         anyhow::bail!("Invalid concurrency 0: it must be at least 1");
     }
+    // The tree is listed first, and its bodies cannot be read on Server/Data
+    // Center.
+    api.require_bodies("Downloading Confluence pages or blog posts")?;
     let semaphore = Arc::new(Semaphore::new(params.concurrency));
     let stats = Arc::new(DownloadStats::new());
     let log_entries: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2030,6 +2033,32 @@ mod tests {
             .expect("a download with no permits must not hang")
             .unwrap_err();
         assert!(err.to_string().contains("at least 1"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_download_of_a_space_is_refused_on_server_dc_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let params = DownloadParams {
+            id: None,
+            space: Some("ENG".to_string()),
+            ..base_params(dir.path(), server.uri())
+        };
+        let client = crate::atlassian::client::AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = Arc::new(ConfluenceApi::new(client));
+        let err = run_download(&api, &params).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Downloading Confluence pages or blog posts is not supported"),
+            "{err}"
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
