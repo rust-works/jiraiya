@@ -2251,9 +2251,9 @@ pub(crate) struct ConfluenceLongTaskRaw {
     #[serde(default)]
     successful: bool,
     #[serde(default)]
-    percentage_complete: u32,
+    percentage_complete: serde_json::Value,
     #[serde(default)]
-    elapsed_time: Option<u64>,
+    elapsed_time: serde_json::Value,
     #[serde(default)]
     messages: Vec<serde_json::Value>,
     #[serde(default)]
@@ -2275,9 +2275,26 @@ struct ConfluenceLongTaskName {
 #[serde(rename_all = "camelCase")]
 struct ConfluenceLongTaskDetails {
     #[serde(default)]
-    destination_id: Option<String>,
+    destination_id: serde_json::Value,
     #[serde(default)]
-    total_page_need_to_copy: Option<u64>,
+    total_page_need_to_copy: serde_json::Value,
+}
+
+/// An ID sent as a string or a number, or `None` for anything else.
+fn long_task_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(id) => Some(id.clone()),
+        serde_json::Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// A count sent as a number or a numeric string, or `None` (negative or
+/// otherwise unreadable).
+fn long_task_count(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
 /// The text of a long-running task's message or error: its `translation`
@@ -2303,10 +2320,13 @@ impl From<ConfluenceLongTaskRaw> for ConfluenceLongTask {
             status: raw.status,
             finished: raw.finished,
             successful: raw.successful,
-            percentage_complete: raw.percentage_complete,
-            elapsed_ms: raw.elapsed_time,
-            destination_id: details.as_ref().and_then(|d| d.destination_id.clone()),
-            pages_to_copy: details.and_then(|d| d.total_page_need_to_copy),
+            percentage_complete: long_task_count(&raw.percentage_complete)
+                .map_or(0, |percent| u32::try_from(percent.min(100)).unwrap_or(100)),
+            elapsed_ms: long_task_count(&raw.elapsed_time),
+            destination_id: details
+                .as_ref()
+                .and_then(|d| long_task_id(&d.destination_id)),
+            pages_to_copy: details.and_then(|d| long_task_count(&d.total_page_need_to_copy)),
             messages: raw.messages.iter().map(long_task_text).collect(),
             errors: raw.errors.iter().map(long_task_text).collect(),
         }

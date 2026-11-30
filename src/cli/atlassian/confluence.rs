@@ -707,12 +707,17 @@ mod tests {
         set_dead_credentials();
 
         let cmd = ConfluenceCommand {
-            command: ConfluenceSubcommands::Copy(
-                <copy::CopyCommand as clap::Parser>::try_parse_from([
-                    "copy", "12345", "--parent", "67890", "--title", "Copy",
-                ])
-                .unwrap(),
-            ),
+            command: ConfluenceSubcommands::Copy(copy::CopyCommand {
+                id: "12345".to_string(),
+                parent: Some("67890".to_string()),
+                space: None,
+                title: Some("Copy".to_string()),
+                recursive: false,
+                title_prefix: None,
+                title_replace: None,
+                include: vec![copy::IncludeItem::Labels],
+                no_wait: false,
+            }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
         let _ = cmd.execute().await;
@@ -733,7 +738,7 @@ mod tests {
             command: ConfluenceSubcommands::LongTask(long_task::LongTaskCommand {
                 command: long_task::LongTaskSubcommands::Status(long_task::StatusCommand {
                     task_id: "777".to_string(),
-                    output: crate::cli::atlassian::format::OutputFormat::Table,
+                    output: OutputFormat::Table,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

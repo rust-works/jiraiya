@@ -706,7 +706,7 @@ Options:
       --title <TITLE>            Title for the new copied page. Required without `--recursive`; a hierarchy copy keeps the pages' titles, changed only by `--title-prefix` and `--title-replace`
       --recursive                Copies the page with all its descendants, as a Confluence long-running task
       --title-prefix <PREFIX>    Puts this text before the title of every page a hierarchy copy creates
-      --title-replace <FROM=TO>  Replaces FROM with TO in the title of every page a hierarchy copy creates (TO may be empty)
+      --title-replace <FROM=TO>  Replaces FROM with TO in the title of every page a hierarchy copy creates (TO may be empty). Splits at the first `=`, so FROM cannot contain one
       --include <ITEMS>          What the copy carries over, comma-separated, or `none` [default: attachments,labels,properties] [possible values: attachments, labels, permissions, properties, none]
       --no-wait                  Prints the task ID of a hierarchy copy instead of waiting for it; check it with `jiraiya confluence long-task status`
   -h, --help                     Print help (see more with '--help')
