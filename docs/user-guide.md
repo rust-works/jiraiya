@@ -800,6 +800,7 @@ jiraiya confluence blog write 23456789 post.md --dry-run
 jiraiya confluence blog write 23456789 post.md            # asks first
 jiraiya confluence blog create post.md --space ENG --title "Release notes"
 jiraiya confluence blog delete 23456789                   # to the trash; asks first
+jiraiya confluence blog delete 23456789 --draft           # discard a draft; asks first
 ```
 
 Blog posts are read, written, created and deleted as pages are, and the same
@@ -808,8 +809,11 @@ frontmatter, so `confluence write` refuses to write it to a page, and `blog
 write` refuses a page's document (`--allow-mismatch` writes only the title and
 body either way). `create` and `blog create` refuse each other's documents in
 the same way. A blog post has no parent page: `blog create` refuses a document
-with a `parent_id`. `blog list` cannot list drafts. Comments, labels,
-attachments and history for blog posts are not supported yet.
+with a `parent_id`. `blog list` cannot list drafts. A draft blog post that has
+never been published is discarded with `blog delete --draft`, as a draft page
+is with `delete --draft`: it is deleted permanently, and `blog delete` without
+`--draft` refuses it. Comments, labels, attachments and history for blog posts
+are not supported yet.
 
 ### Searching
 
