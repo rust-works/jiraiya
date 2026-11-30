@@ -297,7 +297,9 @@ A file that cannot be read is reported by its resolved, absolute path.
 
 `confluence_create` and `confluence_blog_create` read frontmatter only from
 `document`: a `content` that opens with a JFM frontmatter block is refused,
-since its `parent_id`, `space_key` and `title` would otherwise be dropped.
+since its `parent_id`, `space_key` and `title` would otherwise be dropped. A
+`document` whose `instance` names another site is refused when it gives the
+parent, and otherwise created with a [warning](#warnings).
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk.
@@ -388,7 +390,8 @@ where that call would fail before writing. These read from the site:
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
-warning that only the input was checked.
+warning that only the input was checked. A create's dry run then does not check
+the document's `instance` against the site either.
 
 ### `confirm: true`
 
@@ -515,8 +518,8 @@ block. When the call fails, the same `warnings:` list ends the error message.
 Dry runs report them too.
 
 Some tools also start their text with `warning:` lines of their own: a create
-whose frontmatter an argument overrides or whose `instance` names another
-site, a dry run that could not read the site, and a page or blog post write that leaves part of a document out or
+whose frontmatter an argument overrides, a dry run that could not read the
+site, and a page or blog post write that leaves part of a document out or
 whose links Confluence will change.
 
 ### Response size cap
