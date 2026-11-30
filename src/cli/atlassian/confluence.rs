@@ -85,7 +85,7 @@ pub enum ConfluenceSubcommands {
     Label(label::LabelCommand),
     /// Manages attachments on Confluence pages.
     Attachment(attachment::AttachmentCommand),
-    /// Creates, reads and deletes Confluence folders.
+    /// Creates, reads, deletes and restores Confluence folders.
     Folder(folder::FolderCommand),
     /// Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool).
     Download(download::DownloadCommand),

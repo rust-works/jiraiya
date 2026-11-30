@@ -1043,16 +1043,18 @@ pub struct ConfluenceTaskUpdateParams {
 pub struct ConfluenceFolderCreateParams {
     /// Key of the space to create the folder in (e.g. `ENG`).
     pub space_key: String,
-    /// Folder title (e.g. `Release notes`). Must not be blank. Confluence
-    /// refuses a title another folder of the space has.
+    /// Folder title (e.g. `Release notes`). Must not be blank, nor held by
+    /// another folder of the space (ignoring case), as Confluence refuses
+    /// that.
     pub title: String,
     /// ID of the page or folder to create the folder under (e.g. `12345678`).
     /// Omitted, Confluence puts the folder under the space's home page.
     #[serde(default)]
     pub parent_id: Option<String>,
-    /// Makes the create's checks (the title, the space, the parent) and
-    /// returns the request that would be sent (method, path, body) without
-    /// creating the folder. Defaults to `false`.
+    /// Makes the create's checks (the title, the space, the folders that may
+    /// hold the title, the parent) and returns the request that would be sent
+    /// (method, path, body) without creating the folder. Defaults to
+    /// `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -1077,6 +1079,19 @@ pub struct ConfluenceFolderDeleteParams {
     /// Reads the folder and returns what the delete would do, and the request
     /// it would send, without deleting anything; fails where the delete would
     /// be refused. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_folder_restore` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceFolderRestoreParams {
+    /// Folder ID (e.g. `12345678`) of a folder in the trash.
+    pub id: String,
+    /// Makes the restore's checks (the folder is trashed, and no other folder
+    /// of the space holds its title) and returns the request that would be
+    /// sent (method, path, body) without restoring anything. Defaults to
+    /// `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -4115,13 +4130,14 @@ impl JiraiyaServer {
                        space `space_key`, e.g. `{space_key: \"ENG\", title: \"Release notes\"}`. \
                        Give `parent_id` (a page or folder ID) to nest it; without one, \
                        Confluence puts it under the space's home page. A blank title is \
-                       refused, and Confluence refuses a title another folder of the space \
-                       has (which a dry run does not check). Returns the new folder as \
-                       YAML (`id`, `title`, `space_key`, `parent_id`, `parent_type`, `url`). \
-                       Put pages in it with `confluence_create`'s `parent_id` or \
+                       refused, and so is a title another current folder of the space has, \
+                       ignoring case (a page's title does not count). Returns the new folder \
+                       as YAML (`id`, `title`, `space_key`, `parent_id`, `parent_type`, \
+                       `url`). Put pages in it with `confluence_create`'s `parent_id` or \
                        `confluence_move`'s `target_id`. Set `dry_run: true` to make the \
-                       create's checks (title, space, parent) and return the request that \
-                       would be sent (method, path, body) without creating the folder. \
+                       create's checks (title, space, folder titles, parent) and return the \
+                       request that would be sent (method, path, body) without creating the \
+                       folder. \
                        Mirrors `jiraiya confluence folder create` (and its `--dry-run`).",
         annotations(
             title = "Create Confluence folder",
@@ -4205,6 +4221,42 @@ impl JiraiyaServer {
             .map_err(tool_error)?;
         Ok(build_truncated_result(text))
     }
+
+    /// Tool: restore a Confluence folder from the trash.
+    #[tool(
+        description = "Restore a Confluence folder from the space's trash (one deleted with \
+                       `confluence_folder_delete`). Confluence puts it back under the space's \
+                       home page, not under its former parent, and empty: the pages and \
+                       folders that moved up when it was deleted stay where they are (move \
+                       them back with `confluence_move`). A folder that is not in the trash \
+                       is refused, and so is one whose title another current folder of the \
+                       space has taken since: Confluence would restore it regardless, leaving \
+                       two folders with one title. Returns the restored folder as YAML (`id`, \
+                       `title`, `status`, `parent_id`, `parent_type`, `url`). Set `dry_run: \
+                       true` to make the checks and return the request that would be sent \
+                       (method, path, body) without restoring anything. Use \
+                       `confluence_restore` for a page. Mirrors `jiraiya confluence folder \
+                       restore --force` (and `--dry-run`).",
+        annotations(
+            title = "Restore Confluence folder",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_folder_restore(
+        &self,
+        Parameters(params): Parameters<ConfluenceFolderRestoreParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            folder_restore_text(&ConfluenceApi::new(client), &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
 }
 
 // ── Internal run_* helpers ──────────────────────────────────────────
@@ -4276,6 +4328,23 @@ async fn folder_delete_text(
         folder.title,
         folder.children_destination()
     ))
+}
+
+/// Restores folder `params.id` from the trash, or with `dry_run` returns
+/// the request after the restore's checks.
+async fn folder_restore_text(
+    api: &ConfluenceApi,
+    params: &ConfluenceFolderRestoreParams,
+) -> Result<String> {
+    let id = &params.id;
+    if params.dry_run {
+        let restore = api
+            .plan_folder_restore(id)
+            .await
+            .with_context(|| format!("Restoring folder {id} would be refused"))?;
+        return dry_run_request_yaml("PUT", restore.path(), Some(restore.body()));
+    }
+    to_yaml(&api.restore_folder(id).await?)
 }
 
 async fn run_confluence_read(
@@ -13802,9 +13871,111 @@ mod tests {
         let delete = tools
             .confluence_folder_delete(Parameters(folder_delete_params(true, false)))
             .await;
+        let restore = tools
+            .confluence_folder_restore(Parameters(folder_restore_params(false)))
+            .await;
 
-        for result in [get, create, delete] {
+        for result in [get, create, delete, restore] {
             assert!(result.is_err());
         }
+    }
+
+    // ── rust-works/jiraiya#342: folder restore and duplicate titles ─────
+
+    fn folder_restore_params(dry_run: bool) -> ConfluenceFolderRestoreParams {
+        ConfluenceFolderRestoreParams {
+            id: "555".to_string(),
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_create_dry_run_refuses_a_title_another_folder_holds() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder_space(&server).await;
+        crate::test_support::mount_folder_titles(
+            &server,
+            serde_json::json!([{"id": "777", "type": "folder", "title": "plans", "status": "current"}]),
+        )
+        .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let err = folder_create_text(&api, &folder_create_params(None, true))
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("is taken in space ENG: folder 777 is titled \"plans\""),
+            "{err}"
+        );
+        assert!(requests_of(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_restore_restores_the_folder_and_returns_it() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder_restore(&server, "555", 1).await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_folder_restore(Parameters(folder_restore_params(false)))
+            .await
+            .unwrap();
+
+        let yaml = result_text(&result);
+        assert!(yaml.contains("status: current"), "{yaml}");
+        assert!(yaml.contains("parent_id: \"200\""), "{yaml}");
+        let puts = requests_of(&server, "PUT").await;
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].url.path(), "/wiki/rest/api/content/555");
+        assert_eq!(
+            puts[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "id": "555", "type": "folder", "status": "current", "title": "Plans",
+                "version": {"number": 4},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_restore_dry_run_returns_the_request_and_restores_nothing() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder_restore(&server, "555", 1).await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let yaml = folder_restore_text(&api, &folder_restore_params(true))
+            .await
+            .unwrap();
+
+        assert!(yaml.contains("dry_run: true"), "{yaml}");
+        assert!(yaml.contains("method: PUT"), "{yaml}");
+        assert!(yaml.contains("path: /wiki/rest/api/content/555"), "{yaml}");
+        assert!(yaml.contains("status: current"), "{yaml}");
+        assert!(yaml.contains("type: folder"), "{yaml}");
+        assert!(requests_of(&server, "PUT").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_restore_dry_run_of_a_current_folder_says_it_would_be_refused() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "current").await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let err = folder_restore_text(&api, &folder_restore_params(true))
+            .await
+            .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Restoring folder 555 would be refused"),
+            "{message}"
+        );
+        assert!(message.contains("not in the trash"), "{message}");
+        assert!(requests_of(&server, "PUT").await.is_empty());
     }
 }
