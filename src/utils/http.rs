@@ -611,17 +611,14 @@ mod tests {
         let error = send_with_retry(|| client.get(&url), |_s, _r| {})
             .await
             .unwrap_err();
-        let RetryError::WaitTooLong(wait) = error else {
-            panic!("{error:?}");
-        };
-        assert_eq!(
-            wait,
-            WaitTooLong {
-                status: 429,
-                requested: Duration::from_secs(asked),
-                limit,
-            }
-        );
+        // `RetryError` holds errors that cannot be compared, so compare the
+        // debug forms rather than adding a branch no passing run takes.
+        let wanted = RetryError::WaitTooLong(WaitTooLong {
+            status: 429,
+            requested: Duration::from_secs(asked),
+            limit,
+        });
+        assert_eq!(format!("{error:?}"), format!("{wanted:?}"));
         assert_eq!(requests(&server).await, 1);
     }
 
