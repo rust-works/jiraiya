@@ -478,7 +478,7 @@ jiraiya jira sprint delete --sprint-id 10
 
 `sprint update` changes only the fields you give. Jira changes only the name and
 goal of a closed sprint and ignores the rest, so on a closed sprint `sprint
-update` refuses `--state`, `--start-date` and `--end-date` without sending
+update` refuses a new `--state`, `--start-date` or `--end-date` without sending
 anything.
 
 ### Links
