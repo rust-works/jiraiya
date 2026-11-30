@@ -83,12 +83,14 @@ pub enum JiraSubcommands {
     Link(link::LinkCommand),
     /// Adds or removes labels on a JIRA issue incrementally.
     Label(label::LabelCommand),
-    /// Shows change history for JIRA issues (the `jira_changelog` MCP tool reads one issue per call).
+    /// Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, which reads one issue per call).
     ///
     /// A key that cannot be read does not stop the others: the issues that
     /// were read are still output, each failed key is named with its reason
     /// (and has an `error` entry in JSON or YAML output), and the command
-    /// exits non-zero.
+    /// exits non-zero. An error that would fail every key alike (rejected
+    /// credentials, an unreachable site, a server error) stops at that key.
+    /// Repeated keys are read once.
     Changelog(changelog::ChangelogCommand),
     /// Downloads JIRA issue attachments.
     Attachment(attachment::AttachmentCommand),
