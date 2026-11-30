@@ -612,6 +612,29 @@ mod tests {
         assert!(written.contains("First draft"), "{written}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn edit_reads_the_blog_post_before_opening_an_editor() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        // The read fails, so no editor is opened.
+        let err = BlogCommand {
+            command: BlogSubcommands::Edit(EditBlogCommand {
+                id: "777".to_string(),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
     #[test]
     fn read_and_edit_parse_their_arguments() {
         let read = ReadCommand::try_parse_from(["read", "777", "--version", "3"]).unwrap();

@@ -13976,4 +13976,74 @@ mod tests {
             "{err}"
         );
     }
+
+    #[tokio::test]
+    async fn a_blog_post_comment_that_cannot_be_sent_names_the_blog_post() {
+        // Nothing listens on port 1.
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("http://127.0.0.1:1", "user@test.com", "token").unwrap(),
+        );
+        let err = api
+            .add_comment_to(
+                ConfluenceContentType::BlogPost,
+                "777",
+                &ValidatedAdfDocument::empty(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to add Confluence blog post comment"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_anchor_in_a_blog_post_whose_body_is_not_adf_names_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/blogposts/777",
+            serde_json::json!({
+                "id": "777", "title": "Release notes", "status": "current",
+                "spaceId": "98765", "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": "{\"type\":\"doc\",\"content\":7}"}}
+            }),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/spaces/98765",
+            serde_json::json!({"key": "ENG"}),
+        )
+        .await;
+        let api = mock_confluence_api(&server);
+        let err = api
+            .resolve_anchor_in(ConfluenceContentType::BlogPost, "777", "x", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse blog post ADF for anchor resolution"),
+            "{err:#}"
+        );
+    }
+
+    /// At DEBUG level, a versioned read logs what it fetched.
+    #[test]
+    fn a_versioned_blog_post_read_logs_what_it_fetched() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_server, api) = rt.block_on(setup_blog_mock());
+        let logs = crate::test_support::capture_at(tracing::Level::DEBUG, || {
+            rt.block_on(api.get_content_at_version(ConfluenceContentType::BlogPost, "777", 1))
+                .unwrap();
+        });
+        assert!(
+            logs.contains("Fetched Confluence content at specific version"),
+            "{logs}"
+        );
+        assert!(logs.contains("blogpost"), "{logs}");
+    }
 }
