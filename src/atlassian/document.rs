@@ -1636,24 +1636,16 @@ mod tests {
             value: serde_json::json!("text"),
         });
         let doc = issue_to_jfm_document(&issue, "https://org.atlassian.net").unwrap();
-        let JfmFrontmatter::Jira(fm) = &doc.frontmatter else {
-            panic!("Expected Jira frontmatter");
-        };
-        assert_eq!(
-            fm.custom_fields.keys().collect::<Vec<_>>(),
-            ["Reporter"],
-            "{:?}",
-            fm.custom_fields
-        );
+        let fm = serde_json::to_value(&doc.frontmatter).unwrap();
+        assert_eq!(fm["custom_fields"], serde_json::json!({"Reporter": "text"}));
         issue.custom_fields.pop();
 
         let parsed = JfmDocument::parse(&rendered).unwrap();
-        let JfmFrontmatter::Jira(fm) = parsed.frontmatter else {
-            panic!("Expected Jira frontmatter");
-        };
-        assert_eq!(fm.assignee_account_id.as_deref(), Some(alice));
-        assert_eq!(fm.reporter.as_deref(), Some("Bob"));
-        assert_eq!(fm.reporter_account_id.as_deref(), Some(bob));
+        let fm = serde_json::to_value(&parsed.frontmatter).unwrap();
+        assert_eq!(fm["type"], "jira");
+        assert_eq!(fm["assignee_account_id"], alice);
+        assert_eq!(fm["reporter"], "Bob");
+        assert_eq!(fm["reporter_account_id"], bob);
     }
 
     #[test]
