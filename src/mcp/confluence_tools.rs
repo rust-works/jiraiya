@@ -2155,9 +2155,9 @@ pub async fn list_spaces_yaml(
 
 /// Builds the YAML output for the `confluence_space_pages` tool.
 ///
-/// Resolves the space key to a space ID, then fetches one page of summary
-/// records. Pagination is not auto-drained — callers thread `next_cursor`
-/// back to fetch subsequent pages.
+/// Fetches one page of summary records for the space with key `space`.
+/// Pagination is not auto-drained — callers thread `next_cursor` back to
+/// fetch subsequent pages.
 pub async fn fetch_space_pages_yaml(
     api: &ConfluenceApi,
     space: &str,
@@ -2166,9 +2166,8 @@ pub async fn fetch_space_pages_yaml(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let space_id = api.resolve_space_id(space).await?;
     let page: PageSummaryPage = api
-        .list_space_pages(&space_id, status, sort, cursor, limit)
+        .list_space_pages_by_key(space, status, sort, cursor, limit)
         .await?;
     to_yaml(&page)
 }
@@ -7788,6 +7787,39 @@ mod tests {
         assert!(yaml.contains("Home"));
         assert!(yaml.contains("authorId: u1"));
         assert!(yaml.contains("2024-01-02T03:04:05Z"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_space_pages_yaml_lists_by_key_on_server_dc() {
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/space/ENG/content/page"))
+            .and(wiremock::matchers::query_param("start", "5"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "type": "page", "status": "current",
+                                 "title": "Home", "history": {"latest": true,
+                                 "createdBy": {"username": "alice"}}}],
+                    "_links": {"next": "/rest/api/space/ENG/content/page?start=6"}
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &srv.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+        let yaml = fetch_space_pages_yaml(&api, "ENG", None, None, Some("5"), 1)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Home"), "{yaml}");
+        assert!(yaml.contains("authorId: alice"), "{yaml}");
+        assert!(yaml.contains("next_cursor: \"6\""), "{yaml}");
     }
 
     #[tokio::test(flavor = "current_thread")]

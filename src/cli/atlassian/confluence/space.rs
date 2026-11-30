@@ -332,7 +332,8 @@ impl PagesCommand {
     }
 }
 
-/// Resolves the space key and displays one page of summary records.
+/// Lists the pages of the space with key `key` and displays one page of
+/// summary records.
 async fn run_pages(
     api: &ConfluenceApi,
     key: &str,
@@ -342,9 +343,8 @@ async fn run_pages(
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let space_id = api.resolve_space_id(key).await?;
     let page = api
-        .list_space_pages(&space_id, status, sort, cursor, limit)
+        .list_space_pages_by_key(key, status, sort, cursor, limit)
         .await?;
     display_pages(&page, output)
 }
@@ -832,6 +832,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("500"));
+    }
+
+    #[tokio::test]
+    async fn run_pages_lists_by_key_on_server_dc() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/space/ENG/content/page"))
+            .and(wiremock::matchers::query_param("depth", "all"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "type": "page", "status": "current",
+                                 "title": "Home"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::atlassian::client::AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+        run_pages(&api, "ENG", None, None, None, 25, &OutputFormat::Table)
+            .await
+            .unwrap();
     }
 
     /// Exercises the Err branch of `resolve_space_id` in `run_pages` — the

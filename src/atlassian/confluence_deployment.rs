@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::request_url::{confluence_next_url, rest_next_url};
 
 /// Why a Confluence call has no Server/Data Center form in jiraiya yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,24 @@ impl AtlassianClient {
             AuthMode::Bearer => "",
         };
         format!("{}{context}/rest/api/{path}", self.instance_url())
+    }
+
+    /// Whether the client is signed in with a personal access token, and so
+    /// talks to Confluence Server or Data Center.
+    pub(crate) fn is_confluence_server_dc(&self) -> bool {
+        matches!(self.auth_mode(), AuthMode::Bearer)
+    }
+
+    /// Resolves a `_links.next` value to the URL of the next page: against
+    /// `{instance}/wiki` on Confluence Cloud, and against the instance URL
+    /// (which holds any context path) on Server and Data Center. See
+    /// [`rest_next_url`].
+    pub(crate) fn confluence_rest_next_url(&self, next: &str) -> String {
+        if self.is_confluence_server_dc() {
+            rest_next_url(self.instance_url(), next)
+        } else {
+            confluence_next_url(self.instance_url(), next)
+        }
     }
 
     /// Fails with [`ConfluenceServerDcUnsupported`] when the client is signed
@@ -544,13 +563,6 @@ mod tests {
         refused!(s, |c| c.body_at_version_of(Page, "12345", 1), RichText);
         refused!(s, |c| c.send_version_restore(&version_restore()), CloudOnly);
         refused!(s, |c| c.get_content_at_version(Page, "12345", 1), RichText);
-        refused!(s, |c| c.get_metadata_of(Page, "12345"), V1Form);
-        refused!(s, |c| c.list_versions_of(Page, "12345", None, 0), V1Form);
-        refused!(
-            s,
-            |c| c.list_versions_of(Page, "12345", Some(&SinceFilter::Version(1)), 5),
-            V1Form
-        );
         refused!(s, |c| c.plan_removal(Page, "12345", false, false), V1Form);
         refused!(
             s,
@@ -563,7 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn space_tree_and_label_listings_are_refused() {
+    async fn space_id_lookups_and_blog_listings_are_refused() {
         let s = MockServer::start().await;
         let not_a_page =
             anyhow::Error::from(crate::atlassian::error::AtlassianError::ApiRequestFailed {
@@ -571,16 +583,82 @@ mod tests {
                 body: String::new(),
             });
         refused!(s, |c| c.resolve_space_id("SPACE"), V1Form);
-        refused!(s, |c| c.get_space("SPACE"), V1Form);
-        refused!(s, |c| c.list_spaces(&[], None, None, None, 10), V1Form);
         refused!(s, |c| c.list_space_pages("1", None, None, None, 10), V1Form);
         refused!(s, |c| c.list_blog_posts(None, None, None, None, 10), V1Form);
-        refused!(s, |c| c.get_children("12345"), V1Form);
-        refused!(s, |c| c.get_children_of("12345", "page"), V1Form);
         refused!(s, |c| c.find_container("12345", &not_a_page), V1Form);
-        refused!(s, |c| c.get_space_roots("SPACE"), V1Form);
         refused!(s, |c| c.get_space_root_pages("1"), V1Form);
-        refused!(s, |c| c.get_labels_of(Page, "12345"), V1Form);
+    }
+
+    /// Runs `$call` against a PAT API and a server that answers 404 to
+    /// everything: it must fail without being refused, after sending exactly
+    /// `$expected`.
+    macro_rules! v1 {
+        ($server:ident, $api:ident, $call:expr, $expected:literal) => {{
+            $server.reset().await;
+            let $api = pat(&$server);
+            let error = $call.await.err().expect($expected);
+            assert_eq!(refusal::<()>(&Err(error)), None, "{}", $expected);
+            assert_eq!(sent(&$server).await, vec![$expected.to_string()]);
+        }};
+    }
+
+    #[tokio::test]
+    async fn listings_spaces_and_history_route_to_v1() {
+        let s = MockServer::start().await;
+        v1!(
+            s,
+            c,
+            c.get_labels_of(Page, "12345"),
+            "GET /rest/api/content/12345/label?limit=200"
+        );
+        v1!(
+            s,
+            c,
+            c.get_children("12345"),
+            "GET /rest/api/content/12345/child/page?limit=250"
+        );
+        v1!(
+            s,
+            c,
+            c.get_children_of("12345", "page"),
+            "GET /rest/api/content/12345/child/page?limit=250"
+        );
+        v1!(
+            s,
+            c,
+            c.get_space_roots("SPACE"),
+            "GET /rest/api/space/SPACE/content/page?depth=root&limit=250"
+        );
+        v1!(
+            s,
+            c,
+            c.list_spaces(&[], None, None, None, 10),
+            "GET /rest/api/space?limit=10&expand=homepage"
+        );
+        v1!(
+            s,
+            c,
+            c.get_space("SPACE"),
+            "GET /rest/api/space/SPACE?expand=description.plain,homepage,metadata.labels"
+        );
+        v1!(
+            s,
+            c,
+            c.list_space_pages_by_key("SPACE", None, None, None, 10),
+            "GET /rest/api/space/SPACE/content/page?depth=all&expand=history,ancestors&limit=10"
+        );
+        v1!(
+            s,
+            c,
+            c.get_metadata_of(Page, "12345"),
+            "GET /rest/api/content/12345?expand=version"
+        );
+        v1!(
+            s,
+            c,
+            c.list_versions_of(Page, "12345", Some(&SinceFilter::Version(1)), 5),
+            "GET /rest/api/content/12345?expand=version"
+        );
     }
 
     #[tokio::test]
