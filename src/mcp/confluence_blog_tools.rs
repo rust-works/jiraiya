@@ -713,6 +713,7 @@ mod tests {
             ]
         );
     }
+
     #[tokio::test(flavor = "current_thread")]
     async fn delete_discards_a_draft_blog_post_only_with_draft() {
         let server = wiremock::MockServer::start().await;

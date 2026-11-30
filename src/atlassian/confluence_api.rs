@@ -1708,11 +1708,8 @@ impl ConfluenceApi {
     ) -> Result<()> {
         let status = self.content_status(content_type, id).await?;
         ensure_discardable(content_type, id, &status)?;
-
-        let url = format!("{}?draft=true", self.content_v2_url(content_type, id)?);
-        let response = self.client.delete(&url).await?;
-        AtlassianClient::ensure_success(response).await?;
-        Ok(())
+        self.send_content_delete(content_type, id, Some("draft=true"))
+            .await
     }
 
     /// Fetches page `id` as the v2 API reports it, with `query` (such as
@@ -12723,6 +12720,24 @@ mod tests {
             "{err}"
         );
         assert!(sent_writes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_blog_post_discard_names_the_blog_post() {
+        let (server, api) = blog_post_in("draft").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let err = api
+            .discard_content(ConfluenceContentType::BlogPost, "777")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Blog post 777 not found or insufficient permissions"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
