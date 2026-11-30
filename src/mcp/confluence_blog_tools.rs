@@ -307,7 +307,9 @@ impl JiraiyaServer {
                        frontmatter supplies `space_key` and `title`; explicit values override the \
                        frontmatter with a warning. A page's document (with a `page_id` and no \
                        `content_type: blogpost`) is refused, and so is one with a `parent_id`, as \
-                       a blog post has no parent page. The body/document also accept a path form \
+                       a blog post has no parent page. A `document` whose `instance` names another \
+                       site is created with a warning. `content` is the body alone: one that \
+                       opens with frontmatter is refused. The body/document also accept a path form \
                        (`content_path`/`document_path`). The blog post is published unless the \
                        document says `status: draft`. Set `dry_run: true` to validate, look up the \
                        space and return the request that would be sent without creating it. \

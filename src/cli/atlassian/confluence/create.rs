@@ -176,12 +176,9 @@ impl CreateCommand {
 }
 
 /// Checks the document's site against the one `client` creates on, before any
-/// request, printing the warning for a document from another site.
+/// request (see [`DocumentSite::check`]).
 fn check_site(params: &CreateParams, client: &AtlassianClient) -> Result<()> {
-    if let Some(warning) = params.site.check(client.instance_url())? {
-        eprintln!("{warning}");
-    }
-    Ok(())
+    params.site.check(client.instance_url())
 }
 
 /// Creates a Confluence page or blog post from resolved parameters.
@@ -1094,12 +1091,21 @@ mod tests {
     #[tokio::test]
     async fn a_document_from_another_site_without_its_parent_is_created() {
         // Without a parent from the document, another site is only reported.
-        let (result, posted) = create_page_with_flags(
-            "---\ntype: confluence\ninstance: https://other.example.net\n---\n\njust body\n",
-        )
-        .await;
+        let ((result, posted), warnings) =
+            crate::atlassian::warnings::collect(create_page_with_flags(
+                "---\ntype: confluence\ninstance: https://other.example.net\n---\n\njust body\n",
+            ))
+            .await;
         result.unwrap();
         assert_eq!(posted.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "the document's `instance` is https://other.example.net, but it is being created \
+                 on http://"
+            ),
+            "{warnings:?}"
+        );
     }
 
     #[test]
