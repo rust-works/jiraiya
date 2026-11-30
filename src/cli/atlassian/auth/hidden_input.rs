@@ -73,9 +73,11 @@ impl HiddenInput {
                 return None;
             }
             if tcsetattr(&terminal.fd, SetArg::TCSANOW, &hidden).is_err() {
+                // patchcov: coverage ignore reason="tcsetattr fails only after tcgetattr succeeded on the same terminal, if it is hung up in between; a test cannot provoke that portably"
                 // Nothing to put back on an interrupt either.
                 original.take();
                 return None;
+                // patchcov: coverage end
             }
         }
         Some(Self { terminal })
@@ -107,13 +109,15 @@ fn watch_interrupt(terminal: Arc<HiddenTerminal>) {
         return;
     };
     let Ok(mut interrupts) = signal(SignalKind::interrupt()) else {
-        return;
+        return; // patchcov: coverage ignore-line reason="registering SIGINT with tokio fails only if the OS refuses the handler, which a test cannot provoke"
     };
     runtime.spawn(async move {
         if interrupts.recv().await.is_some() {
             std::process::exit(interrupted(&terminal));
+            // patchcov: coverage ignore reason="unreachable: process::exit above does not return; llvm-cov counts the closing braces after it as never run"
         }
     });
+    // patchcov: coverage end
 }
 
 /// What Ctrl-C does: puts the terminal back if the prompt is still open and
