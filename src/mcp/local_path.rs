@@ -1,14 +1,16 @@
 //! Resolves a filesystem path an MCP caller passes to the server.
 //!
 //! The assistant cannot see the server's working directory (the client chose
-//! it) and has no shell to expand `~` for it. Every path parameter therefore
-//! resolves the same way: a leading `~` (`~/` or, on Windows, `~\`) names the
-//! home directory, and a relative path resolves against the server's working
+//! it) and has no shell to expand `~` for it. A path resolved here therefore
+//! follows one rule: a leading `~` (`~/` or, on Windows, `~\`) names the home
+//! directory, and a relative path resolves against the server's working
 //! directory. The result is absolute, so a message that names it tells the
 //! assistant exactly which file was meant.
 //!
 //! Used by `output_file` on read tools ([`super::output_file`]) and by the
-//! `*_path` body parameters on write tools ([`super::content_input`]).
+//! `*_path` body parameters on write tools ([`super::content_input`]). The
+//! attachment upload and download paths (`file_path`, `file_paths`,
+//! `output_path`, `output_dir`) do not use it yet: they are taken as given.
 
 use std::path::{Path, PathBuf};
 
