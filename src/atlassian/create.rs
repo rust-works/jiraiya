@@ -134,6 +134,21 @@ impl ResolvedJiraCreate {
         self.has_custom_values() || self.assignee.is_some()
     }
 
+    /// Whether the document has a body, which is the description.
+    pub fn has_body(&self) -> bool {
+        !self.adf.content.is_empty()
+    }
+
+    /// The description to send with `fields`, the fields
+    /// [`plan_create_fields`] resolved: none when an explicit value sets the
+    /// description and the body is empty.
+    pub fn description_adf(
+        &self,
+        fields: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<&ValidatedAdfDocument> {
+        (self.has_body() || !fields.contains_key("description")).then_some(&self.adf)
+    }
+
     /// Whether any value has to be resolved against the create screen.
     fn has_custom_values(&self) -> bool {
         !self.custom_scalars.is_empty()
@@ -151,6 +166,12 @@ impl ResolvedJiraCreate {
             .collect()
     }
 }
+
+/// Why a create cannot take a `--set-field` for the description together with
+/// a body (issue #200).
+const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the document body \
+    already supplies; put the description in the body, or leave the body empty to set it with \
+    --set-field";
 
 /// A notice as a warning line.
 fn warning(notice: &str) -> String {
@@ -265,7 +286,7 @@ pub fn resolve_jira_create(
         ));
     }
 
-    Ok(ResolvedJiraCreate {
+    let resolved = ResolvedJiraCreate {
         project,
         issue_type,
         summary,
@@ -279,7 +300,18 @@ pub fn resolve_jira_create(
         set_fields: merge_set_field_overrides(BTreeMap::new(), set_field_overrides),
         shadowed,
         notices,
-    })
+    };
+    // Names are resolved against the site later; the plain one is caught here,
+    // before anything is read.
+    if resolved.has_body()
+        && resolved
+            .set_fields
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("description"))
+    {
+        anyhow::bail!(DESCRIPTION_TWICE);
+    }
+    Ok(resolved)
 }
 
 /// The trimmed value, unless there is nothing but space in it.
@@ -369,6 +401,10 @@ pub async fn plan_create_fields(
         Some(screen) => resolve_custom_fields(&create.set_fields, &[], screen)?,
         None => BTreeMap::new(),
     };
+    // Issue #200: one of the two would be silently lost.
+    if create.has_body() && explicit.contains_key("description") {
+        anyhow::bail!(DESCRIPTION_TWICE);
+    }
 
     let mut plan = CreateFields {
         fields: offline_create_fields(create),
@@ -566,7 +602,7 @@ pub async fn create_planned_jira_issue(
             &create.project,
             &create.issue_type,
             &create.summary,
-            Some(&create.adf),
+            create.description_adf(fields),
             &create.labels,
             fields,
         )
@@ -1119,6 +1155,63 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("both set field"), "{error}");
+    }
+
+    // ── the description given twice (issue #200) ──────────────────────
+
+    #[test]
+    fn a_body_and_a_set_field_description_are_rejected_before_any_read() {
+        for name in ["Description", "description"] {
+            let error = resolve_jira_create(
+                "---\nproject: PROJ\nsummary: S\n---\n\nThe body\n",
+                None,
+                None,
+                None,
+                vec![(name.to_string(), "From the flag".into())],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("which the document body already supplies"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_that_resolves_to_the_description_is_rejected_with_a_body() {
+        // The plan resolves names (a localized one included) against the
+        // create screen, and checks again.
+        let error = plan("", &[("description", "From the flag")])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("which the document body already supplies"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_body_a_set_field_description_is_the_description() {
+        let create = resolve_jira_create(
+            "---\nproject: PROJ\nsummary: S\n---\n",
+            None,
+            None,
+            None,
+            vec![("Description".to_string(), "From the flag".into())],
+        )
+        .unwrap();
+        assert!(!create.has_body());
+        let server = create_site().await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(plan.fields.contains_key("description"), "{:?}", plan.fields);
+        // The empty body is not sent, so the field is not overwritten.
+        assert!(create.description_adf(&plan.fields).is_none());
+        // With no description field, the (empty) body is sent as before.
+        assert!(create.description_adf(&BTreeMap::new()).is_some());
     }
 
     #[tokio::test]

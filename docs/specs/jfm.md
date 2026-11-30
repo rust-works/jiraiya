@@ -266,7 +266,9 @@ whose type a document cannot express (attachments, comments, users and similar),
 is skipped with a warning. A name that is no field's is an error, as are two
 entries setting one field. `--set-field` values (and the `custom_fields`
 parameter without a document) are explicit: they must apply, and take precedence
-over the document.
+over the document. The description is the exception: the body supplies it, so a
+`--set-field` value for it is rejected unless the body is empty, as is a
+`Description` entry in `custom_fields` alongside the `description` parameter.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

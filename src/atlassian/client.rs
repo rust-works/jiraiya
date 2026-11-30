@@ -1976,6 +1976,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_issue_rejects_a_description_given_twice() {
+        // Issue #200: a `description` field would silently replace the body.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let adf = ValidatedAdfDocument::empty();
+        let custom = std::collections::BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!({"version": 1, "type": "doc", "content": []}),
+        )]);
+        let err = client
+            .create_issue_with_custom_fields("PROJ", "Task", "S", Some(&adf), &[], &custom)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("supply it once"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Without a body, the field alone sets the description.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "1", "key": "PROJ-1", "self": "x"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        client
+            .create_issue_with_custom_fields("PROJ", "Task", "S", None, &[], &custom)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn create_issue_with_custom_fields_merges_into_payload() {
         let server = wiremock::MockServer::start().await;
 
@@ -9107,7 +9140,9 @@ impl AtlassianClient {
     }
 
     /// Creates a new JIRA issue with standard fields and any custom fields
-    /// keyed by stable ID (e.g., `customfield_10088`).
+    /// keyed by stable ID (e.g., `customfield_10088`). Returns an error when
+    /// `custom_fields` also sets the description that `description_adf`
+    /// supplies, since one of them would be lost.
     pub async fn create_issue_with_custom_fields(
         &self,
         project_key: &str,
@@ -9117,6 +9152,12 @@ impl AtlassianClient {
         labels: &[String],
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<JiraCreatedIssue> {
+        if description_adf.is_some() && custom_fields.contains_key("description") {
+            anyhow::bail!(
+                "the description of the new issue was given both as the body and as a field; \
+                 supply it once"
+            );
+        }
         let url = format!("{}/rest/api/3/issue", self.instance_url);
 
         let mut fields = serde_json::Map::new();

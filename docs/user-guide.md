@@ -218,6 +218,8 @@ assigns automatically.
   `jira write` sets `Description` this way only without a document (no file, or
   `--no-content`): a document's body is the description, so giving both is an
   error.
+  `jira create` sets `Description` this way only when the document body is
+  empty: the body is the description, so giving both is an error.
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
   mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
   `key` is sent as that key, whatever else it holds.
