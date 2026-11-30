@@ -423,11 +423,24 @@ fn match_field_id(fields: &[JiraField], entry: &str) -> Result<String> {
 /// document (substring `"atlassian document"`, case-insensitive). When at
 /// least one such field is found, returns
 /// [`AtlassianError::JiraAdfFieldRequired`] naming the offending field
-/// IDs. All other status codes (and 400 responses with no detected
-/// ADF-required message) fall back to [`AtlassianError::ApiRequestFailed`].
+/// IDs. A `reporter` error saying the field cannot be set, which is how Jira
+/// refuses a reporter change without the Modify Reporter permission, returns
+/// [`AtlassianError::JiraReporterRefused`]. All other status codes (and 400
+/// responses with neither) fall back to [`AtlassianError::ApiRequestFailed`].
 fn jira_write_error(status: u16, body: String) -> anyhow::Error {
     if status == 400 {
         if let Ok(parsed) = serde_json::from_str::<JiraErrorEnvelope>(&body) {
+            if let Some(message) = parsed
+                .errors
+                .get("reporter")
+                .filter(|message| message.to_ascii_lowercase().contains("cannot be set"))
+            {
+                return AtlassianError::JiraReporterRefused {
+                    original_message: message.clone(),
+                    body,
+                }
+                .into();
+            }
             let needle = "atlassian document";
             let matching: Vec<(&String, &String)> = parsed
                 .errors
@@ -2559,6 +2572,84 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("description"), "got: {msg}");
         assert!(msg.contains("ADF"), "got: {msg}");
+    }
+
+    /// The 400 Jira answers a reporter change with when the caller lacks the
+    /// Modify Reporter permission (or the screen lacks the field).
+    fn reporter_refusal() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "errorMessages": [],
+            "errors": {
+                "reporter": "Field 'reporter' cannot be set. It is not on the appropriate \
+                             screen, or unknown."
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_refused_reporter_names_the_permission_on_update_and_create() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42"))
+            .respond_with(reporter_refusal())
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .respond_with(reporter_refusal())
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let fields = std::collections::BTreeMap::from([(
+            "reporter".to_string(),
+            serde_json::json!({"accountId": "123456:abc"}),
+        )]);
+        let update = client
+            .update_issue_with_custom_fields("PROJ-42", None, None, &fields)
+            .await
+            .unwrap_err();
+        let create = client
+            .create_issue_with_custom_fields("PROJ", "Task", Some("T"), None, &[], &fields)
+            .await
+            .unwrap_err();
+        for err in [update, create] {
+            assert!(
+                matches!(
+                    err.downcast_ref::<AtlassianError>(),
+                    Some(AtlassianError::JiraReporterRefused { .. })
+                ),
+                "{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.starts_with(
+                    "Jira refused to set the reporter: changing it needs the Modify \
+                                 Reporter project permission"
+                ),
+                "{msg}"
+            );
+            assert!(
+                msg.ends_with(
+                    "Original API error: \"Field 'reporter' cannot be set. It is not on the \
+                     appropriate screen, or unknown.\""
+                ),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_reporter_errors_are_not_called_a_permission_refusal() {
+        let body = r#"{"errorMessages":[],"errors":{"reporter":"Specify a valid value"}}"#;
+        let err = jira_write_error(400, body.to_string());
+        assert!(
+            matches!(
+                err.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::ApiRequestFailed { status: 400, .. })
+            ),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

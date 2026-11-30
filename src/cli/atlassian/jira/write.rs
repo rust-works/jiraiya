@@ -994,6 +994,36 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn execute_sets_the_reporter_from_the_document_unless_the_flag_overrides_it() {
+        const ID: &str = "123456:00000000-0000-0000-0000-00000000000b";
+        for (flag, sent) in [(None, ID), (Some("rep123"), "rep123")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_document(
+                &dir,
+                &format!("summary: T\nreporter: Bob\nreporter_account_id: {ID}\n"),
+            );
+            let server = wiremock::MockServer::start().await;
+            mount_issue(&server, "T").await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                    "fields": {"reporter": {"accountId": sent}}
+                })))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let mut c = cmd("PROJ-1");
+            c.file = Some(path);
+            c.reporter = flag.map(str::to_string);
+            c.execute_with_client(mock_client(&server.uri()))
+                .await
+                .unwrap();
+            assert_eq!(sent_field_names(&server).await, ["description", "reporter"]);
+        }
+    }
+
     // ── execute_with_client tests for assignee / reporter / fields ────
 
     #[tokio::test]

@@ -148,6 +148,23 @@ pub enum AtlassianError {
         /// Raw response body (kept for callers that want to log it).
         body: String,
     },
+
+    /// A JIRA write or create returned HTTP 400 because the reporter cannot
+    /// be set. Jira gives one message whether the caller lacks the Modify
+    /// Reporter permission or the Reporter field is missing from the issue's
+    /// screen, so both are named.
+    #[error(
+        "Jira refused to set the reporter: changing it needs the Modify Reporter project \
+         permission and the Reporter field on the issue's screen. Ask a Jira administrator for \
+         them, or leave the reporter unchanged (remove the `reporter_account_id` change, or the \
+         `--reporter` flag or `reporter` parameter).\n\nOriginal API error: \"{original_message}\""
+    )]
+    JiraReporterRefused {
+        /// Verbatim message from JIRA's `errors.reporter` entry.
+        original_message: String,
+        /// Raw response body (kept for callers that want to log it).
+        body: String,
+    },
 }
 
 /// Explains a failed issue delete that Jira may have refused because the

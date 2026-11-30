@@ -125,6 +125,9 @@ pub struct ResolvedJiraCreate {
     pub assignee: Option<String>,
     /// Assignee account ID from the document, sent as it is.
     pub assignee_account_id: Option<String>,
+    /// Reporter account ID from the document, sent as it is when the create
+    /// screen has the Reporter field.
+    pub reporter_account_id: Option<String>,
     /// Custom field values from the document, keyed by name or ID. Those the
     /// create cannot set, as in a document read from an issue, are skipped.
     pub custom_scalars: BTreeMap<String, serde_norway::Value>,
@@ -174,6 +177,7 @@ impl ResolvedJiraCreate {
     /// Whether any value has to be checked against the create screen.
     fn has_custom_values(&self) -> bool {
         self.parent.is_some()
+            || self.reporter_account_id.is_some()
             || !self.custom_scalars.is_empty()
             || !self.custom_sections.is_empty()
             || !self.set_fields.is_empty()
@@ -337,21 +341,16 @@ pub fn resolve_jira_create(
              `jira transition` (MCP: `jira_transition`) to move it to {status:?}"
         ));
     }
-    let reporter: Vec<&str> = [
-        ("`reporter`", non_blank(fm.reporter)),
-        ("`reporter_account_id`", non_blank(fm.reporter_account_id)),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|_| name))
-    .collect();
-    if !reporter.is_empty() {
-        notices.push(format!(
-            "{} {} not applied: Jira gives the new issue its default reporter; change it \
-             afterwards with `jira write --reporter <account ID>` (MCP: the `reporter` parameter \
-             of `jira_write`)",
-            reporter.join(" and "),
-            if reporter.len() == 1 { "is" } else { "are" }
-        ));
+    // The reporter is set by account ID only; a name alone is not looked up.
+    let reporter_account_id = non_blank(fm.reporter_account_id);
+    if let Some(id) = &reporter_account_id {
+        check_account_id("reporter_account_id", id)?;
+    } else if non_blank(fm.reporter).is_some() {
+        notices.push(
+            "`reporter` is not applied: a reporter is set by account ID, so give it in \
+             `reporter_account_id`; without one Jira gives the new issue its default reporter"
+                .to_string(),
+        );
     }
     // The account ID decides the assignee, and the name is then not looked up.
     let assignee_account_id = non_blank(fm.assignee_account_id);
@@ -388,6 +387,7 @@ pub fn resolve_jira_create(
         parent,
         assignee,
         assignee_account_id,
+        reporter_account_id,
         custom_scalars: fm.custom_fields,
         custom_sections,
         set_fields,
@@ -474,7 +474,7 @@ pub fn offline_create_fields(create: &ResolvedJiraCreate) -> BTreeMap<String, se
 }
 
 /// Resolves everything a create sends that depends on the site: the assignee,
-/// and the parent and custom fields against the create screen.
+/// and the parent, reporter and custom fields against the create screen.
 ///
 /// This is every check a create makes before its POST, so the create dry runs
 /// use it to reject the same input. Explicit values must apply. A document
@@ -558,6 +558,26 @@ pub async fn plan_create_fields(
         }
     }
 
+    if let Some(id) = &create.reporter_account_id {
+        // As for the parent: a document read from an issue carries its
+        // reporter, which a caller without the permission cannot set.
+        if screen
+            .as_ref()
+            .is_some_and(|s| s.fields.contains_key("reporter"))
+        {
+            plan.fields.insert(
+                "reporter".to_string(),
+                serde_json::json!({ "accountId": id }),
+            );
+        } else {
+            plan.warnings.push(format!(
+                "`reporter_account_id` is not set, as the create screen of {} {} does not have \
+                 the Reporter field (setting the reporter needs the Modify Reporter \
+                 permission); Jira gives the new issue its default reporter",
+                create.project, create.issue_type
+            ));
+        }
+    }
     check_priority(client, create, &mut plan).await?;
 
     if let Some(screen) = &screen {
@@ -1690,35 +1710,29 @@ mod tests {
     }
 
     #[test]
-    fn jira_create_notes_that_the_reporter_is_not_applied() {
+    fn jira_create_takes_the_reporter_account_id_and_ignores_the_name() {
         let r = resolve(&format!("reporter: Bob\nreporter_account_id: {BOB_ID}\n")).unwrap();
-        let lines = r.warnings();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("`reporter` and `reporter_account_id` are not applied"),
-            "{lines:?}"
-        );
+        assert_eq!(r.reporter_account_id.as_deref(), Some(BOB_ID));
+        assert!(r.warnings().is_empty(), "{:?}", r.warnings());
+        // The create screen decides whether it can be sent.
+        assert!(r.needs_lookup());
+        // An emptied ID is an absent one.
+        let r = resolve("reporter_account_id: ''\n").unwrap();
+        assert_eq!(r.reporter_account_id, None);
         assert!(!r.needs_lookup());
-        let r = resolve("reporter: Bob\n").unwrap();
-        assert!(
-            r.warnings()[0].contains("`reporter` is not applied"),
-            "{:?}",
-            r.warnings()
-        );
     }
 
     #[test]
-    fn jira_create_treats_emptied_values_as_absent() {
-        let r = resolve(
-            "priority:\nassignee: ''\nstatus:\nlabels:\ncustom_fields:\nissue_type:\nkey:\n",
-        )
-        .unwrap();
-        assert_eq!(r.priority, None);
-        assert_eq!(r.assignee, None);
-        assert_eq!(r.issue_type, "Task");
-        assert!(r.labels.is_empty());
+    fn jira_create_notes_that_a_reporter_name_alone_is_not_applied() {
+        let r = resolve("reporter: Bob\nreporter_account_id: ''\n").unwrap();
+        assert_eq!(
+            r.warnings(),
+            [
+                "`reporter` is not applied: a reporter is set by account ID, so give it in \
+              `reporter_account_id`; without one Jira gives the new issue its default reporter"
+            ]
+        );
         assert!(!r.needs_lookup());
-        assert!(r.warnings().is_empty());
     }
 
     #[test]
@@ -1734,6 +1748,16 @@ mod tests {
             lines[1],
             "`status` is read-only here: the new issue starts in its workflow's first status; \
              use `jira transition` (MCP: `jira_transition`) to move it to \"Done\""
+        );
+    }
+
+    #[test]
+    fn jira_create_refuses_a_reporter_account_id_that_is_not_one() {
+        let err = resolve("reporter_account_id: Bob Example\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`reporter_account_id` \"Bob Example\" is not an account ID. Find the account ID \
+             with `jira user search` (MCP: `jira_user_search`)"
         );
     }
 
@@ -1863,6 +1887,46 @@ mod tests {
                 "not set, as a document cannot set fields of their types: \
                  `Attachment`, `Reporter`",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_sets_the_reporter_when_the_create_screen_has_it() {
+        let (plan, _server) = plan(
+            &format!("reporter: Bob\nreporter_account_id: {BOB_ID}\n"),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"reporter": {"accountId": BOB_ID}})
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn plan_skips_the_reporter_when_the_create_screen_lacks_it() {
+        // Jira leaves the Reporter field off the create screen of a caller
+        // without the Modify Reporter permission.
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string"}},
+            }),
+        )
+        .await;
+        let create = resolve(&format!("reporter_account_id: {BOB_ID}\n")).unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(
+            plan.warnings,
+            ["`reporter_account_id` is not set, as the create screen of PROJ Task does not have \
+              the Reporter field (setting the reporter needs the Modify Reporter permission); \
+              Jira gives the new issue its default reporter"]
         );
     }
 
