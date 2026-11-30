@@ -1377,15 +1377,20 @@ jiraiya confluence folder create --space ENG --title "2026" --dry-run
 jiraiya confluence folder get 12345678                                        # -o json|yaml|...
 jiraiya confluence folder delete 12345678 --dry-run
 jiraiya confluence folder delete 12345678                                     # to the trash; asks first
+jiraiya confluence folder restore 12345678 --dry-run
+jiraiya confluence folder restore 12345678                                    # from the trash; asks first
 ```
 
 A folder holds pages and other folders. Put a page in one with
 `confluence create --parent` or `confluence move --target`, and list what it
 holds with `confluence children`. Without `--parent`, Confluence puts a new
-folder under the space's home page. A blank title is refused. `create` checks
-the space and the parent as a page create does, and `--dry-run` makes the same
-checks and shows the request. Confluence itself refuses a title another folder
-of the space has, so a dry run does not catch that.
+folder under the space's home page. A blank title is refused, and so is a
+title another current folder of the space has. Confluence compares folder
+titles ignoring case and surrounding space, and so does jiraiya. A page's title
+does not count, nor does a trashed folder's. `create` checks the space and the
+parent as a page create does, and `--dry-run` makes the same checks and shows
+the request. The title check searches with CQL, whose index can lag a folder
+made a moment ago; Confluence then refuses the create itself.
 
 `get` shows the folder's title, status, space, parent, ancestors (from the top
 of the space down) and web link. A trashed folder has no parent or ancestors.
@@ -1396,6 +1401,19 @@ deleted: Confluence moves them up to the folder's parent, and the question,
 the `--dry-run` line and the result say where. A folder already in the trash is
 refused, as jiraiya does not purge folders; empty the space's trash in
 Confluence for that.
+
+`restore` brings a trashed folder back, asking first (`--force` skips the
+question, `--dry-run` shows the request). Confluence does not put it back where
+it was:
+
+- it goes under the space's home page, not under its former parent, and the
+  result names where it is now;
+- it comes back empty: the pages and folders that moved up when it was deleted
+  stay where they are. Move them back with `confluence move --target`.
+
+A folder that is not in the trash is refused. So is one whose title another
+current folder of the space has taken since: Confluence would restore it
+regardless and leave two folders with one title, which its create refuses.
 
 ### Version history and comparison
 
