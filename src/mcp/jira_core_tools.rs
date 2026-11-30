@@ -36,7 +36,7 @@ use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument
 use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
-use crate::cli::atlassian::jira::comment::comment_added_message;
+use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
 
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
@@ -373,8 +373,9 @@ pub struct JiraCommentParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JiraVisibilityParam {
-    /// Restriction kind: `group` or `role` (in any case).
+    /// Restriction kind: `group` or `role`, in any case.
     #[serde(rename = "type")]
+    #[schemars(with = "String")]
     pub ty: JiraVisibilityKind,
     /// Group name or project role name.
     #[serde(default)]
@@ -397,10 +398,12 @@ impl JiraVisibilityParam {
     }
 }
 
-/// Whether a restriction targets a group or a project role. Read in any case
-/// (`"Group"`, `"ROLE"`), as `jira_comment` always has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
-#[schemars(rename_all = "lowercase")]
+/// Whether a restriction targets a group or a project role.
+///
+/// Read in any case (`"Group"`, `"ROLE"`), as `jira_comment` always has, so
+/// its schema is a plain string: an `enum` would have a validating client
+/// refuse the capitalised forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JiraVisibilityKind {
     /// A Jira group.
     Group,
@@ -1291,6 +1294,7 @@ async fn run_jira_comment_edit(
     let updated = client
         .update_comment(key, comment_id, &adf, visibility.as_ref())
         .await?;
+    check_comment_edited(key, &updated, visibility.as_ref())?;
     yaml_result(&updated)
 }
 
@@ -5701,7 +5705,8 @@ mod tests {
                 "author": {"displayName": "Me"},
                 "created": "2026-04-01T10:00:00.000+0000",
                 "updated": "2026-05-10T12:00:00.000+0000",
-                "body": null
+                "body": null,
+                "visibility": {"type": "group", "value": "jira-administrators"}
             })))
             .expect(1)
             .mount(&server)
@@ -5888,6 +5893,32 @@ mod tests {
         assert!(!yaml.contains("visibility"), "{yaml}");
     }
 
+    /// A removal Jira did not apply is an error, not a success.
+    #[tokio::test]
+    async fn run_jira_comment_edit_reports_a_kept_restriction() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "body": null,
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", None, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kept its restriction to role Administrators"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn run_jira_comment_edit_refuses_a_restriction_and_its_removal() {
         let client = mock_client("http://127.0.0.1:1");
@@ -5930,17 +5961,17 @@ mod tests {
         assert!(err.to_string().contains("expected a string"), "{err}");
     }
 
-    /// The schema offers the two kinds.
+    /// The schema takes `type` as a string, so a validating client lets
+    /// through the capitalised forms the server reads.
     #[test]
-    fn visibility_type_schema_lists_the_kinds() {
-        let schema = serde_json::to_value(schemars::schema_for!(JiraVisibilityKind)).unwrap();
-        let kinds: Vec<&str> = schema["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|kind| kind["const"].as_str())
-            .collect();
-        assert_eq!(kinds, ["group", "role"], "{schema}");
+    fn visibility_type_schema_is_a_string() {
+        let schema = serde_json::to_value(schemars::schema_for!(JiraVisibilityParam)).unwrap();
+        let ty = &schema["properties"]["type"];
+        assert_eq!(ty["type"], "string", "{schema}");
+        assert!(
+            ty.get("enum").is_none() && ty.get("oneOf").is_none(),
+            "{schema}"
+        );
     }
 
     /// Builds a parameter as a client would send it.

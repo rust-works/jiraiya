@@ -424,7 +424,9 @@ removes it, so everyone who can see the issue can read the comment, and an
 with `--visibility-value`, or give a group's ID with `--visibility-id`
 (Atlassian prefers IDs for groups, since a group can be renamed; a role is
 always given by name). `comment add` prints the new comment's ID and the
-restriction Jira applied, and fails if Jira did not apply the one asked for.
+restriction Jira applied, and fails if Jira did not apply the one asked for;
+`comment edit` likewise fails if Jira's answer does not show the restriction
+set or removed.
 Jira refuses a role you do not hold, and a group restriction when the site has
 turned off group-level comment visibility.
 

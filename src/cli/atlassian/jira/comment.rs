@@ -282,6 +282,30 @@ pub(crate) fn comment_added_message(
     }
 }
 
+/// Checks that an edited comment, as Jira returned it, has the restriction
+/// change that was asked for: a restriction asked for but missing leaves the
+/// comment visible to everyone who can see the issue, and one asked to be
+/// removed but still there leaves it hidden from them.
+pub(crate) fn check_comment_edited(
+    key: &str,
+    updated: &JiraComment,
+    change: Option<&JiraVisibilityChange>,
+) -> Result<()> {
+    let id = &updated.id;
+    match (change, &updated.visibility) {
+        (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
+            "Jira updated comment {id} on {key} but did not restrict it to {requested}, so \
+             everyone who can see the issue can read it. Restrict it with `jira comment edit` \
+             or remove it with `jira comment delete`"
+        ),
+        (Some(JiraVisibilityChange::Remove), Some(kept)) => anyhow::bail!(
+            "Jira updated comment {id} on {key} but kept its restriction to {kept}, so only \
+             they can read it"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Updates an existing comment on an issue, changing its restriction when
 /// `visibility` is given.
 async fn run_edit_comment(
@@ -294,6 +318,7 @@ async fn run_edit_comment(
     let updated = client
         .update_comment(key, comment_id, adf, visibility)
         .await?;
+    check_comment_edited(key, &updated, visibility)?;
     println!("Comment {comment_id} updated on {key}.");
     let yaml =
         serde_norway::to_string(&updated).context("Failed to serialize updated comment as YAML")?;
@@ -694,8 +719,10 @@ mod tests {
     // ── visibility flags ───────────────────────────────────────────
 
     /// Parses `comment <args>` and returns the visibility change it asks
-    /// for (an add's restriction as [`JiraVisibilityChange::Restrict`]): an
-    /// error from clap or from [`JiraVisibility::new`].
+    /// for: an add's restriction as [`JiraVisibilityChange::Restrict`], an
+    /// edit's as [`VisibilityEditArgs::into_change`] gives it (`Remove` for
+    /// `--clear-visibility`), or an error from clap or from
+    /// [`JiraVisibility::from_parts`].
     fn parsed_change(args: &[&str]) -> Result<Option<JiraVisibilityChange>> {
         let cmd =
             CommentCommand::try_parse_from(std::iter::once("comment").chain(args.iter().copied()))?;
@@ -837,6 +864,40 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("cannot be used with"), "{err}");
+    }
+
+    #[test]
+    fn an_edit_must_have_the_restriction_change_asked_for() {
+        let restricted = created_comment(Some(JiraReportedVisibility {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: None,
+        }));
+        let public = created_comment(None);
+        let restrict = JiraVisibilityChange::Restrict(role_visibility());
+        let remove = JiraVisibilityChange::Remove;
+
+        for (updated, change) in [
+            (&public, None),
+            (&restricted, None),
+            (&restricted, Some(&restrict)),
+            (&public, Some(&remove)),
+        ] {
+            check_comment_edited("PROJ-1", updated, change).unwrap();
+        }
+        let err = check_comment_edited("PROJ-1", &public, Some(&restrict)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Jira updated comment 10010 on PROJ-1 but did not restrict it to role \
+             Administrators, so everyone who can see the issue can read it. Restrict it with \
+             `jira comment edit` or remove it with `jira comment delete`"
+        );
+        let err = check_comment_edited("PROJ-1", &restricted, Some(&remove)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
+             Administrators, so only they can read it"
+        );
     }
 
     fn created_comment(visibility: Option<JiraReportedVisibility>) -> JiraComment {
@@ -1123,7 +1184,8 @@ mod tests {
                     "author": {"displayName": "Me"},
                     "created": "2026-04-01T10:00:00.000+0000",
                     "updated": "2026-05-10T12:00:00.000+0000",
-                    "body": null
+                    "body": null,
+                    "visibility": {"type": "role", "value": "Administrators"}
                 })),
             )
             .expect(1)
@@ -1407,18 +1469,18 @@ mod tests {
     }
 
     /// A server that accepts one edit of comment 100 on PROJ-1, with a body
-    /// matching `expected`.
+    /// matching `expected`, and answers with the `visibility` it was sent.
     async fn mount_edit(expected: serde_json::Value) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
+        let response = serde_json::json!({
+            "id": "100", "body": null, "visibility": expected["visibility"].clone()
+        });
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/comment/100",
             ))
             .and(wiremock::matchers::body_partial_json(expected))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": "100", "body": null})),
-            )
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(response))
             .expect(1)
             .mount(&server)
             .await;
