@@ -1329,8 +1329,8 @@ pub struct JiraWorklog {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Set, instead of `comment`, when the worklog has a comment that could
-    /// not be rendered as JFM: says the comment is not empty, and why it could
-    /// not be rendered. Writing a comment to such a worklog replaces it.
+    /// not be rendered as JFM: says so, and why. Writing a comment to such a
+    /// worklog replaces it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_unrendered: Option<String>,
     /// The group or project role the worklog is restricted to. Absent when

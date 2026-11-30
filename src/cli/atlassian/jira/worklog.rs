@@ -811,7 +811,7 @@ mod tests {
 
     /// Why a worklog's comment could not be rendered, as the client reports it.
     const UNRENDERED_REASON: &str =
-        "the comment is not empty but could not be rendered as JFM: missing field `type`";
+        "the worklog has a comment that could not be rendered as JFM: missing field `type`";
 
     /// Two worklogs: one whose comment could not be rendered, one without a
     /// comment.
@@ -897,9 +897,8 @@ mod tests {
     }
 
     /// The warning `worklog list` reports for worklog 10001's comment.
-    const UNRENDERED_WARNING: &str = "worklog 10001 on PROJ-1: the comment is not empty but \
-         could not be rendered as JFM: missing field `type`; writing a comment to the worklog \
-         replaces it";
+    const UNRENDERED_WARNING: &str = "worklog 10001 on PROJ-1 has a comment that could not be \
+         rendered as JFM (missing field `type`); writing a comment to the worklog replaces it";
 
     /// The table shows the placeholder, and the worklog is warned about.
     #[tokio::test]
@@ -932,7 +931,7 @@ mod tests {
         assert!(unrendered["comment_unrendered"]
             .as_str()
             .unwrap()
-            .starts_with("the comment is not empty but could not be rendered as JFM: "));
+            .starts_with("the worklog has a comment that could not be rendered as JFM: "));
         assert_eq!(listed["worklogs"][1]["comment"], JFM_COMMENT);
         assert!(listed["worklogs"][1].get("comment_unrendered").is_none());
         assert_eq!(warnings, [UNRENDERED_WARNING]);

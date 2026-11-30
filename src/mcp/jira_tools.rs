@@ -5508,8 +5508,8 @@ mod tests {
         assert_eq!(
             reported,
             [
-                "worklog 100 on PROJ-1: the comment is not empty but could not be rendered as \
-              JFM: missing field `type`; writing a comment to the worklog replaces it"
+                "worklog 100 on PROJ-1 has a comment that could not be rendered as JFM \
+                 (missing field `type`); writing a comment to the worklog replaces it"
             ]
         );
         let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
@@ -5517,7 +5517,7 @@ mod tests {
         assert!(worklog.get("comment").is_none(), "{yaml}");
         assert_eq!(
             worklog["comment_unrendered"],
-            "the comment is not empty but could not be rendered as JFM: missing field `type`"
+            "the worklog has a comment that could not be rendered as JFM: missing field `type`"
         );
     }
 
