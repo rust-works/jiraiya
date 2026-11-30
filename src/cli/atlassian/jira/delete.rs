@@ -2,10 +2,11 @@
 
 use std::io::{self, BufRead, Write};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::error::with_subtask_delete_hint;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -20,9 +21,14 @@ pub struct DeleteCommand {
     pub force: bool,
 
     /// Prints what would be deleted without deleting it. Reads the issue to
-    /// name it.
+    /// name it and its sub-tasks.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Deletes the issue's sub-tasks with it. Jira refuses to delete an issue
+    /// that has sub-tasks without this.
+    #[arg(long)]
+    pub delete_subtasks: bool,
 }
 
 impl DeleteCommand {
@@ -42,10 +48,39 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        // The sub-task count, when the issue was read; `--force` alone skips
+        // the read (ADR-0027).
+        let mut subtasks = None;
         if !self.force || self.dry_run {
-            let issue = client.get_issue(&self.key).await?;
-            let prompt = format!("Delete {} ({})? [y/N] ", self.key, issue.summary);
-            let dry_run_message = format!("Would delete {} ({}).", self.key, issue.summary);
+            let issue = client.get_issue_subtasks(&self.key).await?;
+            let target = format!("{} ({})", self.key, issue.summary);
+            if !issue.subtasks.is_empty() && !self.delete_subtasks {
+                bail!(
+                    "Jira refuses to delete {target}: it has {}: {}. Pass --delete-subtasks \
+                     to delete them with it",
+                    issue.subtask_count(),
+                    issue.subtask_list()
+                );
+            }
+            let (prompt, dry_run_message) = if issue.subtasks.is_empty() {
+                (
+                    format!("Delete {target}? [y/N] "),
+                    format!("Would delete {target}."),
+                )
+            } else {
+                (
+                    format!(
+                        "Delete {target} and its {} {}? [y/N] ",
+                        issue.subtask_count(),
+                        issue.subtask_list()
+                    ),
+                    format!(
+                        "Would delete {target} and its {}: {}.",
+                        issue.subtask_count(),
+                        issue.subtask_list()
+                    ),
+                )
+            };
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -62,10 +97,25 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
+            if !issue.subtasks.is_empty() {
+                subtasks = Some(issue.subtask_count());
+            }
         }
 
-        client.delete_issue(&self.key).await?;
-        writeln!(writer, "Deleted {}.", self.key)?;
+        client
+            .delete_issue(&self.key, self.delete_subtasks)
+            .await
+            .map_err(|e| {
+                if self.delete_subtasks {
+                    e
+                } else {
+                    with_subtask_delete_hint(e, &self.key, "--delete-subtasks")
+                }
+            })?;
+        match subtasks {
+            Some(count) => writeln!(writer, "Deleted {} and its {count}.", self.key)?,
+            None => writeln!(writer, "Deleted {}.", self.key)?,
+        }
 
         Ok(())
     }
@@ -76,7 +126,7 @@ impl DeleteCommand {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_client(base_url: &str) -> AtlassianClient {
@@ -90,12 +140,191 @@ mod tests {
         })
     }
 
+    fn parent_body() -> serde_json::Value {
+        serde_json::json!({
+            "key": "PROJ-1",
+            "fields": {
+                "summary": "Parent",
+                "subtasks": [
+                    {"key": "PROJ-2", "fields": {"summary": "First"}},
+                    {"key": "PROJ-3", "fields": {"summary": "Second"}},
+                ],
+            },
+        })
+    }
+
+    async fn mount_parent(server: &MockServer, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", "summary,subtasks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts a DELETE that must not be called.
+    async fn forbid_delete(server: &MockServer) {
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    fn cmd(force: bool, dry_run: bool, delete_subtasks: bool) -> DeleteCommand {
+        DeleteCommand {
+            key: "PROJ-1".to_string(),
+            force,
+            dry_run,
+            delete_subtasks,
+        }
+    }
+
+    async fn run(cmd: DeleteCommand, server: &MockServer, input: &[u8]) -> (Result<()>, String) {
+        let client = mock_client(&server.uri());
+        let mut input = Cursor::new(input.to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = cmd.execute_with_io(&client, &mut input, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_subtasks_and_no_flag_names_them_and_fails() {
+        let server = MockServer::start().await;
+        mount_parent(&server, parent_body()).await;
+        forbid_delete(&server).await;
+
+        let (result, out) = run(cmd(false, true, false), &server, b"").await;
+        let msg = result.unwrap_err().to_string();
+        assert_eq!(
+            msg,
+            "Jira refuses to delete PROJ-1 (Parent): it has 2 sub-tasks: PROJ-2 (First), \
+             PROJ-3 (Second). Pass --delete-subtasks to delete them with it"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prompt_with_subtasks_and_no_flag_fails_before_asking() {
+        let server = MockServer::start().await;
+        mount_parent(&server, parent_body()).await;
+        forbid_delete(&server).await;
+
+        let (result, out) = run(cmd(false, false, false), &server, b"y\n").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Pass --delete-subtasks"));
+        assert!(!out.contains("[y/N]"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_flag_names_the_subtasks() {
+        let server = MockServer::start().await;
+        mount_parent(&server, parent_body()).await;
+        forbid_delete(&server).await;
+
+        let (result, out) = run(cmd(true, true, true), &server, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would delete PROJ-1 (Parent) and its 2 sub-tasks: PROJ-2 (First), PROJ-3 (Second).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_with_flag_names_the_subtasks_and_sends_delete_subtasks() {
+        let server = MockServer::start().await;
+        mount_parent(
+            &server,
+            serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "Parent",
+                    "subtasks": [{"key": "PROJ-2", "fields": {"summary": "Only"}}],
+                },
+            }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("deleteSubtasks", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(cmd(false, false, true), &server, b"y\n").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Delete PROJ-1 (Parent) and its 1 sub-task PROJ-2 (Only)? [y/N] \
+             Deleted PROJ-1 and its 1 sub-task.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn flag_on_an_issue_without_subtasks_keeps_the_plain_wording() {
+        let server = MockServer::start().await;
+        mount_parent(&server, issue_body()).await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("deleteSubtasks", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(cmd(false, false, true), &server, b"y\n").await;
+        result.unwrap();
+        assert_eq!(out, "Delete PROJ-1 (Fix the bug)? [y/N] Deleted PROJ-1.\n");
+    }
+
+    #[tokio::test]
+    async fn force_without_flag_explains_a_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"errorMessages":["An issue cannot be deleted if it has one or more subtasks."]}"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, _) = run(cmd(true, false, false), &server, b"").await;
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.starts_with(
+            "Jira refused to delete PROJ-1. If it has sub-tasks, pass --delete-subtasks"
+        ));
+        assert!(msg.contains("HTTP 400"));
+    }
+
+    #[tokio::test]
+    async fn force_with_flag_sends_delete_subtasks_and_keeps_errors_plain() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("deleteSubtasks", "true"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("Bad"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, _) = run(cmd(true, false, true), &server, b"").await;
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("HTTP 400"));
+        assert!(!msg.contains("pass --delete-subtasks"));
+    }
+
     #[test]
     fn delete_command_struct_fields() {
         let cmd = DeleteCommand {
             key: "PROJ-42".to_string(),
             force: false,
             dry_run: false,
+            delete_subtasks: false,
         };
         assert_eq!(cmd.key, "PROJ-42");
         assert!(!cmd.force);
@@ -108,6 +337,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: true,
             dry_run: false,
+            delete_subtasks: false,
         };
         assert!(cmd.force);
     }
@@ -118,6 +348,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: true,
+            delete_subtasks: false,
         };
         assert!(cmd.dry_run);
     }
@@ -137,6 +368,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: true,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -162,6 +394,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: true,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -194,6 +427,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -220,6 +454,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(b"n\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -245,6 +480,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: true,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -269,6 +505,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::<u8>::new();
@@ -295,6 +532,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: true,
             dry_run: false,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -321,6 +559,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: false,
             dry_run: true,
+            delete_subtasks: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut writer = FailingWriter;
@@ -350,6 +589,7 @@ mod tests {
             key: "PROJ-1".to_string(),
             force: true,
             dry_run: false,
+            delete_subtasks: false,
         };
         cmd.execute().await.unwrap();
     }

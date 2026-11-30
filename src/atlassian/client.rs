@@ -38,17 +38,18 @@ use crate::atlassian::jira_types::{
     JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
     JiraEditMetaResponse, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
     JiraFieldOptionEntry, JiraIssue, JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse,
-    JiraIssueLink, JiraIssueLinksResponse, JiraIssueType, JiraIssueTypeEntry,
-    JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
-    JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject, JiraProjectDetails,
-    JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
-    JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
-    JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
-    JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse,
-    JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
-    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
-    JiraUserSearchResult, JiraUserSearchResults, JiraVisibility, JiraWatcherList, JiraWorklog,
-    JiraWorklogList, JiraWorklogResponse, RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
+    JiraIssueLink, JiraIssueLinksResponse, JiraIssueSubtasks, JiraIssueSubtasksResponse,
+    JiraIssueType, JiraIssueTypeEntry, JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse,
+    JiraListValueEntry, JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject,
+    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse,
+    JiraProjectStatusesEntry, JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList,
+    JiraRemoteIssueLink, JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon,
+    JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution,
+    JiraSearchResponse, JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry,
+    JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
+    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVisibility,
+    JiraWatcherList, JiraWorklog, JiraWorklogList, JiraWorklogResponse, RankPosition,
+    SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
@@ -8206,7 +8207,7 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.delete_issue("PROJ-42").await;
+        let result = client.delete_issue("PROJ-42", false).await;
         assert!(result.is_ok());
     }
 
@@ -8222,7 +8223,7 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.delete_issue("NOPE-1").await.unwrap_err();
+        let err = client.delete_issue("NOPE-1", false).await.unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
@@ -8238,8 +8239,118 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.delete_issue("PROJ-1").await.unwrap_err();
+        let err = client.delete_issue("PROJ-1", false).await.unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    #[tokio::test]
+    async fn delete_issue_with_subtasks_sends_delete_subtasks() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("deleteSubtasks", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.delete_issue("PROJ-1", true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_issue_without_subtasks_sends_no_query() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.delete_issue("PROJ-1", false).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].url.query(), None);
+    }
+
+    // ── get_issue_subtasks ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn get_issue_subtasks_names_each_subtask() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param(
+                "fields",
+                "summary,subtasks",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10001",
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": "Parent",
+                        "subtasks": [
+                            {"id": "10002", "key": "PROJ-2",
+                             "fields": {"summary": "First", "status": {"name": "To Do"}}},
+                            {"id": "10003", "key": "PROJ-3", "fields": {"summary": null}},
+                            {"id": "10004", "key": "PROJ-4"}
+                        ]
+                    }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = client.get_issue_subtasks("PROJ-1").await.unwrap();
+        assert_eq!(issue.key, "PROJ-1");
+        assert_eq!(issue.summary, "Parent");
+        let keys: Vec<&str> = issue.subtasks.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["PROJ-2", "PROJ-3", "PROJ-4"]);
+        assert_eq!(issue.subtask_list(), "PROJ-2 (First), PROJ-3 (), PROJ-4 ()");
+        assert_eq!(issue.subtask_count(), "3 sub-tasks");
+    }
+
+    #[tokio::test]
+    async fn get_issue_subtasks_without_subtasks_field() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "key": "PROJ-1",
+                    "fields": {"summary": "Alone"}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let issue = client.get_issue_subtasks("PROJ-1").await.unwrap();
+        assert_eq!(issue.summary, "Alone");
+        assert!(issue.subtasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_issue_subtasks_propagates_errors() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_issue_subtasks("PROJ-1").await.unwrap_err();
+        assert!(err.to_string().contains("404"));
     }
 
     // ── get_watchers ──────────────────────────────────────────────
@@ -12870,6 +12981,19 @@ impl AtlassianClient {
         Ok(resp.id)
     }
 
+    /// Reads an issue's summary and sub-tasks, so a delete can name what it
+    /// would remove with the issue.
+    pub async fn get_issue_subtasks(&self, key: &str) -> Result<JiraIssueSubtasks> {
+        let url = format!("{}?fields=summary,subtasks", self.issue_url(key)?);
+        let response = self.get_json(&url).await?;
+        let resp: JiraIssueSubtasksResponse = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue sub-tasks response",
+        )
+        .await?;
+        Ok(resp.into())
+    }
+
     /// Fetches a development status summary (counts per category) for a JIRA issue.
     ///
     /// Uses the DevStatus summary endpoint. Returns counts and providers (each
@@ -13355,8 +13479,15 @@ impl AtlassianClient {
     }
 
     /// Deletes a JIRA issue.
-    pub async fn delete_issue(&self, key: &str) -> Result<()> {
-        let url = self.issue_url(key)?;
+    ///
+    /// Jira refuses (HTTP 400) to delete an issue that has sub-tasks unless
+    /// `delete_subtasks` is set, which sends `deleteSubtasks=true` and deletes
+    /// the sub-tasks with it. Without it no query string is sent.
+    pub async fn delete_issue(&self, key: &str, delete_subtasks: bool) -> Result<()> {
+        let mut url = self.issue_url(key)?;
+        if delete_subtasks {
+            url.push_str("?deleteSubtasks=true");
+        }
 
         let response = self.delete(&url).await?;
 

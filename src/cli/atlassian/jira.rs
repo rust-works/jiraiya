@@ -274,6 +274,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 force: true,
                 dry_run: false,
+                delete_subtasks: false,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
