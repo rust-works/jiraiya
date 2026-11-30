@@ -173,6 +173,12 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status`                                                                                                                                                                                                                                                          |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                               |
 
+`confluence_history`, `confluence_comment_list`, `confluence_comment_add`,
+`confluence_comment_add_inline` and the three label tools take `blog: true` when
+the `id` is a blog post's. `confluence_blog_read` takes `version` to read an
+older version of a blog post, as `confluence_read` does for a page. The other
+comment tools take a comment ID and work for a blog post's comments as they are.
+
 ### Shared and log (3 tools)
 
 | Tool                    | Purpose                                                                                                | CLI equivalent        |
