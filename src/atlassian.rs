@@ -16,6 +16,10 @@ pub mod auth;
 pub(crate) mod blog_date;
 pub mod client;
 pub mod confluence_api;
+#[cfg(any(test, feature = "live-probe"))]
+pub mod confluence_link_probe;
+#[cfg(any(test, feature = "live-probe"))]
+pub mod confluence_link_tables;
 pub mod confluence_links;
 pub mod confluence_task;
 pub mod confluence_types;
