@@ -419,6 +419,20 @@ pub struct BoardConfigParams {
     pub board_id: u64,
 }
 
+/// Parameters for the `jira_board_epics` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BoardEpicsParams {
+    /// Board ID.
+    pub board_id: u64,
+    /// `true` lists only the epics that are done, `false` only those not
+    /// done. Omit to list every epic.
+    #[serde(default)]
+    pub done: Option<bool>,
+    /// Maximum number of epics to return. `0` means unlimited (default 50).
+    #[serde(default = "default_limit_50")]
+    pub limit: u32,
+}
+
 /// Parameters for the `jira_board_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BoardAddParams {
@@ -447,6 +461,16 @@ pub(crate) async fn board_backlog_yaml(
 pub(crate) async fn board_config_yaml(client: &AtlassianClient, board_id: u64) -> Result<String> {
     let config = client.get_board_configuration(board_id).await?;
     serde_norway::to_string(&config).context("Failed to serialize board configuration as YAML")
+}
+
+pub(crate) async fn board_epics_yaml(
+    client: &AtlassianClient,
+    board_id: u64,
+    done: Option<bool>,
+    limit: u32,
+) -> Result<String> {
+    let epics = client.get_board_epics(board_id, done, limit).await?;
+    serde_norway::to_string(&epics).context("Failed to serialize board epics as YAML")
 }
 
 pub(crate) async fn board_add_yaml(
@@ -2554,10 +2578,11 @@ impl JiraiyaServer {
 
     /// Tool: read a board's configuration.
     #[tool(
-        description = "Read a JIRA agile board's configuration: its columns (with the status IDs \
-                       mapped to each and any min/max), saved filter ID, kanban sub-query, \
-                       estimation field and rank field. Returns YAML. Mirrors `jiraiya jira \
-                       board config`.",
+        description = "Read a JIRA agile board's configuration: its name, type and location, \
+                       its columns (with the statuses mapped to each, by ID with their name and \
+                       category, and any min/max), saved filter ID, kanban sub-query, \
+                       estimation field and rank field. A status Jira's status list does not \
+                       name has its ID alone. Returns YAML. Mirrors `jiraiya jira board config`.",
         annotations(
             title = "Show Jira board configuration",
             read_only_hint = true,
@@ -2573,6 +2598,35 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _) = create_client()?;
             board_config_yaml(&client, params.board_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: list the epics on a board.
+    #[tool(
+        description = "List the epics on a JIRA agile board: each epic's `id`, `key`, `name` \
+                       (absent for a team-managed project's epics, whose title is the \
+                       `summary`), `summary`, `color` and `done`. `done: true` or `false` keeps \
+                       only the epics that are or are not done. Returns YAML: `epics`, `total` \
+                       and `has_more` (the limit cut the list). Mirrors `jiraiya jira board \
+                       epics`.",
+        annotations(
+            title = "List Jira board epics",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_board_epics(
+        &self,
+        Parameters(params): Parameters<BoardEpicsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            board_epics_yaml(&client, params.board_id, params.done, params.limit).await
         })
         .await
         .map_err(tool_error)?;
@@ -5297,11 +5351,65 @@ mod tests {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "1", "name": "Backlog", "statusCategory": {"key": "new"}}
+            ])))
+            .mount(&server)
+            .await;
+
         let yaml = board_config_yaml(&mock_client(&server.uri()), 3)
             .await
             .unwrap();
         assert!(yaml.contains("name: To Do"), "{yaml}");
+        assert!(yaml.contains("name: Backlog"), "{yaml}");
+        assert!(yaml.contains("category: new"), "{yaml}");
         assert!(yaml.contains("rank_field_id: 10019"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn board_epics_yaml_lists_the_epics_asked_for() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/3/epic"))
+            .and(query_param("done", "true"))
+            .and(query_param("maxResults", "10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "isLast": true,
+                "values": [{"id": 11, "key": "PROJ-1", "name": "Checkout",
+                            "color": {"key": "color_4"}, "done": true}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = board_epics_yaml(&mock_client(&server.uri()), 3, Some(true), 10)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["epics"][0]["key"], "PROJ-1");
+        assert_eq!(value["epics"][0]["color"], "color_4");
+        assert_eq!(value["epics"][0]["done"], true);
+        assert_eq!(
+            (value["total"].clone(), value["has_more"].clone()),
+            (1.into(), false.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn board_epics_yaml_reports_a_missing_board() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/9/epic"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let err = board_epics_yaml(&mock_client(&server.uri()), 9, None, 50)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     #[tokio::test]

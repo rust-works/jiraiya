@@ -61,6 +61,7 @@ async fn list_tools_includes_jira_extension_tools() -> Result<()> {
         "jira_board_issues",
         "jira_board_backlog",
         "jira_board_config",
+        "jira_board_epics",
         "jira_board_add",
         "jira_backlog_add",
         "jira_issue_rank",
@@ -300,6 +301,7 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
         ("jira_board_issues", serde_json::json!({"board_id": 1})),
         ("jira_board_backlog", serde_json::json!({"board_id": 1})),
         ("jira_board_config", serde_json::json!({"board_id": 1})),
+        ("jira_board_epics", serde_json::json!({"board_id": 1})),
         (
             "jira_board_add",
             serde_json::json!({"board_id": 1, "issue_keys": ["PROJ-1"]}),
