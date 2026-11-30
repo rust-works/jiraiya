@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, RESTORE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
@@ -105,7 +105,14 @@ impl RestoreCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let Some(version) = self.version else {
-            let update = api.plan_trash_restore_of(content_type, &self.id).await?;
+            let update = api
+                .hint_content_type(
+                    api.plan_trash_restore_of(content_type, &self.id).await,
+                    content_type,
+                    &self.id,
+                    RESTORE_CLI,
+                )
+                .await?;
             print_write_warnings(update.unchecked.as_slice());
             let what = format!(
                 "{content_type} {} ({}) from the trash",
@@ -119,12 +126,18 @@ impl RestoreCommand {
         };
 
         let restore = api
-            .plan_version_restore_of(
+            .hint_content_type(
+                api.plan_version_restore_of(
+                    content_type,
+                    &self.id,
+                    version,
+                    self.message.as_deref(),
+                    self.restore_title,
+                )
+                .await,
                 content_type,
                 &self.id,
-                version,
-                self.message.as_deref(),
-                self.restore_title,
+                RESTORE_CLI,
             )
             .await?;
         let on_detach = if self.detach_comments {
@@ -231,6 +244,42 @@ mod tests {
             .filter(|r| r.method.as_str() == verb)
             .map(|r| r.body_json().unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_other_content_types_id_names_the_command_that_restores_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            // From the trash and a version; asked, dry run and forced.
+            for version in [None, Some(1)] {
+                for (force, dry_run) in [(false, false), (true, true), (true, false)] {
+                    let server = MockServer::start().await;
+                    mount_read_as_the_other_type(&server, "777", asked).await;
+                    let api = ConfluenceApi::new(
+                        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap(),
+                    );
+                    let cmd = RestoreCommand {
+                        id: "777".to_string(),
+                        force,
+                        dry_run,
+                        ..command(version)
+                    };
+                    let mut reader = Cursor::new(b"y\n".to_vec());
+                    let mut output = Vec::<u8>::new();
+                    let err = cmd
+                        .execute_with_io(asked, &api, &mut reader, &mut output)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.to_string(), other_type_hint("777", asked, RESTORE_CLI));
+                    assert!(output.is_empty());
+                    assert!(sent(&server, "PUT").await.is_empty());
+                    assert!(sent(&server, "POST").await.is_empty());
+                    assert_other_type_probed(&server, "777", asked).await;
+                }
+            }
+        }
     }
 
     #[tokio::test]

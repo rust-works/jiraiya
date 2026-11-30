@@ -23,7 +23,8 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject, BLOG_FLAG_MCP,
-    LONG_TASK_WAIT_INTERVAL, READ_MCP, READ_TO_FILE_MCP, WRITE_MCP,
+    DELETE_MCP, LONG_TASK_WAIT_INTERVAL, PUBLISH_MCP, READ_MCP, READ_TO_FILE_MCP, RESTORE_MCP,
+    WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
@@ -4980,8 +4981,17 @@ pub(super) async fn delete_or_discard(
     }
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
+    // When the ID is the other content type's, the first read's error names
+    // the tool that deletes it.
     if dry_run {
-        let status = api.content_status(content_type, id).await?;
+        let status = api
+            .hint_content_type(
+                api.content_status(content_type, id).await,
+                content_type,
+                id,
+                DELETE_MCP,
+            )
+            .await?;
         let removal =
             ContentRemoval::plan(content_type, id, &status, purge, draft).with_context(|| {
                 let verb = if draft { "Discarding" } else { "Deleting" };
@@ -4989,11 +4999,18 @@ pub(super) async fn delete_or_discard(
             })?;
         return delete_dry_run_yaml(content_type, id, removal);
     }
+    let removal = api
+        .hint_content_type(
+            api.plan_removal(content_type, id, purge, draft).await,
+            content_type,
+            id,
+            DELETE_MCP,
+        )
+        .await?;
+    api.send_removal(content_type, id, removal).await?;
     if draft {
-        api.discard_content(content_type, id).await?;
         Ok(format!("Discarded {} {id}", content_type.draft_noun()))
     } else {
-        api.delete_content(content_type, id, purge).await?;
         Ok(format!("Deleted {content_type} {id}"))
     }
 }
@@ -5020,7 +5037,14 @@ pub(super) async fn publish_text(
     id: &str,
     dry_run: bool,
 ) -> Result<String> {
-    let update = api.plan_publish_of(content_type, id).await?;
+    let update = api
+        .hint_content_type(
+            api.plan_publish_of(content_type, id).await,
+            content_type,
+            id,
+            PUBLISH_MCP,
+        )
+        .await?;
     let warnings = update.unchecked.as_slice();
     if dry_run {
         return dry_run_request_yaml(
@@ -5065,7 +5089,14 @@ pub(super) async fn restore_text(
     check_restore_params(content_type, params)?;
     let id = params.id.as_str();
     let Some(version) = params.version else {
-        let update = api.plan_trash_restore_of(content_type, id).await?;
+        let update = api
+            .hint_content_type(
+                api.plan_trash_restore_of(content_type, id).await,
+                content_type,
+                id,
+                RESTORE_MCP,
+            )
+            .await?;
         let warnings = update.unchecked.as_slice();
         if params.dry_run {
             return dry_run_request_yaml(
@@ -5084,12 +5115,18 @@ pub(super) async fn restore_text(
     };
 
     let restore = api
-        .plan_version_restore_of(
+        .hint_content_type(
+            api.plan_version_restore_of(
+                content_type,
+                id,
+                version,
+                params.message.as_deref(),
+                params.restore_title,
+            )
+            .await,
             content_type,
             id,
-            version,
-            params.message.as_deref(),
-            params.restore_title,
+            RESTORE_MCP,
         )
         .await?;
     let on_detach = if params.detach_comments {
@@ -13680,6 +13717,19 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().starts_with("Page 12345 not found"), "{err}");
+        // The 404 is kept beneath it, and no blog post has the ID either.
+        assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
+        let requests: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(
+            requests,
+            ["/wiki/api/v2/pages/12345", "/wiki/api/v2/blogposts/12345"]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -14547,6 +14597,68 @@ mod tests {
                 );
                 assert_other_type_probed(&server, "777", asked).await;
                 assert!(!out_path.exists(), "{tool}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_publish_and_restore_of_the_other_content_types_id_name_the_tool_for_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let _lock = env_lock();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for tool in [
+                "delete",
+                "delete_dry_run",
+                "discard",
+                "publish",
+                "publish_dry_run",
+                "restore",
+                "restore_dry_run",
+                "restore_version",
+                "restore_version_dry_run",
+            ] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let _env = EnvGuard::set(&server.uri());
+                let api = ConfluenceApi::new(
+                    crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "t")
+                        .unwrap(),
+                );
+                let dry_run = tool.ends_with("_dry_run");
+                let restore = |version| ConfluenceRestoreParams {
+                    id: "777".to_string(),
+                    ..restore_params(version, dry_run)
+                };
+                let (result, hint) = match tool.trim_end_matches("_dry_run") {
+                    "delete" | "discard" => (
+                        delete_or_discard(
+                            asked,
+                            "777",
+                            DeleteOptions {
+                                confirm: !dry_run,
+                                purge: false,
+                                draft: tool == "discard",
+                                dry_run,
+                            },
+                        )
+                        .await,
+                        DELETE_MCP,
+                    ),
+                    "publish" => (publish_text(&api, asked, "777", dry_run).await, PUBLISH_MCP),
+                    "restore" => (restore_text(&api, asked, &restore(None)).await, RESTORE_MCP),
+                    _ => (
+                        restore_text(&api, asked, &restore(Some(1))).await,
+                        RESTORE_MCP,
+                    ),
+                };
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    other_type_hint("777", asked, hint),
+                    "{tool}"
+                );
+                assert_other_type_probed(&server, "777", asked).await;
             }
         }
     }
