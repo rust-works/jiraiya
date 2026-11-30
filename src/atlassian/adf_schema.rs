@@ -994,7 +994,8 @@ pub(crate) const STAGE0_ENTRIES: &[ModelEntry] = &[
         }],
     ),
     // multiBodiedExtension — definitions/multiBodiedExtension_node
-    // upstream: extensionFrame* (the root-only variant requires one)
+    // upstream: extensionFrame* (the root-only variant requires one, but
+    // doc accepts either, and Confluence stores one with no frames)
     (
         "multiBodiedExtension",
         &[ContentTerm {
@@ -1142,6 +1143,10 @@ fn walk_children(
 ) {
     // Per-term match counts. Index aligned with `model`.
     let mut term_counts: Vec<usize> = vec![0; model.len()];
+    // Per-term count of opaque children (preservation wrappers and unknown
+    // types) that fell in each term. Each may stand for one of the term's
+    // children or for none, whichever satisfies the quantifier.
+    let mut term_opaque: Vec<usize> = vec![0; model.len()];
     // Index of the term we are currently consuming children into. Advances
     // monotonically — children that don't match the current term try later
     // terms, but we never go backwards (this matches ProseMirror's greedy
@@ -1172,14 +1177,16 @@ fn walk_children(
         crate::atlassian::adf_mark_schema::validate_marks(parent_type, child, path, out);
 
         if is_unsupported(child_type) || !is_known_node_type(child_type) {
-            // Round-trip escape hatch: count toward the current term's arity
-            // (so a panel containing only an `unsupportedBlock` still
-            // satisfies panel's `+`). Never emits a DisallowedChild. A type
-            // the model does not know at all (one restored from an
+            // Round-trip escape hatch: may count toward the current term's
+            // arity (so a panel containing only an `unsupportedBlock` still
+            // satisfies panel's `+`) without pushing a bounded term over its
+            // limit (so `mediaSingle` with a `media` and an unknown node is
+            // not "two media"). Never emits a DisallowedChild. A type the
+            // model does not know at all (one restored from an
             // `adf-unsupported` block, or one Atlassian added after the
             // snapshot) is opaque in the same way, as unknown parents are.
             if current_term < model.len() {
-                term_counts[current_term] += 1;
+                term_opaque[current_term] += 1;
             }
         } else {
             // Find a term (at or after current_term) whose atoms accept this
@@ -1232,7 +1239,7 @@ fn walk_children(
     // level up from the children we just walked).
     for (i, term) in model.iter().enumerate() {
         let count = term_counts[i];
-        if !term.quant.satisfied_by(count) {
+        if !(0..=term_opaque[i]).any(|k| term.quant.satisfied_by(count + k)) {
             out.push(AdfSchemaViolation::Arity {
                 parent_type: parent_type.to_string(),
                 atoms: term.atoms.to_vec(),
@@ -1602,6 +1609,41 @@ mod tests {
             AdfNode::paragraph(vec![AdfNode::text("a"), leaf("fooInline")]),
         ]);
         assert_eq!(validate_document(&document), vec![]);
+    }
+
+    #[test]
+    fn unknown_child_does_not_push_a_bounded_term_over_its_limit() {
+        // `mediaSingle` is `media{1} caption?`: an unknown node beside the
+        // media, before or after it, is not a second media.
+        for children in [
+            vec![media(), leaf("fooCaption")],
+            vec![leaf("fooCaption"), media()],
+            vec![media(), leaf("unsupportedBlock")],
+        ] {
+            let document = doc(vec![with_attrs(
+                node("mediaSingle", children),
+                serde_json::json!({"layout": "center"}),
+            )]);
+            assert_eq!(validate_document(&document), vec![]);
+        }
+        // It still stands in for a missing media, as the wrappers did.
+        let document = doc(vec![with_attrs(
+            node("mediaSingle", vec![leaf("fooMedia")]),
+            serde_json::json!({"layout": "center"}),
+        )]);
+        assert_eq!(validate_document(&document), vec![]);
+        // Two real media are still too many.
+        let document = doc(vec![with_attrs(
+            node("mediaSingle", vec![media(), leaf("fooCaption"), media()]),
+            serde_json::json!({"layout": "center"}),
+        )]);
+        let violations = validate_document(&document);
+        assert_eq!(violations.len(), 1, "got: {violations:?}");
+        let (parent, _, expected, actual, _) = unwrap_arity(&violations[0]);
+        assert_eq!(
+            (parent, expected, actual),
+            ("mediaSingle", &Quantifier::Exactly(1), 2)
+        );
     }
 
     #[test]
