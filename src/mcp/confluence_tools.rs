@@ -39,7 +39,8 @@ use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
 use crate::atlassian::inline_comment::{
-    audit_inline_comments, check_write_anchors, reanchor_inline_comment, OnDetach,
+    audit_inline_comments, check_restore_anchors, check_write_anchors, reanchor_inline_comment,
+    OnDetach,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
@@ -306,6 +307,12 @@ pub struct ConfluenceRestoreParams {
     /// `false`, which keeps the current title.
     #[serde(default)]
     pub restore_title: bool,
+    /// Restores a `version` that lacks the highlight of open inline comments
+    /// the current body has, detaching them from the text: they stay open but
+    /// highlight nothing. Without it such a restore is refused, dry run
+    /// included. Defaults to `false`.
+    #[serde(default)]
+    pub detach_comments: bool,
     /// return the would-be request (method, path, body) without restoring
     /// anything. Defaults to `false`.
     #[serde(default)]
@@ -2379,7 +2386,11 @@ impl JiraiyaServer {
                        earlier version of a published page on the server: Confluence makes a new \
                        version holding that version's body exactly, with `message` as its \
                        message, keeping the current title unless `restore_title: true`, which is \
-                       refused when another page of the space holds the old title now. Find \
+                       refused when another page of the space holds the old title now. A \
+                       version whose body lacks the highlight of an open inline comment would \
+                       detach the comment (it stays open but highlights nothing), so it is \
+                       refused, dry run included, unless `detach_comments: true`; the result \
+                       then starts with `warning:` lines naming them. Find \
                        version numbers with `confluence_history`. Prefer this to reading an old \
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
@@ -4364,10 +4375,12 @@ async fn publish_text(api: &ConfluenceApi, id: &str, dry_run: bool) -> Result<St
 
 /// Refuses the options of a version restore when no version is given.
 fn check_restore_params(params: &ConfluenceRestoreParams) -> Result<()> {
-    if params.version.is_none() && (params.message.is_some() || params.restore_title) {
+    if params.version.is_none()
+        && (params.message.is_some() || params.restore_title || params.detach_comments)
+    {
         anyhow::bail!(
-            "`message` and `restore_title` apply only to restoring a `version`; without one, \
-             the page is restored from the trash"
+            "`message`, `restore_title` and `detach_comments` apply only to restoring a \
+             `version`; without one, the page is restored from the trash"
         );
     }
     Ok(())
@@ -4393,6 +4406,17 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
     let restore = api
         .plan_version_restore(id, version, params.message.as_deref(), params.restore_title)
         .await?;
+    let on_detach = if params.detach_comments {
+        OnDetach::Allow
+    } else {
+        OnDetach::Refuse(Some("set `detach_comments: true`"))
+    };
+    let mut warnings = String::new();
+    for warning in check_restore_anchors(api, &restore, on_detach).await? {
+        warnings.push_str("warning: ");
+        warnings.push_str(&warning);
+        warnings.push('\n');
+    }
     if params.dry_run {
         // The request names only the version, not the title it brings back.
         // A JSON string is a YAML double-quoted scalar.
@@ -4406,7 +4430,7 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
             version_restore_path(id)?,
             Some(restore.request_json()),
         )
-        .map(|preview| preview + &note);
+        .map(|preview| warnings + &preview + &note);
     }
     let made = api.send_version_restore(&restore).await?;
     let title = restore
@@ -4415,7 +4439,7 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
         .map(|title| format!(" and its title {title:?}"))
         .unwrap_or_default();
     Ok(format!(
-        "Restored version {version}{title} of page {id} as version {made}."
+        "{warnings}Restored version {version}{title} of page {id} as version {made}."
     ))
 }
 
@@ -11416,6 +11440,7 @@ mod tests {
             version,
             message: None,
             restore_title: false,
+            detach_comments: false,
             dry_run,
         }
     }
@@ -11616,8 +11641,154 @@ mod tests {
         params.restore_title = false;
         params.message = Some("m".to_string());
         assert!(check_restore_params(&params).is_err());
+        params.message = None;
+        params.detach_comments = true;
+        assert!(check_restore_params(&params)
+            .unwrap_err()
+            .to_string()
+            .contains("`detach_comments`"));
         params.version = Some(1);
         check_restore_params(&params).unwrap();
+    }
+
+    /// [`lifecycle_server`] for a current page whose body has open inline
+    /// comment 101 on "pending", and whose version 2 has the text without the
+    /// highlight.
+    async fn commented_lifecycle_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, query_param};
+        let body = |marked: bool| {
+            let mut text = serde_json::json!({"type": "text", "text": "pending"});
+            if marked {
+                text["marks"] = serde_json::json!([{
+                    "type": "annotation",
+                    "attrs": {"id": "m", "annotationType": "inlineComment"}
+                }]);
+            }
+            serde_json::json!({
+                "version": 1, "type": "doc",
+                "content": [{"type": "paragraph", "content": [text]}]
+            })
+            .to_string()
+        };
+        let page = |version: u32, marked: bool| {
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "title": "Plan", "status": "current", "spaceId": "1",
+                "version": {"number": version},
+                "body": {"atlas_doc_format": {"value": body(marked)}}
+            }))
+        };
+        let server = lifecycle_server("current").await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("version", "2"))
+            .respond_with(page(2, false))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345"))
+            .and(query_param("body-format", "atlas_doc_format"))
+            .respond_with(page(3, true))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/pages/12345/inline-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "101",
+                        "version": {"authorId": "someone", "createdAt": "2026-01-01T00:00:00Z"},
+                        "properties": {
+                            "inlineMarkerRef": "m", "inlineOriginalSelection": "pending"
+                        }
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn restore_text_refuses_a_version_that_detaches_an_open_comment() {
+        // Issue #329: restoring the version detached the comment silently.
+        for dry_run in [true, false] {
+            let server = commented_lifecycle_server().await;
+            let api = phase2d_mock_api(&server);
+            let error = restore_text(&api, &restore_params(Some(2), dry_run))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "Refusing to restore version 2 of page 12345: its body lacks the highlight \
+                     of 1 open inline comment (comment 101 on \"pending\")"
+                ),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("To detach it anyway, set `detach_comments: true`"),
+                "{error}"
+            );
+            assert!(received_with(&server, "POST").await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_text_detaches_comments_when_asked_and_says_so() {
+        let server = commented_lifecycle_server().await;
+        let api = phase2d_mock_api(&server);
+        let mut params = restore_params(Some(2), true);
+        params.detach_comments = true;
+        let warning = "warning: detaching 1 open inline comment from the text of page 12345 \
+                       (comment 101 on \"pending\"); `comment reanchor` attaches one to text \
+                       again\n";
+        let preview = restore_text(&api, &params).await.unwrap();
+        assert!(preview.starts_with(warning), "{preview}");
+        assert!(preview.contains("versionNumber: 2"), "{preview}");
+        assert!(received_with(&server, "POST").await.is_empty());
+
+        params.dry_run = false;
+        let text = restore_text(&api, &params).await.unwrap();
+        assert_eq!(
+            text,
+            format!("{warning}Restored version 2 of page 12345 as version 4.")
+        );
+        let posts = received_with(&server, "POST").await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!({
+                "operationKey": "restore",
+                "params": {"versionNumber": 2, "restoreTitle": false}
+            })
+        );
+        let gets: Vec<String> = received_with(&server, "GET")
+            .await
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(
+            gets.contains(&"/wiki/api/v2/pages/12345/inline-comments".to_string()),
+            "{gets:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restore_handler_reports_a_detaching_version_as_a_tool_error() {
+        let _lock = env_lock();
+        let server = commented_lifecycle_server().await;
+        let _env = EnvGuard::set(&server.uri());
+        let error = make_server()
+            .confluence_restore(Parameters(restore_params(Some(2), true)))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("Refusing to restore version 2"),
+            "{error:?}"
+        );
+        assert!(received_with(&server, "POST").await.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1456,6 +1456,9 @@ pub struct VersionRestore {
     pub current_version: u32,
     /// The version to restore.
     pub version: u32,
+    /// The page's current body (ADF JSON), which the restore replaces; `None`
+    /// when Confluence returned none.
+    pub(crate) current_body: Option<String>,
     /// The request body.
     pub(crate) request: ConfluenceVersionRestoreRequest,
 }

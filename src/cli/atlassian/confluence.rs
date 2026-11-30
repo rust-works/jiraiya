@@ -752,6 +752,7 @@ mod tests {
                 version: None,
                 message: None,
                 restore_title: false,
+                detach_comments: false,
                 force: true,
                 dry_run: false,
             }),

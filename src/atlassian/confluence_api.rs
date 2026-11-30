@@ -2419,7 +2419,8 @@ impl ConfluenceApi {
         message: Option<&str>,
         restore_title: bool,
     ) -> Result<VersionRestore> {
-        let page = self.fetch_page(id, "").await?;
+        // The body is read for the inline-comment check of the restore.
+        let page = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
         match page.status.as_str() {
             "current" => {}
             "trashed" => anyhow::bail!(
@@ -2458,6 +2459,10 @@ impl ConfluenceApi {
             restored_title,
             current_version,
             version,
+            current_body: page
+                .body
+                .and_then(|body| body.atlas_doc_format)
+                .map(|adf| adf.value),
             request: ConfluenceVersionRestoreRequest {
                 operation_key: "restore",
                 params: ConfluenceVersionRestoreParams {
@@ -2492,6 +2497,25 @@ impl ConfluenceApi {
             .await?;
         }
         Ok(old.title)
+    }
+
+    /// The body (ADF JSON) of `version` of page `id` as Confluence stores it,
+    /// which restoring that version brings back; `None` when it has none.
+    pub(crate) async fn page_body_at_version(
+        &self,
+        id: &str,
+        version: u32,
+    ) -> Result<Option<String>> {
+        let page = self
+            .fetch_page(
+                id,
+                &format!("?version={version}&body-format=atlas_doc_format"),
+            )
+            .await?;
+        Ok(page
+            .body
+            .and_then(|body| body.atlas_doc_format)
+            .map(|adf| adf.value))
     }
 
     /// Sends a planned version restore, returning the number of the version
@@ -14241,7 +14265,48 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(restore.restored_title, None);
-            assert_eq!(gets(&server).await, ["/wiki/api/v2/pages/12345"]);
+            assert_eq!(restore.current_body, None);
+            // The body is read for the inline-comment check.
+            assert_eq!(
+                gets(&server).await,
+                ["/wiki/api/v2/pages/12345?body-format=atlas_doc_format"]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_version_restore_keeps_the_current_body_and_reads_the_old_one() {
+            let (server, api) = server_with(page("current", 5, "Now", Some("{\"now\":1}"))).await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(query_param("version", "2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(
+                    "historical",
+                    2,
+                    "Now",
+                    Some("{\"then\":1}"),
+                )))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let restore = api
+                .plan_version_restore("12345", 2, None, false)
+                .await
+                .unwrap();
+            assert_eq!(restore.current_body.as_deref(), Some("{\"now\":1}"));
+            assert_eq!(
+                api.page_body_at_version("12345", 2)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("{\"then\":1}")
+            );
+            assert_eq!(
+                gets(&server).await,
+                [
+                    "/wiki/api/v2/pages/12345?body-format=atlas_doc_format",
+                    "/wiki/api/v2/pages/12345?version=2&body-format=atlas_doc_format"
+                ]
+            );
         }
 
         #[tokio::test]
@@ -14266,7 +14331,7 @@ mod tests {
             assert_eq!(
                 gets(&server).await,
                 [
-                    "/wiki/api/v2/pages/12345",
+                    "/wiki/api/v2/pages/12345?body-format=atlas_doc_format",
                     "/wiki/api/v2/pages/12345?version=2"
                 ]
             );

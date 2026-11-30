@@ -20,7 +20,8 @@
 //!   new run in the current-version ADF and PUT the page back in one update.
 //! - [`check_write_anchors`] — read-only: before a write replaces a page's
 //!   body, find the open inline comments the new body would detach, and refuse
-//!   the write unless the caller allows it.
+//!   the write unless the caller allows it. [`check_restore_anchors`] does the
+//!   same for a restore of an earlier version of a page.
 //!
 //! Both operate directly on the typed ADF (`atlas_doc_format`) — never via JFM,
 //! which would lose the mark structure the anchor depends on.
@@ -35,7 +36,9 @@ use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ConfluenceComment, ConfluenceContentType, PageStatus};
+use crate::atlassian::confluence_types::{
+    ConfluenceComment, ConfluenceContentType, PageStatus, VersionRestore,
+};
 
 // ── Drift classification ────────────────────────────────────────────
 
@@ -256,6 +259,15 @@ fn page_adf(body: Option<serde_json::Value>) -> Result<AdfDocument> {
     }
 }
 
+/// A page body as Confluence sends it, ADF JSON in a string, as a typed
+/// [`AdfDocument`]; empty when there is none.
+fn raw_adf(body: Option<&str>) -> Result<AdfDocument> {
+    match body {
+        Some(value) => serde_json::from_str(value).context("failed to parse page ADF"),
+        None => Ok(AdfDocument::new()),
+    }
+}
+
 /// The current version of a page, as the re-anchor and audit read it.
 struct FetchedPage {
     /// The body; empty when there is none.
@@ -377,6 +389,25 @@ const NAMED_COMMENTS: usize = 20;
 /// How many characters of a highlight a refusal or warning quotes.
 const QUOTED_CHARS: usize = 60;
 
+/// What replaces a body whose inline-comment anchors are checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyChange {
+    /// A write of a new body.
+    Write,
+    /// A restore of this earlier version of the page.
+    Restore(u32),
+}
+
+impl BodyChange {
+    /// The change as the subject of "was not checked".
+    fn subject(self) -> String {
+        match self {
+            Self::Write => "the write".to_string(),
+            Self::Restore(version) => format!("the restore of version {version}"),
+        }
+    }
+}
+
 /// Checks a write of `new_body` over `current`, the page or blog post `id` as
 /// it was read, against the inline comments its body anchors.
 ///
@@ -410,14 +441,130 @@ pub async fn check_write_anchors(
     // does not need it.
     let current_body = match page_adf(current.body_adf.clone()) {
         Ok(body) => body,
+        Err(err) => return Ok(vec![unread_body(noun, id, &err, BodyChange::Write)]),
+    };
+    report_anchor_changes(
+        api,
+        noun,
+        id,
+        &current_body,
+        new_body,
+        on_detach,
+        BodyChange::Write,
+    )
+    .await
+}
+
+/// Checks a planned restore of an earlier version of a page against the
+/// inline comments the page's current body anchors.
+///
+/// Confluence restores the version's body as it stored it, so the restore
+/// detaches each open comment whose `annotation` mark the current body carries
+/// and that version's body lacks, including one on text the version has
+/// unmarked. It is refused, or warned of when `on_detach` allows it, as
+/// [`check_write_anchors`] treats a write. A version stored with the mark (an
+/// inline comment adds its mark to the stored body of the version that is
+/// current then) keeps the comment attached.
+///
+/// The version's body is read only when the current body carries an
+/// `annotation` mark, and the comments are listed only when a mark is dropped
+/// or covers other text.
+///
+/// Returns the warnings to show with the restore.
+pub async fn check_restore_anchors(
+    api: &ConfluenceApi,
+    restore: &VersionRestore,
+    on_detach: OnDetach,
+) -> Result<Vec<String>> {
+    let id = restore.page_id.as_str();
+    let change = BodyChange::Restore(restore.version);
+    let noun = ConfluenceContentType::Page.noun();
+    let current_body = match raw_adf(restore.current_body.as_deref()) {
+        Ok(body) => body,
+        Err(err) => return Ok(vec![unread_body(noun, id, &err, change)]),
+    };
+    if annotation_ids(&current_body).is_empty() {
+        return Ok(Vec::new());
+    }
+    let restored = match api.page_body_at_version(id, restore.version).await {
+        Ok(restored) => restored,
+        Err(err) if on_detach == OnDetach::Allow => {
+            return Ok(vec![format!(
+                "version {} of page {id} could not be read ({err:#}), so {} was not checked \
+                 for inline comments it detaches or rewords",
+                restore.version,
+                change.subject()
+            )]);
+        }
+        Err(err) => {
+            return Err(err.context(format!(
+                "Version {} of page {id} could not be read to see which inline comments \
+                 restoring it detaches. Nothing was restored{}",
+                restore.version,
+                skip_hint(on_detach, change)
+            )));
+        }
+    };
+    let restored_body = match raw_adf(restored.as_deref()) {
+        Ok(body) => body,
         Err(err) => {
             return Ok(vec![format!(
-                "the current body of {noun} {id} could not be read ({err:#}), so the write was \
-                 not checked for inline comments it detaches or rewords"
+                "the body of version {} of page {id} could not be read ({err:#}), so {} was \
+                 not checked for inline comments it detaches or rewords",
+                restore.version,
+                change.subject()
             )]);
         }
     };
-    let changes = anchor_changes(&current_body, new_body);
+    report_anchor_changes(
+        api,
+        noun,
+        id,
+        &current_body,
+        &restored_body,
+        on_detach,
+        change,
+    )
+    .await
+}
+
+/// The warning that the current body of `noun` `id` could not be parsed, so
+/// `change` was not checked.
+fn unread_body(noun: &str, id: &str, err: &anyhow::Error, change: BodyChange) -> String {
+    format!(
+        "the current body of {noun} {id} could not be read ({err:#}), so {} was not checked \
+         for inline comments it detaches or rewords",
+        change.subject()
+    )
+}
+
+/// The sentence telling how to make `change` without the check, if
+/// `on_detach` has one.
+fn skip_hint(on_detach: OnDetach, change: BodyChange) -> String {
+    let verb = match change {
+        BodyChange::Write => "write",
+        BodyChange::Restore(_) => "restore",
+    };
+    match on_detach {
+        OnDetach::Refuse(Some(hint)) => format!(". To {verb} without the check, {hint}"),
+        _ => String::new(),
+    }
+}
+
+/// Compares the `annotation` marks of `current_body`, the body of `noun`
+/// `id`, with those of `new_body`, which `change` puts in its place, and
+/// reports the open comments it detaches or rewords: see
+/// [`check_write_anchors`].
+async fn report_anchor_changes(
+    api: &dyn AtlassianApi,
+    noun: &str,
+    id: &str,
+    current_body: &AdfDocument,
+    new_body: &AdfDocument,
+    on_detach: OnDetach,
+    change: BodyChange,
+) -> Result<Vec<String>> {
+    let changes = anchor_changes(current_body, new_body);
     if changes.dropped.is_empty() && changes.reworded.is_empty() {
         return Ok(Vec::new());
     }
@@ -426,19 +573,26 @@ pub async fn check_write_anchors(
         Ok(comments) => comments,
         Err(err) if changes.dropped.is_empty() || on_detach == OnDetach::Allow => {
             return Ok(vec![format!(
-                "the inline comments of {noun} {id} could not be listed ({err:#}), so the write \
-                 was not checked for comments it detaches or rewords"
+                "the inline comments of {noun} {id} could not be listed ({err:#}), so {} was \
+                 not checked for comments it detaches or rewords",
+                change.subject()
             )]);
         }
         Err(err) => {
-            let hint = match on_detach {
-                OnDetach::Refuse(Some(hint)) => format!(". To write without the check, {hint}"),
-                _ => String::new(),
+            let hint = skip_hint(on_detach, change);
+            let context = match change {
+                BodyChange::Write => format!(
+                    "The new body drops inline-comment highlights of {noun} {id}, but its inline \
+                     comments could not be listed to see which are open. Nothing was \
+                     written{hint}"
+                ),
+                BodyChange::Restore(version) => format!(
+                    "Version {version} of {noun} {id} lacks inline-comment highlights its \
+                     current body has, but its inline comments could not be listed to see \
+                     which are open. Nothing was restored{hint}"
+                ),
             };
-            return Err(err.context(format!(
-                "The new body drops inline-comment highlights of {noun} {id}, but its inline \
-                 comments could not be listed to see which are open. Nothing was written{hint}"
-            )));
+            return Err(err.context(context));
         }
     };
     let open: HashMap<&str, &ConfluenceComment> = comments
@@ -453,7 +607,7 @@ pub async fn check_write_anchors(
         .filter_map(|marker| {
             let comment = open.get(marker.as_str())?;
             let highlight = Some(normalize(
-                &anchored_text(&current_body, marker).pieces.join(" "),
+                &anchored_text(current_body, marker).pieces.join(" "),
             ))
             .filter(|text| !text.is_empty())
             .or_else(|| comment.inline_original_selection.clone())
@@ -492,13 +646,22 @@ pub async fn check_write_anchors(
                     )
                 })
                 .unwrap_or_default();
-            bail!(
-                "Refusing to write {noun} {id}: the new body drops the highlight of {count} open \
-                 inline comment{plural} ({named}). Confluence would keep {} open but attached to \
-                 no text, and nobody is told. Keep the `annotation-id` spans that `read` shows \
-                 around the commented text{hint}",
-                if count == 1 { "it" } else { "them" }
-            )
+            let pronoun = if count == 1 { "it" } else { "them" };
+            match change {
+                BodyChange::Write => bail!(
+                    "Refusing to write {noun} {id}: the new body drops the highlight of {count} \
+                     open inline comment{plural} ({named}). Confluence would keep {pronoun} open \
+                     but attached to no text, and nobody is told. Keep the `annotation-id` spans \
+                     that `read` shows around the commented text{hint}"
+                ),
+                BodyChange::Restore(version) => bail!(
+                    "Refusing to restore version {version} of {noun} {id}: its body lacks the \
+                     highlight of {count} open inline comment{plural} ({named}). Confluence would \
+                     keep {pronoun} open but attached to no text, and nobody is told. Restore a \
+                     version that has the highlights, or attach a comment to text again \
+                     afterwards with `comment reanchor`{hint}"
+                ),
+            }
         }
         OnDetach::Allow => {
             warnings.push(format!(
@@ -2469,6 +2632,295 @@ mod tests {
         assert!(
             err.to_string().starts_with("Refusing to write page"),
             "{err}"
+        );
+    }
+
+    // ── check_restore_anchors ───────────────────────────────────────
+
+    /// A restore of version 2 of page 12345, whose current body is `current`
+    /// (ADF JSON).
+    fn version_restore(current: Option<String>) -> VersionRestore {
+        use crate::atlassian::confluence_types::{
+            ConfluenceVersionRestoreParams, ConfluenceVersionRestoreRequest,
+        };
+        VersionRestore {
+            page_id: "12345".to_string(),
+            title: "Page".to_string(),
+            restored_title: None,
+            current_version: 5,
+            version: 2,
+            current_body: current,
+            request: ConfluenceVersionRestoreRequest {
+                operation_key: "restore",
+                params: ConfluenceVersionRestoreParams {
+                    version_number: 2,
+                    message: None,
+                    restore_title: false,
+                },
+            },
+        }
+    }
+
+    fn json(body: &AdfDocument) -> Option<String> {
+        Some(serde_json::to_string(body).unwrap())
+    }
+
+    /// [`CommentsApi::new`], whose page 12345 answers `version` at version 2.
+    async fn restore_api(
+        comments: Vec<serde_json::Value>,
+        version: wiremock::ResponseTemplate,
+    ) -> CommentsApi {
+        let api = CommentsApi::new(comments).await;
+        mount_version_two(&api, version).await;
+        api
+    }
+
+    async fn mount_version_two(api: &CommentsApi, version: wiremock::ResponseTemplate) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("version", "2"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(version)
+            .mount(&api.server)
+            .await;
+    }
+
+    /// Version 2 of page 12345, with `body` (ADF JSON).
+    fn version_two(body: Option<String>) -> wiremock::ResponseTemplate {
+        let mut page = serde_json::json!({
+            "id": "12345", "title": "Page", "status": "historical", "spaceId": "98",
+            "version": {"number": 2}
+        });
+        if let Some(body) = body {
+            page["body"] = serde_json::json!({"atlas_doc_format": {"value": body}});
+        }
+        wiremock::ResponseTemplate::new(200).set_body_json(page)
+    }
+
+    /// The paths (with queries) of the requests `api` received.
+    async fn requests(api: &CommentsApi) -> Vec<String> {
+        api.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{}{query}", r.url.path())
+            })
+            .collect()
+    }
+
+    const VERSION_TWO: &str = "/wiki/api/v2/pages/12345?version=2&body-format=atlas_doc_format";
+    const LISTING: &str = "/wiki/api/v2/pages/12345/inline-comments?body-format=atlas_doc_format";
+
+    #[tokio::test]
+    async fn a_restore_over_a_body_without_highlights_reads_nothing() {
+        let api = CommentsApi::failing().await;
+        let plain = doc(vec![vec![AdfNode::text("Plain")]]);
+        for current in [json(&plain), None] {
+            let warnings = check_restore_anchors(&api.api, &version_restore(current), REFUSE)
+                .await
+                .unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        assert!(requests(&api).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restoring_a_version_without_the_highlights_is_refused_naming_them() {
+        // Issue #329: version 2 has the text but not the marks of `a` and `c`.
+        let old = doc(vec![
+            vec![AdfNode::text("About the rollout plan")],
+            vec![annotated("budget review", "b")],
+        ]);
+        let api = restore_api(
+            vec![
+                inline("101", "a", Some("open")),
+                inline("102", "b", Some("open")),
+                inline("103", "c", None),
+            ],
+            version_two(json(&old)),
+        )
+        .await;
+        let err = check_restore_anchors(&api.api, &version_restore(json(&commented())), REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Refusing to restore version 2 of page 12345: its body lacks the highlight of 2 open \
+             inline comments (comment 101 on \"rollout plan\"; comment 103 on \"hiring \
+             freeze\"). Confluence would keep them open but attached to no text, and nobody is \
+             told. Restore a version that has the highlights, or attach a comment to text again \
+             afterwards with `comment reanchor`. To detach them anyway, pass --detach-comments"
+        );
+        assert_eq!(requests(&api).await, [VERSION_TWO, LISTING]);
+    }
+
+    #[tokio::test]
+    async fn an_allowed_restore_warns_of_the_comments_it_detaches_and_rewords() {
+        let old = doc(vec![vec![
+            AdfNode::text("About the "),
+            annotated("release plan", "a"),
+        ]]);
+        let api = restore_api(
+            vec![
+                inline("101", "a", Some("open")),
+                inline("102", "b", Some("open")),
+            ],
+            version_two(json(&old)),
+        )
+        .await;
+        let warnings = check_restore_anchors(
+            &api.api,
+            &version_restore(json(&commented())),
+            OnDetach::Allow,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "inline comment 101 will highlight \"release plan\" instead of \"rollout plan\"",
+                "detaching 1 open inline comment from the text of page 12345 (comment 102 on \
+                 \"budget review\"); `comment reanchor` attaches one to text again"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_a_version_that_keeps_every_highlight_lists_no_comments() {
+        // A comment adds its mark to the version current then, so restoring
+        // that version keeps the comment attached.
+        let api = restore_api(Vec::new(), version_two(json(&commented()))).await;
+        let warnings =
+            check_restore_anchors(&api.api, &version_restore(json(&commented())), REFUSE)
+                .await
+                .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(requests(&api).await, [VERSION_TWO]);
+    }
+
+    #[tokio::test]
+    async fn a_version_without_a_body_drops_every_highlight() {
+        let api = restore_api(vec![inline("101", "a", Some("open"))], version_two(None)).await;
+        let err = check_restore_anchors(&api.api, &version_restore(json(&commented())), REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 open inline comment (comment 101"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_version_that_cannot_be_read_refuses_the_restore_unless_allowed() {
+        let api = restore_api(
+            Vec::new(),
+            wiremock::ResponseTemplate::new(500).set_body_string("boom"),
+        )
+        .await;
+        let restore = version_restore(json(&commented()));
+        let err = check_restore_anchors(&api.api, &restore, REFUSE)
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with(
+                "Version 2 of page 12345 could not be read to see which inline comments \
+                 restoring it detaches. Nothing was restored. To restore without the check, \
+                 pass --detach-comments: "
+            ),
+            "{message}"
+        );
+        assert!(message.contains("500"), "{message}");
+
+        let warnings = check_restore_anchors(&api.api, &restore, OnDetach::Allow)
+            .await
+            .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("version 2 of page 12345 could not be read ("),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].ends_with(
+                "so the restore of version 2 was not checked for inline comments it detaches \
+                 or rewords"
+            ),
+            "{warnings:?}"
+        );
+        // Nothing was listed.
+        assert!(!requests(&api).await.iter().any(|r| r == LISTING));
+    }
+
+    #[tokio::test]
+    async fn bodies_that_are_not_adf_are_not_checked() {
+        let api = restore_api(
+            vec![inline("101", "a", Some("open"))],
+            version_two(Some("{\"content\": 5}".to_string())),
+        )
+        .await;
+        let warnings =
+            check_restore_anchors(&api.api, &version_restore(json(&commented())), REFUSE)
+                .await
+                .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "the body of version 2 of page 12345 could not be read (failed to parse page ADF"
+            ),
+            "{warnings:?}"
+        );
+
+        let warnings = check_restore_anchors(
+            &api.api,
+            &version_restore(Some("not json".to_string())),
+            REFUSE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("the current body of page 12345 could not be read ("),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("so the restore of version 2 was not checked"),
+            "{warnings:?}"
+        );
+        assert!(!requests(&api).await.iter().any(|r| r == LISTING));
+    }
+
+    #[tokio::test]
+    async fn comments_that_cannot_be_listed_refuse_a_detaching_restore_unless_allowed() {
+        let api = CommentsApi::failing().await;
+        mount_version_two(&api, version_two(json(&doc(vec![])))).await;
+        let restore = version_restore(json(&commented()));
+        let message = format!(
+            "{:#}",
+            check_restore_anchors(&api.api, &restore, REFUSE)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            message.starts_with(
+                "Version 2 of page 12345 lacks inline-comment highlights its current body has, \
+                 but its inline comments could not be listed to see which are open. Nothing was \
+                 restored. To restore without the check, pass --detach-comments"
+            ),
+            "{message}"
+        );
+        let warnings = check_restore_anchors(&api.api, &restore, OnDetach::Allow)
+            .await
+            .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("the inline comments of page 12345 could not be listed (")
+                && warnings[0].contains("so the restore of version 2 was not checked"),
+            "{warnings:?}"
         );
     }
 
