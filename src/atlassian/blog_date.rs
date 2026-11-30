@@ -42,15 +42,10 @@ pub(crate) fn link_date(webui: &str) -> Option<Date> {
 }
 
 /// The date a blog post published at `now` would carry in `zone`, the site's
-/// time zone (`unnamed` names it when it has no IANA name), or why it cannot
-/// be told: `now` is within [`MIDNIGHT_MARGIN`] of midnight there. Refusing a
-/// title on a date that may be wrong would refuse a post Confluence accepts,
-/// so an unknown date is not checked.
-pub(crate) fn publication_date(
-    now: Timestamp,
-    unnamed: &str,
-    zone: &TimeZone,
-) -> Result<Date, String> {
+/// time zone, or why it cannot be told: `now` is within [`MIDNIGHT_MARGIN`]
+/// of midnight there. Refusing a title on a date that may be wrong would
+/// refuse a post Confluence accepts, so an unknown date is not checked.
+pub(crate) fn publication_date(now: Timestamp, zone: &TimeZone) -> Result<Date, String> {
     let date = zone.to_datetime(now).date();
     let near_midnight = [
         now.checked_sub(MIDNIGHT_MARGIN),
@@ -60,7 +55,8 @@ pub(crate) fn publication_date(
     .flatten()
     .any(|edge| zone.to_datetime(edge).date() != date);
     if near_midnight {
-        let name = zone.iana_name().unwrap_or(unnamed);
+        // A zone read by name has one; the words cover any other.
+        let name = zone.iana_name().unwrap_or("the site's time zone");
         return Err(format!(
             "it is within {} minutes of midnight in {name}, so the date Confluence gives the \
              post is not known",
@@ -107,8 +103,6 @@ impl Drop for FixedNow {
 mod tests {
     use super::*;
 
-    const SITE: &str = "the site's time zone";
-
     fn zone(name: &str) -> TimeZone {
         TimeZone::get(name).unwrap()
     }
@@ -147,11 +141,11 @@ mod tests {
         // 20:00 UTC is the next morning in Sydney (UTC+11 in November).
         let now = at("2026-11-24T20:00:00Z");
         assert_eq!(
-            publication_date(now, SITE, &zone("Australia/Sydney")),
+            publication_date(now, &zone("Australia/Sydney")),
             Ok(jiff::civil::date(2026, 11, 25))
         );
         assert_eq!(
-            publication_date(now, SITE, &TimeZone::UTC),
+            publication_date(now, &TimeZone::UTC),
             Ok(jiff::civil::date(2026, 11, 24))
         );
     }
@@ -163,21 +157,21 @@ mod tests {
             "2026-11-25T00:00:00Z",
             "2026-11-25T00:04:59Z",
         ] {
-            let error = publication_date(at(instant), SITE, &TimeZone::UTC).unwrap_err();
+            let error = publication_date(at(instant), &TimeZone::UTC).unwrap_err();
             assert_eq!(
                 error,
                 "it is within 5 minutes of midnight in UTC, so the date Confluence gives the \
                  post is not known"
             );
         }
-        assert!(publication_date(at("2026-11-24T23:54:59Z"), SITE, &TimeZone::UTC).is_ok());
-        assert!(publication_date(at("2026-11-25T00:05:00Z"), SITE, &TimeZone::UTC).is_ok());
+        assert!(publication_date(at("2026-11-24T23:54:59Z"), &TimeZone::UTC).is_ok());
+        assert!(publication_date(at("2026-11-25T00:05:00Z"), &TimeZone::UTC).is_ok());
     }
 
     #[test]
     fn publication_date_names_an_unnamed_zone_by_its_words() {
         let fixed = TimeZone::fixed(jiff::tz::offset(1));
-        let error = publication_date(at("2026-11-24T23:00:00Z"), SITE, &fixed).unwrap_err();
+        let error = publication_date(at("2026-11-24T23:00:00Z"), &fixed).unwrap_err();
         assert!(
             error.contains("midnight in the site's time zone"),
             "{error}"

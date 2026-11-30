@@ -1129,7 +1129,7 @@ impl ConfluenceApi {
             .site_time_zone()
             .await
             .map_err(|err| format!("the site's time zone could not be read ({err:#})"))?;
-        blog_date::publication_date(now, "the site's time zone", &site)
+        blog_date::publication_date(now, &site)
     }
 
     /// The site's default time zone, from its system information.
@@ -8443,7 +8443,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        // 03:00 UTC is 14:00 in Sydney: the same date in UTC.
+        // 03:00 UTC is 14:00 on 2026-11-25 in Sydney, the site's zone.
         {
             let _now = blog_date::fix_now("2026-11-25T03:00:00Z".parse().unwrap());
             let error = check_new_blog_post(&api, "T").await.unwrap_err();
