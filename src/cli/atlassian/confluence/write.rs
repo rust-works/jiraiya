@@ -159,7 +159,10 @@ impl WriteCommand {
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
                 print_write_warnings(&link_warnings(&content.adf));
-                (content.title().unwrap_or_default().to_string(), None)
+                let title = content
+                    .title()
+                    .map_or_else(|| "<current title kept>".to_string(), ToString::to_string);
+                (title, None)
             }
         };
         print_dry_run(
@@ -535,16 +538,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_dry_run_works_without_credentials() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let file_path = temp_dir.path().join("page.md");
-        fs::write(&file_path, DOCUMENT).unwrap();
-        let mut cmd = command(&file_path);
-        cmd.dry_run = true;
-        cmd.dispatch(ConfluenceContentType::Page, || {
-            anyhow::bail!("no credentials")
-        })
-        .await
-        .unwrap();
+        // With a title, and without one, when the page's is kept.
+        for document in [DOCUMENT, "---\ntype: confluence\n---\n\nbody\n"] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let file_path = temp_dir.path().join("page.md");
+            fs::write(&file_path, document).unwrap();
+            let mut cmd = command(&file_path);
+            cmd.dry_run = true;
+            cmd.dispatch(ConfluenceContentType::Page, || {
+                anyhow::bail!("no credentials")
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

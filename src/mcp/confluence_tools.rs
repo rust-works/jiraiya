@@ -129,14 +129,15 @@ pub struct ConfluenceSearchParams {
 /// Parameters for the `confluence_create` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCreateParams {
-    /// Full JFM document (YAML frontmatter + markdown body), e.g. the output
-    /// of `confluence_read` with the frontmatter edited. When provided,
+    /// JFM document (YAML frontmatter + markdown body), e.g. the output of
+    /// `confluence_read` with the frontmatter edited. When provided,
     /// `space_key`, `title` and `parent_id` are taken from the frontmatter and
     /// the body becomes the page body — so the read → edit → create round-trip
-    /// works. The `space_key`/`title`/`parent_id` parameters below still
-    /// override their frontmatter counterparts (a warning is returned when they
-    /// do); passing `content` together with `document` is an error. See resource
-    /// `jiraiya://specs/jfm`.
+    /// works. The frontmatter needs only `type: confluence`, and may be left
+    /// out altogether: the `space_key`/`title`/`parent_id` parameters below
+    /// supply what it does not say, and override what it does (a warning is
+    /// returned when they do); passing `content` together with `document` is an
+    /// error. See resource `jiraiya://specs/jfm`.
     #[serde(default)]
     pub document: Option<String>,
     /// Filesystem path the server reads the JFM `document` from, instead of
