@@ -239,9 +239,19 @@ impl EnvSource for SettingsEnv {
 pub struct SettingsEnvRef<'a> {
     settings: &'a Settings,
     active_profile: Option<String>,
-    /// Whether the process environment is left out, so only the settings
-    /// layer answers (see [`Settings::profile_env_source`]).
+    /// Whether the process environment is left out for the credential
+    /// variables, so only the settings layer answers them (see
+    /// [`Settings::profile_env_source`]).
     settings_only: bool,
+}
+
+/// The variables a profile selected by an MCP tool call reads from its own
+/// `env` map alone: the credentials, the instance and the opt-in that
+/// relaxes its validation. jiraiya's other settings, such as the secret
+/// helper's timeout, resolve as usual.
+fn is_profile_only_key(key: &str) -> bool {
+    key.starts_with("ATLASSIAN_")
+        || matches!(key, "JIRAIYA_INSTANCE" | "JIRAIYA_ALLOW_INSECURE_HTTP")
 }
 
 /// The empty raw layer of a [`SettingsEnvRef`] that reads settings only.
@@ -265,7 +275,7 @@ impl SettingsEnvRef<'_> {
 impl EnvSource for SettingsEnvRef<'_> {
     fn var(&self, key: &str) -> Option<String> {
         let profile = self.active_profile.as_deref();
-        if self.settings_only {
+        if self.settings_only && is_profile_only_key(key) {
             self.settings.resolve_with(&NoProcessEnv, profile, key)
         } else {
             self.settings.resolve_with(&SystemEnv, profile, key)
@@ -274,7 +284,7 @@ impl EnvSource for SettingsEnvRef<'_> {
 
     fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
         let profile = self.active_profile.as_deref();
-        if self.settings_only {
+        if self.settings_only && is_profile_only_key(key) {
             self.settings
                 .resolve_triple_with(&NoProcessEnv, profile, key, file_key, command_key)
         } else {
@@ -508,13 +518,15 @@ impl Settings {
         }
     }
 
-    /// An [`EnvSource`] over `profile`'s `env` map **alone**: neither the
-    /// process environment nor the base `env` is consulted.
+    /// An [`EnvSource`] over `profile`'s `env` map that answers the
+    /// credential variables (`ATLASSIAN_*`, `JIRAIYA_INSTANCE`,
+    /// `JIRAIYA_ALLOW_INSECURE_HTTP`) from that map **alone**, never from the
+    /// process environment; other variables resolve as for `--profile`.
     ///
-    /// For a profile an MCP tool call selects (issue #176): the server's own
-    /// environment configures its default site, and letting it win, as it
-    /// does for `--profile`, would pair that site's credentials or instance
-    /// with the selected profile's. Secrets still resolve through
+    /// For a profile an MCP tool call selects (rust-works/jiraiya#176): the
+    /// server's own environment configures its default site, and letting it
+    /// win, as it does for `--profile`, would pair that site's credentials or
+    /// instance with the selected profile's. Secrets still resolve through
     /// [`secret_env`], so the profile's `_FILE` and `_COMMAND` forms work.
     #[must_use]
     pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {
@@ -1585,6 +1597,64 @@ mod tests {
             EnvValueSource::SettingsProfile("work".to_string()).to_string(),
             "the profile 'work' env map in $HOME/.jiraiya/settings.json"
         );
+    }
+
+    /// rust-works/jiraiya#176: a profile an MCP tool call selects answers its
+    /// credential variables itself, while jiraiya's other settings still
+    /// come from the process environment first. The variables are unique to
+    /// this test, so setting them races no other.
+    #[test]
+    fn profile_env_source_isolates_only_the_credential_variables() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"env": {"ATLASSIAN_I176_ONLY_BASE": "base"},
+                "profiles": {"p": {"env": {
+                    "ATLASSIAN_I176_CRED": "profile",
+                    "ATLASSIAN_I176_CRED_FILE": "/profile/file",
+                    "JIRAIYA_I176_TUNING": "profile"}}}}"#,
+        )
+        .unwrap();
+        std::env::set_var("ATLASSIAN_I176_CRED", "process");
+        std::env::set_var("JIRAIYA_I176_TUNING", "process");
+        let env = settings.profile_env_source("p");
+        let (cred, tuning, base, triple) = (
+            env.var("ATLASSIAN_I176_CRED"),
+            env.var("JIRAIYA_I176_TUNING"),
+            env.var("ATLASSIAN_I176_ONLY_BASE"),
+            env.var_triple(
+                "ATLASSIAN_I176_CRED",
+                "ATLASSIAN_I176_CRED_FILE",
+                "ATLASSIAN_I176_CRED_COMMAND",
+            ),
+        );
+        let tuning_triple = env.var_triple("JIRAIYA_I176_TUNING", "X_I176_FILE", "X_I176_CMD");
+        std::env::remove_var("ATLASSIAN_I176_CRED");
+        std::env::remove_var("JIRAIYA_I176_TUNING");
+        assert_eq!(cred.as_deref(), Some("profile"));
+        assert_eq!(tuning.as_deref(), Some("process"));
+        assert_eq!(base, None);
+        assert_eq!(
+            triple,
+            (
+                Some("profile".to_string()),
+                Some("/profile/file".to_string()),
+                None
+            )
+        );
+        assert_eq!(tuning_triple.0.as_deref(), Some("process"));
+        assert_eq!(env.active_profile(), Some("p"));
+    }
+
+    #[test]
+    fn values_of_lists_a_key_across_the_base_and_every_profile() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"env": {"K": "base"},
+                "profiles": {"b": {"env": {"K": "two"}}, "a": {"env": {"K": " "}},
+                             "c": {"env": {}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.profile_names(), ["a", "b", "c"]);
+        assert_eq!(settings.values_of("K"), ["base", "two"]);
+        assert!(Settings::default().values_of("K").is_empty());
     }
 
     #[test]
