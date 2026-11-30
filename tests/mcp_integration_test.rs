@@ -882,6 +882,8 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
 
     let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
     let mut child = Command::new(bin)
+        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
+        .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -920,6 +922,8 @@ async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
 
     let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
     let mut child = Command::new(bin)
+        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
+        .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1039,6 +1043,8 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
 
     let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
     let mut child = Command::new(bin)
+        // Keep the developer's real request log out of it (rust-works/jiraiya#225).
+        .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -17,6 +17,9 @@
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
 //!   are redacted (`redact_url`) before writing, and request/response bodies
 //!   are opt-in via `JIRAIYA_LOG_BODIES=1`.
+//! - **Never from unit tests.** Under `cfg(test)` [`record`] keeps records in
+//!   memory instead of writing the file, so the test suite cannot reach the
+//!   developer's real log (rust-works/jiraiya#225).
 //! - **Forward compatible.** A single [`LogRecord`] is used for both writing
 //!   and reading: every field is `#[serde(default)]`, and every optional field
 //!   is `skip_serializing_if`, so a newer reader never chokes on an older line
@@ -319,21 +322,60 @@ pub(crate) fn log_file_path_with(env: &impl EnvSource) -> Option<PathBuf> {
 
 /// Appends one record. Best effort: every error is swallowed (logged at
 /// `tracing::debug`) so logging can never affect the caller's exit code.
+///
+/// Unit tests never write a log file (rust-works/jiraiya#225): under `cfg(test)` the record
+/// goes to the in-memory `test_sink` instead, so a test run against mock
+/// servers cannot reach the developer's real log.
 pub fn record(entry: &LogRecord) {
     if disabled() {
         return;
     }
-    if let Err(e) = try_record(entry) {
+    #[cfg(test)]
+    test_sink::push(entry);
+    #[cfg(not(test))]
+    if let Err(e) = try_record(&SystemEnv, entry) {
         tracing::debug!("request_log: failed to append record: {e}");
     }
 }
 
-/// The fallible append used by [`record`]; all errors flow back to be swallowed.
-fn try_record(entry: &LogRecord) -> anyhow::Result<()> {
+/// The fallible append used by [`record`], to the file `env` resolves; all
+/// errors flow back to be swallowed.
+fn try_record(env: &impl EnvSource, entry: &LogRecord) -> anyhow::Result<()> {
     use anyhow::Context;
 
-    let path = log_file_path().context("could not resolve the log file path")?;
+    let path = log_file_path_with(env).context("could not resolve the log file path")?;
     append_record_to(&path, entry, append_line)
+}
+
+/// Where [`record`] puts records in unit tests, which must never write the
+/// on-disk log (rust-works/jiraiya#225). Tests read back their own records by invocation id.
+#[cfg(test)]
+pub(crate) mod test_sink {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::LogRecord;
+
+    /// Every record written by this test process.
+    static RECORDS: Mutex<Vec<LogRecord>> = Mutex::new(Vec::new());
+
+    /// Keeps `entry`.
+    pub(crate) fn push(entry: &LogRecord) {
+        RECORDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry.clone());
+    }
+
+    /// The records written so far under `invocation_id`, in order.
+    pub(crate) fn records_for(invocation_id: &str) -> Vec<LogRecord> {
+        RECORDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|entry| entry.invocation_id == invocation_id)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Serializes `entry` and appends it to `path` via `append`, creating a
@@ -1883,5 +1925,62 @@ mod tests {
         );
         assert!(result.is_err(), "a failing rewrite surfaces as an error");
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    // --- rust-works/jiraiya#225: unit tests never write the on-disk log ---
+
+    #[test]
+    fn records_in_unit_tests_go_to_the_sink_not_a_file() {
+        let ctx = RequestLogContext::mcp("sink-test");
+        let id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_invocation(InvocationOutcome {
+                command: vec!["jira".to_string(), "read".to_string()],
+                command_line: vec!["jiraiya".to_string()],
+                exit_code: 0,
+                error: None,
+                duration: Duration::from_millis(3),
+            });
+            record_http_with(
+                "jira",
+                "GET",
+                "https://example.atlassian.net/rest/api/3/myself?token=x",
+                Instant::now(),
+                Some(200),
+                None,
+                HttpExtra {
+                    auth_principal: Some("user@example.com".to_string()),
+                    ..HttpExtra::default()
+                },
+            );
+        });
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0].kind, RecordKind::Invocation);
+        assert_eq!(records[0].mcp_tool.as_deref(), Some("sink-test"));
+        assert_eq!(records[1].kind, RecordKind::Http);
+        assert_eq!(
+            records[1].url.as_deref(),
+            Some("https://example.atlassian.net/rest/api/3/myself?token=REDACTED")
+        );
+        assert_eq!(
+            records[1].auth_principal.as_deref(),
+            Some("user@example.com")
+        );
+    }
+
+    #[test]
+    fn try_record_appends_to_the_file_the_env_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("log.jsonl");
+        let env = crate::test_support::env::MapEnv::new()
+            .with("JIRAIYA_LOG_FILE", path.to_str().unwrap());
+        let rec = LogRecord::new(RecordKind::Http, "file-test".to_string());
+        try_record(&env, &rec).unwrap();
+        try_record(&env, &rec).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.lines().count(), 2);
+        let back: LogRecord = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
+        assert_eq!(back.invocation_id, "file-test");
     }
 }
