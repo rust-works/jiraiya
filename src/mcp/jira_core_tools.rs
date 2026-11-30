@@ -6367,6 +6367,41 @@ mod tests {
         );
     }
 
+    /// A restriction other than the one asked for is an error, not a
+    /// success (#318).
+    #[tokio::test]
+    async fn run_jira_comment_edit_reports_a_different_restriction() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100",
+                "body": null,
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let visibility = visibility_param("role", Some("Developers"), None);
+        let err =
+            run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility), false)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.starts_with(
+                "Jira updated comment 100 on PROJ-1 but restricted it to role Administrators, \
+                 not role Developers"
+            ),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn run_jira_comment_edit_refuses_a_restriction_and_its_removal() {
         let client = mock_client("http://127.0.0.1:1");

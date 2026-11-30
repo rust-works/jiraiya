@@ -4,12 +4,16 @@
 //! The flags' help names the item through [`type_help`] and [`clear_help`],
 //! applied with `#[command(mut_arg(..))]` on each command, so a command's help
 //! says "Restricts the comment" or "Restricts the worklog" while the group and
-//! its checks stay in one place.
+//! its checks stay in one place. [`check_visibility_applied`] is the one check,
+//! shared by every comment and worklog write, that Jira applied the
+//! restriction asked for.
 
 use anyhow::Result;
 use clap::{Arg, Args, ValueEnum};
 
-use crate::atlassian::jira_types::{JiraVisibility, JiraVisibilityChange, JiraVisibilityType};
+use crate::atlassian::jira_types::{
+    JiraReportedVisibility, JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
+};
 
 /// Restricts an item to a group or project role: a name goes out as `value`,
 /// a group ID as `identifier`, and a role is given by name only.
@@ -116,6 +120,73 @@ pub(crate) fn clear_help(item: &str) -> impl FnOnce(Arg) -> Arg {
     move |arg| arg.help(help)
 }
 
+/// An item whose restriction [`check_visibility_applied`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestrictedItem {
+    /// An issue comment, which people read.
+    Comment,
+    /// A worklog, which people see.
+    Worklog,
+}
+
+impl RestrictedItem {
+    /// The item's name, as the `jira <item> edit` and `delete` commands
+    /// spell it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Comment => "comment",
+            Self::Worklog => "worklog",
+        }
+    }
+
+    /// What people who may not see the item would otherwise do with it.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Comment => "read",
+            Self::Worklog => "see",
+        }
+    }
+}
+
+/// Checks that the restriction Jira reports on an item it just added or
+/// updated (`applied`) is the `change` asked for; `done` says what Jira did
+/// (`"added comment 10010 to PROJ-123"`).
+///
+/// A restriction asked for but missing leaves the item visible to everyone
+/// who can see the issue, one other than asked for (compared with
+/// [`JiraReportedVisibility::may_be`]) may show it to the wrong people, and
+/// one asked to be removed but still there hides it from them; each is an
+/// error. No change asked for always passes.
+pub(crate) fn check_visibility_applied(
+    item: RestrictedItem,
+    done: &str,
+    applied: Option<&JiraReportedVisibility>,
+    change: Option<&JiraVisibilityChange>,
+) -> Result<()> {
+    let (name, verb) = (item.name(), item.verb());
+    let fix = format!("Restrict it with `jira {name} edit` or remove it with `jira {name} delete`");
+    match (change, applied) {
+        (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
+            "Jira {done} but did not restrict it to {requested}, so everyone who can see the \
+             issue can {verb} it. {fix}"
+        ),
+        (Some(JiraVisibilityChange::Restrict(requested)), Some(applied))
+            if !applied.may_be(requested) =>
+        {
+            anyhow::bail!(
+                "Jira {done} but restricted it to {applied}, not {requested}, so people it was \
+                 meant to be hidden from may {verb} it. {fix}"
+            )
+        }
+        (Some(JiraVisibilityChange::Remove), Some(kept)) => {
+            anyhow::bail!(
+                "Jira {done} but kept its restriction to {kept}, so only they can {verb} it"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -199,6 +270,106 @@ mod tests {
             "{help}"
         );
         assert!(help.contains("Removes the widget's restriction"), "{help}");
+    }
+
+    fn role(name: &str) -> JiraVisibility {
+        JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name(name.to_string()),
+        }
+    }
+
+    fn reported_role(name: &str) -> JiraReportedVisibility {
+        JiraReportedVisibility {
+            ty: "role".to_string(),
+            value: Some(name.to_string()),
+            identifier: Some(name.to_string()),
+        }
+    }
+
+    /// The check's verdict on a comment Jira reported with `applied` after
+    /// `change` was asked for.
+    fn check_comment(
+        applied: Option<&JiraReportedVisibility>,
+        change: Option<&JiraVisibilityChange>,
+    ) -> Result<()> {
+        check_visibility_applied(
+            RestrictedItem::Comment,
+            "updated comment 10010 on PROJ-1",
+            applied,
+            change,
+        )
+    }
+
+    #[test]
+    fn the_change_asked_for_passes() {
+        let admins = reported_role("Administrators");
+        let restrict = JiraVisibilityChange::Restrict(role("administrators"));
+        let remove = JiraVisibilityChange::Remove;
+        // No change asked for keeps whatever Jira reports.
+        check_comment(None, None).unwrap();
+        check_comment(Some(&admins), None).unwrap();
+        // The change applied; names compare without regard to case.
+        check_comment(Some(&admins), Some(&restrict)).unwrap();
+        check_comment(None, Some(&remove)).unwrap();
+    }
+
+    #[test]
+    fn a_restriction_jira_dropped_is_an_error() {
+        let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
+        assert_eq!(
+            check_comment(None, Some(&restrict))
+                .unwrap_err()
+                .to_string(),
+            "Jira updated comment 10010 on PROJ-1 but did not restrict it to role \
+             Administrators, so everyone who can see the issue can read it. Restrict it with \
+             `jira comment edit` or remove it with `jira comment delete`"
+        );
+    }
+
+    #[test]
+    fn a_different_restriction_is_an_error() {
+        let developers = reported_role("Developers");
+        let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
+        assert_eq!(
+            check_comment(Some(&developers), Some(&restrict))
+                .unwrap_err()
+                .to_string(),
+            "Jira updated comment 10010 on PROJ-1 but restricted it to role Developers, not \
+             role Administrators, so people it was meant to be hidden from may read it. \
+             Restrict it with `jira comment edit` or remove it with `jira comment delete`"
+        );
+    }
+
+    #[test]
+    fn a_kept_restriction_is_an_error() {
+        let admins = reported_role("Administrators");
+        assert_eq!(
+            check_comment(Some(&admins), Some(&JiraVisibilityChange::Remove))
+                .unwrap_err()
+                .to_string(),
+            "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
+             Administrators, so only they can read it"
+        );
+    }
+
+    #[test]
+    fn a_worklog_is_seen_and_fixed_with_the_worklog_commands() {
+        let restrict = JiraVisibilityChange::Restrict(role("Administrators"));
+        let err = check_visibility_applied(
+            RestrictedItem::Worklog,
+            "added worklog 10010 to PROJ-1",
+            Some(&reported_role("Developers")),
+            Some(&restrict),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Jira added worklog 10010 to PROJ-1 but restricted it to role Developers, not role \
+             Administrators, so people it was meant to be hidden from may see it. Restrict it \
+             with `jira worklog edit` or remove it with `jira worklog delete`"
+        );
     }
 
     #[test]

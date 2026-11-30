@@ -11,7 +11,9 @@ use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityCh
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
-use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs, VisibilityEditArgs};
+use crate::cli::atlassian::jira::visibility::{
+    self, check_visibility_applied, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
+};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
 /// Manages comments on a JIRA issue.
@@ -270,46 +272,38 @@ pub(crate) fn comment_added_message(
     requested: Option<&JiraVisibility>,
 ) -> Result<String> {
     let id = &created.id;
-    match (&created.visibility, requested) {
-        (Some(applied), Some(requested)) if !applied.may_be(requested) => anyhow::bail!(
-            "Jira added comment {id} to {key} restricted to {applied}, not to {requested} as \
-             asked, so people it was meant to be hidden from may read it. Restrict it with \
-             `jira comment edit` or remove it with `jira comment delete`"
-        ),
-        (Some(applied), _) => Ok(format!(
-            "Comment {id} added to {key} (restricted to {applied})."
-        )),
-        (None, None) => Ok(format!("Comment {id} added to {key}.")),
-        (None, Some(requested)) => anyhow::bail!(
-            "Jira added comment {id} to {key} but did not restrict it to {requested}, so \
-             everyone who can see the issue can read it. Restrict it with `jira comment edit` \
-             or remove it with `jira comment delete`"
-        ),
-    }
+    check_visibility_applied(
+        RestrictedItem::Comment,
+        &format!("added comment {id} to {key}"),
+        created.visibility.as_ref(),
+        requested
+            .cloned()
+            .map(JiraVisibilityChange::Restrict)
+            .as_ref(),
+    )?;
+    Ok(match &created.visibility {
+        Some(applied) => format!("Comment {id} added to {key} (restricted to {applied})."),
+        None => format!("Comment {id} added to {key}."),
+    })
 }
 
 /// Checks that an edited comment, as Jira returned it, has the restriction
 /// change that was asked for: a restriction asked for but missing leaves the
-/// comment visible to everyone who can see the issue, and one asked to be
-/// removed but still there leaves it hidden from them.
+/// comment visible to everyone who can see the issue, one other than asked
+/// for may show it to the wrong people, and one asked to be removed but still
+/// there leaves it hidden from them.
 pub(crate) fn check_comment_edited(
     key: &str,
     updated: &JiraComment,
     change: Option<&JiraVisibilityChange>,
 ) -> Result<()> {
     let id = &updated.id;
-    match (change, &updated.visibility) {
-        (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
-            "Jira updated comment {id} on {key} but did not restrict it to {requested}, so \
-             everyone who can see the issue can read it. Restrict it with `jira comment edit` \
-             or remove it with `jira comment delete`"
-        ),
-        (Some(JiraVisibilityChange::Remove), Some(kept)) => anyhow::bail!(
-            "Jira updated comment {id} on {key} but kept its restriction to {kept}, so only \
-             they can read it"
-        ),
-        _ => Ok(()),
-    }
+    check_visibility_applied(
+        RestrictedItem::Comment,
+        &format!("updated comment {id} on {key}"),
+        updated.visibility.as_ref(),
+        change,
+    )
 }
 
 /// Updates an existing comment on an issue, changing its restriction when
@@ -897,6 +891,18 @@ mod tests {
             "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
              Administrators, so only they can read it"
         );
+        // A restriction other than the one asked for (#318).
+        let developers = JiraVisibilityChange::Restrict(JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Developers".to_string()),
+        });
+        let err = check_comment_edited("PROJ-1", &restricted, Some(&developers)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Jira updated comment 10010 on PROJ-1 but restricted it to role Administrators, not \
+             role Developers, so people it was meant to be hidden from may read it. Restrict it \
+             with `jira comment edit` or remove it with `jira comment delete`"
+        );
     }
 
     fn created_comment(visibility: Option<JiraReportedVisibility>) -> JiraComment {
@@ -963,8 +969,8 @@ mod tests {
         .to_string();
         assert!(
             err.contains(
-                "Jira added comment 10010 to PROJ-1 restricted to role Developers, not to role \
-                 Administrators as asked"
+                "Jira added comment 10010 to PROJ-1 but restricted it to role Developers, not role \
+                 Administrators, so people it was meant to be hidden from"
             ),
             "{err}"
         );
@@ -1229,6 +1235,50 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// `comment edit` fails, naming the comment, when Jira keeps a
+    /// restriction other than the one asked for (#318).
+    #[tokio::test]
+    async fn run_edit_comment_fails_when_jira_applies_another_restriction() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "body": null,
+                    "visibility": {"type": "role", "value": "Developers"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let adf = ValidatedAdfDocument::empty();
+        let err = run_edit_comment(
+            &client,
+            "PROJ-1",
+            "100",
+            &adf,
+            Some(&JiraVisibilityChange::Restrict(role_visibility())),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "Jira updated comment 100 on PROJ-1 but restricted it to role Developers, not \
+                 role Administrators"
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]
