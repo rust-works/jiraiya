@@ -773,15 +773,15 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
 
     let mut custom_scalars: BTreeMap<String, serde_norway::Value> = BTreeMap::new();
     // The parent and the reporter have frontmatter keys of their own.
-    for field in issue
+    let rendered: Vec<&JiraCustomField> = issue
         .custom_fields
         .iter()
         .filter(|f| !matches!(f.id.as_str(), "parent" | "reporter"))
-    {
+        .collect();
+    for field in &rendered {
         // Fields that share a name are keyed by ID, or all but one would be
         // lost from the map.
-        let shared = issue
-            .custom_fields
+        let shared = rendered
             .iter()
             .any(|other| other.name == field.name && other.id != field.id);
         let key = if shared { &field.id } else { &field.name };
@@ -1628,6 +1628,24 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("custom_fields"), "{rendered}");
+
+        // A field of its own named like the reporter keeps its name.
+        issue.custom_fields.push(JiraCustomField {
+            id: "customfield_1".to_string(),
+            name: "Reporter".to_string(),
+            value: serde_json::json!("text"),
+        });
+        let doc = issue_to_jfm_document(&issue, "https://org.atlassian.net").unwrap();
+        let JfmFrontmatter::Jira(fm) = &doc.frontmatter else {
+            panic!("Expected Jira frontmatter");
+        };
+        assert_eq!(
+            fm.custom_fields.keys().collect::<Vec<_>>(),
+            ["Reporter"],
+            "{:?}",
+            fm.custom_fields
+        );
+        issue.custom_fields.pop();
 
         let parsed = JfmDocument::parse(&rendered).unwrap();
         let JfmFrontmatter::Jira(fm) = parsed.frontmatter else {

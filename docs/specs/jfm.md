@@ -370,7 +370,7 @@ from it is sent in the same request as the description.
 | `priority`, `issue_type`          | Applied by name. They cannot be cleared; Jira may refuse an issue type                   |
 | `parent`                          | Applied by key when on the edit screen (moves the issue); `''` removes it                |
 | `assignee`                        | A display name or email matching exactly one user who can be assigned it; `''` unassigns |
-| `assignee_account_id`             | When changed, sent as the assignee with no lookup; `''` unassigns (below)                |
+| `assignee_account_id`             | When changed, sent as the assignee with no lookup (below)                                |
 | `reporter`, `reporter_account_id` | Read-only: a changed value produces a warning                                            |
 | `custom_fields`, body sections    | Changed values are resolved against the edit screen; `null` clears a field               |
 | `status`, `project`               | Read-only: a changed value produces a warning                                            |
@@ -384,12 +384,12 @@ clears anything.
 
 The assignee has two keys. When `assignee_account_id` differs from the issue's
 assignee, it decides: the issue is assigned to that account ID, without looking
-up `assignee`, and `''` (or a bare `assignee_account_id:`) unassigns it. A
-changed `assignee` alongside it is not applied, with a warning. When
-`assignee_account_id` is unchanged or omitted, a changed `assignee` is looked
-up by name as before, so editing only the name of a document `jira read` wrote
-still works. A value that cannot be an account ID (it has a space, or no
-digit, as a display name usually does) is rejected before anything is sent.
+up `assignee`. A changed `assignee` alongside it is not looked up, with a
+warning. When `assignee_account_id` is unchanged, emptied or omitted, a changed
+`assignee` is looked up by name as before, so editing only the name of a
+document `jira read` wrote still works; `assignee: ''` unassigns the issue. A
+value that cannot be an account ID (it has a space, or no digit, as a display
+name usually does) is rejected before anything is sent.
 The reporter cannot be changed from a document: use `jira write --reporter`
 (the `reporter` parameter of `jira_write`).
 

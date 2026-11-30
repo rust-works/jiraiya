@@ -1693,6 +1693,7 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
                     {"id": "duedate", "name": "Due date", "custom": false},
+                    {"id": "reporter", "name": "Reporter", "custom": false},
                     {"id": "customfield_1", "name": "Points", "custom": true},
                     {"id": "customfield_2", "name": "Team", "custom": true},
                     {"id": "customfield_3", "name": "Team", "custom": true}
@@ -1747,6 +1748,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(issue.custom_fields[0].name, "Due date");
+    }
+
+    #[tokio::test]
+    async fn a_named_read_keeps_the_reporter_among_its_fields_only_when_named() {
+        // Issue #321: every read asks for the reporter, which `--format adf
+        // --fields duedate` must not then show as a field.
+        for (names, ids) in [
+            (&["Due date"][..], &["duedate"][..]),
+            (&["Due date", "Reporter"][..], &["duedate", "reporter"][..]),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_field_list(&server, 1).await;
+            wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "key": "ACME-1",
+                        "fields": {
+                            "summary": "S",
+                            "duedate": "2026-01-01",
+                            "reporter": {"displayName": "Bob", "accountId": "123456:0b"}
+                        }
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            let issue = read_named(&server, names).await.unwrap();
+            assert_eq!(issue.reporter.as_deref(), Some("Bob"));
+            let found: Vec<&str> = issue.custom_fields.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(found, ids, "{names:?}");
+        }
     }
 
     #[tokio::test]
@@ -13999,10 +14030,14 @@ impl AtlassianClient {
         const STANDARD_FIELDS: &str =
             "summary,description,status,issuetype,assignee,reporter,priority,labels,parent";
 
+        // The reporter is asked for to fill `reporter`; it stays among the
+        // custom fields only when the selection names it.
+        let mut keeps_reporter = true;
         let fields_param = match &selection {
             FieldSelection::Standard => STANDARD_FIELDS.to_string(),
             FieldSelection::Named(names) => {
                 let ids = self.resolve_field_ids(names).await?;
+                keeps_reporter = ids.iter().any(|id| id == "reporter");
                 let mut parts: Vec<&str> = STANDARD_FIELDS.split(',').collect();
                 parts.extend(ids.iter().map(String::as_str));
                 parts.join(",")
@@ -14031,7 +14066,11 @@ impl AtlassianClient {
         )
         .await?;
 
-        Ok(envelope.into_issue(&selection))
+        let mut issue = envelope.into_issue(&selection);
+        if !keeps_reporter {
+            issue.custom_fields.retain(|field| field.id != "reporter");
+        }
+        Ok(issue)
     }
 
     /// Translates the entries of a field selection to field IDs.
