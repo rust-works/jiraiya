@@ -34,9 +34,11 @@ pub const INSTANCE_PARAM: &str = "instance";
 /// parameters: it reports the selection they make.
 const AUTH_STATUS_TOOL: &str = "atlassian_auth_status";
 
-/// Whether `tool` takes `profile` and `instance`: every tool that talks to
-/// Jira or Confluence, and `atlassian_auth_status`. Tools that never contact
-/// a site (`atlassian_convert`, `log_search`) do not, so they refuse them as
+/// Whether `tool` takes `profile` and `instance`.
+///
+/// Every tool that talks to Jira or Confluence does, and so does
+/// `atlassian_auth_status`. Tools that never contact a site
+/// (`atlassian_convert`, `log_search`) do not, so they refuse them as
 /// unknown parameters.
 #[must_use]
 pub fn takes_target(tool: &str) -> bool {
@@ -310,6 +312,9 @@ mod server_tests {
     }
 
     impl Sites {
+        // The fixture holds the process-wide environment lock for the whole
+        // test, across its awaits; the test's runtime never moves it.
+        #[allow(clippy::future_not_send)]
         async fn start() -> Self {
             let guard = EnvGuard::take();
             let (default, a, b) = (
