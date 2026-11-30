@@ -35,7 +35,8 @@ use crate::atlassian::document::{content_item_to_document, opens_frontmatter, st
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
-    describe_added_comment, describe_added_inline_comment, limit_comments, reply_notes,
+    describe_added_comment, describe_added_inline_comment, limit_comments, replies_left_out,
+    reply_notes,
 };
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
@@ -493,8 +494,8 @@ pub struct ConfluenceCommentRepliesParams {
     /// kind-specific endpoint, so the caller must commit to one.
     pub kind: String,
     /// Levels of footer replies to list (0 = every level, the default; 1 =
-    /// direct replies only). Each level below the first costs a request per
-    /// reply.
+    /// direct replies only). Listing a reply's own replies costs a request per
+    /// reply. Inline threads have one level.
     #[serde(default)]
     pub max_depth: Option<u32>,
     /// Maximum number of replies to return (0 = unlimited).
@@ -983,8 +984,10 @@ struct CommentAddResult<'a> {
     message: String,
     /// Page ID the comment was added to.
     id: &'a str,
-    /// The new comment's ID.
-    comment_id: &'a str,
+    /// The new comment's ID; absent when Confluence's response did not name
+    /// it, although the comment was added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment_id: Option<&'a str>,
     /// `footer` or `inline`.
     kind: CommentKind,
 }
@@ -1345,10 +1348,18 @@ pub async fn list_comment_replies_yaml(
     max_depth: u32,
     limit: usize,
 ) -> Result<String> {
-    let replies = api
-        .get_comment_reply_tree(comment_id, kind, max_depth)
+    let (replies, more) = api
+        .get_comment_reply_tree(comment_id, kind, max_depth, limit)
         .await?;
-    limited_comments_yaml(replies, limit)
+    let yaml = to_yaml(&replies)?;
+    Ok(if more {
+        format!(
+            "# {}; pass `limit: 0` for all of them.\n{yaml}",
+            replies_left_out(limit)
+        )
+    } else {
+        yaml
+    })
 }
 
 /// Posts a footer comment to a Confluence page.
@@ -1360,9 +1371,9 @@ pub async fn add_comment_result(api: &ConfluenceApi, id: &str, content: &str) ->
 
     let result = CommentAddResult {
         ok: true,
-        message: describe_added_comment(&comment_id, id),
+        message: describe_added_comment(comment_id.as_deref(), id),
         id,
-        comment_id: &comment_id,
+        comment_id: comment_id.as_deref(),
         kind: CommentKind::Footer,
     };
     to_yaml(&result)
@@ -1387,9 +1398,9 @@ pub async fn add_inline_comment_result(
 
     let result = CommentAddResult {
         ok: true,
-        message: describe_added_inline_comment(&comment_id, id, &anchor),
+        message: describe_added_inline_comment(comment_id.as_deref(), id, &anchor),
         id,
-        comment_id: &comment_id,
+        comment_id: comment_id.as_deref(),
         kind: CommentKind::Inline,
     };
     to_yaml(&result)
@@ -2599,7 +2610,8 @@ impl JiraiyaServer {
                        commit to one. A footer reply to a reply nests under it, so footer \
                        replies are listed at every depth, each followed by its own replies; \
                        `max_depth` (0 = every level, the default; 1 = direct replies only) \
-                       limits the walk, which costs a request per reply. Each reply's \
+                       limits the walk, which costs a request per reply and stops at \
+                       `limit`. Each reply's \
                        `parent_comment_id` names the comment it answers. `limit` of 0 \
                        returns every reply. Mirrors `jiraiya confluence comment replies`."
     )]
@@ -7071,6 +7083,37 @@ mod tests {
         assert_eq!(listed, [("r1", "c1"), ("r2", "r1"), ("r3", "c1")]);
     }
 
+    #[tokio::test]
+    async fn list_comment_replies_yaml_says_when_it_stops_at_the_limit() {
+        let server = wiremock::MockServer::start().await;
+        for (parent, children) in [
+            ("c1", serde_json::json!([{"id": "r1"}, {"id": "r2"}])),
+            ("r1", serde_json::json!([])),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/footer-comments/{parent}/children"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": children})),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let yaml =
+            list_comment_replies_yaml(&phase2d_mock_api(&server), "c1", CommentKind::Footer, 0, 1)
+                .await
+                .unwrap();
+        assert!(
+            yaml.starts_with("# Showing the first 1 replies; pass `limit: 0` for all of them.\n"),
+            "{yaml}"
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed.as_sequence().unwrap().len(), 1);
+    }
+
     #[test]
     fn limited_comments_yaml_says_when_comments_are_left_out() {
         let comment = |id: &str| ConfluenceComment {
@@ -7125,6 +7168,31 @@ mod tests {
         assert_eq!(
             parsed["message"].as_str(),
             Some("Added footer comment c9 to page 12345.")
+        );
+    }
+
+    #[tokio::test]
+    async fn add_comment_result_reports_a_comment_confluence_did_not_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = add_comment_result(&phase2d_mock_api(&server), "12345", "Hello")
+            .await
+            .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
+        assert!(parsed.get("comment_id").is_none(), "{yaml}");
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap()
+                .contains("Confluence did not return its ID"),
+            "{yaml}"
         );
     }
 
