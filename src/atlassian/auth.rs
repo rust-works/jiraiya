@@ -315,7 +315,8 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
 }
 
 /// Reports presence through an injected source, without resolving secrets.
-#[cfg(test)]
+/// Only the MCP server's tests use it.
+#[cfg(all(test, feature = "mcp"))]
 pub(crate) fn status_from(env: &impl EnvSource) -> AuthStatus {
     AuthStatus {
         scopes: vec![scope_status_from(env)],
