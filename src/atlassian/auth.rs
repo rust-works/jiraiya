@@ -8,10 +8,11 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::instance_url::{allow_insecure_http, validate_instance_url};
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set};
-use crate::utils::settings::{active_profile_from, EnvValueSource, Settings};
+use crate::utils::settings::{active_profile_from, EnvValueSource, Settings, SettingsEnv};
 
 /// Environment variable / settings key for the Atlassian instance URL.
 pub const ATLASSIAN_INSTANCE_URL: &str = "ATLASSIAN_INSTANCE_URL";
@@ -121,8 +122,8 @@ fn instance_override() -> Option<String> {
 
 /// Loads Atlassian credentials, optionally overriding the instance URL.
 ///
-/// When `instance_override` is `Some`, that URL is used verbatim (after
-/// trailing-slash normalization) and the `ATLASSIAN_INSTANCE_URL` env /
+/// When `instance_override` is `Some`, that URL is used (after the checks of
+/// [`validate_instance_url`]) and the `ATLASSIAN_INSTANCE_URL` env /
 /// settings lookup is skipped — so a caller-supplied instance (e.g.
 /// `jira create --instance`) works even when no instance is configured in the
 /// environment. Authentication requires either email/API token or a PAT.
@@ -166,10 +167,8 @@ pub(crate) fn load_credentials_from(
         }
     };
     auth.validate()?;
-    Ok(AtlassianCredentials {
-        instance_url: instance_url.trim_end_matches('/').to_string(),
-        auth,
-    })
+    let instance_url = validate_instance_url(&instance_url, allow_insecure_http(env))?;
+    Ok(AtlassianCredentials { instance_url, auth })
 }
 
 /// Configuration presence, without resolving or authenticating secrets.
@@ -215,6 +214,11 @@ pub struct AtlassianScopeStatus {
     /// The variable `instance_url` was taken from, and where that was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_source: Option<String>,
+    /// Why `instance_url` would be refused when credentials are loaded (no
+    /// scheme, a path on a Cloud site, `http://`, ...); absent when it is
+    /// valid or not set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_url_error: Option<String>,
 }
 
 /// Aggregate credential status across every known Atlassian scope.
@@ -242,12 +246,14 @@ pub fn status() -> AuthStatus {
         )
         .map(|(_, source)| source);
 
-    let mut status = status_from(&settings.env_source());
+    let env = settings.env_source();
+    let mut status = status_from(&env);
     for scope in &mut status.scopes {
         apply_effective_instance(
             scope,
             instance_override().as_deref(),
             configured_source.as_ref(),
+            allow_insecure_http(&env),
         );
     }
     status
@@ -259,15 +265,24 @@ fn apply_effective_instance(
     scope: &mut AtlassianScopeStatus,
     instance_override: Option<&str>,
     configured_source: Option<&EnvValueSource>,
+    allow_insecure_http: bool,
 ) {
     if let Some(url) = instance_override {
         scope.instance_url = Some(url.trim_end_matches('/').to_string());
         scope.instance_source = Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV.to_string());
+        scope.instance_url_error = instance_url_error(url, allow_insecure_http);
         scope.configuration_state = configuration_state(scope);
     } else if scope.instance_url.is_some() {
         scope.instance_source =
             configured_source.map(|source| format!("{ATLASSIAN_INSTANCE_URL} from {source}"));
     }
+}
+
+/// Why [`validate_instance_url`] refuses `url`, if it does.
+fn instance_url_error(url: &str, allow_insecure_http: bool) -> Option<String> {
+    validate_instance_url(url, allow_insecure_http)
+        .err()
+        .map(|e| e.to_string())
 }
 
 /// Classifies which of a scope's credential keys are present.
@@ -303,6 +318,9 @@ fn scope_status_from(env: &impl EnvSource) -> AtlassianScopeStatus {
         .var(ATLASSIAN_INSTANCE_URL)
         .filter(|v| !v.trim().is_empty())
         .map(|v| v.trim_end_matches('/').to_string());
+    let instance_url_error = instance_url
+        .as_deref()
+        .and_then(|url| instance_url_error(url, allow_insecure_http(env)));
     let has_email = env
         .var(ATLASSIAN_EMAIL)
         .is_some_and(|v| !v.trim().is_empty());
@@ -322,6 +340,7 @@ fn scope_status_from(env: &impl EnvSource) -> AtlassianScopeStatus {
         configuration_state: ConfigurationState::Missing,
         instance_url,
         instance_source: None,
+        instance_url_error,
     };
     scope.configuration_state = configuration_state(&scope);
     scope
@@ -354,7 +373,9 @@ pub(crate) fn save_credentials_to(
     if credentials.instance_url.trim().is_empty() {
         anyhow::bail!("Instance URL is required");
     }
-    let mut vars = vec![(ATLASSIAN_INSTANCE_URL, credentials.instance_url.as_str())];
+    let instance_url =
+        check_instance_url_to_save(settings_path, profile, &credentials.instance_url)?;
+    let mut vars = vec![(ATLASSIAN_INSTANCE_URL, instance_url.as_str())];
     let remove = match &credentials.auth {
         AtlassianAuth::Basic { email, api_token } => {
             vars.extend([
@@ -369,6 +390,20 @@ pub(crate) fn save_credentials_to(
         }
     };
     Settings::replace_env_vars_in(settings_path, profile, &vars, &remove)
+}
+
+/// Checks an instance URL about to be saved to `settings_path` with
+/// [`validate_instance_url`], reading the `http://` opt-in from the process
+/// environment and that file's `profile` (or base) `env` map, the same layers
+/// the saved URL will later be loaded with.
+pub(crate) fn check_instance_url_to_save(
+    settings_path: &std::path::Path,
+    profile: Option<&str>,
+    instance_url: &str,
+) -> Result<String> {
+    let settings = Settings::load_from_path(settings_path)?;
+    let env = SettingsEnv::from_settings(settings, profile);
+    validate_instance_url(instance_url, allow_insecure_http(&env))
 }
 
 /// Removes Atlassian credential keys from `~/.jiraiya/settings.json` — from
@@ -419,6 +454,7 @@ pub(crate) mod test_util {
         ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_OVERRIDE_ENV,
         ATLASSIAN_INSTANCE_URL, ATLASSIAN_PAT,
     };
+    use crate::atlassian::instance_url::ALLOW_INSECURE_HTTP_ENV;
     use crate::utils::settings::PROFILE_ENV_VAR;
 
     /// Mutex shared by every test that mutates `HOME`, `JIRAIYA_PROFILE`, or
@@ -455,6 +491,7 @@ pub(crate) mod test_util {
                 ATLASSIAN_EMAIL,
                 ATLASSIAN_API_TOKEN,
                 ATLASSIAN_PAT,
+                ALLOW_INSECURE_HTTP_ENV,
             ];
             let snapshot = keys
                 .into_iter()
@@ -931,11 +968,11 @@ mod tests {
         assert_eq!(scope.configuration_state, ConfigurationState::Incomplete);
         assert_eq!(scope.instance_source, None);
 
-        apply_effective_instance(&mut scope, None, None);
+        apply_effective_instance(&mut scope, None, None, false);
         assert_eq!(scope.instance_url, None);
         assert_eq!(scope.instance_source, None);
 
-        apply_effective_instance(&mut scope, Some("https://flag.example"), None);
+        apply_effective_instance(&mut scope, Some("https://flag.example"), None, false);
         assert_eq!(scope.configuration_state, ConfigurationState::Configured);
     }
 
@@ -1169,5 +1206,140 @@ mod tests {
         };
         assert!(save_credentials_to(&path, None, &creds).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    // ── Instance URL validation (#154) ──
+
+    use crate::atlassian::instance_url::ALLOW_INSECURE_HTTP_ENV;
+
+    fn basic_env(instance_url: &str) -> MapEnv {
+        MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, instance_url)
+            .with(ATLASSIAN_EMAIL, "me@example.com")
+            .with(ATLASSIAN_API_TOKEN, "token")
+    }
+
+    fn load_error(env: &MapEnv, instance_override: Option<&str>) -> String {
+        load_credentials_from(env, instance_override)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn loading_refuses_an_instance_url_from_any_source() {
+        // Configured (environment or settings) URL.
+        let msg = load_error(&basic_env("example.atlassian.net"), None);
+        assert!(msg.contains("use `https://example.atlassian.net`"), "{msg}");
+        let msg = load_error(
+            &basic_env("https://example.atlassian.net/jira/software/projects"),
+            None,
+        );
+        assert!(
+            msg.contains("has a path (`/jira/software/projects`)"),
+            "{msg}"
+        );
+        // `--instance` / JIRAIYA_INSTANCE override.
+        let msg = load_error(
+            &basic_env("https://example.atlassian.net"),
+            Some("http://jira.internal"),
+        );
+        assert!(msg.contains("unencrypted"), "{msg}");
+        // Never a credential in the message.
+        assert!(!msg.contains("me@example.com"), "{msg}");
+    }
+
+    #[test]
+    fn loading_honours_the_insecure_http_opt_in_from_the_env_source() {
+        let env = pat_env()
+            .with(ATLASSIAN_INSTANCE_URL, "http://jira.internal:8080/jira/")
+            .with(ALLOW_INSECURE_HTTP_ENV, "1");
+        let creds = load_credentials_from(&env, None).unwrap();
+        assert_eq!(creds.instance_url, "http://jira.internal:8080/jira");
+        // Never for Atlassian Cloud.
+        let env = env.with(ATLASSIAN_INSTANCE_URL, "http://example.atlassian.net");
+        assert!(load_error(&env, None).contains("unencrypted"));
+        // A loopback mock server needs no opt-in.
+        let creds = load_credentials_from(&basic_env("http://127.0.0.1:4321/"), None).unwrap();
+        assert_eq!(creds.instance_url, "http://127.0.0.1:4321");
+    }
+
+    #[test]
+    fn status_reports_an_invalid_instance_url_without_failing() {
+        let scope = scope_status_from(&basic_env("example.atlassian.net"));
+        assert_eq!(scope.configuration_state, ConfigurationState::Configured);
+        let error = scope.instance_url_error.clone().unwrap();
+        assert!(error.contains("has no scheme"), "{error}");
+        let json = serde_json::to_value(&scope).unwrap();
+        assert_eq!(json["instance_url_error"], error.as_str());
+
+        let scope = scope_status_from(&basic_env("https://example.atlassian.net"));
+        assert_eq!(scope.instance_url_error, None);
+        let json = serde_json::to_value(&scope).unwrap();
+        assert!(json.get("instance_url_error").is_none());
+
+        // An override replaces the configured URL's verdict with its own.
+        let mut scope = scope_status_from(&basic_env("example.atlassian.net"));
+        apply_effective_instance(&mut scope, Some("https://flag.atlassian.net"), None, false);
+        assert_eq!(scope.instance_url_error, None);
+        apply_effective_instance(&mut scope, Some("http://jira.internal"), None, false);
+        assert!(scope.instance_url_error.unwrap().contains("unencrypted"));
+        let mut scope = scope_status_from(&basic_env("https://example.atlassian.net"));
+        apply_effective_instance(&mut scope, Some("http://jira.internal"), None, true);
+        assert_eq!(scope.instance_url_error, None);
+    }
+
+    #[test]
+    fn saving_refuses_an_invalid_instance_url_and_writes_nothing() {
+        let guard = EnvGuard::take();
+        std::env::remove_var(ALLOW_INSECURE_HTTP_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = r#"{"env":{"OTHER":"kept"}}"#;
+        fs::write(&path, initial).unwrap();
+        for url in [
+            "example.atlassian.net",
+            "https://example.atlassian.net/wiki/spaces/ENG",
+            "http://example.atlassian.net",
+            "http://jira.internal",
+        ] {
+            let creds = AtlassianCredentials {
+                instance_url: url.into(),
+                auth: AtlassianAuth::Bearer {
+                    token: "new-pat".into(),
+                },
+            };
+            assert!(save_credentials_to(&path, None, &creds).is_err(), "{url}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), initial, "{url}");
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn saving_honours_the_opt_in_of_the_target_profile_and_trims_the_url() {
+        let guard = EnvGuard::take();
+        std::env::remove_var(ALLOW_INSECURE_HTTP_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"profiles":{"dc":{"env":{"JIRAIYA_ALLOW_INSECURE_HTTP":"1"}}}}"#,
+        )
+        .unwrap();
+        let creds = AtlassianCredentials {
+            instance_url: " http://jira.internal/jira/ ".into(),
+            auth: AtlassianAuth::Bearer {
+                token: "new-pat".into(),
+            },
+        };
+        // The opt-in is in profile `dc` only.
+        assert!(save_credentials_to(&path, None, &creds).is_err());
+        save_credentials_to(&path, Some("dc"), &creds).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["profiles"]["dc"]["env"][ATLASSIAN_INSTANCE_URL],
+            "http://jira.internal/jira"
+        );
+        drop(guard);
     }
 }

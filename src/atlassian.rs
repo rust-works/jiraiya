@@ -28,6 +28,7 @@ pub mod document;
 pub mod error;
 pub(crate) mod fence;
 pub mod inline_comment;
+pub mod instance_url;
 pub mod jira_api;
 pub mod jira_types;
 pub mod jira_write;
