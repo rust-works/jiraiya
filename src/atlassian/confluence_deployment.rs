@@ -552,12 +552,16 @@ mod tests {
             |c| c.check_title_change(Page, "12345", &current, Some("New")),
             V1Form
         );
-        refused!(s, |c| c.plan_publish_of(Page, "12345"), RichText);
-        refused!(s, |c| c.plan_trash_restore_of(Page, "12345"), RichText);
+        refused!(s, |c| c.plan_publish_of(Page, "12345", None), RichText);
+        refused!(
+            s,
+            |c| c.plan_trash_restore_of(Page, "12345", None),
+            RichText
+        );
         refused!(s, |c| c.send_page_update(&page_update()), RichText);
         refused!(
             s,
-            |c| c.plan_version_restore_of(Page, "12345", 1, None, false),
+            |c| c.plan_version_restore_of(Page, "12345", 1, None, false, None),
             CloudOnly
         );
         refused!(s, |c| c.body_at_version_of(Page, "12345", 1), RichText);
