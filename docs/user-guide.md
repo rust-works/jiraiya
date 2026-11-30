@@ -1032,6 +1032,11 @@ jiraiya confluence move 12345678 --target 87654321 --position before   # or afte
 jiraiya confluence move 12345678 --target 55555555 --allow-cross-space # into another space
 
 jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
+jiraiya confluence copy 12345678 --space ENG --title "Copy of page"    # top of a space
+jiraiya confluence copy 12345678 --parent 87654321 --title "Copy" --include labels,permissions
+jiraiya confluence copy 12345678 --recursive --parent 87654321 --title-prefix "Copy of "
+jiraiya confluence copy 12345678 --recursive --parent 87654321 --title-replace 2025=2026 --no-wait
+jiraiya confluence long-task status 1234567
 ```
 
 A document with `status: draft` creates a draft, which `confluence publish`
@@ -1065,9 +1070,25 @@ the top of another space, give that space's home page as the target. The output
 names the page's `space_key`, and `previous_space_key` when the move changed
 it.
 
-`copy` copies one page with its attachments, labels and properties, but not its
-restrictions, and prints the title of the new page, which Confluence changes if
-the one asked for is taken.
+`copy` copies one page under a parent page or folder (`--parent`), or to the top
+level of a space (`--space`), and prints the title of the new page, which
+Confluence changes if the one asked for is taken. It carries the page's
+attachments, labels and properties, but not its restrictions; `--include`
+chooses from `attachments`, `labels`, `permissions` (the restrictions) and
+`properties`, or `none`.
+
+`copy --recursive` copies the page with all its descendants under a parent page
+or folder, keeping their titles. Titles must be unique within a space, so a copy
+into the source's own space needs `--title-prefix` (put before every title) or
+`--title-replace FROM=TO` (replaced in every title), or both; Confluence refuses
+it otherwise, and copies nothing. A tree copy cannot go to the top of a space:
+give that space's home page, or a folder, as `--parent`. The copy runs as a
+Confluence long-running task. The command waits up to ten minutes for it and
+prints the new root page and how many pages were copied, exiting non-zero if the
+task failed; `--no-wait` prints the task ID instead. `confluence long-task
+status TASK_ID` shows a task's progress or result (`-o yaml` or `-o json` for
+every field); a task that is not finished when the wait runs out is still
+running and can be checked there.
 
 ### Deleting pages
 
