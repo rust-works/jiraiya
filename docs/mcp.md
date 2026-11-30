@@ -178,6 +178,8 @@ corresponding CLI subcommand's `--help` names its tool, following
 the `id` is a blog post's. `confluence_blog_read` takes `version` to read an
 older version of a blog post, as `confluence_read` does for a page. The other
 comment tools take a comment ID and work for a blog post's comments as they are.
+A blog post's `confluence_history` keeps its header under `page`, with
+`content_type: blogpost` added.
 
 ### Shared and log (3 tools)
 

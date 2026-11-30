@@ -869,7 +869,9 @@ jiraiya confluence label add 23456789 --blog --labels news
 ```
 
 Replies, edits, deletes, `resolve` and `reopen` take a comment ID, so they need
-no `--blog`. `compare`, `restore`, `comment audit`, `comment reanchor` and
+no `--blog`. `label add` and `label remove` send the same request for a page or
+a blog post, so for them `--blog` only changes what the output calls the
+content. `compare`, `restore`, `comment audit`, `comment reanchor` and
 `download` work on pages only.
 
 ### Searching
@@ -929,6 +931,10 @@ jiraiya confluence history 12345678 --since 5                      # version 5 o
 jiraiya confluence history 12345678 --since 2027-01-01T00:00:00Z
 jiraiya confluence history 23456789 --blog                         # a blog post
 ```
+
+With `-o json` or `-o yaml` the history is headed by a `page` record (its ID,
+title and current version) for a blog post too; a blog post's record also says
+`content_type: blogpost`.
 
 `confluence compare` compares two versions section by section (headings divide
 the page), so it reports which sections changed and how.

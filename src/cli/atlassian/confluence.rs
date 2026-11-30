@@ -96,7 +96,7 @@ pub enum ConfluenceSubcommands {
     Group(group::GroupCommand),
     /// Confluence space operations.
     Space(space::SpaceCommand),
-    /// Lists, reads, writes, creates and deletes Confluence blog posts.
+    /// Lists, reads, edits, writes, creates and deletes Confluence blog posts.
     Blog(blog::BlogCommand),
     /// Manages watchers on Confluence pages.
     Watcher(watcher::WatcherCommand),

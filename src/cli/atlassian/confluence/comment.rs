@@ -694,8 +694,9 @@ async fn run_list_comments(
     print_limited_comments(comments, limit, output)
 }
 
-/// The comments of `kind` on a page or blog post. Both kinds are merged and
-/// sorted by creation time.
+/// The comments of `kind` on a page or blog post. With
+/// [`CommentKindFilter::All`], both kinds are merged and sorted by creation
+/// time; otherwise they are in Confluence's order.
 pub(crate) async fn fetch_comments(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
