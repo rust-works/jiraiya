@@ -170,7 +170,8 @@ values such as `status` produce a warning, and unknown keys are rejected, as is
 a document whose `key` names another issue, or an issue on another site. The
 document is compared with the issue as it is now, so writing an old document
 restores its old values. Changing the `parent:` line moves the issue to another
-epic or parent, as [`jira link parent`](#links) does. The full rules are in
+epic or parent, as [`jira link parent`](#links) does, and emptying it
+(`parent: ''`) takes the issue out of its epic. The full rules are in
 [writing a Jira document back](specs/jfm.md#writing-a-jira-document-back).
 
 `--format adf` writes a raw ADF document as the description.
@@ -678,9 +679,11 @@ jiraiya jira link types
 jiraiya jira link create --type Blocks --inward PROJ-1 --outward PROJ-2   # PROJ-1 blocks PROJ-2
 jiraiya jira link remove --link-id 12345
 jiraiya jira link parent --parent PROJ-1 --child PROJ-2   # epic to story, story to sub-task
+jiraiya jira link parent --remove --child PROJ-2          # take the story out of its epic
 ```
 
-`--epic` and `--issue` are accepted for `--parent` and `--child`.
+`--epic` and `--issue` are accepted for `--parent` and `--child`. A sub-task's
+parent cannot be removed; Jira refuses it.
 
 Remote links point at pages outside Jira:
 
