@@ -233,6 +233,20 @@ fn listed_issue(
     listed
 }
 
+/// `(total, has_more)` for a `startAt`-paged listing that stopped with
+/// `returned` items. `reached_limit` is whether the caller's limit stopped
+/// it, and `reported` the `total` Jira last sent, if any.
+///
+/// The listing has more when the limit stopped it, unless Jira's total shows
+/// nothing was left. `total` is Jira's count (never below `returned`), or
+/// `returned` when Jira sent none.
+fn listing_count(returned: usize, reached_limit: bool, reported: Option<u32>) -> (u32, bool) {
+    let returned = u32::try_from(returned).unwrap_or(u32::MAX);
+    let has_more = reached_limit && reported.is_none_or(|total| returned < total);
+    let total = reported.map_or(returned, |total| total.max(returned));
+    (total, has_more)
+}
+
 /// Most issues one agile move or rank request may carry.
 const AGILE_ISSUE_BATCH: usize = 50;
 
@@ -5701,6 +5715,237 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.get_sprints(999, None, 50).await.unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    // ── board, sprint and project listings: total and has_more ─────
+
+    #[test]
+    fn listing_count_takes_jiras_total_and_says_when_the_limit_cut() {
+        // Cut by the limit, with more left by Jira's count.
+        assert_eq!(listing_count(2, true, Some(5)), (5, true));
+        // The limit was reached exactly at Jira's total: nothing left.
+        assert_eq!(listing_count(2, true, Some(2)), (2, false));
+        // Cut by the limit and Jira sent no total: the number returned.
+        assert_eq!(listing_count(2, true, None), (2, true));
+        // Read to the end.
+        assert_eq!(listing_count(3, false, Some(3)), (3, false));
+        assert_eq!(listing_count(3, false, None), (3, false));
+        // A total below the number returned is not believed.
+        assert_eq!(listing_count(4, false, Some(1)), (4, false));
+    }
+
+    /// Mounts one page of a listing at `route`, answered once.
+    async fn mount_listing_page(
+        server: &wiremock::MockServer,
+        route: &str,
+        body: serde_json::Value,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn get_boards_cut_by_the_limit_reports_jiras_total() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board",
+            serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "One", "type": "scrum"},
+                    {"id": 2, "name": "Two", "type": "kanban"}
+                ],
+                "total": 5, "isLast": false
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_boards(None, None, 2).await.unwrap();
+
+        assert_eq!(result.boards.len(), 2);
+        assert_eq!(result.total, 5);
+        assert!(result.has_more);
+        assert_eq!(
+            result.truncation_note().unwrap(),
+            "Showing 2 of 5 boards. Raise --limit, or pass 0 for all, to see more."
+        );
+        assert_eq!(
+            requested(&server).await,
+            ["/rest/agile/1.0/board?maxResults=2&startAt=0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_boards_read_to_the_end_has_no_more() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board",
+            serde_json::json!({
+                "values": [{"id": 1, "name": "One", "type": "scrum"}],
+                "total": 1, "isLast": true
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_boards(None, None, 50).await.unwrap();
+
+        assert_eq!(result.total, 1);
+        assert!(!result.has_more);
+        assert!(result.truncation_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn get_boards_limit_at_jiras_total_has_no_more() {
+        let server = wiremock::MockServer::start().await;
+        // Jira does not say this is the last page, but its total does.
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board",
+            serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "One", "type": "scrum"},
+                    {"id": 2, "name": "Two", "type": "kanban"}
+                ],
+                "total": 2, "isLast": false
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_boards(None, None, 2).await.unwrap();
+
+        assert_eq!(result.total, 2);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn get_sprints_cut_by_the_limit_reports_jiras_total() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board/7/sprint",
+            serde_json::json!({
+                "values": [{"id": 10, "name": "Sprint 1", "state": "closed"}],
+                "total": 4, "isLast": false
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_sprints(7, Some("closed"), 1).await.unwrap();
+
+        assert_eq!(result.sprints.len(), 1);
+        assert_eq!(result.total, 4);
+        assert!(result.has_more);
+        assert_eq!(
+            result.truncation_note().unwrap(),
+            "Showing 1 of 4 sprints. Raise --limit, or pass 0 for all, to see more."
+        );
+        assert_eq!(
+            requested(&server).await,
+            ["/rest/agile/1.0/board/7/sprint?maxResults=1&startAt=0&state=closed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_sprints_without_a_total_still_says_the_limit_cut() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board/7/sprint",
+            serde_json::json!({
+                "values": [{"id": 10, "name": "Sprint 1", "state": "closed"}],
+                "isLast": false
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_sprints(7, None, 1).await.unwrap();
+
+        assert_eq!(result.total, 1);
+        assert!(result.has_more);
+        assert_eq!(
+            result.truncation_note().unwrap(),
+            "Showing the first 1 sprints; more match. Raise --limit, or pass 0 for all, to see more."
+        );
+    }
+
+    #[tokio::test]
+    async fn get_sprints_read_to_the_end_has_no_more() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/agile/1.0/board/7/sprint",
+            serde_json::json!({
+                "values": [{"id": 10, "name": "Sprint 1", "state": "active"}],
+                "isLast": true
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_sprints(7, None, 0).await.unwrap();
+
+        assert_eq!(result.total, 1);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn get_projects_cut_by_the_limit_reports_jiras_total() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/api/3/project/search",
+            serde_json::json!({
+                "values": [{"id": "10001", "key": "PROJ", "name": "Project"}],
+                "total": 3, "isLast": false
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_projects(1).await.unwrap();
+
+        assert_eq!(result.projects.len(), 1);
+        assert_eq!(result.total, 3);
+        assert!(result.has_more);
+        assert_eq!(
+            result.truncation_note().unwrap(),
+            "Showing 1 of 3 projects. Raise --limit, or pass 0 for all, to see more."
+        );
+        assert_eq!(
+            requested(&server).await,
+            ["/rest/api/3/project/search?maxResults=1&startAt=0&expand=lead"]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_projects_read_to_the_end_has_no_more() {
+        let server = wiremock::MockServer::start().await;
+        mount_listing_page(
+            &server,
+            "/rest/api/3/project/search",
+            serde_json::json!({
+                "values": [{"id": "10001", "key": "PROJ", "name": "Project"}],
+                "total": 1, "isLast": true
+            }),
+        )
+        .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_projects(50).await.unwrap();
+
+        assert_eq!(result.total, 1);
+        assert!(!result.has_more);
+        assert!(result.truncation_note().is_none());
     }
 
     #[tokio::test]
@@ -12661,10 +12906,13 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_boards = Vec::new();
         let mut start_at: u32 = 0;
+        let mut reported = None;
+        let mut reached_limit = false;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_boards.len() as u32);
             if remaining == 0 {
+                reached_limit = true;
                 break;
             }
             let page_size = remaining.min(PAGE_SIZE);
@@ -12689,6 +12937,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.values.len() as u32;
+            reported = resp.total.or(reported);
             for b in resp.values {
                 all_boards.push(AgileBoard {
                     id: b.id,
@@ -12704,10 +12953,11 @@ impl AtlassianClient {
             start_at += page_count;
         }
 
-        let total = all_boards.len() as u32;
+        let (total, has_more) = listing_count(all_boards.len(), reached_limit, reported);
         Ok(AgileBoardList {
             boards: all_boards,
             total,
+            has_more,
         })
     }
 
@@ -12826,10 +13076,13 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_sprints = Vec::new();
         let mut start_at: u32 = 0;
+        let mut reported = None;
+        let mut reached_limit = false;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_sprints.len() as u32);
             if remaining == 0 {
+                reached_limit = true;
                 break;
             }
             let page_size = remaining.min(PAGE_SIZE);
@@ -12851,6 +13104,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.values.len() as u32;
+            reported = resp.total.or(reported);
             for s in resp.values {
                 all_sprints.push(AgileSprint {
                     id: s.id,
@@ -12868,10 +13122,11 @@ impl AtlassianClient {
             start_at += page_count;
         }
 
-        let total = all_sprints.len() as u32;
+        let (total, has_more) = listing_count(all_sprints.len(), reached_limit, reported);
         Ok(AgileSprintList {
             sprints: all_sprints,
             total,
+            has_more,
         })
     }
 
@@ -14461,10 +14716,13 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_projects = Vec::new();
         let mut start_at: u32 = 0;
+        let mut reported = None;
+        let mut reached_limit = false;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_projects.len() as u32);
             if remaining == 0 {
+                reached_limit = true;
                 break;
             }
             let page_size = remaining.min(PAGE_SIZE);
@@ -14483,6 +14741,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.values.len() as u32;
+            reported = resp.total.or(reported);
             for p in resp.values {
                 all_projects.push(JiraProject {
                     id: p.id,
@@ -14499,10 +14758,11 @@ impl AtlassianClient {
             start_at += page_count;
         }
 
-        let total = all_projects.len() as u32;
+        let (total, has_more) = listing_count(all_projects.len(), reached_limit, reported);
         Ok(JiraProjectList {
             projects: all_projects,
             total,
+            has_more,
         })
     }
 

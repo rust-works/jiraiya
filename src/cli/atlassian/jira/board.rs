@@ -449,12 +449,8 @@ fn print_boards(result: &AgileBoardList) {
         );
     }
 
-    if result.total > result.boards.len() as u32 {
-        println!(
-            "\nShowing {} of {} boards.",
-            result.boards.len(),
-            result.total
-        );
+    if let Some(note) = result.truncation_note() {
+        println!("\n{note}");
     }
 }
 
@@ -504,6 +500,7 @@ mod tests {
         let result = AgileBoardList {
             boards: vec![],
             total: 0,
+            has_more: false,
         };
         print_boards(&result);
     }
@@ -516,6 +513,7 @@ mod tests {
                 sample_board(2, "Kanban", "kanban", None),
             ],
             total: 2,
+            has_more: false,
         };
         print_boards(&result);
     }
@@ -525,6 +523,7 @@ mod tests {
         let result = AgileBoardList {
             boards: vec![sample_board(1, "Board", "scrum", Some("PROJ"))],
             total: 100,
+            has_more: true,
         };
         print_boards(&result);
     }

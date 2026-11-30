@@ -505,12 +505,8 @@ fn print_sprints(result: &AgileSprintList) {
         );
     }
 
-    if result.total > result.sprints.len() as u32 {
-        println!(
-            "\nShowing {} of {} sprints.",
-            result.sprints.len(),
-            result.total
-        );
+    if let Some(note) = result.truncation_note() {
+        println!("\n{note}");
     }
 }
 
@@ -596,6 +592,7 @@ mod tests {
         let result = AgileSprintList {
             sprints: vec![],
             total: 0,
+            has_more: false,
         };
         print_sprints(&result);
     }
@@ -615,6 +612,7 @@ mod tests {
                 sample_sprint(11, "Sprint 2", "active", Some("2026-03-15"), None, None),
             ],
             total: 2,
+            has_more: false,
         };
         print_sprints(&result);
     }
@@ -624,6 +622,7 @@ mod tests {
         let result = AgileSprintList {
             sprints: vec![sample_sprint(10, "Sprint 1", "active", None, None, None)],
             total: 50,
+            has_more: true,
         };
         print_sprints(&result);
     }

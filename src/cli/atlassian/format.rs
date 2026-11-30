@@ -440,6 +440,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "B1"), sample_board(2, "B2")],
             total: 2,
+            has_more: false,
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 2);
@@ -452,6 +453,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![],
             total: 0,
+            has_more: false,
         };
         assert_eq!(jsonl_string(&list), "");
     }
@@ -461,6 +463,7 @@ mod tests {
         let list = AgileSprintList {
             sprints: vec![sample_sprint(1, "Sprint 1")],
             total: 1,
+            has_more: false,
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 1);
@@ -515,6 +518,7 @@ mod tests {
         let list = JiraProjectList {
             projects: vec![sample_project("P")],
             total: 1,
+            has_more: false,
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 1);
@@ -801,6 +805,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "b")],
             total: 1,
+            has_more: false,
         };
         assert!(output_as(&list, &OutputFormat::Jsonl).unwrap());
     }
@@ -810,6 +815,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "b1"), sample_board(2, "b2")],
             total: 2,
+            has_more: false,
         };
         let mut buf = Vec::new();
         let wrote = write_output(&list, &OutputFormat::Jsonl, &mut buf).unwrap();
@@ -825,6 +831,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![sample_board(1, "b1")],
             total: 42,
+            has_more: false,
         };
         let mut buf = Vec::new();
         write_output(&list, &OutputFormat::Json, &mut buf).unwrap();
@@ -837,6 +844,7 @@ mod tests {
         let list = AgileBoardList {
             boards: vec![],
             total: 0,
+            has_more: false,
         };
         let mut buf = Vec::new();
         write_output(&list, &OutputFormat::Yaml, &mut buf).unwrap();
