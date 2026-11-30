@@ -986,8 +986,10 @@ trashed: rename that page first. `--dry-run` makes the same checks (see
 `restore --version` restores an earlier version of a published page on the
 server. Confluence makes a new version holding that version's body exactly,
 with `--message` as its version message. The current title is kept unless
-`--restore-title` is given. `confluence history` lists the versions. Restore a
-trashed page from the trash before restoring one of its versions.
+`--restore-title` is given, which is refused when another page of the space
+holds the version's title now: Confluence would restore it anyway and leave
+two pages with the same title. `confluence history` lists the versions. Restore
+a trashed page from the trash before restoring one of its versions.
 
 Each command reads the page first. `--dry-run` says what it would do, and
 `--force` skips the question.

@@ -29,7 +29,8 @@ pub struct RestoreCommand {
     #[arg(long, requires = "version")]
     pub message: Option<String>,
 
-    /// Also restores the title the version had (with `--version`).
+    /// Also restores the title the version had (with `--version`). Refused
+    /// when another page of the space holds that title now.
     #[arg(long, requires = "version")]
     pub restore_title: bool,
 
@@ -38,7 +39,8 @@ pub struct RestoreCommand {
     pub force: bool,
 
     /// Prints what would be restored without restoring it. Reads the page,
-    /// and for a restore from the trash looks its title up in the space.
+    /// and looks up in the space the title a restore from the trash or
+    /// `--restore-title` brings back.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -99,11 +101,11 @@ impl RestoreCommand {
                 self.restore_title,
             )
             .await?;
-        let title = if self.restore_title {
-            " and its title"
-        } else {
-            ""
-        };
+        let title = restore
+            .restored_title
+            .as_ref()
+            .map(|title| format!(" and its title {title:?}"))
+            .unwrap_or_default();
         let what = format!(
             "version {version}{title} of page {} ({}), now at version {}",
             self.id, restore.title, restore.current_version
@@ -261,7 +263,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Restored version 2 and its title of page 12345 as version 5.\n"
+            "Restored version 2 and its title \"Plan\" of page 12345 as version 5.\n"
         );
         assert_eq!(
             sent(&server, "POST").await,
@@ -270,6 +272,57 @@ mod tests {
                 "params": {"versionNumber": 2, "message": "Roll back", "restoreTitle": true}
             })]
         );
+    }
+
+    #[tokio::test]
+    async fn a_version_whose_title_was_taken_is_refused_even_in_a_dry_run() {
+        for dry_run in [true, false] {
+            let (server, api) = setup_with(
+                "current",
+                serde_json::json!([{"id": "555", "title": "old", "status": "current"}]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("version", "2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Old", "status": "historical", "spaceId": "1",
+                    "version": {"number": 2}
+                })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let mut cmd = command(Some(2));
+            cmd.restore_title = true;
+            cmd.dry_run = dry_run;
+            let (result, out) = run(&api, cmd, b"").await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "Version 2 of page 12345 was not restored: its title \"Old\" is taken in \
+                     space ENG: page 555"
+                ),
+                "{error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(sent(&server, "POST").await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_version_restore_names_the_title_it_restores() {
+        let (server, api) = setup("current").await;
+        let mut cmd = command(Some(3));
+        cmd.restore_title = true;
+        cmd.dry_run = true;
+        let (result, out) = run(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would restore version 3 and its title \"Plan\" of page 12345 (Plan), now at \
+             version 4.\n"
+        );
+        assert!(sent(&server, "POST").await.is_empty());
     }
 
     #[tokio::test]

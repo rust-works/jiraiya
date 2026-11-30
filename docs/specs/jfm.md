@@ -193,6 +193,14 @@ mention the title, so jiraiya checks both first:
   `confluence publish` and `confluence restore` (without `--version`), and
   their MCP tools, look the title up first, dry run included, and name the
   page that holds it. Rename the draft, or the page that took the title, first.
+  Restoring an old version with its title (`confluence restore --version N
+  --restore-title`, MCP `restore_title: true`) can bring back a title another
+  page has taken since. Confluence does not refuse that: it restores the
+  title, leaving two pages of the space with the same title, a state its other
+  writes refuse to reach. jiraiya reads the title the version had and, when it
+  differs from the current one, looks it up first in the same way, dry run
+  included. Rename the page that took the title first, or restore the version
+  without its title.
 - **Blog posts, one title a day.** A space holds one blog post per title on
   each publication date, among its current blog posts, compared without letter
   case or surrounding space. A blog post may take the title of one published
@@ -206,12 +214,16 @@ mention the title, so jiraiya checks both first:
   might be wrong would refuse a post Confluence accepts, the create does not
   check the title when the date is uncertain: the site's time zone cannot be
   read or is not known, the user's own zone (from their profile, when it names
-  one) gives another date, or it is within 5 minutes of midnight. Its dry run
-  then says the title was not checked, and why.
-  The date rule was confirmed on a site whose time zone and user's time zone
-  were the same, so whether Confluence dates a post in the site's zone or the
-  user's is not settled; checking both zones keeps that from causing a false
-  refusal.
+  one) gives another date or is not known to jiraiya, or it is within 5 minutes
+  of midnight. Its dry run then says the title was not checked, and why. A
+  profile that names no zone, or that cannot be read, leaves the site's zone
+  alone to date the post.
+  **Unverified:** the date rule was confirmed on a site whose time zone and
+  user's time zone were the same, so whether Confluence dates a post in the
+  site's zone or the user's is not settled. Settling it needs a user whose
+  zone differs from the site's. Checking both zones, and not checking when the
+  user's zone is unknown, keeps that from causing a false refusal, except when
+  the profile cannot be read.
 
 #### Drafts and Trashed Pages
 
