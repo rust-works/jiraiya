@@ -12,8 +12,9 @@ use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome}
 
 /// Publishes a Confluence draft that has never been published, as version 1.
 ///
-/// A published page is refused: publish its unpublished changes in the
-/// Confluence editor, as the draft the API returns for it can be out of date.
+/// A published page is refused: the API cannot publish its unpublished
+/// changes. Publish them in the Confluence editor after checking them there, as
+/// a change made through the API can leave the editor's draft out of date.
 #[derive(Parser)]
 pub struct PublishCommand {
     /// Confluence page ID (e.g., 12345678).

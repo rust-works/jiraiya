@@ -2578,8 +2578,9 @@ impl JiraiyaServer {
         description = "Publish a Confluence draft that has never been published (one created \
                        with `status: draft`) as version 1 of the page. `confluence_write` never \
                        publishes: it updates a draft as a draft. A published page is refused: \
-                       its unpublished changes must be published in the Confluence editor, as \
-                       the draft the API returns for it can be out of date. A trashed or \
+                       the API cannot publish its unpublished changes. They must be published \
+                       in the Confluence editor after checking them there, as a change made \
+                       through the API can leave the editor's draft out of date. A trashed or \
                        archived page is refused too, and so is a draft whose title another \
                        current or archived page of the space holds. Set `dry_run: true` to read \
                        the page, check its title and return the request that would be sent \
