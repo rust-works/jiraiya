@@ -5,9 +5,9 @@ use std::sync::Arc;
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     model::{
-        CallToolResponse, Implementation, ListResourceTemplatesResult, ListResourcesResult,
-        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-        ServerCapabilities, ServerConfig,
+        CallToolResponse, ContentBlock as Content, Implementation, ListResourceTemplatesResult,
+        ListResourcesResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        ReadResourceResponse, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool_handler, ErrorData as McpError, RoleServer, ServerHandler,
@@ -15,6 +15,7 @@ use rmcp::{
 
 use super::catalogue_cache::CatalogueCache;
 use super::resources;
+use crate::atlassian::warnings;
 use crate::request_log;
 
 /// The jiraiya MCP server.
@@ -68,6 +69,10 @@ impl ServerHandler for JiraiyaServer {
     /// (`source = mcp`, the tool name) around the dispatch so any HTTP the tool
     /// issues correlates to it, and appending one invocation record per call.
     ///
+    /// The warnings the call reports about content it drops (see
+    /// [`warnings`]) are returned in band, after the tool's own content: the client
+    /// cannot see the server's stderr.
+    ///
     /// Mirrors the dispatch the `#[tool_handler]` macro would otherwise
     /// generate; defining it here makes the macro skip its own `call_tool`.
     async fn call_tool(
@@ -81,7 +86,8 @@ impl ServerHandler for JiraiyaServer {
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
                 let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                let result = self.tool_router.call(tcc).await;
+                let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
+                let result = with_warnings(result, &reported);
                 let (exit_code, error) = match &result {
                     Ok(_) => (0, None),
                     Err(e) => (1, Some(e.to_string())),
@@ -156,10 +162,93 @@ impl ServerHandler for JiraiyaServer {
     }
 }
 
+/// Adds the `warnings` a tool call reported to its result: a last content
+/// block holding a YAML `warnings:` list, after the tool's own content, which
+/// is left as it is. A failed call carries them at the end of its message.
+fn with_warnings(
+    result: Result<CallToolResponse, McpError>,
+    warnings: &[String],
+) -> Result<CallToolResponse, McpError> {
+    if warnings.is_empty() {
+        return result;
+    }
+    let block = warnings_block(warnings);
+    match result {
+        Ok(CallToolResponse::Complete(mut done)) => {
+            done.content.push(Content::text(block));
+            Ok(CallToolResponse::Complete(done))
+        }
+        Ok(other) => Ok(other),
+        Err(mut err) => {
+            err.message = format!("{}\n\n{block}", err.message.trim_end()).into();
+            Err(err)
+        }
+    }
+}
+
+/// `warnings` as a YAML document with one key, `warnings`. Each is written as
+/// a double-quoted string, which YAML reads as JSON does.
+fn warnings_block(warnings: &[String]) -> String {
+    let mut block = String::from("warnings:\n");
+    for warning in warnings {
+        block.push_str(&format!(
+            "- {}\n",
+            serde_json::Value::from(warning.as_str())
+        ));
+    }
+    block
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warnings_follow_the_tools_own_content() {
+        let result: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
+            rmcp::model::CallToolResult::success(vec![Content::text("{\"a\": 1}")]),
+        ));
+        let warnings = ["An image has no title, so \"t\" is dropped".to_string()];
+        let Ok(CallToolResponse::Complete(done)) = with_warnings(result, &warnings) else {
+            panic!("expected a complete result");
+        };
+        let texts: Vec<&str> = done
+            .content
+            .iter()
+            .map(|block| block.as_text().unwrap().text.as_str())
+            .collect();
+        assert_eq!(texts[0], "{\"a\": 1}");
+        let parsed: serde_norway::Value = serde_norway::from_str(texts[1]).unwrap();
+        assert_eq!(
+            parsed["warnings"][0].as_str(),
+            Some("An image has no title, so \"t\" is dropped")
+        );
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_call_carries_its_warnings_in_the_message() {
+        let result = Err(McpError::internal_error("validation failed\n", None));
+        let err = with_warnings(result, &["dropped x".to_string()]).unwrap_err();
+        assert_eq!(
+            err.message,
+            "validation failed\n\nwarnings:\n- \"dropped x\"\n"
+        );
+    }
+
+    #[test]
+    fn without_warnings_a_result_is_unchanged() {
+        let ok: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
+            rmcp::model::CallToolResult::success(vec![Content::text("x")]),
+        ));
+        let Ok(CallToolResponse::Complete(done)) = with_warnings(ok, &[]) else {
+            panic!("expected a complete result");
+        };
+        assert_eq!(done.content.len(), 1);
+        let err = with_warnings(Err(McpError::internal_error("e", None)), &[]).unwrap_err();
+        assert_eq!(err.message, "e");
+    }
 
     #[test]
     fn server_info_advertises_tools_and_resources_capability() {

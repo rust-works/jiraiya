@@ -45,6 +45,30 @@ fn binary_help_flag_succeeds() {
 }
 
 #[test]
+fn binary_prints_conversion_warnings_as_warning_lines() {
+    // Issue #162: what a conversion drops is a plain `warning:` line on
+    // stderr, not a log record, and stdout holds only the document.
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.md");
+    std::fs::write(&input, "![a](https://example.com/a.png \"img title\")\n").unwrap();
+    let output = jiraiya_unlogged()
+        .env_remove("RUST_LOG")
+        .args(["convert", "to-adf", "--compact"])
+        .arg(&input)
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        "warning: An image has no title in ADF, so \"img title\" is dropped from the image \
+         https://example.com/a.png\n"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("{\"version\":1"), "{stdout}");
+}
+
+#[test]
 fn binary_version_flag_succeeds() {
     let output = jiraiya_unlogged()
         .arg("--version")

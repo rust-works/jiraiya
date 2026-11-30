@@ -870,6 +870,68 @@ async fn atlassian_convert_to_adf_roundtrip() -> Result<()> {
     Ok(())
 }
 
+/// The text of each content block of a tool result, in order.
+fn block_texts(result: &rmcp::model::CallToolResult) -> Vec<String> {
+    result
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(t) => t.text.clone(),
+            other => panic!("expected text content: {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn atlassian_convert_returns_conversion_warnings_after_the_document() -> Result<()> {
+    // Issue #162: the warning reaches the client, and the JSON stays as it was.
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({
+                    "content": "![a](https://example.com/a.png \"img title\")",
+                    "direction": "to-adf",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let doc: serde_json::Value = serde_json::from_str(&texts[0])?;
+    assert_eq!(doc["type"], "doc");
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    assert_eq!(
+        warnings["warnings"][0].as_str(),
+        Some(
+            "An image has no title in ADF, so \"img title\" is dropped from the image \
+             https://example.com/a.png"
+        ),
+        "{texts:?}"
+    );
+
+    // Without anything dropped, the result is the document alone.
+    let plain = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({"content": "Body", "direction": "to-adf"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await?;
+    assert_eq!(block_texts(&plain).len(), 1);
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
