@@ -134,7 +134,19 @@ pub fn load_credentials_with_instance(
     let settings = Settings::load_or_warn_default();
     let env = settings.env_source();
 
-    load_credentials_from(&env, env.active_profile(), instance_override)
+    let loaded = load_credentials_from(&env, env.active_profile(), instance_override);
+    // The CLI refuses an unknown profile before any command runs, but the MCP
+    // server does not: rather than suggest a login that would create a
+    // misspelt profile, say that it does not exist.
+    if let (Err(e), Some(profile)) = (&loaded, env.active_profile()) {
+        if matches!(
+            e.downcast_ref(),
+            Some(AtlassianError::CredentialsNotFound { .. })
+        ) {
+            settings.validate_profile(profile)?;
+        }
+    }
+    loaded
 }
 
 /// Resolves credentials through an injected layered environment source.
@@ -1605,6 +1617,29 @@ mod tests {
                  `jiraiya auth login`"
             )
         );
+        drop(guard);
+    }
+
+    #[test]
+    fn an_unknown_profile_is_named_instead_of_a_login_for_it() {
+        let guard = EnvGuard::take();
+        let dir = with_empty_home(&guard);
+        let jiraiya_dir = dir.path().join(".jiraiya");
+        fs::create_dir_all(&jiraiya_dir).unwrap();
+        fs::write(
+            jiraiya_dir.join("settings.json"),
+            r#"{"profiles":{"work":{"env":{}}}}"#,
+        )
+        .unwrap();
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "wrok");
+        let msg = load_credentials().unwrap_err().to_string();
+        assert_eq!(msg, "unknown profile 'wrok'; known profiles: work");
+
+        // Credentials from the process environment still load: only the
+        // missing-credentials error consults the profile list.
+        std::env::set_var(ATLASSIAN_INSTANCE_URL, "https://example.atlassian.net");
+        std::env::set_var(ATLASSIAN_PAT, "pat");
+        assert!(load_credentials().is_ok());
         drop(guard);
     }
 }
