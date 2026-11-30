@@ -176,7 +176,7 @@ impl CreateCommand {
             self.r#type.as_deref(),
             overrides,
         )?;
-        print_warnings(&resolved.warning_lines());
+        print_warnings(&resolved.warnings());
         Ok(resolved)
     }
 
@@ -219,10 +219,10 @@ impl CreateCommand {
     }
 }
 
-/// Prints warning lines to standard error.
-fn print_warnings(lines: &[String]) {
-    for line in lines {
-        eprintln!("{line}");
+/// Prints each warning to standard error as a `warning: …` line.
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
     }
 }
 

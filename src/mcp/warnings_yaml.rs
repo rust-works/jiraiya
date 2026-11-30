@@ -1,0 +1,141 @@
+//! Warnings as a YAML `warnings:` list, in the shape every MCP result uses.
+//!
+//! The server returns the warnings a call reports through
+//! [`crate::atlassian::warnings`] as a content block of their own
+//! ([`warnings_block`]). A tool whose result is a YAML document, such as a
+//! dry-run preview, carries its own warnings inside that document instead
+//! ([`with_warnings`]), so the result still parses as one YAML document
+//! (issue #340).
+
+/// The most warnings a result lists; a last entry counts the rest.
+const MAX_WARNINGS: usize = 50;
+
+/// `warnings` as a YAML document with one key, `warnings`, listing at most
+/// [`MAX_WARNINGS`] of them. Each is a double-quoted YAML string.
+pub(super) fn warnings_block(warnings: &[String]) -> String {
+    let mut block = String::from("warnings:\n");
+    for warning in warnings.iter().take(MAX_WARNINGS) {
+        block.push_str(&format!("- {}\n", yaml_quoted(warning)));
+    }
+    if warnings.len() > MAX_WARNINGS {
+        let more = format!("and {} more warnings", warnings.len() - MAX_WARNINGS);
+        block.push_str(&format!("- {}\n", yaml_quoted(&more)));
+    }
+    block
+}
+
+/// Adds `warnings` to `yaml`, a YAML mapping without a `warnings` key, as a
+/// first key, `warnings`, listing them (see [`warnings_block`]). They come
+/// first so they are seen first, and so the response size cap, which cuts the
+/// end of a long result, leaves them. Without warnings, `yaml` is returned as
+/// it is.
+pub(super) fn with_warnings(warnings: &[String], yaml: String) -> String {
+    if warnings.is_empty() {
+        return yaml;
+    }
+    warnings_block(warnings) + &yaml
+}
+
+/// `text` as a double-quoted YAML scalar. A line break, a control character,
+/// a line or paragraph separator and a non-character are escaped, since YAML
+/// folds the first and does not allow the others in a scalar.
+fn yaml_quoted(text: &str) -> String {
+    let mut quoted = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                ) =>
+            {
+                quoted.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Parses `text` as one YAML document, returning it with the strings of its
+/// `warnings` list (none when it has no such key). Panics when `text` is not
+/// YAML, or `warnings` is not a list of strings.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(crate) fn parse_with_warnings(text: &str) -> (serde_norway::Value, Vec<String>) {
+    let parsed: serde_norway::Value = serde_norway::from_str(text)
+        .unwrap_or_else(|err| panic!("not one YAML document ({err}):\n{text}"));
+    let warnings = parsed.get("warnings").map_or_else(Vec::new, |listed| {
+        listed
+            .as_sequence()
+            .expect("`warnings` is a list")
+            .iter()
+            .map(|warning| warning.as_str().expect("a warning is a string").to_string())
+            .collect()
+    });
+    (parsed, warnings)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_warning_reads_back_as_written() {
+        let odd = "a \"quote\", a \\ backslash, a\nline, a\ttab, \u{85}, \u{2028}, \u{feff}, \u{ffff}, \u{1}, é";
+        let block = warnings_block(&[odd.to_string(), "plain".to_string()]);
+        let parsed: serde_norway::Value = serde_norway::from_str(&block).unwrap();
+        assert_eq!(parsed["warnings"][0].as_str(), Some(odd), "{block}");
+        assert_eq!(parsed["warnings"][1].as_str(), Some("plain"), "{block}");
+        assert_eq!(block.lines().count(), 3, "{block}");
+    }
+
+    #[test]
+    fn a_long_list_of_warnings_is_cut_short() {
+        let many: Vec<String> = (0..MAX_WARNINGS + 7).map(|i| format!("w{i}")).collect();
+        let parsed: serde_norway::Value = serde_norway::from_str(&warnings_block(&many)).unwrap();
+        let listed = parsed["warnings"].as_sequence().unwrap();
+        assert_eq!(listed.len(), MAX_WARNINGS + 1);
+        assert_eq!(listed[MAX_WARNINGS].as_str(), Some("and 7 more warnings"));
+        let exact: Vec<String> = many[..MAX_WARNINGS].to_vec();
+        assert!(!warnings_block(&exact).contains("more warnings"));
+    }
+
+    #[test]
+    fn without_warnings_the_yaml_is_unchanged() {
+        assert_eq!(with_warnings(&[], "a: 1\n".to_string()), "a: 1\n");
+        let (parsed, warnings) = parse_with_warnings("a: 1\n");
+        assert_eq!(parsed["a"].as_u64(), Some(1));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn warnings_join_the_yaml_document_as_its_first_key() {
+        let warnings = [
+            "the page was not read (HTTP 401: unauthorized); only the input was checked"
+                .to_string(),
+            "the link \"a: b\" # c points to 'nowhere'".to_string(),
+            "warning: a third".to_string(),
+        ];
+        let yaml = serde_norway::to_string(&serde_json::json!({
+            "dry_run": true,
+            "method": "PUT",
+            "path": "/wiki/api/v2/pages/123",
+            "body": {"title": "T: #1"},
+        }))
+        .unwrap();
+
+        let text = with_warnings(&warnings, yaml);
+
+        assert!(text.starts_with("warnings:\n"), "{text}");
+        let (parsed, listed) = parse_with_warnings(&text);
+        assert_eq!(listed, warnings);
+        assert_eq!(parsed["dry_run"].as_bool(), Some(true), "{text}");
+        assert_eq!(parsed["method"].as_str(), Some("PUT"), "{text}");
+        assert_eq!(parsed["body"]["title"].as_str(), Some("T: #1"), "{text}");
+    }
+}

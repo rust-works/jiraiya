@@ -45,13 +45,18 @@ pub struct ShadowedField {
 }
 
 impl ShadowedField {
-    /// One-line warning, suitable for stderr (CLI) or in-band prepending (MCP,
-    /// where stderr is not visible to the caller).
-    pub fn warning_line(&self) -> String {
+    /// The warning, without a `warning: ` prefix.
+    pub fn message(&self) -> String {
         format!(
-            "warning: frontmatter `{}` (\"{}\") was overridden by an explicit `{}` argument (\"{}\")",
+            "frontmatter `{}` (\"{}\") was overridden by an explicit `{}` argument (\"{}\")",
             self.field, self.frontmatter_value, self.field, self.override_value
         )
+    }
+
+    /// One-line warning, suitable for stderr (CLI) or in-band prepending to a
+    /// plain-text result (MCP, where stderr is not visible to the caller).
+    pub fn warning_line(&self) -> String {
+        format!("warning: {}", self.message())
     }
 }
 
@@ -80,18 +85,13 @@ fn resolve_override(
     }
 }
 
-/// Prepends one warning line per shadowed field to `body`, for in-band (MCP)
-/// surfacing. Returns `body` unchanged when nothing was shadowed.
+/// Prepends one warning line per shadowed field to `body`, a plain-text
+/// result, for in-band (MCP) surfacing. Returns `body` unchanged when nothing
+/// was shadowed.
 pub fn prepend_warnings(shadowed: &[ShadowedField], body: String) -> String {
-    let lines: Vec<String> = shadowed.iter().map(ShadowedField::warning_line).collect();
-    prepend_lines(&lines, body)
-}
-
-/// Prepends `lines` to `body`, one per line.
-pub fn prepend_lines(lines: &[String], body: String) -> String {
     let mut out = String::new();
-    for line in lines {
-        out.push_str(line);
+    for field in shadowed {
+        out.push_str(&field.warning_line());
         out.push('\n');
     }
     out.push_str(&body);
@@ -176,13 +176,14 @@ impl ResolvedJiraCreate {
             || !self.set_fields.is_empty()
     }
 
-    /// One line for each part of the document that will not be applied, as far
-    /// as can be told without reading the site.
-    pub fn warning_lines(&self) -> Vec<String> {
+    /// One warning, without a `warning: ` prefix, for each part of the
+    /// document that will not be applied, as far as can be told without
+    /// reading the site.
+    pub fn warnings(&self) -> Vec<String> {
         self.shadowed
             .iter()
-            .map(ShadowedField::warning_line)
-            .chain(self.notices.iter().map(|notice| warning(notice)))
+            .map(ShadowedField::message)
+            .chain(self.notices.iter().cloned())
             .collect()
     }
 }
@@ -218,11 +219,6 @@ pub fn summary_field(fields: &BTreeMap<String, serde_json::Value>) -> Result<boo
         }
         Some(_) => Ok(true),
     }
-}
-
-/// A notice as a warning line.
-fn warning(notice: &str) -> String {
-    format!("warning: {notice}")
 }
 
 /// Reads the frontmatter of a document a new issue is created from, rejecting
@@ -431,7 +427,8 @@ async fn read_create_screen(
 pub struct CreateFields {
     /// API values keyed by field ID.
     pub fields: BTreeMap<String, serde_json::Value>,
-    /// Parts of the document that will not be applied, as warning lines.
+    /// Parts of the document that will not be applied, one warning each,
+    /// without a `warning: ` prefix.
     pub warnings: Vec<String>,
 }
 
@@ -503,10 +500,10 @@ pub async fn plan_create_fields(
             plan.fields
                 .insert("parent".to_string(), serde_json::json!({ "key": parent }));
         } else {
-            plan.warnings.push(warning(&format!(
+            plan.warnings.push(format!(
                 "`parent` is not set, as the create screen of {} {} does not have it",
                 create.project, create.issue_type
-            )));
+            ));
         }
     }
     if let Some(assignee) = &create.assignee {
@@ -541,9 +538,9 @@ pub async fn plan_create_fields(
 impl CreateFields {
     /// Notes that a document value lost to an explicit one.
     fn overridden(&mut self, name: &str) {
-        self.warnings.push(warning(&format!(
+        self.warnings.push(format!(
             "the document's `{name}` was not applied: an explicitly supplied value overrides it"
-        )));
+        ));
     }
 
     /// Adds a document value, unless another already sets its field.
@@ -677,18 +674,18 @@ async fn plan_document_custom_fields(
     }
 
     if !off_screen.is_empty() {
-        plan.warnings.push(warning(&format!(
+        plan.warnings.push(format!(
             "not set, as the create screen of {} {} does not have them: {}",
             create.project,
             create.issue_type,
             quoted(&off_screen)
-        )));
+        ));
     }
     if !unsupported.is_empty() {
-        plan.warnings.push(warning(&format!(
+        plan.warnings.push(format!(
             "not set, as a document cannot set fields of their types: {}",
             quoted(&unsupported)
-        )));
+        ));
     }
     Ok(())
 }
@@ -1592,6 +1589,21 @@ mod tests {
         assert_eq!(prepend_warnings(&[], "body".to_string()), "body");
     }
 
+    #[test]
+    fn prepend_warnings_puts_one_line_per_field_before_the_body() {
+        let shadowed = ShadowedField {
+            field: "title",
+            frontmatter_value: "A".to_string(),
+            override_value: "B".to_string(),
+        };
+        assert_eq!(
+            prepend_warnings(&[shadowed.clone(), shadowed], "12345".to_string()),
+            "warning: frontmatter `title` (\"A\") was overridden by an explicit `title` \
+             argument (\"B\")\nwarning: frontmatter `title` (\"A\") was overridden by an \
+             explicit `title` argument (\"B\")\n12345"
+        );
+    }
+
     // ── frontmatter handled as `jira write` handles it ──────────────
 
     fn resolve(frontmatter: &str) -> Result<ResolvedJiraCreate> {
@@ -1605,7 +1617,7 @@ mod tests {
         assert_eq!(r.priority.as_deref(), Some("Major"));
         assert_eq!(r.assignee.as_deref(), Some("Alice"));
         assert!(r.needs_lookup());
-        assert!(r.warning_lines().is_empty());
+        assert!(r.warnings().is_empty());
         assert_eq!(
             offline_create_fields(&r)["priority"],
             serde_json::json!({"name": "Major"})
@@ -1623,16 +1635,16 @@ mod tests {
         assert_eq!(r.issue_type, "Task");
         assert!(r.labels.is_empty());
         assert!(!r.needs_lookup());
-        assert!(r.warning_lines().is_empty());
+        assert!(r.warnings().is_empty());
     }
 
     #[test]
     fn jira_create_notes_what_it_cannot_set() {
         let r = resolve("key: PROJ-9\nstatus: Done\n").unwrap();
-        let lines = r.warning_lines();
+        let lines = r.warnings();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
-            lines[0].starts_with("warning: `key: PROJ-9` is not applied"),
+            lines[0].starts_with("`key: PROJ-9` is not applied"),
             "{lines:?}"
         );
         assert!(
@@ -1762,9 +1774,9 @@ mod tests {
         assert_eq!(
             plan.warnings,
             [
-                "warning: not set, as the create screen of PROJ Task does not have them: \
+                "not set, as the create screen of PROJ Task does not have them: \
                  `Comment`, `Created`",
-                "warning: not set, as a document cannot set fields of their types: \
+                "not set, as a document cannot set fields of their types: \
                  `Attachment`, `Reporter`",
             ]
         );
@@ -1931,7 +1943,7 @@ mod tests {
         );
         assert_eq!(
             plan.warnings,
-            ["warning: `parent` is not set, as the create screen of PROJ Task does not have it"]
+            ["`parent` is not set, as the create screen of PROJ Task does not have it"]
         );
     }
 
@@ -2088,8 +2100,8 @@ mod tests {
         assert_eq!(
             plan.warnings,
             [
-                "warning: the document's `summary` was not applied: an explicitly supplied value \
-              overrides it"
+                "the document's `summary` was not applied: an explicitly supplied value overrides \
+                 it"
             ]
         );
         let create = resolve("").unwrap();
