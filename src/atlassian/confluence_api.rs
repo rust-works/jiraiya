@@ -284,12 +284,45 @@ fn blog_title_taken(
     holder: &ConfluenceDatedBlogPost,
 ) -> anyhow::Error {
     anyhow::anyhow!(
-        "The title {title:?} is taken in space {space_key} on {date}: blog post {} of that date \
-         is titled {:?}, and Confluence allows one blog post per title a day in a space, \
-         ignoring case. Choose another title",
-        holder.id,
-        holder.title
+        "The title {title:?} {}. Choose another title",
+        blog_held_by(space_key, date, holder)
     )
+}
+
+/// Why a title blog post `holder`, published on `date`, has in space
+/// `space_key` cannot be taken by another blog post of that date, completing
+/// "the title ...".
+fn blog_held_by(
+    space_key: &str,
+    date: jiff::civil::Date,
+    holder: &ConfluenceDatedBlogPost,
+) -> String {
+    format!(
+        "is taken in space {space_key} on {date}: blog post {} of that date is titled {:?}, and \
+         Confluence allows one blog post per title a day in a space, ignoring case",
+        holder.id, holder.title
+    )
+}
+
+/// The content a title must be free among for a page or blog post to become
+/// current.
+#[derive(Debug)]
+enum TitleScope {
+    /// The current and archived pages of the space.
+    Pages,
+    /// The current blog posts of the space published on a date, or why that
+    /// date could not be told.
+    BlogPosts(Result<jiff::civil::Date, String>),
+}
+
+impl TitleScope {
+    /// The blog posts of the date in the web link of blog post `post`.
+    fn of_link(post: &ConfluencePageResponse) -> Self {
+        Self::BlogPosts(
+            post.link_date()
+                .ok_or_else(|| "the blog post's web link carries no date".to_string()),
+        )
+    }
 }
 
 /// The content types of the page tree, each with the v2 collection serving it.
@@ -1407,16 +1440,66 @@ impl ConfluenceApi {
         let Some(holder) = self.title_holder(space_id, title, Some(id)).await? else {
             return Ok(());
         };
-        // The key only words the error, so a failed lookup must not hide it.
-        let space_key = self
-            .resolve_space_key(space_id)
-            .await
-            .inspect_err(|err| debug!(error = %err, "The space key is not known"))
-            .unwrap_or_else(|_| format!("with ID {space_id}"));
+        let space_key = self.space_key_for_message(space_id).await;
         anyhow::bail!(
             "{refusal}: its title {title:?} {}. {remedy}",
             held_by(&space_key, &holder)
         )
+    }
+
+    /// [`Self::check_title_free`] for a page or blog post: fails when
+    /// `title`, which content `id` of space `space_id` would take on becoming
+    /// current, is held by other content in `scope`. `refusal` begins the
+    /// error, and `remedy` ends it.
+    ///
+    /// Returns why the title was not checked, when it is a blog post's whose
+    /// date could not be told.
+    async fn check_title_free_in(
+        &self,
+        scope: TitleScope,
+        id: &str,
+        space_id: &str,
+        title: &str,
+        refusal: &str,
+        remedy: &str,
+    ) -> Result<Option<String>> {
+        let date = match scope {
+            TitleScope::Pages => {
+                self.check_title_free(id, space_id, title, refusal, remedy)
+                    .await?;
+                return Ok(None);
+            }
+            TitleScope::BlogPosts(Ok(date)) => date,
+            TitleScope::BlogPosts(Err(reason)) => {
+                debug!(%reason, "The blog post's title was not checked");
+                let space_key = self.space_key_for_message(space_id).await;
+                return Ok(Some(format!(
+                    "the title was not checked against the blog posts of space {space_key}: \
+                     {reason}. A space holds one blog post per title a day"
+                )));
+            }
+        };
+        let Some(holder) = self
+            .blog_title_holder(space_id, title, date, Some(id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let space_key = self.space_key_for_message(space_id).await;
+        anyhow::bail!(
+            "{refusal}: its title {title:?} {}. {remedy}",
+            blog_held_by(&space_key, date, &holder)
+        )
+    }
+
+    /// The key of space `space_id` for a message, or `with ID {space_id}`
+    /// when it cannot be read: the key only words a message, so a failed
+    /// lookup must not hide it.
+    async fn space_key_for_message(&self, space_id: &str) -> String {
+        self.resolve_space_key(space_id)
+            .await
+            .inspect_err(|err| debug!(error = %err, "The space key is not known"))
+            .unwrap_or_else(|_| format!("with ID {space_id}"))
     }
 
     /// The page of space `space_id`, other than `except`, that holds `title`.
@@ -2477,18 +2560,23 @@ impl ConfluenceApi {
         self.send_removal(content_type, id, removal).await
     }
 
-    /// Fetches page `id` as the v2 API reports it, with `query` (such as
-    /// `?body-format=atlas_doc_format`) appended.
-    async fn fetch_page(&self, id: &str, query: &str) -> Result<ConfluencePageResponse> {
-        let url = format!("{}{query}", self.page_url(id)?);
+    /// Fetches page or blog post `id` as the v2 API reports it, with `query`
+    /// (such as `?body-format=atlas_doc_format`) appended.
+    async fn fetch_content(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        query: &str,
+    ) -> Result<ConfluencePageResponse> {
+        let url = format!("{}{query}", self.content_v2_url(content_type, id)?);
         let response = self
             .client
             .get_json(&url)
             .await
-            .context("Failed to fetch Confluence page")?;
+            .with_context(|| format!("Failed to fetch Confluence {content_type}"))?;
         AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence page response",
+            content_type.parse_failure(),
         )
         .await
     }
@@ -2497,41 +2585,68 @@ impl ConfluenceApi {
     /// title and body become version 1 of the published page, the version
     /// Confluence requires a first publish to carry.
     ///
-    /// A published page is refused. Its unpublished changes live in the
+    /// See [`Self::plan_publish_of`].
+    pub async fn plan_publish(&self, id: &str) -> Result<PageUpdate> {
+        self.plan_publish_of(ConfluenceContentType::Page, id).await
+    }
+
+    /// Plans publishing draft `id`, a page or blog post that has never been
+    /// published: its title and body become version 1 of the published item,
+    /// the version Confluence requires a first publish to carry.
+    ///
+    /// Published content is refused. Its unpublished changes live in the
     /// editor's draft (`get-draft=true`), which Confluence does not keep in
     /// step with changes made through the API: it can hold an older title or
     /// body, or text garbled by merging a published change into it, and
-    /// publishing it would silently replace the page with that. A trashed or
-    /// archived page is refused too, and so is a draft whose title another
-    /// current or archived page of the space holds: Confluence would refuse
-    /// to publish it.
-    pub async fn plan_publish(&self, id: &str) -> Result<PageUpdate> {
-        let draft = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
+    /// publishing it would silently replace the content with that. Trashed or
+    /// archived content is refused too, and so is a draft whose title is
+    /// taken: by another current or archived page of the space for a page,
+    /// and for a blog post by another blog post of the space published on the
+    /// date the draft would be (today, in the site's time zone). Confluence
+    /// would refuse to publish it. When that date cannot be told, a blog
+    /// post's title is not checked, and [`PageUpdate::unchecked`] says why.
+    pub async fn plan_publish_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<PageUpdate> {
+        let draft = self
+            .fetch_content(content_type, id, "?body-format=atlas_doc_format")
+            .await?;
+        let what = content_type.capitalized();
         match draft.status.as_str() {
             "draft" => {}
             "current" => anyhow::bail!(
-                "Page {id} is already published, so nothing was published: only a draft that \
-                 has never been published can be. Publish a published page's unpublished \
-                 changes in the Confluence editor: the draft the API returns for it can be out \
-                 of date"
+                "{what} {id} is already published, so nothing was published: only a draft that \
+                 has never been published can be. Publish a published {content_type}'s \
+                 unpublished changes in the Confluence editor: the draft the API returns for it \
+                 can be out of date"
             ),
             other => {
                 return Err(AtlassianError::PageNotWritable {
-                    content_type: ConfluenceContentType::Page,
+                    content_type,
                     page_id: id.to_string(),
                     status: other.to_string(),
                 }
                 .into())
             }
         }
-        self.check_title_free(
-            id,
-            &draft.space_id,
-            &draft.title,
-            &format!("Page {id} was not published"),
-            "Give the draft a free title first (a write keeps it a draft)",
-        )
-        .await?;
+        let scope = match content_type {
+            ConfluenceContentType::Page => TitleScope::Pages,
+            ConfluenceContentType::BlogPost => {
+                TitleScope::BlogPosts(self.new_blog_post_date(blog_date::now()).await)
+            }
+        };
+        let unchecked = self
+            .check_title_free_in(
+                scope,
+                id,
+                &draft.space_id,
+                &draft.title,
+                &format!("{what} {id} was not published"),
+                "Give the draft a free title first (a write keeps it a draft)",
+            )
+            .await?;
         let body = draft
             .body
             .and_then(|body| body.atlas_doc_format)
@@ -2540,37 +2655,75 @@ impl ConfluenceApi {
 
         // A draft has only version 1 until it is published.
         Ok(PageUpdate {
+            content_type,
             page_id: id.to_string(),
             title: draft.title.clone(),
             version: 1,
             based_on: 1,
+            unchecked,
             request: status_update(id, draft.title, body, 1),
         })
     }
 
-    /// Plans restoring page `id` from the trash. Any page that is not in the
-    /// trash is refused, and so is one whose title another current or archived
-    /// page of the space has taken since: Confluence would refuse the restore,
-    /// with an error that does not mention the title.
-    ///
-    /// The page returns as it was, at its old version: Confluence changes only
-    /// its status, and ignores the title and body that the update must carry.
+    /// Plans restoring page `id` from the trash. See
+    /// [`Self::plan_trash_restore_of`].
     pub async fn plan_trash_restore(&self, id: &str) -> Result<PageUpdate> {
-        let page = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
+        self.plan_trash_restore_of(ConfluenceContentType::Page, id)
+            .await
+    }
+
+    /// Plans restoring page or blog post `id` from the trash. Anything that
+    /// is not in the trash is refused, and so is an item whose title has been
+    /// taken since: for a page by another current or archived page of the
+    /// space, for a blog post by another current blog post of the space of
+    /// the same date (the date its web link carries).
+    ///
+    /// Confluence would refuse to restore such a page, with an error that
+    /// does not mention the title. It restores such a blog post, leaving two
+    /// blog posts with one title on a date, a state its creates and publishes
+    /// refuse to reach. When a blog post's link carries no date, its title is
+    /// not checked, and [`PageUpdate::unchecked`] says why.
+    ///
+    /// The item returns as it was, at its old version: Confluence changes
+    /// only its status, and ignores the title and body that the update must
+    /// carry.
+    pub async fn plan_trash_restore_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<PageUpdate> {
+        let page = self
+            .fetch_content(content_type, id, "?body-format=atlas_doc_format")
+            .await?;
+        let what = content_type.capitalized();
         if page.status != "trashed" {
             anyhow::bail!(
-                "Page {id} is {}, not in the trash: only a trashed page can be restored from it",
+                "{what} {id} is {}, not in the trash: only a trashed {content_type} can be \
+                 restored from it",
                 page.status
             );
         }
-        self.check_title_free(
-            id,
-            &page.space_id,
-            &page.title,
-            &format!("Page {id} was not restored from the trash"),
-            "Rename that page first, or move it to another space",
-        )
-        .await?;
+        let (scope, remedy) = match content_type {
+            ConfluenceContentType::Page => (
+                TitleScope::Pages,
+                "Rename that page first, or move it to another space",
+            ),
+            ConfluenceContentType::BlogPost => (
+                TitleScope::of_link(&page),
+                "Confluence would restore it regardless, leaving two blog posts with that title \
+                 on that date. Rename that blog post first",
+            ),
+        };
+        let unchecked = self
+            .check_title_free_in(
+                scope,
+                id,
+                &page.space_id,
+                &page.title,
+                &format!("{what} {id} was not restored from the trash"),
+                remedy,
+            )
+            .await?;
         let current_version = page.version.as_ref().map_or(1, |v| v.number);
         let version = current_version.saturating_add(1);
         let body = page
@@ -2579,22 +2732,25 @@ impl ConfluenceApi {
             .map_or_else(|| EMPTY_ADF.to_string(), |adf| adf.value);
 
         Ok(PageUpdate {
+            content_type,
             page_id: id.to_string(),
             title: page.title.clone(),
             version,
             based_on: current_version,
+            unchecked,
             request: status_update(id, page.title, body, version),
         })
     }
 
-    /// Sends a planned publish or restore from the trash.
+    /// Sends a planned publish or restore from the trash, to the collection
+    /// of its content type.
     pub async fn send_page_update(&self, update: &PageUpdate) -> Result<()> {
-        let url = self.page_url(&update.page_id)?;
+        let url = self.content_v2_url(update.content_type, &update.page_id)?;
         let response = self
             .client
             .put_json(&url, &update.request)
             .await
-            .context("Failed to update Confluence page")?;
+            .with_context(|| format!("Failed to update Confluence {}", update.content_type))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -2603,7 +2759,7 @@ impl ConfluenceApi {
             // The page moved on between the read and this request.
             if is_version_conflict(status, &body) {
                 return Err(AtlassianError::VersionConflict {
-                    content_type: ConfluenceContentType::Page,
+                    content_type: update.content_type,
                     page_id: update.page_id.clone(),
                     based_on: update.based_on,
                     current: None,
@@ -2615,15 +2771,8 @@ impl ConfluenceApi {
         Ok(())
     }
 
-    /// Plans restoring `version` of page `id` on the server, which makes a new
-    /// version with that version's body (and, with `restore_title`, its
-    /// title). `message` describes the new version.
-    ///
-    /// The page must be published, and `version` earlier than its current one.
-    /// With `restore_title`, the title that version had must not be held by
-    /// another current or archived page of the space: Confluence restores it
-    /// regardless, leaving two pages of the space with the same title, a
-    /// state its other writes refuse to reach.
+    /// Plans restoring `version` of page `id`. See
+    /// [`Self::plan_version_restore_of`].
     pub async fn plan_version_restore(
         &self,
         id: &str,
@@ -2631,46 +2780,81 @@ impl ConfluenceApi {
         message: Option<&str>,
         restore_title: bool,
     ) -> Result<VersionRestore> {
+        self.plan_version_restore_of(
+            ConfluenceContentType::Page,
+            id,
+            version,
+            message,
+            restore_title,
+        )
+        .await
+    }
+
+    /// Plans restoring `version` of page or blog post `id` on the server,
+    /// which makes a new version with that version's body (and, with
+    /// `restore_title`, its title). `message` describes the new version.
+    ///
+    /// The item must be published, and `version` earlier than its current
+    /// one. With `restore_title`, the title that version had must not be held
+    /// by another current or archived page of the space, for a page, or by
+    /// another current blog post of the space of the post's date, for a blog
+    /// post: Confluence restores it regardless, leaving two of them with the
+    /// same title, a state its other writes refuse to reach. When a blog
+    /// post's link carries no date, its restored title is not checked, and
+    /// [`VersionRestore::unchecked`] says why.
+    pub async fn plan_version_restore_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        version: u32,
+        message: Option<&str>,
+        restore_title: bool,
+    ) -> Result<VersionRestore> {
         // The body is read for the inline-comment check of the restore.
-        let page = self.fetch_page(id, "?body-format=atlas_doc_format").await?;
+        let page = self
+            .fetch_content(content_type, id, "?body-format=atlas_doc_format")
+            .await?;
+        let what = content_type.capitalized();
         match page.status.as_str() {
             "current" => {}
             "trashed" => anyhow::bail!(
-                "Page {id} is trashed: restore it from the trash first, then restore the version"
+                "{what} {id} is trashed: restore it from the trash first, then restore the \
+                 version"
             ),
             other => anyhow::bail!(
-                "Page {id} is {other}: only the versions of a published page can be restored"
+                "{what} {id} is {other}: only the versions of a published {content_type} can be \
+                 restored"
             ),
         }
         let current_version = page.version.as_ref().map_or(1, |v| v.number);
         if current_version <= 1 {
             anyhow::bail!(
-                "Page {id} has only version {current_version}, so there is no earlier version \
+                "{what} {id} has only version {current_version}, so there is no earlier version \
                  to restore"
             );
         }
         if version == 0 || version >= current_version {
             anyhow::bail!(
-                "Cannot restore version {version} of page {id}: it is at version \
+                "Cannot restore version {version} of {content_type} {id}: it is at version \
                  {current_version}, so the version restored must be from 1 to {}",
                 current_version - 1
             );
         }
-        let restored_title = if restore_title {
-            Some(
-                self.restored_title(id, version, &page.title, &page.space_id)
-                    .await?,
-            )
+        let (restored_title, unchecked) = if restore_title {
+            let (title, unchecked) = self.restored_title(content_type, &page, version).await?;
+            (Some(title), unchecked)
         } else {
-            None
+            (None, None)
         };
 
         Ok(VersionRestore {
+            content_type,
             page_id: id.to_string(),
             title: page.title,
             restored_title,
             current_version,
             version,
+            unchecked,
             current_body: page
                 .body
                 .and_then(|body| body.atlas_doc_format)
@@ -2686,40 +2870,53 @@ impl ConfluenceApi {
         })
     }
 
-    /// The title `version` of page `id` (titled `current` now, in space
-    /// `space_id`) had, which restoring it with its title brings back. Fails
-    /// when another current or archived page of the space holds that title.
+    /// The title `version` of `current` (a page or blog post as it is now)
+    /// had, which restoring it with its title brings back, with why it was
+    /// not checked, if it was not. Fails when that title is taken (see
+    /// [`Self::plan_version_restore_of`]).
     async fn restored_title(
         &self,
-        id: &str,
+        content_type: ConfluenceContentType,
+        current: &ConfluencePageResponse,
         version: u32,
-        current: &str,
-        space_id: &str,
-    ) -> Result<String> {
-        let old = self.fetch_page(id, &format!("?version={version}")).await?;
-        // The page holds its current title, so an unchanged one is free.
-        if old.title != current {
-            self.check_title_free(
+    ) -> Result<(String, Option<String>)> {
+        let id = current.id.as_str();
+        let old = self
+            .fetch_content(content_type, id, &format!("?version={version}"))
+            .await?;
+        // The item holds its current title, so an unchanged one is free.
+        if old.title == current.title {
+            return Ok((old.title, None));
+        }
+        let (scope, holder) = match content_type {
+            ConfluenceContentType::Page => (TitleScope::Pages, "page"),
+            ConfluenceContentType::BlogPost => (TitleScope::of_link(current), "blog post"),
+        };
+        let unchecked = self
+            .check_title_free_in(
+                scope,
                 id,
-                space_id,
+                &current.space_id,
                 &old.title,
-                &format!("Version {version} of page {id} was not restored"),
-                "Rename that page first, or restore the version without its title",
+                &format!("Version {version} of {content_type} {id} was not restored"),
+                &format!("Rename that {holder} first, or restore the version without its title"),
             )
             .await?;
-        }
-        Ok(old.title)
+        Ok((old.title, unchecked))
     }
 
-    /// The body (ADF JSON) of `version` of page `id` as Confluence stores it,
-    /// which restoring that version brings back; `None` when it has none.
-    pub(crate) async fn page_body_at_version(
+    /// The body (ADF JSON) of `version` of page or blog post `id` as
+    /// Confluence stores it, which restoring that version brings back;
+    /// `None` when it has none.
+    pub(crate) async fn body_at_version_of(
         &self,
+        content_type: ConfluenceContentType,
         id: &str,
         version: u32,
     ) -> Result<Option<String>> {
         let page = self
-            .fetch_page(
+            .fetch_content(
+                content_type,
                 id,
                 &format!("?version={version}&body-format=atlas_doc_format"),
             )
@@ -2742,7 +2939,12 @@ impl ConfluenceApi {
             .client
             .post_json(&url, &restore.request)
             .await
-            .context("Failed to restore Confluence page version")?;
+            .with_context(|| {
+                format!(
+                    "Failed to restore Confluence {} version",
+                    restore.content_type
+                )
+            })?;
         let restored: ConfluenceVersionRestoreResponse = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence version restore response",
@@ -14900,10 +15102,12 @@ mod tests {
         #[test]
         fn a_page_update_previews_its_body_as_json() {
             let update = PageUpdate {
+                content_type: ConfluenceContentType::Page,
                 page_id: "1".to_string(),
                 title: "T".to_string(),
                 version: 2,
                 based_on: 1,
+                unchecked: None,
                 request: status_update("1", "T".to_string(), adf("x"), 2),
             };
             let json = update.request_json();
@@ -15182,7 +15386,7 @@ mod tests {
                 .unwrap();
             assert_eq!(restore.current_body.as_deref(), Some("{\"now\":1}"));
             assert_eq!(
-                api.page_body_at_version("12345", 2)
+                api.body_at_version_of(ConfluenceContentType::Page, "12345", 2)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -15347,6 +15551,473 @@ mod tests {
                 "/wiki/rest/api/content/12345/version"
             );
             assert!(version_restore_path("a/b").is_err());
+        }
+    }
+
+    /// Publishing and restoring blog posts (issue rust-works/jiraiya#250).
+    mod blog_lifecycle {
+        use super::*;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const BLOG: ConfluenceContentType = ConfluenceContentType::BlogPost;
+
+        /// Blog post 777 of space 98765 as the v2 API returns it, at
+        /// `version`, with the web link a post of `date` (`YYYY/MM/DD`) has,
+        /// or a draft's link when there is none.
+        fn post(status: &str, version: u32, title: &str, date: Option<&str>) -> serde_json::Value {
+            let webui = date.map_or_else(
+                || "/pages/resumedraft.action?draftId=777".to_string(),
+                |date| format!("/spaces/ENG/blog/{date}/777/x"),
+            );
+            serde_json::json!({
+                "id": "777", "title": title, "status": status, "spaceId": "98765",
+                "version": {"number": version},
+                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[]}"}},
+                "_links": {"webui": webui}
+            })
+        }
+
+        /// A server whose read of blog post 777 returns `post`, whose space
+        /// 98765 is ENG, and whose blog posts holding the title are `holders`.
+        async fn server_with(
+            post: serde_json::Value,
+            holders: serde_json::Value,
+        ) -> (MockServer, ConfluenceApi) {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(post))
+                .mount(&server)
+                .await;
+            crate::test_support::mount_space_title_holders(&server, "98765", serde_json::json!([]))
+                .await;
+            crate::test_support::mount_blog_title_lookup(&server, "98765", holders).await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            (server, ConfluenceApi::new(client))
+        }
+
+        /// The blog posts of space 98765 titled Plan: one of 2026-11-29 and
+        /// one of 2026-11-30.
+        fn holders() -> serde_json::Value {
+            serde_json::json!([
+                crate::test_support::dated_blog_post("554", "plan", "2026/11/29"),
+                crate::test_support::dated_blog_post("555", "Plan", "2026/11/30"),
+            ])
+        }
+
+        fn noon() -> blog_date::FixedNow {
+            blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap())
+        }
+
+        #[tokio::test]
+        async fn a_draft_blog_post_is_published_to_the_blogposts_collection() {
+            let _now = blog_date::fix_now("2026-12-01T12:00:00Z".parse().unwrap());
+            let (server, api) = server_with(post("draft", 1, "Plan", None), holders()).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let update = api.plan_publish_of(BLOG, "777").await.unwrap();
+            assert_eq!(update.content_type, BLOG);
+            assert_eq!((update.title.as_str(), update.version), ("Plan", 1));
+            assert_eq!(update.unchecked, None);
+            api.send_page_update(&update).await.unwrap();
+
+            // Today's date holds no other post titled Plan.
+            assert_eq!(
+                requested(&server).await,
+                [
+                    "GET /wiki/api/v2/blogposts/777?body-format=atlas_doc_format",
+                    "GET /wiki/rest/api/settings/systemInfo",
+                    "GET /rest/api/3/myself",
+                    "GET /wiki/api/v2/spaces/98765/blogposts?title=Plan&status=current&limit=250",
+                    "PUT /wiki/api/v2/blogposts/777",
+                ]
+            );
+            let put = &server.received_requests().await.unwrap()[4];
+            let body: serde_json::Value = put.body_json().unwrap();
+            assert_eq!(body["status"], "current");
+            assert_eq!(body["version"]["number"], 1);
+            assert_eq!(body["title"], "Plan");
+        }
+
+        #[tokio::test]
+        async fn publishing_a_blog_post_refuses_a_title_taken_today() {
+            let _now = noon();
+            let (_server, api) = server_with(post("draft", 1, "Plan", None), holders()).await;
+            let error = api
+                .plan_publish_of(BLOG, "777")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "Blog post 777 was not published: its title \"Plan\" is taken in space ENG on \
+                 2026-11-30: blog post 555 of that date is titled \"Plan\", and Confluence \
+                 allows one blog post per title a day in a space, ignoring case. Give the draft \
+                 a free title first (a write keeps it a draft)"
+            );
+        }
+
+        #[tokio::test]
+        async fn publishing_a_blog_post_on_an_unknown_date_leaves_the_title_unchecked() {
+            let _now = noon();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(post("draft", 1, "Plan", None)),
+                )
+                .mount(&server)
+                .await;
+            // The site's time zone cannot be read, and the space key is not
+            // known.
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let update = ConfluenceApi::new(client)
+                .plan_publish_of(BLOG, "777")
+                .await
+                .unwrap();
+            let unchecked = update.unchecked.unwrap();
+            assert!(
+                unchecked.starts_with(
+                    "the title was not checked against the blog posts of space with ID 98765: \
+                     the site's time zone could not be read"
+                ),
+                "{unchecked}"
+            );
+            assert!(
+                unchecked.ends_with("A space holds one blog post per title a day"),
+                "{unchecked}"
+            );
+            assert!(!requested(&server)
+                .await
+                .iter()
+                .any(|r| r.contains("/blogposts?")));
+        }
+
+        #[tokio::test]
+        async fn a_published_blog_post_is_not_published_again() {
+            let (_server, api) =
+                server_with(post("current", 3, "Plan", Some("2026/11/29")), holders()).await;
+            let error = api
+                .plan_publish_of(BLOG, "777")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("Blog post 777 is already published, so nothing was published"),
+                "{error}"
+            );
+            assert!(
+                error.contains("Publish a published blog post's unpublished changes"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_trashed_blog_post_is_not_published() {
+            let (_server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/29")), holders()).await;
+            let error = api.plan_publish_of(BLOG, "777").await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::PageNotWritable {
+                    content_type: ConfluenceContentType::BlogPost,
+                    ..
+                })
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_trashed_blog_post_is_restored_when_its_dates_title_is_free() {
+            let (server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            assert_eq!((update.version, update.based_on), (4, 3));
+            assert_eq!(update.unchecked, None);
+            api.send_page_update(&update).await.unwrap();
+
+            // The post's own date is read from its link: no time zone is.
+            assert_eq!(
+                requested(&server).await,
+                [
+                    "GET /wiki/api/v2/blogposts/777?body-format=atlas_doc_format",
+                    "GET /wiki/api/v2/spaces/98765/blogposts?title=Plan&status=current&limit=250",
+                    "PUT /wiki/api/v2/blogposts/777",
+                ]
+            );
+            let put = &server.received_requests().await.unwrap()[2];
+            let body: serde_json::Value = put.body_json().unwrap();
+            assert_eq!(body["status"], "current");
+            assert_eq!(body["version"]["number"], 4);
+        }
+
+        #[tokio::test]
+        async fn restoring_a_blog_post_refuses_a_title_taken_on_its_date() {
+            let (_server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/29")), holders()).await;
+            let error = api
+                .plan_trash_restore_of(BLOG, "777")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "Blog post 777 was not restored from the trash: its title \"Plan\" is taken in \
+                 space ENG on 2026-11-29: blog post 554 of that date is titled \"plan\", and \
+                 Confluence allows one blog post per title a day in a space, ignoring case. \
+                 Confluence would restore it regardless, leaving two blog posts with that title \
+                 on that date. Rename that blog post first"
+            );
+        }
+
+        #[tokio::test]
+        async fn restoring_a_blog_post_without_a_dated_link_leaves_the_title_unchecked() {
+            let (server, api) = server_with(post("trashed", 3, "Plan", None), holders()).await;
+            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            assert_eq!(
+                update.unchecked.as_deref(),
+                Some(
+                    "the title was not checked against the blog posts of space ENG: the blog \
+                     post's web link carries no date. A space holds one blog post per title a day"
+                )
+            );
+            assert!(!requested(&server)
+                .await
+                .iter()
+                .any(|r| r.contains("/blogposts?")));
+        }
+
+        #[tokio::test]
+        async fn only_a_trashed_blog_post_is_restored_from_the_trash() {
+            let (_server, api) =
+                server_with(post("current", 3, "Plan", Some("2026/11/29")), holders()).await;
+            let error = api
+                .plan_trash_restore_of(BLOG, "777")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "Blog post 777 is current, not in the trash: only a trashed blog post can be \
+                 restored from it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_moved_on_is_a_blog_post_version_conflict() {
+            let (server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
+            Mock::given(method("PUT"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(ResponseTemplate::new(409).set_body_string("Version mismatch"))
+                .mount(&server)
+                .await;
+            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let error = api.send_page_update(&update).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<AtlassianError>(),
+                Some(AtlassianError::VersionConflict {
+                    content_type: ConfluenceContentType::BlogPost,
+                    based_on: 3,
+                    ..
+                })
+            ));
+        }
+
+        /// [`server_with`] for blog post 777, current at version 3 and dated
+        /// `date`, whose version 1 was titled `old_title`.
+        async fn versioned(date: Option<&str>, old_title: &str) -> (MockServer, ConfluenceApi) {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .and(query_param("version", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(post(
+                    "historical",
+                    1,
+                    old_title,
+                    None,
+                )))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/blogposts/777"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(post("current", 3, "Renamed", date)),
+                )
+                .mount(&server)
+                .await;
+            crate::test_support::mount_space_title_holders(&server, "98765", serde_json::json!([]))
+                .await;
+            crate::test_support::mount_blog_title_lookup(&server, "98765", holders()).await;
+            Mock::given(method("POST"))
+                .and(path("/wiki/rest/api/content/777/version"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"number": 4})),
+                )
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            (server, ConfluenceApi::new(client))
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_version_is_restored_with_its_title_free_on_the_posts_date() {
+            let (server, api) = versioned(Some("2026/11/28"), "Plan").await;
+            let restore = api
+                .plan_version_restore_of(BLOG, "777", 1, Some("back"), true)
+                .await
+                .unwrap();
+            assert_eq!(restore.content_type, BLOG);
+            assert_eq!(restore.restored_title.as_deref(), Some("Plan"));
+            assert_eq!(restore.unchecked, None);
+            assert_eq!(api.send_version_restore(&restore).await.unwrap(), 4);
+            assert_eq!(
+                requested(&server).await,
+                [
+                    "GET /wiki/api/v2/blogposts/777?body-format=atlas_doc_format",
+                    "GET /wiki/api/v2/blogposts/777?version=1",
+                    "GET /wiki/api/v2/spaces/98765/blogposts?title=Plan&status=current&limit=250",
+                    "POST /wiki/rest/api/content/777/version",
+                ]
+            );
+            let post = &server.received_requests().await.unwrap()[3];
+            let body: serde_json::Value = post.body_json().unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "operationKey": "restore",
+                    "params": {"versionNumber": 1, "message": "back", "restoreTitle": true}
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_versions_title_taken_on_its_date_is_refused() {
+            let (_server, api) = versioned(Some("2026/11/30"), "Plan").await;
+            let error = api
+                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "Version 1 of blog post 777 was not restored: its title \"Plan\" is taken in \
+                 space ENG on 2026-11-30: blog post 555 of that date is titled \"Plan\", and \
+                 Confluence allows one blog post per title a day in a space, ignoring case. \
+                 Rename that blog post first, or restore the version without its title"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_versions_title_is_unchecked_without_a_dated_link() {
+            let (_server, api) = versioned(None, "Plan").await;
+            let restore = api
+                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .await
+                .unwrap();
+            assert!(restore
+                .unchecked
+                .unwrap()
+                .contains("the blog post's web link carries no date"));
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_versions_unchanged_title_is_not_looked_up() {
+            let (server, api) = versioned(Some("2026/11/30"), "Renamed").await;
+            let restore = api
+                .plan_version_restore_of(BLOG, "777", 1, None, true)
+                .await
+                .unwrap();
+            assert_eq!(restore.restored_title.as_deref(), Some("Renamed"));
+            assert_eq!(requested(&server).await.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_version_restore_names_the_blog_post() {
+            let (_server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
+            let trashed = api
+                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                trashed,
+                "Blog post 777 is trashed: restore it from the trash first, then restore the \
+                 version"
+            );
+
+            let (_server, api) = server_with(post("draft", 1, "Plan", None), holders()).await;
+            let draft = api
+                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                draft,
+                "Blog post 777 is draft: only the versions of a published blog post can be \
+                 restored"
+            );
+
+            let (_server, api) =
+                server_with(post("current", 1, "Plan", Some("2026/11/28")), holders()).await;
+            let first = api
+                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                first.starts_with("Blog post 777 has only version 1"),
+                "{first}"
+            );
+
+            let (_server, api) = versioned(Some("2026/11/28"), "Plan").await;
+            let later = api
+                .plan_version_restore_of(BLOG, "777", 3, None, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                later.starts_with("Cannot restore version 3 of blog post 777"),
+                "{later}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_blog_post_versions_body_is_read_from_the_blogposts_collection() {
+            let (server, api) = versioned(Some("2026/11/28"), "Plan").await;
+            let body = api.body_at_version_of(BLOG, "777", 1).await.unwrap();
+            assert_eq!(
+                body.as_deref(),
+                Some("{\"version\":1,\"type\":\"doc\",\"content\":[]}")
+            );
+            assert_eq!(
+                requested(&server).await,
+                ["GET /wiki/api/v2/blogposts/777?version=1&body-format=atlas_doc_format"]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_missing_blog_post_is_not_published() {
+            let server = MockServer::start().await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            let error = ConfluenceApi::new(client)
+                .plan_publish_of(BLOG, "777")
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("404"), "{error:#}");
         }
     }
 

@@ -1,8 +1,9 @@
 //! CLI commands for Confluence blog posts.
 //!
 //! A blog post is read and written like a page, from the blogposts
-//! collection, so `read`, `edit`, `write`, `create` and `delete` run the page
-//! commands' code for [`ConfluenceContentType::BlogPost`]. They have their own
+//! collection, so `read`, `edit`, `write`, `create`, `delete`, `publish` and
+//! `restore` run the page commands' code for
+//! [`ConfluenceContentType::BlogPost`]. They have their own
 //! argument structs so that their help speaks of blog posts and offers no
 //! page-only flags.
 
@@ -16,6 +17,8 @@ use crate::cli::atlassian::helpers::{create_client, render_content_item, run_edi
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
+use super::publish::PublishCommand;
+use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 
 /// Confluence blog post operations.
@@ -54,6 +57,17 @@ pub enum BlogSubcommands {
     Create(CreateBlogCommand),
     /// Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool).
     Delete(DeleteBlogCommand),
+    /// Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool).
+    ///
+    /// A blog post's title is checked against the blog posts of the space
+    /// published on the date it would be: today, in the site's time zone.
+    Publish(PublishBlogCommand),
+    /// Restores a blog post from the trash, or restores an earlier version (mirrors the `confluence_blog_restore` MCP tool).
+    ///
+    /// A blog post's title is checked against the blog posts of the space
+    /// published on its own date. A version whose body lacks the highlight of
+    /// an open inline comment is refused unless `--detach-comments` is given.
+    Restore(RestoreBlogCommand),
 }
 
 impl BlogCommand {
@@ -75,6 +89,16 @@ impl BlogCommand {
             }
             BlogSubcommands::Delete(cmd) => {
                 DeleteCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+            BlogSubcommands::Publish(cmd) => {
+                PublishCommand::from(cmd)
+                    .execute_as(ConfluenceContentType::BlogPost)
+                    .await
+            }
+            BlogSubcommands::Restore(cmd) => {
+                RestoreCommand::from(cmd)
                     .execute_as(ConfluenceContentType::BlogPost)
                     .await
             }
@@ -429,6 +453,105 @@ impl From<DeleteBlogCommand> for DeleteCommand {
     }
 }
 
+/// Publishes a Confluence draft blog post that has never been published, as
+/// version 1.
+///
+/// A published blog post is refused: publish its unpublished changes in the
+/// Confluence editor, as the draft the API returns for it can be out of date.
+/// So is a draft whose title another blog post of the space published today
+/// (in the site's time zone) holds.
+#[derive(Parser)]
+pub struct PublishBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be published without publishing it. Reads the blog
+    /// post and the site's time zone, and looks its title up among the blog
+    /// posts of the space.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl From<PublishBlogCommand> for PublishCommand {
+    fn from(cmd: PublishBlogCommand) -> Self {
+        Self {
+            id: cmd.id,
+            force: cmd.force,
+            dry_run: cmd.dry_run,
+        }
+    }
+}
+
+/// Restores a Confluence blog post from the trash, or restores an earlier
+/// version.
+///
+/// Without `--version`, a trashed blog post returns as it was, at its old
+/// version; one whose title another blog post of the space has taken on its
+/// date since is refused (Confluence would restore it, leaving two blog posts
+/// with that title on that date). With `--version`, Confluence makes a new
+/// version holding that version's body, keeping the current title unless
+/// `--restore-title` is given. A version whose body lacks the highlight of an
+/// open inline comment would detach the comment from the text, so it is
+/// refused (dry run included) unless `--detach-comments` is given; `--force`
+/// does not skip this check.
+#[derive(Parser)]
+pub struct RestoreBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+
+    /// Restores this earlier version of a published blog post, as a new
+    /// version, instead of restoring the blog post from the trash.
+    #[arg(long)]
+    pub version: Option<u32>,
+
+    /// The message of the new version that `--version` makes.
+    #[arg(long, requires = "version")]
+    pub message: Option<String>,
+
+    /// Also restores the title the version had (with `--version`). Refused
+    /// when another blog post of the space published on the same date holds
+    /// that title now.
+    #[arg(long, requires = "version")]
+    pub restore_title: bool,
+
+    /// Restores a version that lacks the highlight of open inline comments,
+    /// detaching them from the text (with `--version`). Without it such a
+    /// restore is refused.
+    #[arg(long, requires = "version")]
+    pub detach_comments: bool,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what would be restored without restoring it. Reads the blog
+    /// post, and looks up among the blog posts of its date the title a
+    /// restore from the trash or `--restore-title` brings back. With
+    /// `--version`, a blog post with inline-comment highlights also has that
+    /// version's body read, and its inline comments when the restore changes
+    /// a highlight.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl From<RestoreBlogCommand> for RestoreCommand {
+    fn from(cmd: RestoreBlogCommand) -> Self {
+        Self {
+            id: cmd.id,
+            version: cmd.version,
+            message: cmd.message,
+            restore_title: cmd.restore_title,
+            detach_comments: cmd.detach_comments,
+            force: cmd.force,
+            dry_run: cmd.dry_run,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -757,6 +880,46 @@ mod tests {
             draft: true,
         });
         assert!(discard.draft && discard.dry_run && !discard.purge);
+
+        let publish = PublishCommand::from(PublishBlogCommand {
+            id: "777".to_string(),
+            force: true,
+            dry_run: true,
+        });
+        assert_eq!(publish.id, "777");
+        assert!(publish.force && publish.dry_run);
+
+        let restore = RestoreCommand::from(RestoreBlogCommand {
+            id: "777".to_string(),
+            version: Some(2),
+            message: Some("back".to_string()),
+            restore_title: true,
+            detach_comments: true,
+            force: true,
+            dry_run: true,
+        });
+        assert_eq!(restore.id, "777");
+        assert_eq!(restore.version, Some(2));
+        assert_eq!(restore.message.as_deref(), Some("back"));
+        assert!(restore.restore_title && restore.detach_comments);
+        assert!(restore.force && restore.dry_run);
+    }
+
+    #[test]
+    fn blog_restore_options_need_a_version() {
+        use clap::CommandFactory;
+        for flag in ["--message=x", "--restore-title", "--detach-comments"] {
+            let err = RestoreBlogCommand::command()
+                .try_get_matches_from(["restore", "777", flag])
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+        }
+        let publish = PublishBlogCommand::try_parse_from(["publish", "777", "--dry-run"]).unwrap();
+        assert!(publish.dry_run && !publish.force);
     }
 
     #[test]
@@ -814,6 +977,20 @@ mod tests {
                 dry_run: false,
                 purge: false,
                 draft: false,
+            }),
+            BlogSubcommands::Publish(PublishBlogCommand {
+                id: "777".to_string(),
+                force: true,
+                dry_run: false,
+            }),
+            BlogSubcommands::Restore(RestoreBlogCommand {
+                id: "777".to_string(),
+                version: None,
+                message: None,
+                restore_title: false,
+                detach_comments: false,
+                force: true,
+                dry_run: false,
             }),
         ];
         for command in commands {

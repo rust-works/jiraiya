@@ -1,4 +1,4 @@
-//! CLI command for publishing a Confluence page's draft.
+//! CLI command for publishing a Confluence page's or blog post's draft.
 
 use std::io::{self, BufRead, Write};
 
@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -31,23 +32,34 @@ pub struct PublishCommand {
 impl PublishCommand {
     /// Executes the publish command.
     pub async fn execute(self) -> Result<()> {
+        self.execute_as(ConfluenceContentType::Page).await
+    }
+
+    /// Publishes the draft as `content_type`: a page, or a blog post for
+    /// `confluence blog publish`.
+    pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         let mut reader = io::BufReader::new(io::stdin());
         let mut writer = io::stdout();
-        self.execute_with_io(&api, &mut reader, &mut writer).await
+        self.execute_with_io(content_type, &api, &mut reader, &mut writer)
+            .await
     }
 
     /// Inner form taking explicit API and IO handles, for unit tests.
     async fn execute_with_io(
         self,
+        content_type: ConfluenceContentType,
         api: &ConfluenceApi,
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let update = api.plan_publish(&self.id).await?;
+        let update = api.plan_publish_of(content_type, &self.id).await?;
+        if let Some(unchecked) = &update.unchecked {
+            eprintln!("warning: {unchecked}");
+        }
         let what = format!(
-            "page {} ({}) as version {}",
+            "{content_type} {} ({}) as version {}",
             self.id, update.title, update.version
         );
 
@@ -121,7 +133,9 @@ mod tests {
     async fn run(api: &ConfluenceApi, cmd: PublishCommand, input: &[u8]) -> (Result<()>, String) {
         let mut reader = Cursor::new(input.to_vec());
         let mut output = Vec::<u8>::new();
-        let result = cmd.execute_with_io(api, &mut reader, &mut output).await;
+        let result = cmd
+            .execute_with_io(ConfluenceContentType::Page, api, &mut reader, &mut output)
+            .await;
         (result, String::from_utf8(output).unwrap())
     }
 
@@ -241,10 +255,106 @@ mod tests {
             .await;
         let mut reader = Cursor::new(Vec::new());
         let err = command(true, false)
-            .execute_with_io(&api, &mut reader, &mut FailingWriter)
+            .execute_with_io(
+                ConfluenceContentType::Page,
+                &api,
+                &mut reader,
+                &mut FailingWriter,
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    #[tokio::test]
+    async fn publishes_a_draft_blog_post() {
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777", "title": "Launch", "status": "draft", "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": adf("post")}}
+            })))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "1",
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "555",
+                "Launch",
+                "2026/11/29"
+            )]),
+        )
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let cmd = PublishCommand {
+            id: "777".to_string(),
+            force: false,
+            dry_run: false,
+        };
+        let mut reader = Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(
+            ConfluenceContentType::BlogPost,
+            &api,
+            &mut reader,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(out.starts_with("Publish blog post 777 (Launch) as version 1? [y/N] "));
+        assert!(out.ends_with("Published blog post 777 (Launch) as version 1.\n"));
+        let sent = puts(&server).await;
+        assert_eq!(sent[0]["status"], "current");
+        assert_eq!(sent[0]["version"]["number"], 1);
+    }
+
+    #[tokio::test]
+    async fn publishes_a_blog_post_whose_title_could_not_be_checked() {
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777", "title": "Launch", "status": "draft", "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": adf("post")}}
+            })))
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let cmd = PublishCommand {
+            id: "777".to_string(),
+            force: true,
+            dry_run: true,
+        };
+        let mut reader = Cursor::new(Vec::new());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(
+            ConfluenceContentType::BlogPost,
+            &api,
+            &mut reader,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("Would publish blog post 777 (Launch) as version 1."));
+        assert!(puts(&server).await.is_empty());
     }
 
     /// End-to-end exercise of the public `execute()` wrapper.

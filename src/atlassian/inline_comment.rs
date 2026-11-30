@@ -455,8 +455,8 @@ pub async fn check_write_anchors(
     .await
 }
 
-/// Checks a planned restore of an earlier version of a page against the
-/// inline comments the page's current body anchors.
+/// Checks a planned restore of an earlier version of a page or blog post
+/// against the inline comments its current body anchors.
 ///
 /// Confluence restores the version's body as it stored it, so the restore
 /// detaches each open comment whose `annotation` mark the current body carries
@@ -477,8 +477,9 @@ pub async fn check_restore_anchors(
     on_detach: OnDetach,
 ) -> Result<Vec<String>> {
     let id = restore.page_id.as_str();
+    let content_type = restore.content_type;
     let change = BodyChange::Restore(restore.version);
-    let noun = ConfluenceContentType::Page.noun();
+    let noun = content_type.noun();
     let current_body = match raw_adf(restore.current_body.as_deref()) {
         Ok(body) => body,
         Err(err) => return Ok(vec![unread_body(noun, id, &err, change)]),
@@ -486,11 +487,14 @@ pub async fn check_restore_anchors(
     if annotation_ids(&current_body).is_empty() {
         return Ok(Vec::new());
     }
-    let restored = match api.page_body_at_version(id, restore.version).await {
+    let restored = match api
+        .body_at_version_of(content_type, id, restore.version)
+        .await
+    {
         Ok(restored) => restored,
         Err(err) if on_detach == OnDetach::Allow => {
             return Ok(vec![format!(
-                "version {} of page {id} could not be read ({err:#}), so {} was not checked \
+                "version {} of {noun} {id} could not be read ({err:#}), so {} was not checked \
                  for inline comments it detaches or rewords",
                 restore.version,
                 change.subject()
@@ -498,7 +502,7 @@ pub async fn check_restore_anchors(
         }
         Err(err) => {
             return Err(err.context(format!(
-                "Version {} of page {id} could not be read to see which inline comments \
+                "Version {} of {noun} {id} could not be read to see which inline comments \
                  restoring it detaches. Nothing was restored{}",
                 restore.version,
                 skip_hint(on_detach, change)
@@ -511,7 +515,7 @@ pub async fn check_restore_anchors(
         Ok(body) => body,
         Err(err) if on_detach == OnDetach::Allow => {
             return Ok(vec![format!(
-                "the body of version {} of page {id} could not be read ({err:#}), so {} was \
+                "the body of version {} of {noun} {id} could not be read ({err:#}), so {} was \
                  not checked for inline comments it detaches or rewords",
                 restore.version,
                 change.subject()
@@ -519,7 +523,7 @@ pub async fn check_restore_anchors(
         }
         Err(err) => {
             return Err(err.context(format!(
-                "The body of version {} of page {id} could not be read to see which inline \
+                "The body of version {} of {noun} {id} could not be read to see which inline \
                  comments restoring it detaches. Nothing was restored{}",
                 restore.version,
                 skip_hint(on_detach, change)
@@ -527,7 +531,7 @@ pub async fn check_restore_anchors(
         }
     };
     report_anchor_changes(
-        api,
+        &api.content(content_type),
         noun,
         id,
         &current_body,
@@ -2653,11 +2657,13 @@ mod tests {
             ConfluenceVersionRestoreParams, ConfluenceVersionRestoreRequest,
         };
         VersionRestore {
+            content_type: ConfluenceContentType::Page,
             page_id: "12345".to_string(),
             title: "Page".to_string(),
             restored_title: None,
             current_version: 5,
             version: 2,
+            unchecked: None,
             current_body: current,
             request: ConfluenceVersionRestoreRequest {
                 operation_key: "restore",
@@ -2768,6 +2774,61 @@ mod tests {
              afterwards. To detach them anyway, pass --detach-comments"
         );
         assert_eq!(requests(&api).await, [VERSION_TWO, LISTING]);
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_restore_reads_the_blog_posts_version_and_comments() {
+        // Issue rust-works/jiraiya#250: the same check, for a blog post.
+        let old = doc(vec![
+            vec![AdfNode::text("About the rollout plan")],
+            vec![annotated("budget review", "b")],
+        ]);
+        let api = CommentsApi::new(vec![
+            inline("101", "a", Some("open")),
+            inline("102", "b", Some("open")),
+        ])
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/12345"))
+            .and(wiremock::matchers::query_param("version", "2"))
+            .respond_with(version_two(json(&old)))
+            .mount(&api.server)
+            .await;
+        let mut restore = version_restore(json(&commented()));
+        restore.content_type = ConfluenceContentType::BlogPost;
+        let err = check_restore_anchors(&api.api, &restore, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "Refusing to restore version 2 of blog post 12345: its body lacks the highlight \
+                 of 1 open inline comment (comment 101 on \"rollout plan\")"
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            requests(&api).await,
+            [
+                "/wiki/api/v2/blogposts/12345?version=2&body-format=atlas_doc_format",
+                "/wiki/api/v2/blogposts/12345/inline-comments?body-format=atlas_doc_format",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_version_that_cannot_be_read_is_named_in_the_refusal() {
+        let api = CommentsApi::new(vec![]).await;
+        let mut restore = version_restore(json(&commented()));
+        restore.content_type = ConfluenceContentType::BlogPost;
+        let err = check_restore_anchors(&api.api, &restore, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Version 2 of blog post 12345 could not be read"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
