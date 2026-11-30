@@ -870,41 +870,62 @@ pub const MAX_LOGGED_BODY_BYTES: usize = 64 * 1024;
 /// upload), which is not held anywhere to record.
 pub const STREAMED_BODY: &str = "<streamed body, not recorded>";
 
+/// The largest body a record is made from. A bigger one is summarised rather
+/// than copied and parsed for redaction, which would cost memory and time in
+/// proportion to it for a record that keeps only [`MAX_LOGGED_BODY_BYTES`].
+const MAX_RECORDABLE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// The text a record keeps for a body sent or received with `content_type`.
 ///
 /// A text body (`text/*`, JSON, XML, form data, or no type at all when the
-/// bytes are UTF-8) is kept as text, to be redacted and bounded centrally. Any
-/// other body, such as a downloaded attachment, is summarised by its size and
-/// type and never stored.
+/// bytes are UTF-8) is kept as text, to be redacted and bounded centrally;
+/// form data has its secret-looking values redacted here, by the URL query
+/// rules. Any other body, such as a downloaded attachment, or one over 4 MiB,
+/// is summarised by its size and type and never stored.
 pub fn body_text(bytes: &[u8], content_type: Option<&str>) -> String {
-    let text = match content_type {
-        Some(content_type) if !is_text_type(content_type) => None,
+    let summary = |why: &str| {
+        format!(
+            "<{} bytes of {}, {why}>",
+            bytes.len(),
+            content_type.unwrap_or("binary data")
+        )
+    };
+    if bytes.len() > MAX_RECORDABLE_BODY_BYTES {
+        return summary("too large to record");
+    }
+    let essence = content_type.map(content_type_essence);
+    let text = match essence.as_deref() {
+        Some(essence) if !is_text_type(essence) => None,
         _ => std::str::from_utf8(bytes).ok(),
     };
     match text {
+        Some(text) if essence.as_deref() == Some(FORM_TYPE) => redact_pairs(text),
         Some(text) => text.to_string(),
-        None => format!(
-            "<{} bytes of {}, not recorded>",
-            bytes.len(),
-            content_type.unwrap_or("binary data")
-        ),
+        None => summary("not recorded"),
     }
 }
 
-/// Whether a `Content-Type` names text that may be recorded.
-fn is_text_type(content_type: &str) -> bool {
-    let essence = content_type
+/// The media type of a form body, whose pairs [`body_text`] redacts.
+const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+
+/// A `Content-Type` without its parameters, lowercased.
+fn content_type_essence(content_type: &str) -> String {
+    content_type
         .split(';')
         .next()
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Whether a `Content-Type` essence names text that may be recorded.
+fn is_text_type(essence: &str) -> bool {
     essence.starts_with("text/")
         || essence.ends_with("/json")
         || essence.ends_with("+json")
         || essence.ends_with("/xml")
         || essence.ends_with("+xml")
-        || essence == "application/x-www-form-urlencoded"
+        || essence == FORM_TYPE
 }
 
 /// Replaces, in a JSON body, the value of every key that looks secret-bearing
@@ -2201,8 +2222,11 @@ mod tests {
             "<p/>"
         );
         assert_eq!(
-            body_text(b"a=1", Some("application/x-www-form-urlencoded")),
-            "a=1"
+            body_text(
+                b"a=1&client_secret=s&refresh_token=t",
+                Some("application/x-www-form-urlencoded; charset=utf-8")
+            ),
+            "a=1&client_secret=REDACTED&refresh_token=REDACTED"
         );
         assert_eq!(body_text(b"hi", Some("Text/Plain")), "hi");
         assert_eq!(body_text(b"<x/>", Some("application/xml")), "<x/>");
@@ -2216,6 +2240,15 @@ mod tests {
             body_text(b"\xff\xfe", None),
             "<2 bytes of binary data, not recorded>"
         );
+        let huge = vec![b'x'; MAX_RECORDABLE_BODY_BYTES + 1];
+        assert_eq!(
+            body_text(&huge, Some("application/json")),
+            format!(
+                "<{} bytes of application/json, too large to record>",
+                huge.len()
+            )
+        );
+        assert_eq!(body_text(&huge[1..], None).len(), MAX_RECORDABLE_BODY_BYTES);
         // Text that is not UTF-8 is not recorded either.
         assert_eq!(
             body_text(b"\xff", Some("text/plain")),

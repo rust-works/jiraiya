@@ -310,8 +310,9 @@ impl SentParts {
 ///
 /// `build` is called once per attempt to produce a fresh [`RequestBuilder`],
 /// so bodies are always replayable; `log` is told about every attempt for
-/// the request log, with its headers, and with its bodies when `capture`
-/// asks for them.
+/// the request log, with its headers, as soon as they arrive; when `capture`
+/// asks for bodies, only once the response body has been read, with both
+/// bodies.
 /// Transport errors are returned to the caller without retry. A successful
 /// response is returned untouched, without ever reading its body, unless
 /// `capture` asks for bodies. Otherwise the body is buffered once (every
@@ -362,13 +363,17 @@ where
             }
         };
         let status = response.status();
-        if status.is_success() && !capture.bodies {
+        // Without bodies to capture, the attempt is logged as soon as its
+        // headers arrive, so its elapsed time never includes reading a body.
+        if !capture.bodies {
             log(&Attempt {
                 status: Some(status.as_u16()),
                 response_headers: Some(response.headers()),
                 ..sent.attempt(started)
             });
-            return Ok(response);
+            if status.is_success() {
+                return Ok(response);
+            }
         }
 
         let version = response.version();
@@ -382,17 +387,21 @@ where
         let body = match response.bytes().await {
             Ok(body) => body,
             Err(error) => {
-                log(&Attempt {
-                    error: Some(&error),
-                    ..answered
-                });
+                if capture.bodies {
+                    log(&Attempt {
+                        error: Some(&error),
+                        ..answered
+                    });
+                }
                 return Err(error.into());
             }
         };
-        log(&Attempt {
-            response_body: capture.bodies.then_some(&body[..]),
-            ..answered
-        });
+        if capture.bodies {
+            log(&Attempt {
+                response_body: Some(&body),
+                ..answered
+            });
+        }
 
         if !status.is_success()
             && is_retryable(&method, status.as_u16(), &headers, &body)
@@ -1253,8 +1262,9 @@ mod tests {
         assert_eq!(seen[0].response_body.as_deref(), Some(&b"answer"[..]));
     }
 
-    /// A body cut short after its headers is a read error, which is logged
-    /// with the status that came before it and returned.
+    /// A body cut short after its headers is a read error, which is returned,
+    /// and logged with the status that came before it when bodies are
+    /// captured.
     #[tokio::test]
     async fn a_body_that_fails_to_read_is_logged_with_its_status() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1282,7 +1292,9 @@ mod tests {
             let seen = seen.into_inner().unwrap();
             assert_eq!(seen.len(), 1, "{seen:?}");
             assert_eq!(seen[0].status, Some(status));
-            assert!(seen[0].error);
+            // Without capture the attempt was logged before the body was
+            // read, so only a captured read shows the error.
+            assert_eq!(seen[0].error, capture);
             assert_eq!(seen[0].response_body, None);
         }
     }

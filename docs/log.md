@@ -230,7 +230,7 @@ No secret material is written, on any code path:
 - Request and response bodies are recorded only with `JIRAIYA_LOG_BODIES=1`.
   In a JSON body, the value of any key that looks secret-bearing (by the URL
   rules above, or naming an authorization, cookie or credential) is replaced
-  with `REDACTED`, at any depth.
+  with `REDACTED`, at any depth, and a form body gets the URL redaction above.
 - In the `JIRAIYA_*` environment snapshot, any variable whose name contains
   `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `PASSWD` is redacted, and other
   values get the URL redaction above.
@@ -248,17 +248,22 @@ a file or pasting it into a bug report.
 
 ## Headers and bodies
 
-`JIRAIYA_LOG_HEADERS=1` records each request's headers as sent and the
-response's headers as received, with a repeated header's values joined by
-`, ` and sensitive values redacted (see [Redaction](#redaction)).
+`JIRAIYA_LOG_HEADERS=1` records each request's headers as jiraiya built them
+and the response's headers as received, with a repeated header's values joined
+by `, ` and sensitive values redacted (see [Redaction](#redaction)). Headers
+the HTTP library adds while sending, such as `content-length` and
+`accept-encoding`, are not in the record.
 
 `JIRAIYA_LOG_BODIES=1` records each request's body and its response's body:
 
 - A text body (`text/*`, JSON, XML or form data, or a body with no type that
-  is valid UTF-8) is recorded as text, with secret-looking JSON values
-  redacted, and cut to 64 KiB with a note of its full size.
+  is valid UTF-8) is recorded as text, with secret-looking values redacted,
+  and cut to 64 KiB with a note of its full size. A JSON body that had a value
+  redacted is recorded compactly with its keys sorted; one with nothing to
+  redact is recorded as it was.
 - Any other body, such as a downloaded attachment, is recorded as a summary of
-  its size and type, for example `<5120 bytes of image/png, not recorded>`.
+  its size and type, for example `<5120 bytes of image/png, not recorded>`, and
+  so is a body over 4 MiB (`too large to record`).
 - An attachment upload is streamed from the file as it is sent, so its body is
   recorded as `<streamed body, not recorded>`.
 - A request with no body, such as a `GET`, has no `request_body`.
