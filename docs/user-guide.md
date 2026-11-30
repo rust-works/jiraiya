@@ -92,11 +92,11 @@ Delete PROJ-123 (Fix login)? [y/N]
   `--force`. A dry run of `jira delete` or `confluence delete` reads the item to
   name it (and `confluence delete` to check its status), and dry runs of
   `jira write`, `confluence write` and `confluence comment reanchor` read from
-  the site where there is something to check. So do dry runs of `jira move`, `jira bulk transition` and
-  `jira bulk edit`, which run `--jql` and read the issue types, transitions,
-  fields or statuses they resolve names against, and a dry run of
-  `confluence restriction revoke` for a group, which looks the group up. The
-  other commands in the table preview without calling the API.
+  the site where there is something to check. So do dry runs of `jira move`,
+  `jira bulk transition` and `jira bulk edit`, which run `--jql` and read the
+  issue types, transitions, fields or statuses they resolve names against, and
+  a dry run of `confluence restriction revoke` for a group, which looks the
+  group up. The other commands in the table preview without calling the API.
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
@@ -927,7 +927,11 @@ delete will do with it: move it to the trash (a current or archived page), move
 it to the trash and then purge it (`--purge` on a page not yet in the trash),
 purge it from the trash, or discard it. A delete that would be refused, such as
 a trashed page without `--purge` or a draft without `--draft`, is refused before
-the question, and its dry run fails with the reason:
+the question, and its dry run fails with the reason. The status is read again
+after the answer, and if the delete would now do something else, nothing is
+deleted.
+
+A dry run of a trashed page:
 
 ```text
 $ jiraiya confluence delete 12345678 --dry-run
