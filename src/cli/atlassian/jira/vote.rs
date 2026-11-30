@@ -185,7 +185,7 @@ fn print_votes(votes: &JiraVotes, writer: &mut (dyn Write + Send)) -> Result<()>
         let name_width = votes
             .voters
             .iter()
-            .map(|v| v.display_name.len())
+            .map(|v| v.display_name.chars().count())
             .max()
             .unwrap_or(4)
             .max(4);
@@ -297,6 +297,20 @@ mod tests {
              Al            abc123\n\
              Bobby Tables  def456\n"
         );
+    }
+
+    /// The name column is as wide as the longest name in characters, not
+    /// bytes.
+    #[test]
+    fn print_votes_sizes_names_by_characters() {
+        let out = printed(&JiraVotes {
+            votes: 1,
+            has_voted: false,
+            voters: vec![voter("Zoë Élan", "abc123")],
+        });
+        assert!(out.contains("\nNAME      ACCOUNT ID\n"), "{out}");
+        assert!(out.contains("\n--------  ----------\n"), "{out}");
+        assert!(out.contains("\nZoë Élan  abc123\n"), "{out}");
     }
 
     /// Jira hides voters from users not allowed to see them; the count is
