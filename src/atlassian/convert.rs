@@ -43,19 +43,41 @@ use escape::{
 /// nest well under 20 levels.
 const MAX_NESTING_DEPTH: usize = 64;
 
+/// An inline construct that cannot be converted: what to say, and the
+/// construct as written, to find its line.
+struct InlineError {
+    message: String,
+    written: String,
+}
+
 thread_local! {
     /// The first inline construct the conversion in progress on this thread
     /// cannot convert. Inline parsing cannot fail, so it records the problem
-    /// here and [`markdown_to_adf`] fails with it once the blocks are parsed.
-    static INLINE_ERROR: std::cell::RefCell<Option<String>> =
+    /// here and [`markdown_to_adf`], the only caller of the inline parser,
+    /// fails with it once the blocks are parsed.
+    static INLINE_ERROR: std::cell::RefCell<Option<InlineError>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Records `message` as the conversion's error, unless one is recorded.
-fn report_inline_error(message: String) {
+/// Records `message` about the construct `written` as the conversion's error,
+/// unless one is recorded.
+fn report_inline_error(message: String, written: String) {
     INLINE_ERROR.with(|slot| {
-        slot.borrow_mut().get_or_insert(message);
+        slot.borrow_mut()
+            .get_or_insert(InlineError { message, written });
     });
+}
+
+/// The error for `error`, naming the line of `markdown` that first holds the
+/// construct, when one does.
+fn inline_error_at(markdown: &str, error: InlineError) -> anyhow::Error {
+    match markdown.find(&error.written) {
+        Some(offset) => {
+            let line = markdown[..offset].matches('\n').count() + 1;
+            anyhow::anyhow!("line {line}: {}", error.message)
+        }
+        None => anyhow::anyhow!(error.message),
+    }
 }
 
 /// The keys of the `{…}` block that ends a list or task item's text.
@@ -168,10 +190,11 @@ pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
     let mut parser = MarkdownParser::new(markdown);
     INLINE_ERROR.with(|slot| slot.borrow_mut().take());
     let parsed = parser.parse_blocks();
-    if let Some(message) = INLINE_ERROR.with(|slot| slot.borrow_mut().take()) {
-        bail!(message);
-    }
+    let inline_error = INLINE_ERROR.with(|slot| slot.borrow_mut().take());
     doc.content = parsed?;
+    if let Some(error) = inline_error {
+        return Err(inline_error_at(markdown, error));
+    }
     let split = split_emphasis_code_marks(&mut doc.content);
     if split > 0 {
         debug!(
@@ -3122,10 +3145,13 @@ fn try_dispatch_inline_directive(
             } else if let Some(timestamp) = iso_date_to_epoch_ms(&plain()) {
                 timestamp
             } else {
-                report_inline_error(format!(
-                    "`:date[{content}]` is not a date: write it as `YYYY-MM-DD`, or give its \
-                     milliseconds since 1970 as `{{timestamp=…}}`"
-                ));
+                report_inline_error(
+                    format!(
+                        "`:date[{content}]` is not a date: write it as `YYYY-MM-DD`, or give its \
+                         milliseconds since 1970 as `{{timestamp=…}}`"
+                    ),
+                    format!(":date[{content}]"),
+                );
                 return None;
             };
             let mut node = AdfNode::date(&timestamp);
@@ -26798,9 +26824,13 @@ C
     #[test]
     fn a_date_that_is_not_a_date_is_a_conversion_error() {
         for (md, shown) in [
-            ("on :date[2026-13-45] x", "`:date[2026-13-45]`"),
-            ("on :date[next week]", "`:date[next week]`"),
-            ("on :date[]", "`:date[]`"),
+            ("on :date[2026-13-45] x", "line 1: `:date[2026-13-45]`"),
+            (
+                "a\n\n| x |\n|---|\n| :date[next week] |",
+                "line 5: `:date[next week]`",
+            ),
+            ("on :date[]", "line 1: `:date[]`"),
+            (r"on :date[a\]b]", r"line 1: `:date[a\]b]`"),
         ] {
             let message = markdown_to_adf(md).unwrap_err().to_string();
             assert_eq!(
@@ -26811,6 +26841,17 @@ C
                 )
             );
         }
+        // A construct the source does not hold is reported without a line.
+        let error = InlineError {
+            message: "m".to_string(),
+            written: "absent".to_string(),
+        };
+        assert_eq!(inline_error_at("text", error).to_string(), "m");
+        // A block error comes first.
+        let message = markdown_to_adf(":date[x]\n\n:::td\nx\n:::")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("cannot be read here"), "{message}");
         // An error does not outlive its conversion.
         let doc = markdown_to_adf(":date[2026-04-15] :date[1767225600000]").unwrap();
         let timestamps: Vec<&str> = doc.content[0]

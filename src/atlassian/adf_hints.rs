@@ -55,8 +55,8 @@ pub fn hint_for(violation: &AdfSchemaViolation) -> Option<&'static str> {
             ..
         } => forbidden_mark_combination_hint(mark_type, conflicts_with),
         AdfSchemaViolation::RepeatedMark { .. } => Some(
-            "keep one mark of each type on a node (only `annotation` may repeat); \
-             Confluence and Jira each keep just one, and not the same one",
+            "keep one mark of each type on a node (only `annotation` may repeat); of two that \
+             differ, Confluence keeps the last and Jira the first",
         ),
     }
 }
@@ -180,16 +180,16 @@ fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static s
             "breakout is kept on a code block, an expand or a layout section at the top level \
              (and on a code block in a quote or panel)",
         ),
+        ("alignment" | "indentation", _)
+            if parent_type != "paragraph" && parent_type != "heading" =>
+        {
+            Some("alignment/indentation block marks are accepted on paragraph/heading only")
+        }
         (_, "codeBlock") => Some("codeBlock text is literal and accepts no marks; remove the mark"),
         ("border" | "backgroundColor", _)
             if parent_type != "tableCell" && parent_type != "tableHeader" =>
         {
             Some("border/backgroundColor block marks are accepted on tableCell/tableHeader only")
-        }
-        ("alignment" | "indentation", _)
-            if parent_type != "paragraph" && parent_type != "heading" =>
-        {
-            Some("alignment/indentation block marks are accepted on paragraph/heading only")
         }
         _ => None,
     }
@@ -622,6 +622,13 @@ mod tests {
         assert!(hint_for(&dm("breakout", "bulletList"))
             .unwrap()
             .contains("breakout is kept"));
+    }
+
+    #[test]
+    fn disallowed_mark_hint_alignment_on_a_code_block() {
+        assert!(hint_for(&dm("alignment", "codeBlock"))
+            .unwrap()
+            .contains("paragraph/heading only"));
     }
 
     #[test]
