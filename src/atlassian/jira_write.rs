@@ -1297,6 +1297,12 @@ mod tests {
             let doc = document(&format!("summary: 0x10\n{extra}"), "Body\n");
             assert_eq!(doc.frontmatter.summary, "0x10", "{extra:?}");
         }
+        // A Confluence document is still refused there.
+        let err = JiraDocument::parse("---\ntype: confluence\nlabels:\n---\n\nB\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Expected a `type: jira` document, got `type: confluence`"
+        );
     }
 
     #[tokio::test]

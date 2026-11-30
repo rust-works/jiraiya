@@ -2310,13 +2310,20 @@ mod tests {
         assert_eq!(fm.space_key, "0x10");
     }
 
+    /// The frontmatter of a JIRA document with `yaml` after its `type`, or
+    /// of a document of `type: {doc_type}`.
+    fn typed_frontmatter(doc_type: &str, yaml: &str) -> Result<JiraFrontmatter> {
+        let input =
+            format!("---\ntype: {doc_type}\ninstance: https://a.example.net\n{yaml}---\n\nB\n");
+        match JfmDocument::parse(&input)?.frontmatter {
+            JfmFrontmatter::Jira(fm) => Ok(fm),
+            other => anyhow::bail!("a {} document", other.doc_type()),
+        }
+    }
+
     /// The frontmatter of a JIRA document with `yaml` after its `type`.
     fn jira_frontmatter(yaml: &str) -> Result<JiraFrontmatter> {
-        let input = format!("---\ntype: jira\ninstance: https://a.example.net\n{yaml}---\n\nB\n");
-        let JfmFrontmatter::Jira(fm) = JfmDocument::parse(&input)?.frontmatter else {
-            panic!()
-        };
-        Ok(fm)
+        typed_frontmatter("jira", yaml)
     }
 
     #[test]
@@ -2345,6 +2352,9 @@ mod tests {
         for yaml in ["", "summary: [1]\n"] {
             assert!(jira_frontmatter(yaml).is_err(), "{yaml:?}");
         }
+        // A Confluence document has no summary to keep.
+        let err = typed_frontmatter("confluence", "title: 0x10\n").unwrap_err();
+        assert_eq!(err.to_string(), "a confluence document");
     }
 
     #[test]
