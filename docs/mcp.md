@@ -367,7 +367,8 @@ ask searches and listings for fewer results with `limit`.
   credentials the server process can see, without resolving secrets. Its
   `instance_url` is the site requests go to and `instance_source` names the
   variable that set it (`JIRAIYA_INSTANCE` overrides
-  `ATLASSIAN_INSTANCE_URL`). Variables exported in your shell
+  `ATLASSIAN_INSTANCE_URL`); `instance_url_error`, when present, says why
+  every tool would refuse that URL. Variables exported in your shell
   are not visible unless the client launched the server from that shell; use
   `settings.json` or the client's `env` block instead.
 - **Every call is logged.** Each tool call writes an invocation record (and

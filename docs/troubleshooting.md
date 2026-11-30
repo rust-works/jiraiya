@@ -43,6 +43,21 @@ If you believe they are already set:
 `ATLASSIAN_PAT` (or a `_FILE` or `_COMMAND` form) is exported in the
 environment: unset it first.
 
+## Instance URL refused
+
+```text
+Error: Instance URL `example.atlassian.net` has no scheme; use `https://example.atlassian.net`
+Error: Instance URL `https://example.atlassian.net/jira/software/projects/PROJ` has a path (`/jira/software/projects/PROJ`), but Atlassian Cloud sites have none; use `https://example.atlassian.net`
+Error: Instance URL `http://jira.example.com` uses http://, which would send your credentials unencrypted; use https://, or set JIRAIYA_ALLOW_INSECURE_HTTP=1 for a site on a trusted private network
+```
+
+The URL from `auth login`, `ATLASSIAN_INSTANCE_URL`, `--instance` or
+`JIRAIYA_INSTANCE` is not a site address jiraiya can use. Write the URL the
+message suggests, by running `jiraiya auth login` again or changing the
+variable. A plain-HTTP Server or Data Center site needs
+`JIRAIYA_ALLOW_INSECURE_HTTP=1`; Atlassian Cloud is never used over `http://`.
+See [The instance URL](configuration.md#the-instance-url).
+
 ## Conflicting settings
 
 ```text

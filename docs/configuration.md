@@ -85,13 +85,14 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
 
 ## Atlassian credentials
 
-| Variable                 | Meaning                                                                       |
-|--------------------------|-------------------------------------------------------------------------------|
-| `ATLASSIAN_INSTANCE_URL` | Site URL, e.g. `https://org.atlassian.net` or `https://jira.example.com/jira` |
-| `ATLASSIAN_EMAIL`        | Account email; required with `ATLASSIAN_API_TOKEN`                            |
-| `ATLASSIAN_API_TOKEN`    | Cloud API token, sent with the email as Basic authentication                  |
-| `ATLASSIAN_PAT`          | Server/Data Center personal access token, sent as a Bearer token              |
-| `JIRAIYA_INSTANCE`       | Overrides `ATLASSIAN_INSTANCE_URL`; set by `--instance <URL>`                 |
+| Variable                      | Meaning                                                                       |
+|-------------------------------|-------------------------------------------------------------------------------|
+| `ATLASSIAN_INSTANCE_URL`      | Site URL, e.g. `https://org.atlassian.net` or `https://jira.example.com/jira` |
+| `ATLASSIAN_EMAIL`             | Account email; required with `ATLASSIAN_API_TOKEN`                            |
+| `ATLASSIAN_API_TOKEN`         | Cloud API token, sent with the email as Basic authentication                  |
+| `ATLASSIAN_PAT`               | Server/Data Center personal access token, sent as a Bearer token              |
+| `JIRAIYA_INSTANCE`            | Overrides `ATLASSIAN_INSTANCE_URL`; set by `--instance <URL>`                 |
+| `JIRAIYA_ALLOW_INSECURE_HTTP` | `1` permits an `http://` instance URL other than Atlassian Cloud; see below   |
 
 - Cloud uses `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL` and
   `ATLASSIAN_API_TOKEN`. Server/Data Center uses `ATLASSIAN_INSTANCE_URL` and
@@ -105,6 +106,28 @@ For a Server/Data Center profile, replace `ATLASSIAN_EMAIL` and
   not from `settings.json`.
 - `jiraiya auth login` (or `auth login --auth-mode bearer` for a PAT) writes
   these keys for you.
+
+### The instance URL
+
+The instance URL is checked wherever it comes from (`auth login`,
+`ATLASSIAN_INSTANCE_URL`, `--instance` or `JIRAIYA_INSTANCE`) before any
+credentials are sent to it. A trailing slash is removed. It is refused, with a
+message naming the fix, when it:
+
+- has no scheme (`example.atlassian.net`): write `https://example.atlassian.net`;
+- has a path on an Atlassian Cloud host (`*.atlassian.net`), such as an address
+  copied from the browser: Cloud sites have none, so use the site alone. Other
+  hosts keep their path, which is the Server/Data Center context path;
+- has a query string, a fragment, or a user name or password;
+- uses `http://`, which would send the email and token, or the PAT, unencrypted.
+  An Atlassian Cloud site is never accepted over `http://`. For a Server/Data
+  Center site that is only reachable over plain HTTP on a private network, set
+  `JIRAIYA_ALLOW_INSECURE_HTTP=1`, in the environment or in the profile's `env`
+  map. `http://localhost`, `http://127.0.0.1` and `http://[::1]` need no opt-in,
+  because the request does not leave the machine.
+
+`auth login` checks the URL before asking for the token, and saves nothing when
+it is refused.
 
 ### What login and logout change
 
@@ -178,7 +201,10 @@ jiraiya --profile self-hosted auth status
 - The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
   token is configured), `auth_mode` and `configuration_state` (`missing`,
   `incomplete`, `configured` or `conflict`) without reading secret files,
-  running helpers or contacting the site.
+  running helpers or contacting the site. `instance_url_error` says why the
+  instance URL would be refused, when it would be.
+- **Plain HTTP.** An `http://` instance URL needs
+  `JIRAIYA_ALLOW_INSECURE_HTTP=1`; see [The instance URL](#the-instance-url).
 
 ### When a request fails
 
