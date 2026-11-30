@@ -6,10 +6,10 @@ use rmcp::ErrorData as McpError;
 /// a tool handler.
 ///
 /// The entire error chain is flattened into a single human-readable string so
-/// the client sees full diagnostic context in one payload. We emit an
-/// `internal_error` code because most domain failures we surface (git I/O,
-/// API failures, configuration errors) are opaque to the caller — they can
-/// read the message but not programmatically recover.
+/// the client sees full diagnostic context in one payload. The client never
+/// sees the error code: `JiraiyaServer::call_tool` answers every error a tool
+/// returns with a tool error result (`isError: true`) holding this message,
+/// as the MCP specification asks of a tool execution error (#152).
 pub fn tool_error(err: anyhow::Error) -> McpError {
     let mut message = format!("{err}");
     let mut source = err.source();

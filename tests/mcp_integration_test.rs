@@ -231,8 +231,8 @@ async fn list_tools_includes_confluence_and_atlassian_tools() -> Result<()> {
 /// Calls every JIRA-extension tool through the MCP transport with minimal
 /// valid arguments, in two phases:
 ///
-/// 1. **Without credentials** — each call must fail (either a JSON-RPC
-///    error or `CallToolResult { is_error: true }`). Exercises the
+/// 1. **Without credentials** — each call must fail with a tool error
+///    result (`CallToolResult { is_error: true }`, #152). Exercises the
 ///    `create_client()` failure branch in every wrapper.
 /// 2. **With credentials pointing at a `wiremock::MockServer`** — each
 ///    call must succeed and return YAML. Exercises the success branch of
@@ -350,7 +350,7 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
                 .await;
             let failed = match outcome {
                 Ok(result) => result.is_error.unwrap_or(false),
-                Err(_) => true,
+                Err(err) => panic!("tool {tool} failed with a protocol error: {err}"),
             };
             assert!(failed, "tool {tool} unexpectedly succeeded without creds");
         }
@@ -426,33 +426,16 @@ async fn jira_delete_without_confirm_returns_error() -> Result<()> {
         )
         .await;
 
-    match outcome {
-        Ok(result) => {
-            assert!(
-                result.is_error.unwrap_or(false),
-                "expected destructive guard to surface as a tool error"
-            );
-            let text: String = result
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    ContentBlock::Text(t) => Some(t.text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                text.contains("confirm: true"),
-                "expected guard message; got: {text}"
-            );
-        }
-        Err(err) => {
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("confirm: true"),
-                "expected guard message in protocol error; got: {msg}"
-            );
-        }
-    }
+    let result = outcome?;
+    assert!(
+        result.is_error.unwrap_or(false),
+        "expected destructive guard to surface as a tool error"
+    );
+    let text = block_texts(&result).concat();
+    assert!(
+        text.contains("confirm: true"),
+        "expected guard message; got: {text}"
+    );
 
     client.cancel().await?;
     let _ = server_handle.await;
@@ -920,18 +903,15 @@ async fn jira_tool_handlers_surface_tool_error_without_credentials() -> Result<(
             "jira_user_search" => serde_json::json!({"query": "alice"}),
             _ => serde_json::json!({"key": "X-1"}),
         };
-        let outcome = client
+        let result = client
             .call_tool(
                 CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
             )
-            .await;
-        if let Ok(result) = outcome {
-            assert!(
-                result.is_error.unwrap_or(false),
-                "{name} should have returned tool_error without credentials"
-            )
-        } else { /* protocol-level error is also acceptable */
-        }
+            .await?;
+        assert!(
+            result.is_error.unwrap_or(false),
+            "{name} should have returned tool_error without credentials"
+        );
     }
 
     client.cancel().await?;
@@ -1096,7 +1076,7 @@ async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result
 #[tokio::test]
 async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
-    let outcome = client
+    let result = client
         .call_tool(
             CallToolRequestParams::new("atlassian_convert").with_arguments(
                 serde_json::json!({
@@ -1108,13 +1088,111 @@ async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
                 .clone(),
             ),
         )
-        .await;
-    if let Ok(result) = outcome {
-        assert!(
-            result.is_error.unwrap_or(false),
-            "expected tool error for invalid direction"
-        );
+        .await?;
+    assert!(
+        result.is_error.unwrap_or(false),
+        "expected tool error for invalid direction"
+    );
+    assert!(
+        block_texts(&result).concat().contains("Invalid direction"),
+        "{result:?}"
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// Issue #152: a tool that fails while it runs answers with a result marked
+/// `isError` that carries the error text, in every family of tools, so the
+/// model can read it; it is not a JSON-RPC error.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_failing_tool_of_each_family_returns_a_tool_error_result() -> Result<()> {
+    let _env = AtlassianEnvGuard::empty()?;
+    let (client, server_handle) = spawn_server().await;
+    let cases = [
+        (
+            "jira_read",
+            serde_json::json!({"key": "PROJ-1"}),
+            "credentials not configured",
+        ),
+        (
+            "confluence_read",
+            serde_json::json!({"id": "123456"}),
+            "credentials not configured",
+        ),
+        (
+            "atlassian_convert",
+            serde_json::json!({"content": "# x", "direction": "sideways"}),
+            "Invalid direction \"sideways\"",
+        ),
+        (
+            "log_search",
+            serde_json::json!({"query": ["(status:5xx AND"]}),
+            "invalid --query",
+        ),
+    ];
+    for (tool, args, expected) in cases {
+        let result = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(args)))
+            .await
+            .unwrap_or_else(|err| panic!("{tool} failed with a protocol error: {err}"));
+        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+        let text = block_texts(&result).concat();
+        assert!(text.contains(expected), "{tool}: {text}");
     }
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// Issue #152: a call to a tool that does not exist is a protocol error, not
+/// a tool error result.
+#[tokio::test]
+async fn an_unknown_tool_is_a_protocol_error() -> Result<()> {
+    let (client, server_handle) = spawn_server().await;
+    let outcome = client
+        .call_tool(CallToolRequestParams::new("jira_no_such_tool"))
+        .await;
+    let Err(rmcp::ServiceError::McpError(err)) = outcome else {
+        panic!("expected a JSON-RPC error: {outcome:?}");
+    };
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(err.message, "tool not found");
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// Issue #152: a failing call returns the warnings it reported after its
+/// error text, as a successful one does after its result.
+#[tokio::test]
+async fn a_failing_call_returns_its_warnings_after_the_error() -> Result<()> {
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(arguments(
+                serde_json::json!({
+                    "content": "> > ![a](https://example.com/a.png \"img title\")\n",
+                    "direction": "to-adf",
+                }),
+            )),
+        )
+        .await?;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].contains("cannot be a child of `blockquote`"),
+        "{texts:?}"
+    );
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    assert!(
+        warnings["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("img title")),
+        "{texts:?}"
+    );
     client.cancel().await?;
     let _ = server_handle.await;
     Ok(())
@@ -1139,11 +1217,11 @@ async fn atlassian_convert_to_adf_validates_unless_told_not_to() -> Result<()> {
     };
 
     // By default the nesting is refused, as `jiraiya convert to-adf` refuses
-    // it: a tool error, the shape every failure of this tool takes.
-    let message = match call(None).await {
-        Ok(result) => panic!("expected a tool error for invalid ADF: {result:?}"),
-        Err(err) => err.to_string(),
-    };
+    // it: a tool error result (#152), the shape every failure of this tool
+    // takes.
+    let refused = call(None).await?;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let message = block_texts(&refused).join("\n");
     assert!(
         message.contains("cannot be a child of `blockquote`"),
         "{message}"
@@ -1987,9 +2065,10 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
                     .clone(),
             ),
         )
-        .await;
+        .await?;
+    assert!(refused.is_error.unwrap_or(false), "{refused:?}");
     assert!(
-        refused.is_err_and(|error| error.to_string().contains("confirm: true")),
+        confluence_tool_text(&refused).contains("confirm: true"),
         "delete with `confirm: false` was not refused"
     );
     let unconfirmed = client
@@ -2029,7 +2108,7 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
 async fn confluence_children_without_credentials_returns_error() -> Result<()> {
     let _env = AtlassianEnvGuard::empty()?;
     let (client, server_handle) = spawn_server().await;
-    let outcome = client
+    let result = client
         .call_tool(
             CallToolRequestParams::new("confluence_children").with_arguments(
                 serde_json::json!({"id": "12345"})
@@ -2038,14 +2117,11 @@ async fn confluence_children_without_credentials_returns_error() -> Result<()> {
                     .clone(),
             ),
         )
-        .await;
-
-    if let Ok(result) = outcome {
-        assert!(
-            result.is_error.unwrap_or(false),
-            "expected tool error without credentials"
-        );
-    }
+        .await?;
+    assert!(
+        result.is_error.unwrap_or(false),
+        "expected tool error without credentials"
+    );
 
     client.cancel().await?;
     let _ = server_handle.await;

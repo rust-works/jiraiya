@@ -91,7 +91,9 @@ pub async fn jira_watcher_list(
 - Name the tool for its domain and action. Names start with `jira_`,
   `confluence_`, `atlassian_` or `log_`; a test rejects others.
 - Return errors through [`tool_error`](../../src/mcp/error.rs), which keeps the
-  whole error chain.
+  whole error chain. `JiraiyaServer::call_tool` sends every error a tool
+  returns to the client as a tool error result (`isError: true`), as the MCP
+  specification asks of a tool execution error.
 - Build the client inside the call, so that a change of credentials applies
   without a restart.
 - Wrap blocking work in `tokio::task::spawn_blocking`.

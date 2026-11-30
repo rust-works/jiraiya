@@ -1375,8 +1375,11 @@ Adding or modifying MCP tools, resources, or supporting types under `src/mcp/`.
    the shared [`tool_error`](../src/mcp/error.rs) helper so the full error
    chain reaches the client. Do **not** build `McpError` values by hand with
    bespoke messages — go through `tool_error` so the format stays consistent
-   across tools. Resource handlers use `resources::not_found(uri, err)`
-   for URI-lookup failures so the raw URI appears in the response `data`.
+   across tools. `JiraiyaServer::call_tool` returns every error a tool
+   handler returns as a tool error result (`isError: true`), so do not build
+   `CallToolResult::error` in the handler either. Resource handlers use
+   `resources::not_found(uri, err)` for URI-lookup failures so the raw URI
+   appears in the response `data`.
 
 4. **Blocking work belongs in `spawn_blocking`.** Tools that call into
    synchronous business logic (e.g. `git2` operations) must wrap the call
