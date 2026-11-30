@@ -2113,6 +2113,7 @@ pub struct ProjectKeyParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PriorityListParams {
     /// Only the priorities of this project (e.g., `PROJ`). All priorities when omitted.
+    /// Jira Cloud only: refused on Server and Data Center.
     #[serde(default)]
     pub project: Option<String>,
 }
@@ -4263,8 +4264,9 @@ impl JiraiyaServer {
     #[tool(
         description = "List JIRA issue priorities (ID, name, description, default flag), or \
                        only those of one `project`: the names the Priority field and the \
-                       `priority:` frontmatter take. Returns YAML. Mirrors `jiraiya jira \
-                       priority list`.",
+                       `priority:` frontmatter take. Returns YAML. Server and Data Center give \
+                       no default flag and refuse `project`. Mirrors `jiraiya jira priority \
+                       list`.",
         annotations(
             title = "List Jira priorities",
             read_only_hint = true,
@@ -4289,8 +4291,8 @@ impl JiraiyaServer {
     /// Tool: list resolutions.
     #[tool(
         description = "List JIRA issue resolutions (ID, name, description, default flag): the \
-                       names `jira_transition`'s `resolution` takes. Returns YAML. Mirrors \
-                       `jiraiya jira resolution list`.",
+                       names `jira_transition`'s `resolution` takes. Returns YAML. Server and \
+                       Data Center give no default flag. Mirrors `jiraiya jira resolution list`.",
         annotations(
             title = "List Jira resolutions",
             read_only_hint = true,

@@ -174,7 +174,8 @@ async fn run_search(
     Ok(())
 }
 
-/// Counts the issues a query matches and displays the estimate.
+/// Counts the issues a query matches (an estimate on Jira Cloud) and
+/// displays the count.
 async fn run_count(client: &AtlassianClient, jql: &str, output: &OutputFormat) -> Result<()> {
     let count = client.count_issues(jql).await?;
     if output_as(&count, output)? {
@@ -854,12 +855,13 @@ mod tests {
 
     #[tokio::test]
     async fn run_search_and_count_use_the_v2_search_with_a_pat() {
-        use wiremock::matchers::{method, path, query_param};
+        use wiremock::matchers::{body_json, body_partial_json, method, path};
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(method("GET"))
+        wiremock::Mock::given(method("POST"))
             .and(path("/rest/api/2/search"))
-            .and(query_param("jql", "project = PROJ"))
-            .and(query_param("maxResults", "50"))
+            .and(body_partial_json(
+                serde_json::json!({"jql": "project = PROJ", "startAt": 0, "maxResults": 50}),
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "total": 1,
@@ -869,9 +871,11 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        wiremock::Mock::given(method("GET"))
+        wiremock::Mock::given(method("POST"))
             .and(path("/rest/api/2/search"))
-            .and(query_param("maxResults", "0"))
+            .and(body_json(
+                serde_json::json!({"jql": "project = PROJ", "maxResults": 0}),
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"total": 9, "issues": []})),
