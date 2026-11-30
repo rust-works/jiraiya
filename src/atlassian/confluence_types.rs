@@ -2046,6 +2046,280 @@ pub struct CopiedPage {
     pub title: Option<String>,
 }
 
+/// Where a single-page copy goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyDestination {
+    /// Under this parent page or folder (Confluence takes a folder ID as a
+    /// `parent_page` destination).
+    ParentPage(String),
+    /// At the top level of the space with this key.
+    Space(String),
+}
+
+impl CopyDestination {
+    /// The `destination` object of the v1 copy request.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let (kind, value) = match self {
+            Self::ParentPage(id) => ("parent_page", id),
+            Self::Space(key) => ("space", key),
+        };
+        serde_json::json!({ "type": kind, "value": value })
+    }
+}
+
+/// What a copy carries over from the source page or pages.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Deserialize,
+    Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum CopyItem {
+    /// The attachments.
+    Attachments,
+    /// The labels.
+    Labels,
+    /// The view and edit restrictions.
+    Permissions,
+    /// The content properties.
+    Properties,
+}
+
+/// The items a copy carries over: [`CopyOptions::default`] is attachments,
+/// labels and properties, but not permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CopyOptions {
+    /// Carry the attachments.
+    pub attachments: bool,
+    /// Carry the labels.
+    pub labels: bool,
+    /// Carry the restrictions.
+    pub permissions: bool,
+    /// Carry the content properties.
+    pub properties: bool,
+}
+
+impl Default for CopyOptions {
+    fn default() -> Self {
+        Self::from_items(&Self::DEFAULT_ITEMS)
+    }
+}
+
+impl CopyOptions {
+    /// What a copy carries when nothing is chosen.
+    pub const DEFAULT_ITEMS: [CopyItem; 3] = [
+        CopyItem::Attachments,
+        CopyItem::Labels,
+        CopyItem::Properties,
+    ];
+
+    /// Carries exactly `items`.
+    #[must_use]
+    pub fn from_items(items: &[CopyItem]) -> Self {
+        Self {
+            attachments: items.contains(&CopyItem::Attachments),
+            labels: items.contains(&CopyItem::Labels),
+            permissions: items.contains(&CopyItem::Permissions),
+            properties: items.contains(&CopyItem::Properties),
+        }
+    }
+
+    /// Adds the `copy*` fields both copy endpoints take to `body`.
+    pub(crate) fn add_to(self, body: &mut serde_json::Map<String, serde_json::Value>) {
+        for (key, value) in [
+            ("copyAttachments", self.attachments),
+            ("copyPermissions", self.permissions),
+            ("copyProperties", self.properties),
+            ("copyLabels", self.labels),
+            ("copyCustomContents", false),
+        ] {
+            body.insert(key.to_string(), serde_json::Value::Bool(value));
+        }
+    }
+}
+
+/// How a page hierarchy copy renames the pages it copies.
+///
+/// Confluence needs unique titles within a space, so a copy into the source's
+/// own space needs one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleOptions {
+    /// Text put before every copied title.
+    pub prefix: Option<String>,
+    /// Text replaced in every copied title, and what replaces it.
+    pub replace: Option<(String, String)>,
+}
+
+impl TitleOptions {
+    /// The `titleOptions` object of the hierarchy-copy request, or `None` when
+    /// neither option is set.
+    #[must_use]
+    pub fn to_json(&self) -> Option<serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        if let Some(prefix) = &self.prefix {
+            options.insert("prefix".to_string(), prefix.clone().into());
+        }
+        if let Some((search, replace)) = &self.replace {
+            options.insert("search".to_string(), search.clone().into());
+            options.insert("replace".to_string(), replace.clone().into());
+        }
+        (!options.is_empty()).then_some(serde_json::Value::Object(options))
+    }
+}
+
+/// A Confluence long-running task, such as a page hierarchy copy, from
+/// `GET /wiki/rest/api/longtask/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfluenceLongTask {
+    /// The task ID.
+    pub id: String,
+    /// What kind of task it is, as Confluence names its runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Confluence's status key, such as `STATUS_COPIED_PAGES`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Whether the task has stopped.
+    pub finished: bool,
+    /// Whether it succeeded (meaningful once finished).
+    pub successful: bool,
+    /// How far it has got, 0 to 100.
+    pub percentage_complete: u32,
+    /// How long it has run, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// For a page hierarchy copy, the ID of the new root page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_id: Option<String>,
+    /// For a page hierarchy copy, how many pages it copies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages_to_copy: Option<u64>,
+    /// The task's messages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
+    /// The errors it reported.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+impl ConfluenceLongTask {
+    /// Why a finished task did not succeed, or `None` when it has not finished
+    /// or succeeded.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        if !self.finished || self.successful {
+            return None;
+        }
+        let mut message = format!("Confluence task {} failed", self.id);
+        if let Some(status) = &self.status {
+            message.push_str(&format!(" (status {status})"));
+        }
+        let reasons = if self.errors.is_empty() {
+            &self.messages
+        } else {
+            &self.errors
+        };
+        if !reasons.is_empty() {
+            message.push_str(": ");
+            message.push_str(&reasons.join("; "));
+        }
+        Some(message)
+    }
+}
+
+/// `GET /wiki/rest/api/longtask/{id}` as sent.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfluenceLongTaskRaw {
+    id: String,
+    #[serde(default)]
+    name: Option<ConfluenceLongTaskName>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    finished: bool,
+    #[serde(default)]
+    successful: bool,
+    #[serde(default)]
+    percentage_complete: u32,
+    #[serde(default)]
+    elapsed_time: Option<u64>,
+    #[serde(default)]
+    messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    errors: Vec<serde_json::Value>,
+    #[serde(default)]
+    additional_details: Option<ConfluenceLongTaskDetails>,
+}
+
+/// A long-running task's `name`.
+#[derive(Debug, Deserialize)]
+struct ConfluenceLongTaskName {
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// A long-running task's `additionalDetails`, as a page hierarchy copy fills
+/// them (not in the published schema).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfluenceLongTaskDetails {
+    #[serde(default)]
+    destination_id: Option<String>,
+    #[serde(default)]
+    total_page_need_to_copy: Option<u64>,
+}
+
+/// The text of a long-running task's message or error: its `translation`
+/// (directly or under `message`), or the value as JSON.
+fn long_task_text(value: &serde_json::Value) -> String {
+    let translation = value
+        .get("translation")
+        .or_else(|| value.pointer("/message/translation"))
+        .and_then(serde_json::Value::as_str);
+    match (translation, value) {
+        (Some(text), _) => text.to_string(),
+        (None, serde_json::Value::String(text)) => text.clone(),
+        (None, other) => other.to_string(),
+    }
+}
+
+impl From<ConfluenceLongTaskRaw> for ConfluenceLongTask {
+    fn from(raw: ConfluenceLongTaskRaw) -> Self {
+        let details = raw.additional_details;
+        Self {
+            id: raw.id,
+            name: raw.name.and_then(|name| name.key),
+            status: raw.status,
+            finished: raw.finished,
+            successful: raw.successful,
+            percentage_complete: raw.percentage_complete,
+            elapsed_ms: raw.elapsed_time,
+            destination_id: details.as_ref().and_then(|d| d.destination_id.clone()),
+            pages_to_copy: details.and_then(|d| d.total_page_need_to_copy),
+            messages: raw.messages.iter().map(long_task_text).collect(),
+            errors: raw.errors.iter().map(long_task_text).collect(),
+        }
+    }
+}
+
+/// The task a page hierarchy copy started, from
+/// `POST /wiki/rest/api/content/{id}/pagehierarchy/copy`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ConfluenceLongTaskRef {
+    pub id: String,
+}
+
 /// The status of a page, from `GET /wiki/api/v2/pages/{id}`.
 #[derive(Deserialize)]
 pub(crate) struct ConfluencePageStatus {

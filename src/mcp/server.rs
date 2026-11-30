@@ -684,6 +684,7 @@ mod tests {
         for name in [
             "confluence_children",
             "confluence_copy",
+            "confluence_long_task_status",
             "confluence_comment_list",
             "confluence_comment_add",
             "confluence_comment_reply",

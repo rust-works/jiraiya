@@ -23,13 +23,15 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
+    LONG_TASK_WAIT_INTERVAL,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
-    ConfluenceContentType, ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition,
-    NewFolder, PageStatus, PageSummaryPage, SearchExcerpt, WatchTarget, PAGE_CONTENT_TYPE,
+    ConfluenceContentType, ConfluenceLongTask, ConfluenceSpacePage, CopiedPage, CopyDestination,
+    CopyItem, CopyOptions, CrossSpaceMove, MovePosition, NewFolder, PageStatus, PageSummaryPage,
+    SearchExcerpt, TitleOptions, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -342,14 +344,57 @@ pub struct ConfluenceMoveParams {
 }
 
 /// Parameters for the `confluence_copy` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCopyParams {
     /// Source page ID to copy.
     pub page_id: String,
-    /// Destination parent page ID the copy is placed under.
-    pub parent_id: String,
-    /// Title for the new copied page.
-    pub title: String,
+    /// Destination parent page or folder ID the copy (or, with `recursive`,
+    /// the copied tree) is placed under. Give this or `space_key`.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Copies the page to the top level of this space (a key) instead of
+    /// under a parent. Not with `recursive`, which needs `parent_id`.
+    #[serde(default)]
+    pub space_key: Option<String>,
+    /// Title for the new page. Required without `recursive`, and not taken
+    /// with it: a tree copy keeps the titles, changed only by `title_prefix`
+    /// and `title_search`/`title_replace`.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Copies the page with all its descendants, as a Confluence long-running
+    /// task. Defaults to `false`.
+    #[serde(default)]
+    pub recursive: bool,
+    /// With `recursive`: text put before the title of every copied page.
+    /// Titles must be unique within a space, so a tree copy into the source's
+    /// own space needs this or `title_search`.
+    #[serde(default)]
+    pub title_prefix: Option<String>,
+    /// With `recursive`: text replaced by `title_replace` in the title of
+    /// every copied page. Give both or neither.
+    #[serde(default)]
+    pub title_search: Option<String>,
+    /// With `recursive`: what replaces `title_search` (may be empty).
+    #[serde(default)]
+    pub title_replace: Option<String>,
+    /// What the copy carries over: any of `attachments`, `labels`,
+    /// `permissions` (restrictions) and `properties`. Defaults to
+    /// `[attachments, labels, properties]`; `[]` carries nothing.
+    #[serde(default)]
+    pub include: Option<Vec<CopyItem>>,
+    /// With `recursive`: wait up to 60 s for the task and include its result.
+    /// Defaults to `true`; `false` returns the task ID for
+    /// `confluence_long_task_status`.
+    #[serde(default)]
+    pub wait: Option<bool>,
+}
+
+/// Parameters for the `confluence_long_task_status` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceLongTaskStatusParams {
+    /// The long-running task ID, as `confluence_copy` with `recursive`
+    /// returned it.
+    pub task_id: String,
 }
 
 /// Parameters for the `confluence_watcher_{status,add}` tools.
@@ -1792,8 +1837,9 @@ pub async fn remove_labels_result(
 async fn copy_result(
     api: &ConfluenceApi,
     page_id: &str,
-    parent_id: &str,
+    destination: &CopyDestination,
     title: &str,
+    options: CopyOptions,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct CopyResult<'a> {
@@ -1804,11 +1850,123 @@ async fn copy_result(
         requested_title: Option<&'a str>,
     }
 
-    let copy = api.copy_page(page_id, parent_id, title).await?;
+    let copy = api.copy_page(page_id, destination, title, options).await?;
     let changed = copy.title.as_deref().is_some_and(|stored| stored != title);
     to_yaml(&CopyResult {
         copy,
         requested_title: changed.then_some(title),
+    })
+}
+
+/// How long `confluence_copy` waits for a tree copy: shorter than the CLI's
+/// ten minutes, since an MCP client gives up on a slow call and would lose
+/// the task ID.
+const MCP_LONG_TASK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How a tree copy waits for its task: `None` returns at once.
+type LongTaskWait = Option<(std::time::Duration, std::time::Duration)>;
+
+/// Runs the `confluence_copy` tool: a single-page copy, or with `recursive` a
+/// page hierarchy copy that waits for its task as `wait` says.
+///
+/// # Errors
+///
+/// When the parameters do not fit the mode, or a request fails before a tree
+/// copy's task is started. Once it is, the result always carries `task_id`:
+/// a failed task or wait is reported in `failure`, so a retry does not copy
+/// the tree twice.
+async fn run_confluence_copy(
+    api: &ConfluenceApi,
+    params: &ConfluenceCopyParams,
+    wait: LongTaskWait,
+) -> Result<String> {
+    /// The result of a page hierarchy copy.
+    #[derive(Serialize)]
+    struct HierarchyCopyResult {
+        /// The long-running task, for `confluence_long_task_status`.
+        task_id: String,
+        /// The finished task, when the copy was waited for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<ConfluenceLongTask>,
+        /// Why the task failed, or why waiting for it did.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
+    }
+
+    let options = params
+        .include
+        .as_deref()
+        .map_or_else(CopyOptions::default, CopyOptions::from_items);
+    if !params.recursive {
+        if params.title_prefix.is_some()
+            || params.title_search.is_some()
+            || params.title_replace.is_some()
+        {
+            anyhow::bail!(
+                "`title_prefix`, `title_search` and `title_replace` apply only with \
+                 `recursive: true`. Nothing was copied."
+            );
+        }
+        let destination = match (&params.parent_id, &params.space_key) {
+            (Some(parent), None) => CopyDestination::ParentPage(parent.clone()),
+            (None, Some(space)) => CopyDestination::Space(space.clone()),
+            _ => anyhow::bail!(
+                "Give exactly one of `parent_id` and `space_key`. Nothing was copied."
+            ),
+        };
+        let Some(title) = params.title.as_deref() else {
+            anyhow::bail!("Give the new page's `title`. Nothing was copied.");
+        };
+        return copy_result(api, &params.page_id, &destination, title, options).await;
+    }
+
+    if params.space_key.is_some() || params.title.is_some() {
+        anyhow::bail!(
+            "`space_key` and `title` do not apply with `recursive: true`: a tree copy goes \
+             under `parent_id` and keeps its titles, renamed by `title_prefix` or \
+             `title_search`/`title_replace`. Nothing was copied."
+        );
+    }
+    let Some(parent) = params.parent_id.as_deref() else {
+        anyhow::bail!(
+            "Give `parent_id`: a tree copy goes under a parent page or folder. Nothing was copied."
+        );
+    };
+    let replace = match (&params.title_search, &params.title_replace) {
+        (Some(search), Some(replace)) => Some((search.clone(), replace.clone())),
+        (None, None) => None,
+        _ => anyhow::bail!(
+            "Give both `title_search` and `title_replace`, or neither. Nothing was copied."
+        ),
+    };
+    let titles = TitleOptions {
+        prefix: params.title_prefix.clone(),
+        replace,
+    };
+    let task_id = api
+        .copy_page_hierarchy(&params.page_id, parent, options, &titles)
+        .await?;
+    let (task, failure) = match wait {
+        Some((interval, timeout)) => {
+            match api.wait_for_long_task(&task_id, interval, timeout).await {
+                Ok(task) => {
+                    let failure = task.failure();
+                    (Some(task), failure)
+                }
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "The copy was started, but waiting for it failed: {e:#}"
+                    )),
+                ),
+            }
+        }
+        None => (None, None),
+    };
+    to_yaml(&HierarchyCopyResult {
+        task_id,
+        task,
+        failure,
     })
 }
 
@@ -2513,13 +2671,20 @@ impl JiraiyaServer {
 
     /// Tool: copy a Confluence page under a destination parent.
     #[tool(
-        description = "Copy a single Confluence page under a destination parent page \
-                       (`parent_id`), giving the copy `title`. Carries the source page's \
-                       attachments, labels, and properties (not its restrictions). Single-page \
-                       copy only. Returns YAML with the new page's id and title; if \
-                       Confluence changed the title, as it does one already taken, \
-                       `requested_title` is the one asked for. Mirrors `jiraiya \
-                       confluence copy`.",
+        description = "Copy a Confluence page. Without `recursive`, copies the one page \
+                       under `parent_id` (a page or folder) or to the top of the space \
+                       `space_key`, as `title`, and returns YAML with the new page's id and \
+                       title; if Confluence changed the title, as it does one already taken, \
+                       `requested_title` is the one asked for. With `recursive: true`, copies \
+                       the page and all its descendants under `parent_id` (a page or folder) \
+                       as a long-running task, renaming the copies with `title_prefix` and/or \
+                       `title_search`/`title_replace` (a copy into the source's own space \
+                       needs one, as titles are unique in a space); returns YAML {task_id} \
+                       plus, when `wait` (default true, up to 60 s), the finished `task` (its \
+                       `destination_id` is the new root page, `pages_to_copy` the count) and \
+                       any `failure`. `include` picks what is carried (default attachments, \
+                       labels, properties; not permissions). Mirrors `jiraiya confluence \
+                       copy`.",
         annotations(
             title = "Copy Confluence page",
             read_only_hint = false,
@@ -2535,7 +2700,41 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            copy_result(&api, &params.page_id, &params.parent_id, &params.title).await
+            let wait = params
+                .wait
+                .unwrap_or(true)
+                .then_some((LONG_TASK_WAIT_INTERVAL, MCP_LONG_TASK_WAIT_TIMEOUT));
+            run_confluence_copy(&api, &params, wait).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: show a Confluence long-running task.
+    #[tool(
+        description = "Show the progress or result of a Confluence long-running task, such \
+                       as the page hierarchy copy `confluence_copy` starts with `recursive`. \
+                       Returns YAML {id, name, status, finished, successful, \
+                       percentage_complete, elapsed_ms, destination_id (a tree copy's new \
+                       root page), pages_to_copy, messages, errors}. Mirrors `jiraiya \
+                       confluence long-task status`.",
+        annotations(
+            title = "Show Confluence long-running task",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_long_task_status(
+        &self,
+        Parameters(params): Parameters<ConfluenceLongTaskStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            to_yaml(&api.get_long_task(&params.task_id).await?)
         })
         .await
         .map_err(tool_error)?;
@@ -10300,9 +10499,15 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let yaml = copy_result(&phase2d_mock_api(&server), "1", "3", "Report")
-                .await
-                .unwrap();
+            let yaml = copy_result(
+                &phase2d_mock_api(&server),
+                "1",
+                &CopyDestination::ParentPage("3".to_string()),
+                "Report",
+                CopyOptions::default(),
+            )
+            .await
+            .unwrap();
 
             let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
             assert_eq!(value["id"].as_str(), Some("2"), "{yaml}");
@@ -10313,6 +10518,283 @@ mod tests {
                 "{yaml}"
             );
         }
+    }
+
+    // ── run_confluence_copy ────────────────────────────────────────
+
+    /// Copy parameters for page 12345.
+    fn copy_params() -> ConfluenceCopyParams {
+        ConfluenceCopyParams {
+            page_id: "12345".to_string(),
+            ..ConfluenceCopyParams::default()
+        }
+    }
+
+    /// A wait that polls at once and gives up quickly.
+    const FAST_WAIT: LongTaskWait = Some((
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_secs(5),
+    ));
+
+    #[tokio::test]
+    async fn run_confluence_copy_sends_a_single_copy_to_a_space() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/copy",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "destination": {"type": "space", "value": "ENG"},
+                "pageTitle": "Top",
+                "copyAttachments": false,
+                "copyPermissions": true,
+                "copyProperties": false,
+                "copyLabels": false,
+                "copyCustomContents": false
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "99", "title": "Top"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let params = ConfluenceCopyParams {
+            space_key: Some("ENG".to_string()),
+            title: Some("Top".to_string()),
+            include: Some(vec![CopyItem::Permissions]),
+            ..copy_params()
+        };
+        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
+            .await
+            .unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["id"].as_str(), Some("99"), "{yaml}");
+        assert_eq!(value["title"].as_str(), Some("Top"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_confluence_copy_refuses_parameters_that_do_not_fit_the_mode() {
+        let server = wiremock::MockServer::start().await;
+        let parent = || Some("456".to_string());
+        let cases = [
+            // Single-page copy: one destination and a title, no title options.
+            (
+                ConfluenceCopyParams {
+                    title: Some("T".to_string()),
+                    ..copy_params()
+                },
+                "exactly one of",
+            ),
+            (
+                ConfluenceCopyParams {
+                    parent_id: parent(),
+                    space_key: Some("ENG".to_string()),
+                    title: Some("T".to_string()),
+                    ..copy_params()
+                },
+                "exactly one of",
+            ),
+            (
+                ConfluenceCopyParams {
+                    parent_id: parent(),
+                    ..copy_params()
+                },
+                "`title`",
+            ),
+            (
+                ConfluenceCopyParams {
+                    parent_id: parent(),
+                    title: Some("T".to_string()),
+                    title_prefix: Some("X".to_string()),
+                    ..copy_params()
+                },
+                "only with `recursive: true`",
+            ),
+            // Tree copy: a parent, no space or title, search and replace together.
+            (
+                ConfluenceCopyParams {
+                    recursive: true,
+                    ..copy_params()
+                },
+                "Give `parent_id`",
+            ),
+            (
+                ConfluenceCopyParams {
+                    recursive: true,
+                    parent_id: parent(),
+                    title: Some("T".to_string()),
+                    ..copy_params()
+                },
+                "do not apply",
+            ),
+            (
+                ConfluenceCopyParams {
+                    recursive: true,
+                    space_key: Some("ENG".to_string()),
+                    ..copy_params()
+                },
+                "do not apply",
+            ),
+            (
+                ConfluenceCopyParams {
+                    recursive: true,
+                    parent_id: parent(),
+                    title_search: Some("a".to_string()),
+                    ..copy_params()
+                },
+                "both `title_search` and `title_replace`",
+            ),
+        ];
+        for (params, expected) in cases {
+            let error = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(error.to_string().contains("Nothing was copied"), "{error}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Mounts a tree copy of page 12345 under page 456 with `title_options`
+    /// that starts task 777, and the task answering `task` (when given).
+    async fn mount_tree_copy(
+        server: &wiremock::MockServer,
+        title_options: serde_json::Value,
+        task: Option<serde_json::Value>,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/pagehierarchy/copy",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "destinationPageId": "456",
+                "copyAttachments": true,
+                "copyPermissions": false,
+                "copyProperties": true,
+                "copyLabels": true,
+                "copyCustomContents": false,
+                "titleOptions": title_options
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(202)
+                    .set_body_json(serde_json::json!({"id": "777"})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+        if let Some(task) = task {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/rest/api/longtask/777"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(task))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// Tree copy parameters for page 12345 under page 456.
+    fn tree_params() -> ConfluenceCopyParams {
+        ConfluenceCopyParams {
+            recursive: true,
+            parent_id: Some("456".to_string()),
+            title_prefix: Some("Copy ".to_string()),
+            title_search: Some("Draft".to_string()),
+            title_replace: Some(String::new()),
+            ..copy_params()
+        }
+    }
+
+    #[tokio::test]
+    async fn run_confluence_copy_waits_for_a_tree_copy() {
+        let server = wiremock::MockServer::start().await;
+        mount_tree_copy(
+            &server,
+            serde_json::json!({"prefix": "Copy ", "search": "Draft", "replace": ""}),
+            Some(serde_json::json!({
+                "id": "777", "finished": true, "successful": true, "percentageComplete": 100,
+                "additionalDetails": {"destinationId": "900", "totalPageNeedToCopy": 3}
+            })),
+        )
+        .await;
+
+        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
+            .await
+            .unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
+        assert_eq!(
+            value["task"]["destination_id"].as_str(),
+            Some("900"),
+            "{yaml}"
+        );
+        assert_eq!(value["task"]["pages_to_copy"].as_u64(), Some(3), "{yaml}");
+        assert!(value.get("failure").is_none(), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_confluence_copy_without_wait_returns_only_the_task() {
+        let server = wiremock::MockServer::start().await;
+        mount_tree_copy(&server, serde_json::json!({"prefix": "Copy "}), None).await;
+        let params = ConfluenceCopyParams {
+            title_search: None,
+            title_replace: None,
+            ..tree_params()
+        };
+
+        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &params, None)
+            .await
+            .unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
+        assert!(value.get("task").is_none(), "{yaml}");
+        assert!(value.get("failure").is_none(), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_confluence_copy_reports_a_failed_task_and_a_failed_wait() {
+        let server = wiremock::MockServer::start().await;
+        mount_tree_copy(
+            &server,
+            serde_json::json!({"prefix": "Copy ", "search": "Draft", "replace": ""}),
+            Some(serde_json::json!({
+                "id": "777", "finished": true, "successful": false, "percentageComplete": 50,
+                "errors": [{"translation": "Permission denied"}]
+            })),
+        )
+        .await;
+        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
+            .await
+            .unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
+        assert_eq!(
+            value["failure"].as_str(),
+            Some("Confluence task 777 failed: Permission denied"),
+            "{yaml}"
+        );
+
+        // The task cannot be read: the result still names it.
+        let server = wiremock::MockServer::start().await;
+        mount_tree_copy(
+            &server,
+            serde_json::json!({"prefix": "Copy ", "search": "Draft", "replace": ""}),
+            None,
+        )
+        .await;
+        let yaml = run_confluence_copy(&phase2d_mock_api(&server), &tree_params(), FAST_WAIT)
+            .await
+            .unwrap();
+        let value: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["task_id"].as_str(), Some("777"), "{yaml}");
+        assert!(value.get("task").is_none(), "{yaml}");
+        assert!(
+            value["failure"]
+                .as_str()
+                .unwrap()
+                .starts_with("The copy was started, but waiting for it failed"),
+            "{yaml}"
+        );
     }
 
     // ── search_users_yaml ──────────────────────────────────────────
@@ -11155,12 +11637,37 @@ mod tests {
         let result = make_server()
             .confluence_copy(Parameters(ConfluenceCopyParams {
                 page_id: "12345".to_string(),
-                parent_id: "67890".to_string(),
-                title: "Copy".to_string(),
+                parent_id: Some("67890".to_string()),
+                title: Some("Copy".to_string()),
+                ..ConfluenceCopyParams::default()
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_long_task_status_handler_success() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/longtask/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "finished": false, "percentageComplete": 20}),
+            ))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_long_task_status(Parameters(ConfluenceLongTaskStatusParams {
+                task_id: "777".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("percentage_complete: 20"), "{text}");
     }
 
     #[tokio::test(flavor = "current_thread")]

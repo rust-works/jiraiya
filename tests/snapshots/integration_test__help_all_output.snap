@@ -115,7 +115,8 @@ Commands:
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
   move         Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
-  copy         Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
+  copy         Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
+  long-task    Shows Confluence long-running tasks, such as a page hierarchy copy
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
   folder       Creates, reads and deletes Confluence folders
@@ -690,19 +691,25 @@ Options:
 
 ================================================================================
 
-jiraiya confluence copy - Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
+jiraiya confluence copy - Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
 
-Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
+Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool)
 
-Usage: copy --parent <PARENT> --title <TITLE> <ID>
+Usage: copy [OPTIONS] <ID>
 
 Arguments:
   <ID>  Source Confluence page ID to copy
 
 Options:
-      --parent <PARENT>  Destination parent page ID the copy is placed under
-      --title <TITLE>    Title for the new copied page
-  -h, --help             Print help
+      --parent <PARENT>          Destination parent page or folder ID the copy is placed under
+      --space <KEY>              Copies the page to the top level of this space (a key) instead of under a parent. Not with `--recursive`, which needs a parent page or folder
+      --title <TITLE>            Title for the new copied page. Required without `--recursive`; a hierarchy copy keeps the pages' titles, changed only by `--title-prefix` and `--title-replace`
+      --recursive                Copies the page with all its descendants, as a Confluence long-running task
+      --title-prefix <PREFIX>    Puts this text before the title of every page a hierarchy copy creates
+      --title-replace <FROM=TO>  Replaces FROM with TO in the title of every page a hierarchy copy creates (TO may be empty)
+      --include <ITEMS>          What the copy carries over, comma-separated, or `none` [default: attachments,labels,properties] [possible values: attachments, labels, permissions, properties, none]
+      --no-wait                  Prints the task ID of a hierarchy copy instead of waiting for it; check it with `jiraiya confluence long-task status`
+  -h, --help                     Print help (see more with '--help')
 
 
 ================================================================================
@@ -969,6 +976,38 @@ Options:
       --force            Skips the confirmation prompt
       --dry-run          Prints what would be removed without making any API calls
   -h, --help             Print help
+
+
+================================================================================
+
+jiraiya confluence long-task - Shows Confluence long-running tasks, such as a page hierarchy copy
+
+Shows Confluence long-running tasks, such as a page hierarchy copy
+
+Usage: long-task <COMMAND>
+
+Commands:
+  status  Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence long-task status - Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+
+Shows the progress or result of a long-running task, such as a page hierarchy copy (mirrors the `confluence_long_task_status` MCP tool)
+
+Usage: status [OPTIONS] <TASK_ID>
+
+Arguments:
+  <TASK_ID>  The task ID, as `confluence copy --recursive --no-wait` printed it
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================

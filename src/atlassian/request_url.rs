@@ -225,7 +225,8 @@ mod builder_tests {
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
     use crate::atlassian::confluence_types::{
-        CommentKind, CrossSpaceMove, MovePosition, WatchTarget,
+        CommentKind, CopyDestination, CopyOptions, CrossSpaceMove, MovePosition, TitleOptions,
+        WatchTarget,
     };
     use crate::atlassian::jira_types::{FieldSelection, WorklogWriteOptions};
 
@@ -793,8 +794,23 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.copy_page(RAW, "1", "t"),
+            api.copy_page(
+                RAW,
+                &CopyDestination::ParentPage("1".to_string()),
+                "t",
+                CopyOptions::default()
+            ),
             format!("POST {content}/copy")
+        );
+        sends!(
+            s,
+            api.copy_page_hierarchy(RAW, "1", CopyOptions::default(), &TitleOptions::default()),
+            format!("POST {content}/pagehierarchy/copy")
+        );
+        sends!(
+            s,
+            api.get_long_task(RAW),
+            format!("GET /wiki/rest/api/longtask/{ENC}")
         );
         sends!(
             s,
@@ -904,7 +920,22 @@ mod builder_tests {
                 bad,
                 api.move_page("1", bad, MovePosition::Append, CrossSpaceMove::Allow)
             );
-            rejects!(s, bad, api.copy_page(bad, "1", "t"));
+            rejects!(
+                s,
+                bad,
+                api.copy_page(
+                    bad,
+                    &CopyDestination::ParentPage("1".to_string()),
+                    "t",
+                    CopyOptions::default()
+                )
+            );
+            rejects!(
+                s,
+                bad,
+                api.copy_page_hierarchy(bad, "1", CopyOptions::default(), &TitleOptions::default())
+            );
+            rejects!(s, bad, api.get_long_task(bad));
             rejects!(s, bad, api.get_content_restrictions(bad));
             rejects!(
                 s,
