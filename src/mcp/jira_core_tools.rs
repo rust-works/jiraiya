@@ -1750,9 +1750,16 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
 
-        let rendered = run_jira_read(&client, &server.uri(), "PROJ-1", ReadFormat::Jfm, None)
-            .await
-            .unwrap();
+        let rendered = run_jira_read(
+            &client,
+            &server.uri(),
+            "PROJ-1",
+            ReadFormat::Jfm,
+            None,
+            FieldSelection::Standard,
+        )
+        .await
+        .unwrap();
         assert!(rendered.contains("\nparent: PROJ-48\n"), "{rendered}");
         assert!(!rendered.contains("custom_fields"), "{rendered}");
     }
@@ -2221,7 +2228,7 @@ mod tests {
             .await;
         mount_issue_with_fields(
             &server,
-            "summary,description,status,issuetype,assignee,priority,labels,duedate",
+            "summary,description,status,issuetype,assignee,priority,labels,parent,duedate",
         )
         .await;
 
