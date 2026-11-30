@@ -206,13 +206,17 @@ custom fields as well as fix and affected versions; that needs Jira Cloud.
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                             |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                               |
 
-`confluence_history`, `confluence_comment_list`, `confluence_comment_add`,
-`confluence_comment_add_inline` and the three label tools take `blog: true` when
-the `id` is a blog post's. `confluence_blog_read` takes `version` to read an
-older version of a blog post, as `confluence_read` does for a page. The other
-comment tools take a comment ID and work for a blog post's comments as they are.
-A blog post's `confluence_history` keeps its header under `page`, with
-`content_type: blogpost` added.
+`confluence_history`, `confluence_compare`, `confluence_comment_list`,
+`confluence_comment_add`, `confluence_comment_add_inline`,
+`confluence_comment_audit`, `confluence_comment_reanchor`, `confluence_download`
+and the three label tools take `blog: true` when the `id` is a blog post's.
+`confluence_compare_section` needs no flag: its cursor names the blog post.
+`confluence_download` with `blog: true` downloads the one blog post, and takes
+no `space`. `confluence_blog_read` takes `version` to read an older version
+of a blog post, as `confluence_read` does for a page. The other comment tools
+take a comment ID and work for a blog post's comments as they are. A blog
+post's `confluence_history` and `confluence_compare` keep their header under
+`page`, with `content_type: blogpost` added.
 
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
