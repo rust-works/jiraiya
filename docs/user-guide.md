@@ -826,7 +826,8 @@ jiraiya jira watcher remove PROJ-123 --user ACCOUNT_ID
 
 jiraiya jira worklog list PROJ-123                       # shows worklog IDs
 jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated *login*"
-jiraiya jira worklog add PROJ-123 --time-spent 1d --started "2027-01-04T09:00:00.000+0000"
+jiraiya jira worklog add PROJ-123 --time-spent 1d --started 2027-01-04T09:00:00+10:00
+jiraiya jira worklog add PROJ-123 --time-spent 1h --started 2027-01-04T09:00   # your Jira time zone
 jiraiya jira worklog edit PROJ-123 10010 --time-spent 3h
 jiraiya jira worklog delete PROJ-123 10010
 
@@ -845,10 +846,22 @@ For watchers, `--user` takes an account ID, not a name or email address:
 as such. Adding a user who already watches the issue, or removing one who does
 not, changes nothing and says so.
 
-`--started` takes the one form Jira accepts,
-`yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (as in the example above); Jira rejects other
-ISO 8601 forms, such as a bare date or a time without milliseconds and offset,
-with `Invalid date format`.
+`--started` takes an ISO 8601 / RFC 3339 date or date-time, and jiraiya sends
+it in the one form Jira accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm`:
+
+| `--started`                                            | Means                                                                    |
+|--------------------------------------------------------|--------------------------------------------------------------------------|
+| `2027-01-04T09:00:00+10:00`, `2027-01-04T09:00Z`       | That time at that offset (`Z` is UTC), sent with the same offset         |
+| `2027-01-04T09:00:00.000+1000` (Jira's own form)       | Sent unchanged                                                           |
+| `2027-01-04T09:00`, `2027-01-04T09:00:00`              | That time in your Jira profile's time zone, the zone Jira shows you      |
+| `2027-01-04`                                           | The start of that day in your Jira profile's time zone                   |
+
+A start time without an offset reads your profile's time zone from Jira (one
+more request); the machine's own time zone is never used. jiraiya refuses,
+before writing anything, a time without an offset when your profile names no
+time zone, and one your time zone skips or repeats at a daylight-saving change:
+give the offset instead. Fractions of a second beyond milliseconds are dropped.
+`jira_worklog_add` and `jira_worklog_update` take `started` the same way.
 
 `worklog edit` changes only the values you give. `--comment` takes JFM
 Markdown, as `comment add` does, and `worklog list` shows each comment in the
