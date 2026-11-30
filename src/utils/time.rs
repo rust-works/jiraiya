@@ -4,7 +4,7 @@
 //! differently. chrono writes a fraction with 0, 3, 6 or 9 digits, whichever is
 //! the fewest that hold it; jiff writes the fewest digits outright, so
 //! `.123450` would become `.12345`. The timestamps here are read back by other
-//! builds (the persisted files, the daemon's replies, the request log), so every
+//! builds (the settings and persisted files, the request log), so every
 //! place that writes one goes through this module:
 //!
 //! - [`rfc3339`]: `2026-10-07T12:00:00.123450Z`, the serde form.

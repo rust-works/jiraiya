@@ -3,8 +3,8 @@
 //!
 //! Two binaries built from different commits of the *same* crate version are
 //! otherwise indistinguishable by [`crate::VERSION`] alone; this module carries
-//! the commit SHA, dirty flag, commit date, and build timestamp so a resident
-//! daemon can report exactly which code it is running (#1374). Every git-derived
+//! the commit SHA, dirty flag, commit date, and build timestamp so
+//! `jiraiya --version` reports exactly which code is running. Every git-derived
 //! value is optional: a build made outside a git checkout (a crates.io download
 //! or release tarball) simply reports `None`, and every consumer degrades
 //! gracefully. See [`Provenance`].
@@ -52,12 +52,12 @@ pub fn build_timestamp() -> Option<String> {
         .map(crate::utils::time::rfc3339_offset)
 }
 
-/// Git provenance of the running binary, surfaced on the daemon `status`/`ping`
-/// wire and in `jiraiya --version`.
+/// Git provenance of the running binary, as a serialisable snapshot of what
+/// [`long_version`] prints for `jiraiya --version`.
 ///
-/// Every field is optional and additive: each is omitted from the wire when
-/// absent, so a daemon built without git metadata stays byte-identical to a
-/// pre-#1374 one and older clients ignore the extra keys.
+/// Every field is optional and additive: each is omitted from the serialised
+/// form when absent, so a binary built without git metadata serialises to `{}`
+/// and a reader that does not know a key can ignore it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Provenance {
     /// Abbreviated commit SHA (e.g. `a6d304fd`).
@@ -176,8 +176,8 @@ mod tests {
 
     #[test]
     fn provenance_round_trips_and_omits_absent_fields() {
-        // An empty provenance serializes to `{}` — no keys — so a daemon with no
-        // git metadata adds nothing to the wire.
+        // An empty provenance serializes to `{}` — no keys — so a binary with no
+        // git metadata adds nothing to its output.
         let empty = serde_json::to_string(&Provenance::default()).unwrap();
         assert_eq!(empty, "{}");
 
