@@ -34,8 +34,9 @@ pub enum BlogSubcommands {
     /// Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool).
     ///
     /// The JFM frontmatter says `content_type: blogpost`, so that the document
-    /// cannot be written to a page by mistake. Preserve the `localId`
-    /// attributes when editing: they anchor inline comments.
+    /// cannot be written to a page by mistake. Preserve the `annotation-id`
+    /// spans and `localId` attributes when editing: the spans anchor inline
+    /// comments.
     Read(ReadCommand),
     /// Interactive fetch-edit-push cycle for a blog post.
     ///
@@ -44,8 +45,10 @@ pub enum BlogSubcommands {
     Edit(EditBlogCommand),
     /// Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool).
     ///
-    /// This fully replaces the body. Keep the `localId` attributes that `blog
-    /// read` emits, or Confluence drops the inline comments anchored to them.
+    /// This fully replaces the body. Keep the `annotation-id` spans that `blog
+    /// read` emits: a body that drops the span of an open inline comment would
+    /// detach it, so such a write is refused unless `--detach-comments` is
+    /// given.
     Write(WriteBlogCommand),
     /// Creates a new blog post (mirrors the `confluence_blog_create` MCP tool).
     Create(CreateBlogCommand),
@@ -284,6 +287,10 @@ impl EditBlogCommand {
 /// or another site is refused, as is a changed `space_key` or `status`, or a
 /// `version` the blog post has moved on from. A draft stays a draft, and a
 /// trashed blog post is not written.
+///
+/// A body that drops the `annotation-id` span of an open inline comment would
+/// detach the comment from the text, so it is refused (dry run included)
+/// unless `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteBlogCommand {
     /// Confluence blog post ID (e.g., 12345678).
@@ -306,6 +313,11 @@ pub struct WriteBlogCommand {
     #[arg(long)]
     pub ignore_version: bool,
 
+    /// Writes a body that drops the highlight of open inline comments,
+    /// detaching them from the text. Without it such a write is refused.
+    #[arg(long)]
+    pub detach_comments: bool,
+
     /// Skips the confirmation prompt.
     #[arg(long)]
     pub force: bool,
@@ -324,6 +336,7 @@ impl From<WriteBlogCommand> for WriteCommand {
             format: cmd.format,
             allow_mismatch: cmd.allow_mismatch,
             ignore_version: cmd.ignore_version,
+            detach_comments: cmd.detach_comments,
             force: cmd.force,
             dry_run: cmd.dry_run,
         }
@@ -709,11 +722,13 @@ mod tests {
             format: ContentFormat::Adf,
             allow_mismatch: true,
             ignore_version: true,
+            detach_comments: true,
             force: true,
             dry_run: true,
         });
         assert_eq!(write.id, "777");
         assert!(write.allow_mismatch && write.ignore_version && write.force && write.dry_run);
+        assert!(write.detach_comments);
 
         let create = CreateCommand::from(CreateBlogCommand {
             file: None,
@@ -772,6 +787,7 @@ mod tests {
                 format: ContentFormat::Adf,
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 force: true,
                 dry_run: false,
             }),

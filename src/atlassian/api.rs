@@ -10,7 +10,7 @@ use std::pin::Pin;
 use anyhow::Result;
 
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::atlassian::confluence_types::{ConfluenceComment, ConfluenceContentType};
 
 /// A content item fetched from an Atlassian Cloud API.
 #[derive(Debug, Clone)]
@@ -96,6 +96,16 @@ pub trait AtlassianApi: Send + Sync {
 
     /// Returns the backend type name ("jira" or "confluence").
     fn backend_name(&self) -> &'static str;
+
+    /// Lists the inline comments on a content item, for a write to check
+    /// which of them its new body still anchors. A backend without inline
+    /// comments (JIRA) has none.
+    fn get_inline_comments<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 #[cfg(test)]

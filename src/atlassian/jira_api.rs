@@ -89,6 +89,14 @@ mod tests {
         assert_eq!(api.backend_name(), "jira");
     }
 
+    #[tokio::test]
+    async fn an_issue_has_no_inline_comments() {
+        let client =
+            AtlassianClient::new("https://org.atlassian.net", "user@test.com", "token").unwrap();
+        let api = JiraApi::new(client);
+        assert!(api.get_inline_comments("PROJ-1").await.unwrap().is_empty());
+    }
+
     #[test]
     fn jira_api_instance_url() {
         let client =

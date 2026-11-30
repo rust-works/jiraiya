@@ -38,7 +38,9 @@ use crate::atlassian::create::{prepend_warnings, resolve_confluence_create, Docu
 use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
-use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
+use crate::atlassian::inline_comment::{
+    audit_inline_comments, check_write_anchors, reanchor_inline_comment, OnDetach,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
     describe_added_comment, describe_added_inline_comment, fetch_comments, limit_comments,
@@ -210,9 +212,10 @@ pub struct ConfluenceWriteParams {
     /// not `{code}`, backtick inline code not `{{...}}`. Full reference:
     /// MCP resource `jiraiya://specs/jfm`.
     ///
-    /// Preserve the `localId` attributes (and inline-comment anchor spans) from
-    /// the original `confluence_read` output: they anchor inline comments and
-    /// stateful nodes, and dropping them makes Confluence lose those comments.
+    /// Preserve the inline-comment anchor spans (`annotation-id`) and the
+    /// `localId` attributes from the original `confluence_read` output. A body
+    /// that drops the span of an open inline comment would detach the comment,
+    /// so it is refused unless `detach_comments` is set.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the body from, instead of `content`.
@@ -237,6 +240,12 @@ pub struct ConfluenceWriteParams {
     /// version conflict. Defaults to `false`.
     #[serde(default)]
     pub ignore_version: bool,
+    /// Writes a body that drops the `annotation-id` span of an open inline
+    /// comment, detaching the comment from the text: it stays open but
+    /// highlights nothing. Without it such a write (and its dry run) is
+    /// refused, naming the comments. Defaults to `false`.
+    #[serde(default)]
+    pub detach_comments: bool,
     /// When true, validate, read the page to check the content against it, and
     /// return the would-be request (method, path, body) without updating the
     /// page. Defaults to `false`.
@@ -2053,10 +2062,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Fetch a Confluence page by numeric ID (e.g. \"12345678\"). Returns JFM markdown by \
                        default — AI-friendly GitHub-style markdown, the form to read/edit then feed back to \
-                       `confluence_write`/`confluence_create`. That output carries `localId` attributes \
-                       (and inline-comment anchor spans) that anchor inline comments and other stateful \
-                       nodes — preserve them verbatim when editing so a later `confluence_write` does not \
-                       drop those comments. Pass format=\"adf\" for the raw ADF JSON \
+                       `confluence_write`/`confluence_create`. That output carries the `annotation-id` spans \
+                       that anchor inline comments and the `localId` attributes of task items and other \
+                       stateful nodes — preserve them verbatim when editing so a later `confluence_write` \
+                       does not detach those comments. Pass format=\"adf\" for the raw ADF JSON \
                        (the on-the-wire document model) only when you need exact node structure. \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
@@ -2236,12 +2245,12 @@ impl JiraiyaServer {
         description = "Overwrite an EXISTING Confluence page's body (identified by `id`) from JFM \
                        markdown (default) or raw ADF JSON. This fully replaces the body — to create a \
                        brand-new page instead, use `confluence_create`. \
-                       DATA LOSS: inline comments (and task-item state) are anchored to the page through \
-                       the `localId` attributes that `confluence_read` emits; if the body you send omits \
-                       them, Confluence drops the inline comments tied to those anchors. Edit the JFM \
-                       returned by `confluence_read` and keep its `localId`s intact — do not hand-author a \
-                       fresh body or send content produced with local IDs stripped (`atlassian_convert` \
-                       with `strip_local_ids`). \
+                       DATA LOSS: edit the JFM returned by `confluence_read` rather than hand-authoring a \
+                       fresh body, and keep its `annotation-id` spans and `localId`s intact. An inline \
+                       comment is anchored by the span around the text it highlights; a body that drops \
+                       the span of an open inline comment would detach it (it stays open but highlights \
+                       nothing), so such a write, and its dry run, is refused, naming the comments, \
+                       unless `detach_comments: true`. \
                        JFM is GitHub-style markdown, NOT Confluence wiki markup — see resource \
                        `jiraiya://specs/jfm` for syntax. \
                        Provide the body as `content` (inline) OR `content_path` (a filesystem \
@@ -2281,13 +2290,17 @@ impl JiraiyaServer {
             "content",
         )
         .map_err(tool_error)?;
-        let text = run_confluence_write(
+        let text = write_content(
+            ConfluenceContentType::Page,
             &params.id,
             &content,
             format,
-            params.allow_mismatch,
-            params.ignore_version,
-            params.dry_run,
+            WriteOptions {
+                allow_mismatch: params.allow_mismatch,
+                ignore_version: params.ignore_version,
+                detach_comments: params.detach_comments,
+                dry_run: params.dry_run,
+            },
         )
         .await
         .map_err(tool_error)?;
@@ -4054,33 +4067,12 @@ fn confluence_create_dry_run_preview(
     )
 }
 
-async fn run_confluence_write(
-    id: &str,
-    content: &str,
-    format: ContentFormat,
-    allow_mismatch: bool,
-    ignore_version: bool,
-    dry_run: bool,
-) -> Result<String> {
-    write_content(
-        ConfluenceContentType::Page,
-        id,
-        content,
-        format,
-        WriteOptions {
-            allow_mismatch,
-            ignore_version,
-            dry_run,
-        },
-    )
-    .await
-}
-
 /// The switches of a `confluence_write` or `confluence_blog_write` call.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WriteOptions {
     pub(super) allow_mismatch: bool,
     pub(super) ignore_version: bool,
+    pub(super) detach_comments: bool,
     pub(super) dry_run: bool,
 }
 
@@ -4095,6 +4087,7 @@ pub(super) async fn write_content(
     let WriteOptions {
         allow_mismatch,
         ignore_version,
+        detach_comments,
         dry_run,
     } = options;
     let content = parse_page_content(content, format)?;
@@ -4109,6 +4102,11 @@ pub(super) async fn write_content(
         OnStaleVersion::Overwrite
     } else {
         OnStaleVersion::Refuse(Some("set `ignore_version: true`"))
+    };
+    let on_detach = if detach_comments {
+        OnDetach::Allow
+    } else {
+        OnDetach::Refuse(Some("set `detach_comments: true`"))
     };
     // Refuse what can be refused without a request.
     check_target(&content, id, content_type, None, on_mismatch)?;
@@ -4139,7 +4137,14 @@ pub(super) async fn write_content(
     let api = ConfluenceApi::new(client);
     let api = api.content(content_type);
     let current = api.get_content(id).await?;
-    let plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
+    let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
+    if dry_run {
+        // The write checks the new title against the space as it sends it.
+        api.check_title_change(id, &current, plan.title.as_deref())
+            .await?;
+    }
+    plan.warnings
+        .extend(check_write_anchors(&api, id, &current, &adf, on_detach).await?);
     let mut report = String::new();
     for warning in &plan.warnings {
         report.push_str("warning: ");
@@ -4148,9 +4153,6 @@ pub(super) async fn write_content(
     }
 
     if dry_run {
-        // The write checks the new title against the space as it sends it.
-        api.check_title_change(id, &current, plan.title.as_deref())
-            .await?;
         report.push_str(&confluence_write_dry_run_preview(
             content_type,
             id,
@@ -4481,6 +4483,31 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
 )]
 mod tests {
     use super::*;
+
+    /// Writes `content` to page `id`, as `confluence_write` does, without
+    /// detaching inline comments.
+    async fn run_confluence_write(
+        id: &str,
+        content: &str,
+        format: ContentFormat,
+        allow_mismatch: bool,
+        ignore_version: bool,
+        dry_run: bool,
+    ) -> Result<String> {
+        write_content(
+            ConfluenceContentType::Page,
+            id,
+            content,
+            format,
+            WriteOptions {
+                allow_mismatch,
+                ignore_version,
+                detach_comments: false,
+                dry_run,
+            },
+        )
+        .await
+    }
 
     use crate::atlassian::auth::{ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL};
 
@@ -7751,6 +7778,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("New body".to_string()),
@@ -7804,6 +7832,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -7815,6 +7844,141 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
+    /// Page `12345` at version 3, whose body anchors open inline comment 101
+    /// to "rollout plan", accepting updates. Credentials point at it while
+    /// the guard lives.
+    async fn mock_commented_page() -> (wiremock::MockServer, EnvGuard) {
+        let srv = wiremock::MockServer::start().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "The "},
+                {"type": "text", "text": "rollout plan", "marks": [{"type": "annotation",
+                    "attrs": {"id": "a", "annotationType": "inlineComment"}}]}]}]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "Old",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 3},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345/inline-comments"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "101",
+                    "resolutionStatus": "open",
+                    "version": {"authorId": "someone", "createdAt": "2026-01-01T00:00:00Z"},
+                    "properties": {"inlineMarkerRef": "a", "inlineOriginalSelection": "rollout plan"}
+                }]
+            })))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&srv)
+            .await;
+        let env = EnvGuard::set(&srv.uri());
+        (srv, env)
+    }
+
+    fn commented_write(detach_comments: bool, dry_run: bool) -> ConfluenceWriteParams {
+        ConfluenceWriteParams {
+            allow_mismatch: false,
+            ignore_version: false,
+            detach_comments,
+            dry_run,
+            id: "12345".to_string(),
+            content: Some("The rollout plan, rewritten".to_string()),
+            content_path: None,
+            format: None,
+        }
+    }
+
+    /// The methods and paths `srv` received, other than reads of the page and
+    /// its space.
+    async fn sent_beyond_reads(srv: &wiremock::MockServer) -> Vec<String> {
+        srv.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .filter(|r| r != "GET /wiki/api/v2/pages/12345" && !r.contains("/spaces/"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_refuses_to_detach_an_open_comment() {
+        // Issue #194: the write detached the comment and said nothing.
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_commented_page().await;
+            let err = make_server()
+                .confluence_write(Parameters(commented_write(false, dry_run)))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains(
+                    "Refusing to write page 12345: the new body drops the highlight of 1 open \
+                     inline comment (comment 101 on \"rollout plan\")"
+                ),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains("To detach it anyway, set `detach_comments: true`"),
+                "{}",
+                err.message
+            );
+            assert_eq!(
+                sent_beyond_reads(&srv).await,
+                ["GET /wiki/api/v2/pages/12345/inline-comments"]
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_detaches_comments_when_asked_and_says_so() {
+        let _lock = env_lock();
+        for dry_run in [false, true] {
+            let (srv, _env) = mock_commented_page().await;
+            let result = make_server()
+                .confluence_write(Parameters(commented_write(true, dry_run)))
+                .await
+                .unwrap();
+            assert!(!result.is_error.unwrap_or(false));
+            let text = &result.content[0].as_text().unwrap().text;
+            assert!(
+                text.starts_with(
+                    "warning: detaching 1 open inline comment from the text of page 12345 \
+                     (comment 101 on \"rollout plan\")"
+                ),
+                "{text}"
+            );
+            let mut expected = vec!["GET /wiki/api/v2/pages/12345/inline-comments"];
+            if !dry_run {
+                expected.push("PUT /wiki/api/v2/pages/12345");
+            }
+            assert_eq!(sent_beyond_reads(&srv).await, expected, "dry run {dry_run}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_write_handler_content_and_path_conflict_errors() {
         // Both sources supplied → mutually-exclusive error, before any HTTP.
@@ -7823,6 +7987,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("inline".to_string()),
@@ -7844,6 +8009,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: None,
@@ -7864,6 +8030,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
@@ -7884,6 +8051,7 @@ mod tests {
             .confluence_write(Parameters(ConfluenceWriteParams {
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 dry_run: false,
                 id: "12345".to_string(),
                 content: Some("body".to_string()),
