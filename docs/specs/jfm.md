@@ -90,8 +90,8 @@ Blog post body here.
 | `parent`              | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
 | `assignee`            | No       | Assigned user display name                                                |
 | `assignee_account_id` | No       | Assigned user's Atlassian account ID                                      |
-| `reporter`            | No       | Reporter display name (read-only)                                         |
-| `reporter_account_id` | No       | Reporter's Atlassian account ID (read-only)                               |
+| `reporter`            | No       | Reporter display name (not looked up on write or create)                  |
+| `reporter_account_id` | No       | Reporter's Atlassian account ID                                           |
 | `priority`            | No       | Issue priority level                                                      |
 | `labels`              | No       | List of issue labels                                                      |
 
@@ -409,7 +409,8 @@ from it is sent in the same request as the description.
 | `parent`                          | Applied by key when on the edit screen (moves the issue); `''` removes it                |
 | `assignee`                        | A display name or email matching exactly one user who can be assigned it; `''` unassigns |
 | `assignee_account_id`             | When changed, sent as the assignee with no lookup (below)                                |
-| `reporter`, `reporter_account_id` | Read-only: a changed value produces a warning                                            |
+| `reporter_account_id`             | When changed, sent as the reporter with no lookup (below)                                |
+| `reporter`                        | Not looked up: a changed name alone produces a warning                                   |
 | `custom_fields`, body sections    | Changed values are resolved against the edit screen; `null` clears a field               |
 | `status`, `project`               | Read-only: a changed value produces a warning                                            |
 | `key`                             | Must name the target issue, or be removed; another issue's key is rejected               |
@@ -428,8 +429,23 @@ warning. When `assignee_account_id` is unchanged, emptied or omitted, a changed
 document `jira read` wrote still works; `assignee: ''` unassigns the issue. A
 value that cannot be an account ID (it has a space, or no digit, as a display
 name usually does) is rejected before anything is sent.
-The reporter cannot be changed from a document: use `jira write --reporter`
-(the `reporter` parameter of `jira_write`).
+
+The reporter is set by account ID only. When `reporter_account_id` differs
+from the issue's reporter, the reporter is set to that account ID; a changed
+`reporter` alongside it is not looked up, with a warning. A changed `reporter`
+name with an unchanged, emptied or omitted `reporter_account_id` is not looked
+up either: the reporter need not be a user who can be assigned the issue, so
+there is no search to scope the name to, and a warning says to give the account
+ID instead. An emptied `reporter_account_id` is taken as absent, so a document
+cannot clear the reporter (`jira write --reporter ""` can, where the project
+allows an issue without one). The account ID is checked as the assignee's is.
+
+Jira lets a user change the reporter only with the **Modify Reporter** project
+permission, and only when the Reporter field is on the issue's screen. It
+refuses otherwise with `Field 'reporter' cannot be set. It is not on the
+appropriate screen, or unknown.`, which names neither cause, so the write fails
+with an error that names both and quotes Jira's message. The same applies to
+`--reporter` and the `reporter` parameter.
 
 An emptied `parent` (`parent: ''`, or a bare `parent:`) removes the parent,
 taking a story out of its epic, as `jira link parent --remove` does; the dry run
@@ -496,7 +512,8 @@ what it can for a new issue:
 | `priority`                        | Applied by name                                                                             |
 | `assignee`                        | A display name or email matching exactly one user who can be assigned issues in the project |
 | `assignee_account_id`             | Sent as the assignee with no lookup; `assignee` is then ignored                             |
-| `reporter`, `reporter_account_id` | Not applied, with a warning: Jira gives the new issue its default reporter                  |
+| `reporter_account_id`             | Sent as the reporter when the create screen has the Reporter field, else a warning          |
+| `reporter`                        | Not looked up; ignored beside `reporter_account_id`, otherwise not applied, with a warning  |
 | `labels`                          | Applied                                                                                     |
 | `custom_fields`, body sections    | Resolved against the create screen (see below)                                              |
 | `key`, `status`                   | Not applied, with a warning: a new issue has its own key and its first status               |
@@ -507,6 +524,13 @@ what it can for a new issue:
 A document `jira read` wrote has both `assignee` and `assignee_account_id`;
 the create sends the account ID and ignores the name, without looking it up. A
 value that cannot be an account ID is rejected, as on a write.
+
+The same document has `reporter_account_id`, which the create sends as the
+reporter when the project's create screen has the Reporter field. When the
+screen lacks it, as it can for a user without the Modify Reporter permission,
+the create goes ahead with a warning and Jira gives the new issue its default
+reporter, so a document read from someone else's issue can still be created
+again. A `reporter` name is never looked up.
 
 An empty value is the same as an absent one. A document read with
 `--all-fields` carries many fields a new issue cannot be given. A

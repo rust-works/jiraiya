@@ -162,8 +162,9 @@ jiraiya jira read PROJ-123 --all-fields             # every field with a value
 The frontmatter names the assignee and the reporter and gives each one's account
 ID (`assignee_account_id`, `reporter_account_id`), the form `jira write
 --assignee`, the watcher commands and `jira user get` take. Changing
-`assignee_account_id` and writing the document back reassigns the issue; the
-reporter is read-only in a document. See
+`assignee_account_id` and writing the document back reassigns the issue, and
+changing `reporter_account_id` sets its reporter, which needs Jira's Modify
+Reporter permission. A changed `reporter` name alone is not looked up. See
 [writing a JIRA document back](specs/jfm.md#writing-a-jira-document-back).
 
 ### Writing issues
@@ -412,8 +413,11 @@ credentials does not know the site, so it says that the `instance` was not
 checked.
 
 A document's `priority`, `assignee` (or `assignee_account_id`, which is used in
-its place), `parent`, `labels` and custom fields are applied, `key`, `status`
-and the reporter produce a warning, and unknown keys are rejected. So
+its place), `parent`, `labels`, `reporter_account_id` and custom fields are
+applied, `key`, `status` and a `reporter` name alone produce a warning, and
+unknown keys are rejected. The reporter is set only when the create screen has
+the Reporter field, which needs the Modify Reporter permission; otherwise it is
+skipped with a warning. So
 a sub-task read with `jira read` is created again under its parent, and a
 document from `jira read --all-fields` can be created again: its custom fields
 that the create screen lacks, or that a document cannot express, are skipped with
