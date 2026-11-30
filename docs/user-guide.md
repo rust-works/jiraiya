@@ -993,7 +993,8 @@ jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 ```
 
 A document with `status: draft` creates a draft, which `confluence publish`
-publishes. `--space` and `--title` override the document's `space_key` and
+publishes. `--parent` (or the document's `parent_id`) can be a page or a
+[folder](#folders). `--space` and `--title` override the document's `space_key` and
 `title`, or supply them when it leaves them out; the input may also be markdown
 with no frontmatter at all. A frontmatter key the document format does not have
 is refused before anything is sent, `--dry-run` included, with the key it most
@@ -1202,6 +1203,34 @@ jiraiya confluence space pages ENG --sort -modified-date
 `children` includes folders, whiteboards, databases and embeds, each with a
 `type`. `--max-depth 0`, the default, is unlimited. `space pages` cannot list
 drafts.
+
+### Folders
+
+```bash
+jiraiya confluence folder create --space ENG --title "Release notes"         # prints the new ID
+jiraiya confluence folder create --space ENG --title "2026" --parent 12345678 # in a page or folder
+jiraiya confluence folder create --space ENG --title "2026" --dry-run
+jiraiya confluence folder get 12345678                                        # -o json|yaml|...
+jiraiya confluence folder delete 12345678 --dry-run
+jiraiya confluence folder delete 12345678                                     # to the trash; asks first
+```
+
+A folder holds pages and other folders. Put a page in one with
+`confluence create --parent` or `confluence move --target`, and list what it
+holds with `confluence children`. Without `--parent`, Confluence puts a new
+folder under the space's home page. A blank title is refused, as is a title
+another folder of the space has. `create` checks the space and the parent as a
+page create does, and `--dry-run` makes the same checks and shows the request.
+
+`get` shows the folder's title, status, space, parent, ancestors (from the top
+of the space down) and web link. The ID must be a folder's: a page's ID is not
+found.
+
+`delete` moves only the folder to the trash. Its pages and folders are not
+deleted: Confluence moves them up to the folder's parent, and the question,
+the `--dry-run` line and the result say where. A folder already in the trash is
+refused, as jiraiya does not purge folders; empty the space's trash in
+Confluence for that.
 
 ### Version history and comparison
 
