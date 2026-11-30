@@ -673,6 +673,33 @@ mod tests {
         clear_credentials_env();
     }
 
+    /// Exercises the `Blog` dispatch arm in `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_blog_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::Blog(blog::BlogCommand {
+                command: blog::BlogSubcommands::Delete(blog::DeleteBlogCommand {
+                    id: "777".to_string(),
+                    force: true,
+                    dry_run: false,
+                    purge: false,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        // The dead site fails the request for the blog post it names.
+        let err = cmd.execute().await.err();
+        assert!(err.is_some_and(|e| format!("{e:#}").contains("777")));
+
+        clear_credentials_env();
+    }
+
     /// Exercises the `Watcher` dispatch arm in `ConfluenceCommand::execute`.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]

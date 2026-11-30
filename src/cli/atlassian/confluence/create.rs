@@ -471,6 +471,37 @@ mod tests {
         (result, server.received_requests().await.unwrap())
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_dry_run_looks_up_the_pages_space() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "98765"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("body.json");
+        fs::write(&file_path, r#"{"version":1,"type":"doc","content":[]}"#).unwrap();
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        CreateCommand {
+            file: Some(file_path.to_str().unwrap().to_string()),
+            format: ContentFormat::Adf,
+            space: Some("ENG".to_string()),
+            title: Some("Test".to_string()),
+            parent: None,
+            dry_run: true,
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn dry_run_looks_up_the_space_and_creates_nothing() {
         let (result, requests) = dry_run_against(serde_json::json!([

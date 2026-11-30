@@ -292,6 +292,26 @@ mod tests {
             .contains("Page body"));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_writes_to_the_page() {
+        let server = mock_page("current", 3).await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        command(&file_path).execute().await.unwrap();
+        let puts: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(puts, ["/wiki/api/v2/pages/12345"]);
+    }
+
     #[tokio::test]
     async fn another_pages_document_sends_nothing() {
         let (result, sent) = write(&DOCUMENT.replace("'12345'", "'999'"), |_| {}).await;
@@ -445,9 +465,7 @@ mod tests {
         fs::write(&file_path, content).unwrap();
 
         let err = command(&file_path)
-            .dispatch(ConfluenceContentType::Page, || {
-                panic!("no client should be built")
-            })
+            .dispatch(ConfluenceContentType::Page, || unreachable!())
             .await
             .unwrap_err();
         let msg = err.to_string();

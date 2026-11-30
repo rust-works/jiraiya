@@ -1018,13 +1018,37 @@ mod tests {
     #[test]
     fn a_trashed_blog_post_is_named_as_one() {
         let mut trashed = blog_post();
-        if let ContentMetadata::Confluence { status, .. } = &mut trashed.metadata {
-            *status = Some("trashed".to_string());
-        }
+        trashed.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::BlogPost,
+            space_key: "ENG".to_string(),
+            status: Some("trashed".to_string()),
+            version: Some(3),
+            parent_id: None,
+        };
         let err = plan_against(BLOG_DOCUMENT, &trashed, OnMismatch::Refuse(None))
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("Blog post 12345 is trashed"), "{err}");
         assert!(err.contains("only current and draft blog posts"), "{err}");
+    }
+
+    #[test]
+    fn a_target_without_confluence_metadata_is_refused_as_unread() {
+        let mut target = page();
+        target.metadata = ContentMetadata::Jira {
+            status: None,
+            issue_type: None,
+            assignee: None,
+            priority: None,
+            labels: vec![],
+            parent: None,
+        };
+        let err = plan_against(DOCUMENT, &target, OnMismatch::Refuse(None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Page 12345 was not read as a Confluence page"),
+            "{err}"
+        );
     }
 }

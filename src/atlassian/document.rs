@@ -1836,19 +1836,23 @@ mod tests {
         assert!(!rendered.contains("parent_id"), "{rendered}");
 
         let restored = JfmDocument::parse(&rendered).unwrap();
-        let JfmFrontmatter::Confluence(fm) = restored.frontmatter else {
-            panic!("not a Confluence document");
-        };
-        assert_eq!(fm.content_type, ConfluenceContentType::BlogPost);
-        assert_eq!(fm.page_id, "777");
+        assert!(matches!(
+            restored.frontmatter,
+            JfmFrontmatter::Confluence(fm)
+                if fm.content_type == ConfluenceContentType::BlogPost && fm.page_id == "777"
+        ));
     }
 
     #[test]
     fn a_pages_document_does_not_name_its_content_type() {
         let mut item = blog_post_item();
-        if let ContentMetadata::Confluence { content_type, .. } = &mut item.metadata {
-            *content_type = ConfluenceContentType::Page;
-        }
+        item.metadata = ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::Page,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(2),
+            parent_id: None,
+        };
         let rendered = content_item_to_document(&item, "https://org.atlassian.net")
             .unwrap()
             .render()
@@ -1859,10 +1863,10 @@ mod tests {
     #[test]
     fn content_type_must_be_page_or_blogpost() {
         let page = "---\ntype: confluence\ncontent_type: page\ninstance: https://o.net\ntitle: T\nspace_key: ENG\n---\n";
-        let JfmFrontmatter::Confluence(fm) = JfmDocument::parse(page).unwrap().frontmatter else {
-            panic!("not a Confluence document");
-        };
-        assert_eq!(fm.content_type, ConfluenceContentType::Page);
+        assert!(matches!(
+            JfmDocument::parse(page).unwrap().frontmatter,
+            JfmFrontmatter::Confluence(fm) if fm.content_type == ConfluenceContentType::Page
+        ));
         assert!(JfmDocument::parse(
             &page.replace("content_type: page", "content_type: whiteboard")
         )
