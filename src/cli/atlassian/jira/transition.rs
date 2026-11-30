@@ -1433,17 +1433,8 @@ mod tests {
     /// `--comment`.
     #[test]
     fn the_visibility_flags_require_a_comment() {
-        #[derive(Parser)]
-        struct Cli {
-            #[command(subcommand)]
-            command: TransitionSubcommands,
-        }
         let parse = |args: &[&str]| {
-            Cli::try_parse_from(
-                ["transition", "execute", "PROJ-1", "Done"]
-                    .iter()
-                    .chain(args),
-            )
+            ExecuteCommand::try_parse_from(["execute", "PROJ-1", "Done"].iter().chain(args))
         };
         let err = parse(&[
             "--visibility-type",
@@ -1455,9 +1446,7 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(err.contains("--comment"), "{err}");
-        let Cli {
-            command: TransitionSubcommands::Execute(cmd),
-        } = parse(&[
+        let cmd = parse(&[
             "--comment",
             "note",
             "--visibility-type",
@@ -1465,10 +1454,7 @@ mod tests {
             "--visibility-value",
             "Administrators",
         ])
-        .unwrap()
-        else {
-            panic!("expected execute");
-        };
+        .unwrap();
         assert_eq!(
             cmd.visibility.into_visibility("comment").unwrap(),
             Some(role("Administrators"))
