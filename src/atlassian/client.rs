@@ -13484,6 +13484,7 @@ impl AtlassianClient {
         state: Option<&str>,
         limit: u32,
     ) -> Result<AgileSprintList> {
+        let states = list_items(state.into_iter().flat_map(|s| s.split(',')));
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_sprints = Vec::new();
         let mut start_at: u32 = 0;
@@ -13502,9 +13503,8 @@ impl AtlassianClient {
                 "{}/rest/agile/1.0/board/{}/sprint?maxResults={}&startAt={}",
                 self.instance_url, board_id, page_size, start_at
             );
-            let states = list_items(state.into_iter().flat_map(|s| s.split(',')));
             if !states.is_empty() {
-                url.push_str(&format!("&state={}", query_list(states)));
+                url.push_str(&format!("&state={}", query_list(states.iter().copied())));
             }
 
             let response = self.get_json(&url).await?;
