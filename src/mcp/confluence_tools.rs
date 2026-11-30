@@ -288,7 +288,8 @@ pub struct ConfluenceRestoreParams {
     /// The message of the new version that restoring `version` makes.
     #[serde(default)]
     pub message: Option<String>,
-    /// Also restores the title the version had (with `version`). Defaults to
+    /// Also restores the title the version had (with `version`). Refused
+    /// when another page of the space holds that title now. Defaults to
     /// `false`, which keeps the current title.
     #[serde(default)]
     pub restore_title: bool,
@@ -4015,11 +4016,19 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
         .plan_version_restore(id, version, params.message.as_deref(), params.restore_title)
         .await?;
     if params.dry_run {
-        return dry_run_request_yaml(
+        let mut preview = dry_run_request_yaml(
             "POST",
             version_restore_path(id)?,
             Some(restore.request_json()),
-        );
+        )?;
+        // The request names only the version, not the title it brings back.
+        if let Some(title) = &restore.restored_title {
+            preview.push_str(
+                &serde_norway::to_string(&serde_json::json!({ "restored_title": title }))
+                    .context("Failed to serialize the restored title as YAML")?,
+            );
+        }
+        return Ok(preview);
     }
     let made = api.send_version_restore(&restore).await?;
     let title = restore
@@ -10944,6 +10953,9 @@ mod tests {
             "{preview}"
         );
         assert!(preview.contains("versionNumber: 2"), "{preview}");
+        assert!(preview.ends_with("\nrestored_title: Plan\n"), "{preview}");
+        let parsed: serde_json::Value = serde_norway::from_str(&preview).unwrap();
+        assert_eq!(parsed["restored_title"], "Plan");
         assert!(received_with(&server, "POST").await.is_empty());
 
         params.dry_run = false;

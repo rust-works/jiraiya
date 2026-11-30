@@ -1162,6 +1162,7 @@ impl ConfluenceApi {
             )
             .await?;
             user.time_zone
+                .filter(|name| !name.trim().is_empty())
                 .context("The user profile names no time zone")
         };
         let name = match read.await {
@@ -8507,6 +8508,7 @@ mod tests {
         for (status, profile) in [
             (200, serde_json::json!({})),
             (200, serde_json::json!({"timeZone": null})),
+            (200, serde_json::json!({"timeZone": " "})),
             (404, serde_json::json!({})),
         ] {
             let (_server, api) = server_with_profile(status, profile).await;
