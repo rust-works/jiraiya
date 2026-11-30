@@ -795,18 +795,33 @@ attachments and history for blog posts are not supported yet.
 ```bash
 jiraiya confluence search --space ENG
 jiraiya confluence search --space ENG --title auth
+jiraiya confluence search --text rollout --type page,blogpost
 jiraiya confluence search --cql 'type = page AND text ~ "rollout"' --limit 100
 ```
 
-`--space` and `--title` find pages. Their values are quoted, so they cannot
-change the rest of the query. `--title` is Confluence's word search
-(`title ~`): it matches whole words, not parts of words, so `--title auth`
-finds "Auth service" but not "Authentication". End a word with `*` for a
-prefix: `--title 'auth*'` finds both.
+`--space`, `--title`, `--text` and `--type` are ANDed together. Their values
+are quoted, so they cannot change the rest of the query. `--title` is
+Confluence's word search (`title ~`): it matches whole words, not parts of
+words, so `--title auth` finds "Auth service" but not "Authentication". End a
+word with `*` for a prefix: `--title 'auth*'` finds both. `--text` is the same
+word search over the title, body and labels (`text ~`).
 
-`--cql` is sent as written and cannot be combined with `--space` or `--title`;
-put those conditions in the query. Without `type = page` it can also return
-other content, such as attachments.
+The filters find pages unless `--type` names other content types,
+comma-separated: `page`, `blogpost`, `attachment`, `comment`, `folder`,
+`space`, and the others Confluence knows (it rejects an unknown one).
+
+`--cql` is sent as written and cannot be combined with the filters; put those
+conditions in the query. Without a `type` condition it can return any kind of
+content, and spaces.
+
+Each result has its type, ID, space, title, last change and an excerpt: the
+text around the match (`--excerpt highlight`, the default), the start of the
+indexed text (`--excerpt indexed`), or nothing (`--excerpt none`). The table
+shows the excerpt on a line under its result. `-o json` or `-o yaml` also
+gives each result's `url` and its parent (`parent_id`, `parent_title`: a
+page's parent page or folder, or the page a comment or attachment is on), and
+the whole result's `total_size`, Confluence's count of every match. `total`
+stays the number of results returned.
 
 ### Children and spaces
 
