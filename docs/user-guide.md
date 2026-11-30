@@ -159,6 +159,13 @@ jiraiya jira read PROJ-123 --all-fields             # every field with a value
 `--fields` takes field IDs or names. See
 [reading custom fields](specs/jfm.md#reading-custom-fields).
 
+The frontmatter names the assignee and the reporter and gives each one's account
+ID (`assignee_account_id`, `reporter_account_id`), the form `jira write
+--assignee`, the watcher commands and `jira user get` take. Changing
+`assignee_account_id` and writing the document back reassigns the issue; the
+reporter is read-only in a document. See
+[writing a JIRA document back](specs/jfm.md#writing-a-jira-document-back).
+
 ### Writing issues
 
 ```bash
@@ -404,8 +411,9 @@ parent from the document it is created, with a warning. A `--dry-run` without
 credentials does not know the site, so it says that the `instance` was not
 checked.
 
-A document's `priority`, `assignee`, `parent`, `labels` and custom fields are
-applied, `key` and `status` produce a warning, and unknown keys are rejected. So
+A document's `priority`, `assignee` (or `assignee_account_id`, which is used in
+its place), `parent`, `labels` and custom fields are applied, `key`, `status`
+and the reporter produce a warning, and unknown keys are rejected. So
 a sub-task read with `jira read` is created again under its parent, and a
 document from `jira read --all-fields` can be created again: its custom fields
 that the create screen lacks, or that a document cannot express, are skipped with
@@ -466,7 +474,8 @@ jiraiya jira comment delete PROJ-123 10010
 ```
 
 `comment list` shows the IDs that `edit` and `delete` take, and the group or
-role a restricted comment is limited to.
+role a restricted comment is limited to. With `-o json` or `-o yaml`, each
+comment also has its author's account ID (`author_account_id`).
 
 `--visibility-type role|group` restricts a comment to a project role or a group
 as it is added, or changes the restriction on `edit`; `edit --clear-visibility`
@@ -1034,7 +1043,9 @@ error, and in JSON or YAML output it has an `error` entry in place of `entries`.
 The command then exits non-zero. An error that would fail every key alike
 (rejected credentials, an unreachable site, a server error) stops at the key
 where it happened, after the issues read before it are output. The
-`jira_changelog` MCP tool reads one issue per call.
+`jira_changelog` MCP tool reads one issue per call. JSON and YAML output give each
+change's author by name (`author`) and account ID (`author_account_id`), which is
+null for a change Jira made itself.
 
 `jira dev` shows what Jira has from its development integrations, such as GitHub
 or Bitbucket.
