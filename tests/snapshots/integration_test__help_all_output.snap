@@ -3649,7 +3649,7 @@ Options:
       --time-spent <TIME_SPENT>
           Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m")
       --started <STARTED>
-          When the work was started, in the one form Jira accepts: `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000"). Jira rejects a bare date or a time without milliseconds and offset
+          When the work was started: an ISO 8601 / RFC 3339 date-time (e.g., "2026-11-29T09:00:00+10:00", "2026-11-29T09:00Z") or Jira's own "2026-11-29T09:00:00.000+1000". A time without an offset ("2026-11-29T09:00") is in your Jira profile's time zone, and a bare date ("2026-11-29") is the start of that day there
       --comment <COMMENT>
           Comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form)
       --adjust-estimate <ADJUST_ESTIMATE>
@@ -3715,7 +3715,7 @@ Options:
       --time-spent <TIME_SPENT>
           New time spent in JIRA duration format (e.g., "2h 30m")
       --started <STARTED>
-          New start time, in the one form Jira accepts: `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000"). Jira rejects a bare date or a time without milliseconds and offset
+          New start time, in the forms `worklog add --started` takes: an ISO 8601 / RFC 3339 date-time, or one without an offset or a bare date in your Jira profile's time zone
       --comment <COMMENT>
           New comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form). An empty string clears the comment
       --adjust-estimate <ADJUST_ESTIMATE>

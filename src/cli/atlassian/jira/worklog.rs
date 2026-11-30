@@ -158,9 +158,11 @@ pub struct AddCommand {
     #[arg(long)]
     pub time_spent: String,
 
-    /// When the work was started, in the one form Jira accepts:
-    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000").
-    /// Jira rejects a bare date or a time without milliseconds and offset.
+    /// When the work was started: an ISO 8601 / RFC 3339 date-time
+    /// (e.g., "2026-11-29T09:00:00+10:00", "2026-11-29T09:00Z") or Jira's own
+    /// "2026-11-29T09:00:00.000+1000". A time without an offset
+    /// ("2026-11-29T09:00") is in your Jira profile's time zone, and a bare
+    /// date ("2026-11-29") is the start of that day there.
     #[arg(long)]
     pub started: Option<String>,
 
@@ -315,9 +317,9 @@ pub struct EditCommand {
     #[arg(long)]
     pub time_spent: Option<String>,
 
-    /// New start time, in the one form Jira accepts:
-    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000").
-    /// Jira rejects a bare date or a time without milliseconds and offset.
+    /// New start time, in the forms `worklog add --started` takes: an ISO
+    /// 8601 / RFC 3339 date-time, or one without an offset or a bare date in
+    /// your Jira profile's time zone.
     #[arg(long)]
     pub started: Option<String>,
 
@@ -1088,6 +1090,59 @@ mod tests {
             None,
             comment.as_ref(),
             &WorklogWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `--started` is sent in Jira's form: a bare date as the start of the
+    /// day in the profile's time zone, and RFC 3339 with its offset (#320).
+    #[tokio::test]
+    async fn run_add_and_edit_worklog_convert_started() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"timeZone": "Australia/Sydney"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "15m",
+                "started": "2026-11-29T00:00:00.000+1100"
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/100",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"started": "2026-11-29T09:30:00.000-0500"}),
+            ))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let options = WorklogWriteOptions::default();
+        run_add_worklog(&client, "PROJ-1", "15m", Some("2026-11-29"), None, &options)
+            .await
+            .unwrap();
+        run_edit_worklog(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            Some("2026-11-29T09:30:00-05:00"),
+            None,
+            &options,
         )
         .await
         .unwrap();
