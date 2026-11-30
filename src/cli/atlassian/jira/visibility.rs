@@ -199,7 +199,7 @@ impl RestrictedItem {
             Caller::Cli => format!("`jira {name} edit --clear-visibility`"),
             Caller::Mcp => format!("{} (`clear_visibility: true`)", self.edit(caller)),
         };
-        format!("Clear the restriction with {edit} or delete the {name} with {delete}")
+        format!("Try clearing it again with {edit} or delete the {name} with {delete}")
     }
 }
 
@@ -410,7 +410,7 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
-             Administrators, so only they can read it. Clear the restriction with `jira comment \
+             Administrators, so only they can read it. Try clearing it again with `jira comment \
              edit --clear-visibility` or delete the comment with `jira comment delete`"
         );
     }
@@ -453,7 +453,7 @@ mod tests {
             &JiraVisibilityChange::Remove
         )
         .ends_with(
-            "so only they can see it. Clear the restriction with `jira worklog edit \
+            "so only they can see it. Try clearing it again with `jira worklog edit \
                  --clear-visibility` or delete the worklog with `jira worklog delete`"
         ));
     }
@@ -476,7 +476,7 @@ mod tests {
                 &JiraVisibilityChange::Remove
             ),
             "Jira updated it but kept its restriction to role Developers, so only they can read \
-             it. Clear the restriction with `jira_comment_edit` (`clear_visibility: true`) or \
+             it. Try clearing it again with `jira_comment_edit` (`clear_visibility: true`) or \
              delete the comment with `jira_comment_delete`"
         );
     }
@@ -499,7 +499,7 @@ mod tests {
                 &JiraVisibilityChange::Remove
             ),
             "Jira updated it but kept its restriction to role Developers, so only they can see \
-             it. Clear the restriction with `jira_worklog_update` (`clear_visibility: true`) or \
+             it. Try clearing it again with `jira_worklog_update` (`clear_visibility: true`) or \
              delete the worklog with `jira_worklog_delete`"
         );
     }

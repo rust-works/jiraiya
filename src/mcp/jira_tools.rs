@@ -7863,7 +7863,7 @@ mod tests {
         assert_eq!(
             err,
             "Jira updated worklog 10010 on PROJ-1 but kept its restriction to role Developers, \
-             so only they can see it. Clear the restriction with `jira_worklog_update` \
+             so only they can see it. Try clearing it again with `jira_worklog_update` \
              (`clear_visibility: true`) or delete the worklog with `jira_worklog_delete`"
         );
     }

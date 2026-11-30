@@ -6704,7 +6704,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Jira updated comment 100 on PROJ-1 but kept its restriction to role Administrators, \
-             so only they can read it. Clear the restriction with `jira_comment_edit` \
+             so only they can read it. Try clearing it again with `jira_comment_edit` \
              (`clear_visibility: true`) or delete the comment with `jira_comment_delete`"
         );
     }
