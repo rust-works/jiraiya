@@ -20809,8 +20809,6 @@ mod tests {
     fn nested_expand_inside_layout_column() {
         // Issue #714 sanity check: `expand` inside a `layoutColumn` is
         // legitimate per the ADF schema and must NOT trigger validation.
-        // Note: layoutSection requires 2..=3 columns per #733's quantifier
-        // checks, so the markdown declares two columns.
         let md = ":::layout\n:::column{width=50}\n:::expand{title=\"Col Expand\"}\nExpanded\n:::\n:::\n:::column{width=50}\nFiller paragraph.\n:::\n:::";
         let adf = markdown_to_adf(md).unwrap();
 
@@ -25598,5 +25596,99 @@ C
         assert_eq!(attrs["href"], "<x>");
         let written = adf_to_markdown(&markdown_to_adf(md).unwrap()).unwrap();
         assert_eq!(written.trim(), md);
+    }
+
+    /// Reads `adf` to JFM, converts that back, and validates the result: an
+    /// unchanged read then write of a page Confluence returned.
+    fn round_trip_validates(adf: serde_json::Value) -> AdfDocument {
+        let doc: AdfDocument = serde_json::from_value(adf).unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        let back = markdown_to_adf(&md).unwrap();
+        crate::atlassian::adf_validated::validate(&back)
+            .unwrap_or_else(|e| panic!("{e}\nJFM:\n{md}"));
+        back
+    }
+
+    #[test]
+    fn anchor_and_relative_links_validate() {
+        // Issue #118: hrefs Confluence stores as written.
+        let md = "[top](#section) [x](#) [y](/wiki/spaces/ENG/overview) [z](relative/path)";
+        let doc = markdown_to_adf(md).unwrap();
+        crate::atlassian::adf_validated::validate(&doc).unwrap();
+        let hrefs: Vec<_> = first_paragraph_nodes(md)
+            .iter()
+            .filter_map(|n| n.marks.as_ref())
+            .map(|m| m[0].attrs.as_ref().unwrap()["href"].clone())
+            .collect();
+        assert_eq!(
+            hrefs,
+            [
+                "#section",
+                "#",
+                "/wiki/spaces/ENG/overview",
+                "relative/path"
+            ]
+        );
+        let link = |href: &str| {
+            serde_json::json!({"type": "text", "text": "x",
+                "marks": [{"type": "link", "attrs": {"href": href}}]})
+        };
+        round_trip_validates(serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                link("#Top-heading"), {"type": "text", "text": " "},
+                link("https://example.com/a b")
+            ]}
+        ]}));
+    }
+
+    #[test]
+    fn layouts_of_one_and_four_columns_round_trip() {
+        // Issue #133: Confluence stores these as sent.
+        let section = |n: usize| {
+            let columns: Vec<_> = (0..n)
+                .map(|i| {
+                    serde_json::json!({"type": "layoutColumn", "attrs": {"width": 100.0 / n as f64},
+                        "content": [{"type": "paragraph", "content": [{"type": "text", "text": format!("col {i}")}]}]})
+                })
+                .collect();
+            serde_json::json!({"type": "layoutSection", "content": columns})
+        };
+        let back = round_trip_validates(serde_json::json!({
+            "version": 1, "type": "doc", "content": [section(4), section(1)]
+        }));
+        let counts: Vec<_> = back
+            .content
+            .iter()
+            .map(|s| s.content.as_ref().map_or(0, Vec::len))
+            .collect();
+        assert_eq!(counts, [4, 1]);
+    }
+
+    #[test]
+    fn nodes_restored_from_adf_unsupported_validate() {
+        // Issue #136: the tabs macro as Confluence returns it, and a node type
+        // the schema does not know.
+        let tabs = serde_json::json!({
+            "type": "multiBodiedExtension",
+            "attrs": {
+                "layout": "default",
+                "extensionType": "com.atlassian.confluence.macro.core",
+                "extensionKey": "tabs",
+                "parameters": {"macroParams": {}, "macroMetadata": {"title": "tabs"}},
+                "localId": "a1b2c3"
+            },
+            "content": [
+                {"type": "extensionFrame", "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "tab one"}]}]},
+                {"type": "extensionFrame", "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "tab two"}]}]}
+            ]
+        });
+        let unknown = serde_json::json!({"type": "fooBlock", "attrs": {"a": 1}});
+        let back = round_trip_validates(serde_json::json!({
+            "version": 1, "type": "doc", "content": [tabs, unknown]
+        }));
+        assert_eq!(serde_json::to_value(&back.content[0]).unwrap(), tabs);
+        assert_eq!(serde_json::to_value(&back.content[1]).unwrap(), unknown);
     }
 }

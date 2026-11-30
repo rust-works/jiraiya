@@ -16,11 +16,21 @@
 //!
 //! # Forward compatibility
 //!
-//! The walker is **permissive on unknown parents**: a node whose `node_type` is
-//! not in the table is treated as opaque and its children are not validated.
-//! This preserves the round-trip guarantee of ADR-0020's `adf-unsupported`
-//! escape hatch — the validator never rejects a document just because it
-//! contains a node type the snapshot doesn't know about.
+//! The walker is **permissive on unknown node types**: a node whose
+//! `node_type` is not in the table is treated as opaque and its children are
+//! not validated, and a child whose type the model does not know at all is
+//! accepted under any parent (counting toward the parent's arity). This
+//! preserves the round-trip guarantee of ADR-0020's `adf-unsupported` escape
+//! hatch — the validator never rejects a document just because it contains a
+//! node type the snapshot doesn't know about, such as one restored from an
+//! `adf-unsupported` block (issue #136). A *known* type in the wrong place is
+//! still a [`AdfSchemaViolation::DisallowedChild`].
+//!
+//! Nodes that Confluence stores but the pinned `full.json` does not model
+//! (`multiBodiedExtension`, `extensionFrame`) are taken from the same
+//! package's `stage-0.json` into `STAGE0_ENTRIES`, which the runtime model
+//! layers over `CONTENT_ENTRIES`. The drift detector compares only
+//! `CONTENT_ENTRIES`, the faithful transcription of `full.json`.
 //!
 //! `unsupportedBlock` and `unsupportedInline` are accepted under any known
 //! parent and **count toward arity** for the parent's current content term, so
@@ -32,13 +42,13 @@
 //! - Allowed-children sets for every container node type (PR #717 / ADR-0023).
 //! - Per-term quantifiers (`?`, `*`, `+`, exact, range) and per-parent term
 //!   sequences (PR #733). Empty `bulletList`, two-`media` `mediaSingle`,
-//!   `layoutSection` with one column, etc. are all flagged via
+//!   `layoutSection` with no columns, etc. are all flagged via
 //!   [`AdfSchemaViolation::Arity`].
 //!
 //! Mark whitelists and attribute schemas are still out of scope; they are
 //! addressed in the follow-up sub-PRs of #733.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
@@ -92,9 +102,9 @@ pub const UPSTREAM_TARBALL_SHA256: &str =
 /// A quantifier applied to a single term in a parent's content expression.
 ///
 /// Mirrors the ProseMirror content-expression grammar used by
-/// `@atlaskit/adf-schema`. `Range` is used for the only known range case
-/// (`layoutSection` permits 2–3 `layoutColumn` children); `Exactly` is used
-/// for `mediaSingle`'s required `media` child.
+/// `@atlaskit/adf-schema`. `Range` models `{min,max}` terms (upstream's
+/// `layoutSection` permits 2–3 `layoutColumn` children, which jiraiya relaxes
+/// to `+`); `Exactly` is used for `mediaSingle`'s required `media` child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Quantifier {
     /// `?` — zero or one (optional).
@@ -180,8 +190,8 @@ pub enum AdfSchemaViolation {
     ///   `actual = 2`, `atoms = ["media"]`.
     /// - Empty `bulletList`: `expected = OneOrMore`, `actual = 0`,
     ///   `atoms = ["listItem"]`.
-    /// - `layoutSection` with one column: `expected = Range(2, 3)`,
-    ///   `actual = 1`, `atoms = ["layoutColumn"]`.
+    /// - `layoutSection` with no columns: `expected = OneOrMore`,
+    ///   `actual = 0`, `atoms = ["layoutColumn"]`.
     Arity {
         /// The `node_type` of the parent whose content count is wrong.
         parent_type: String,
@@ -619,6 +629,8 @@ const DOC_BLOCK_ATOMS: &[&str] = &[
 // - `tableCell` / `tableHeader`: upstream is `block+`; we use `block*` so
 //   visibly-empty cells in real Confluence tables do not produce arity
 //   violations.
+// - `layoutSection`: upstream is `layoutColumn{2,3}`; we use
+//   `layoutColumn+` because Confluence stores layouts of any width.
 
 /// Allowed-children entries, sorted alphabetically by parent. Crate-visible
 /// so the drift detector ([`drift`]) can flatten them into a `BTreeMap`
@@ -754,13 +766,17 @@ pub(crate) const CONTENT_ENTRIES: &[ModelEntry] = &[
             quant: Quantifier::OneOrMore,
         }],
     ),
-    // layoutSection — definitions/layoutSection_node
-    // upstream: layoutColumn{2,3}
+    // layoutSection — definitions/layoutSection_full_node
+    // upstream: layoutColumn{2,3}; LENIENT: layoutColumn+ — Confluence
+    // stores layouts of 1, 4 and more columns as sent (6 and 10 were
+    // tested; there is no upper bound on write), and stage-0's
+    // `layoutSection_with_single_column_node` already allows {1,5}, so a
+    // stored page with one must be writable back (issue #133).
     (
         "layoutSection",
         &[ContentTerm {
             atoms: &["layoutColumn"],
-            quant: Quantifier::Range(2, 3),
+            quant: Quantifier::OneOrMore,
         }],
     ),
     // listItem — definitions/listItem_node
@@ -895,6 +911,99 @@ pub(crate) const CONTENT_ENTRIES: &[ModelEntry] = &[
     ),
 ];
 
+/// `doc`'s block atoms plus the stage-0 `multiBodiedExtension`. Kept equal to
+/// [`DOC_BLOCK_ATOMS`] with that one addition by the
+/// `stage0_doc_entry_extends_doc_block_atoms` test.
+const DOC_BLOCK_ATOMS_WITH_STAGE0: &[&str] = &[
+    "blockCard",
+    "blockquote",
+    "bodiedExtension",
+    "bodiedSyncBlock",
+    "bulletList",
+    "codeBlock",
+    "decisionList",
+    "embedCard",
+    "expand",
+    "extension",
+    "heading",
+    "layoutSection",
+    "mediaGroup",
+    "mediaSingle",
+    "multiBodiedExtension",
+    "orderedList",
+    "panel",
+    "paragraph",
+    "rule",
+    "syncBlock",
+    "table",
+    "taskList",
+];
+
+/// The block atoms of `extensionFrame` that the snapshot knows, from
+/// `definitions/extensionFrame_node` in `stage-0.json`. Upstream also lists
+/// `bodiedRule`, which the snapshot does not model; as an unknown type it is
+/// accepted anyway.
+const EXTENSION_FRAME_BLOCK_ATOMS: &[&str] = &[
+    "blockCard",
+    "blockquote",
+    "bodiedExtension",
+    "bulletList",
+    "codeBlock",
+    "decisionList",
+    "embedCard",
+    "extension",
+    "heading",
+    "mediaGroup",
+    "mediaSingle",
+    "orderedList",
+    "panel",
+    "paragraph",
+    "rule",
+    "table",
+    "taskList",
+];
+
+/// Content models that Confluence uses but the pinned `full.json` does not
+/// have, transcribed from `dist/json-schema/v1/stage-0.json` in the same
+/// tarball. Layered over [`CONTENT_ENTRIES`] in the runtime model (an entry
+/// here replaces the one there for the same parent), but left out of
+/// [`local_schema_map`], so the drift detector keeps comparing the faithful
+/// transcription of `full.json` (issue #136).
+///
+/// Confluence keeps a `multiBodiedExtension` (a multi-body macro, such as
+/// tabs) only at the document root: sent inside a layout column, expand or
+/// table cell it is stored as a plain `extension`, and inside a panel the
+/// write fails. Stage-0 likewise lists it only under `doc`.
+pub(crate) const STAGE0_ENTRIES: &[ModelEntry] = &[
+    // doc — definitions/doc_node (stage-0), which adds multiBodiedExtension
+    // to full.json's block content. Same LENIENT `*` as the full entry.
+    (
+        "doc",
+        &[ContentTerm {
+            atoms: DOC_BLOCK_ATOMS_WITH_STAGE0,
+            quant: Quantifier::ZeroOrMore,
+        }],
+    ),
+    // extensionFrame — definitions/extensionFrame_node
+    // upstream: block+ (EXTENSION_FRAME_BLOCK_ATOMS, plus bodiedRule)
+    (
+        "extensionFrame",
+        &[ContentTerm {
+            atoms: EXTENSION_FRAME_BLOCK_ATOMS,
+            quant: Quantifier::OneOrMore,
+        }],
+    ),
+    // multiBodiedExtension — definitions/multiBodiedExtension_node
+    // upstream: extensionFrame* (the root-only variant requires one)
+    (
+        "multiBodiedExtension",
+        &[ContentTerm {
+            atoms: &["extensionFrame"],
+            quant: Quantifier::ZeroOrMore,
+        }],
+    ),
+];
+
 /// Forward-compat preservation wrappers. Accepted under any known parent by
 /// the walker, regardless of whether the parent's allowed-children set lists
 /// them. Atlassian's renderer uses these to wrap content the schema doesn't
@@ -907,14 +1016,42 @@ fn is_unsupported(node_type: &str) -> bool {
     UNSUPPORTED_NODES.contains(&node_type)
 }
 
+/// The runtime content models: [`CONTENT_ENTRIES`] with [`STAGE0_ENTRIES`]
+/// layered over them (a stage-0 entry replaces the full-schema one).
 static CONTENT_MODELS: LazyLock<HashMap<&'static str, &'static [ContentTerm]>> =
-    LazyLock::new(|| CONTENT_ENTRIES.iter().copied().collect());
+    LazyLock::new(|| {
+        CONTENT_ENTRIES
+            .iter()
+            .chain(STAGE0_ENTRIES)
+            .copied()
+            .collect()
+    });
 
-/// Per-parent flattened allowed-children atoms, computed once from
-/// [`CONTENT_ENTRIES`] and used by the back-compat [`allowed_children`] /
+/// Every node type the runtime model knows: each parent and each atom of its
+/// content terms, plus the preservation wrappers. A child whose type is not in
+/// this set is accepted under any parent (see [`walk_children`]).
+static KNOWN_NODE_TYPES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    CONTENT_MODELS
+        .iter()
+        .flat_map(|(parent, terms)| {
+            std::iter::once(*parent).chain(terms.iter().flat_map(|t| t.atoms.iter().copied()))
+        })
+        .chain(UNSUPPORTED_NODES.iter().copied())
+        .collect()
+});
+
+/// True when the runtime model knows `node_type`, as a container, as a child
+/// of one, or as a preservation wrapper.
+#[must_use]
+pub fn is_known_node_type(node_type: &str) -> bool {
+    KNOWN_NODE_TYPES.contains(node_type)
+}
+
+/// Per-parent flattened allowed-children atoms, computed once from the runtime
+/// [`CONTENT_MODELS`] and used by the back-compat [`allowed_children`] /
 /// [`permits_child`] helpers. Sorted and deduplicated within each entry.
 static ALLOWED_CHILDREN: LazyLock<HashMap<&'static str, Vec<&'static str>>> = LazyLock::new(|| {
-    CONTENT_ENTRIES
+    CONTENT_MODELS
         .iter()
         .map(|(parent, terms)| {
             let mut atoms: Vec<&'static str> =
@@ -952,10 +1089,11 @@ pub fn content_model(parent: &str) -> Option<&'static [ContentTerm]> {
 /// Returns `true` (permissive) when `parent` has no schema entry — see the
 /// module-level docs for rationale. Also returns `true` when `child` is
 /// `unsupportedBlock` or `unsupportedInline`, regardless of `parent`, because
-/// those are forward-compat preservation wrappers, not first-class content.
+/// those are forward-compat preservation wrappers, not first-class content,
+/// and when `child` is a type the model does not know at all.
 #[must_use]
 pub fn permits_child(parent: &str, child: &str) -> bool {
-    if is_unsupported(child) {
+    if is_unsupported(child) || !is_known_node_type(child) {
         return true;
     }
     match allowed_children(parent) {
@@ -1033,10 +1171,13 @@ fn walk_children(
         // Permissive on unknown contexts.
         crate::atlassian::adf_mark_schema::validate_marks(parent_type, child, path, out);
 
-        if is_unsupported(child_type) {
+        if is_unsupported(child_type) || !is_known_node_type(child_type) {
             // Round-trip escape hatch: count toward the current term's arity
             // (so a panel containing only an `unsupportedBlock` still
-            // satisfies panel's `+`). Never emits a DisallowedChild.
+            // satisfies panel's `+`). Never emits a DisallowedChild. A type
+            // the model does not know at all (one restored from an
+            // `adf-unsupported` block, or one Atlassian added after the
+            // snapshot) is opaque in the same way, as unknown parents are.
             if current_term < model.len() {
                 term_counts[current_term] += 1;
             }
@@ -1221,7 +1362,7 @@ mod tests {
             "unsupportedBlock",
             "unsupportedInline",
         ];
-        for (_parent, terms) in CONTENT_ENTRIES {
+        for (_parent, terms) in CONTENT_ENTRIES.iter().chain(STAGE0_ENTRIES) {
             for term in *terms {
                 for child in term.atoms {
                     let known = CONTENT_MODELS.contains_key(child) || known_leaves.contains(child);
@@ -1236,7 +1377,7 @@ mod tests {
 
     #[test]
     fn child_lists_are_sorted_for_diffability() {
-        for (parent, terms) in CONTENT_ENTRIES {
+        for (parent, terms) in CONTENT_ENTRIES.iter().chain(STAGE0_ENTRIES) {
             for term in *terms {
                 let mut sorted = term.atoms.to_vec();
                 sorted.sort_unstable();
@@ -1321,8 +1462,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_child_inside_known_parent_is_a_violation() {
-        assert!(!permits_child("paragraph", "madeUpInline"));
+    fn unknown_child_inside_known_parent_is_permitted() {
+        // A type the model does not know at all is opaque, like an unknown
+        // parent (issue #136).
+        assert!(!is_known_node_type("madeUpInline"));
+        assert!(permits_child("paragraph", "madeUpInline"));
+        assert!(permits_child("doc", "fooBlock"));
+    }
+
+    #[test]
+    fn known_child_inside_wrong_parent_is_still_a_violation() {
+        assert!(is_known_node_type("table"));
+        assert!(!permits_child("panel", "table"));
+        assert!(!permits_child("paragraph", "paragraph"));
+        assert!(!permits_child("panel", "multiBodiedExtension"));
     }
 
     #[test]
@@ -1429,15 +1582,41 @@ mod tests {
 
     #[test]
     fn validate_is_permissive_under_unknown_parents() {
+        // futureBlock is unknown, so it is accepted under `doc`, and its
+        // subtree (an empty `expand`, an arity violation anywhere else) is
+        // not walked.
         let document = doc(vec![node("futureBlock", vec![node("expand", vec![])])]);
+        assert_eq!(validate_document(&document), vec![]);
+    }
+
+    #[test]
+    fn unknown_child_is_accepted_under_any_parent_and_counts_toward_arity() {
+        // The node restored from `adf-unsupported` (issue #136): a block in
+        // `doc`, the only child of a `panel` (which needs one), and an
+        // inline in a paragraph.
+        let mut block = leaf("fooBlock");
+        block.attrs = Some(serde_json::json!({"a": 1}));
+        let document = doc(vec![
+            block.clone(),
+            panel(vec![block]),
+            AdfNode::paragraph(vec![AdfNode::text("a"), leaf("fooInline")]),
+        ]);
+        assert_eq!(validate_document(&document), vec![]);
+    }
+
+    #[test]
+    fn known_child_beside_an_unknown_one_is_still_checked() {
+        let document = doc(vec![panel(vec![
+            leaf("fooBlock"),
+            node(
+                "table",
+                vec![node("tableRow", vec![node("tableCell", vec![])])],
+            ),
+        ])]);
         let violations = validate_document(&document);
-        // futureBlock is not in `doc`'s allowed atoms → DisallowedChild.
-        // Since `doc` is `*` (lenient), no Arity violation.
-        // futureBlock's subtree is not walked (unknown parent).
-        assert_eq!(violations.len(), 1);
-        let (child, parent, _) = unwrap_disallowed(&violations[0]);
-        assert_eq!(child, "futureBlock");
-        assert_eq!(parent, "doc");
+        assert_eq!(violations.len(), 1, "got: {violations:?}");
+        let (child, parent, path) = unwrap_disallowed(&violations[0]);
+        assert_eq!((child, parent, path), ("table", "panel", &[0, 1][..]));
     }
 
     #[test]
@@ -1598,53 +1777,141 @@ mod tests {
     }
 
     #[test]
-    fn layout_section_with_one_column_flagged_arity_range() {
-        let document = doc(vec![node(
-            "layoutSection",
-            vec![node(
-                "layoutColumn",
-                vec![AdfNode::paragraph(vec![AdfNode::text("a")])],
-            )],
-        )]);
-        let violations = validate_document(&document);
-        let arity: Vec<_> = violations
-            .iter()
-            .filter(|v| matches!(v, AdfSchemaViolation::Arity { .. }))
-            .collect();
-        assert_eq!(arity.len(), 1, "got: {violations:?}");
-        let (parent, atoms, expected, actual, _) = unwrap_arity(arity[0]);
-        assert_eq!(parent, "layoutSection");
-        assert_eq!(atoms, &["layoutColumn"]);
-        assert_eq!(expected, &Quantifier::Range(2, 3));
-        assert_eq!(actual, 1);
+    fn layout_section_with_any_positive_number_of_columns_validates() {
+        // Confluence stores layouts of 1 to at least 10 columns (issue #133).
+        let column = || layout_column(vec![AdfNode::paragraph(vec![AdfNode::text("x")])]);
+        for n in [1, 2, 3, 4, 5, 6, 10] {
+            let document = doc(vec![node(
+                "layoutSection",
+                std::iter::repeat_with(column).take(n).collect(),
+            )]);
+            assert_eq!(validate_document(&document), vec![], "{n} columns");
+        }
     }
 
     #[test]
-    fn layout_section_with_three_columns_validates() {
-        let column = || layout_column(vec![AdfNode::paragraph(vec![AdfNode::text("x")])]);
-        let document = doc(vec![node(
-            "layoutSection",
-            vec![column(), column(), column()],
-        )]);
+    fn layout_section_with_no_columns_flagged_arity() {
+        let document = doc(vec![node("layoutSection", vec![])]);
+        let violations = validate_document(&document);
+        assert_eq!(violations.len(), 1, "got: {violations:?}");
+        let (parent, atoms, expected, actual, path) = unwrap_arity(&violations[0]);
+        assert_eq!(parent, "layoutSection");
+        assert_eq!(atoms, &["layoutColumn"]);
+        assert_eq!(expected, &Quantifier::OneOrMore);
+        assert_eq!(actual, 0);
+        assert_eq!(path, &[0]);
+    }
+
+    // ---- Stage-0 nodes (issue #136) --------------------------------------
+
+    fn extension_frame(content: Vec<AdfNode>) -> AdfNode {
+        node("extensionFrame", content)
+    }
+
+    /// The tabs macro as Confluence returns it (attributes trimmed).
+    fn multi_bodied_extension(frames: Vec<AdfNode>) -> AdfNode {
+        with_attrs(
+            node("multiBodiedExtension", frames),
+            serde_json::json!({
+                "extensionType": "com.atlassian.confluence.macro.core",
+                "extensionKey": "tabs",
+                "layout": "default",
+                "parameters": {"macroParams": {}},
+                "localId": "a1b2c3"
+            }),
+        )
+    }
+
+    #[test]
+    fn multi_bodied_extension_at_the_root_validates() {
+        let frame = |t: &str| extension_frame(vec![AdfNode::paragraph(vec![AdfNode::text(t)])]);
+        let document = doc(vec![multi_bodied_extension(vec![
+            frame("tab one"),
+            frame("tab two"),
+        ])]);
         assert_eq!(validate_document(&document), vec![]);
     }
 
     #[test]
-    fn layout_section_with_four_columns_flagged_too_many() {
-        let column = || layout_column(vec![AdfNode::paragraph(vec![AdfNode::text("x")])]);
-        let document = doc(vec![node(
-            "layoutSection",
-            vec![column(), column(), column(), column()],
-        )]);
+    fn multi_bodied_extension_is_only_permitted_at_the_root() {
+        // Confluence turns one nested elsewhere into a plain `extension`, and
+        // fails the write when it is in a panel.
+        let mbe = || {
+            multi_bodied_extension(vec![extension_frame(vec![AdfNode::paragraph(vec![
+                AdfNode::text("x"),
+            ])])])
+        };
+        let para = || AdfNode::paragraph(vec![AdfNode::text("y")]);
+        let document = doc(vec![
+            panel(vec![para(), mbe()]),
+            node("layoutSection", vec![layout_column(vec![para(), mbe()])]),
+        ]);
         let violations = validate_document(&document);
-        let arity: Vec<_> = violations
-            .iter()
-            .filter(|v| matches!(v, AdfSchemaViolation::Arity { .. }))
-            .collect();
-        assert_eq!(arity.len(), 1, "got: {violations:?}");
-        let (_, _, expected, actual, _) = unwrap_arity(arity[0]);
-        assert_eq!(expected, &Quantifier::Range(2, 3));
-        assert_eq!(actual, 4);
+        let disallowed: Vec<_> = violations.iter().map(unwrap_disallowed).collect();
+        assert_eq!(
+            disallowed,
+            vec![
+                ("multiBodiedExtension", "panel", &[0, 1][..]),
+                ("multiBodiedExtension", "layoutColumn", &[1, 0, 1][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_bodied_extension_content_is_checked() {
+        let document = doc(vec![multi_bodied_extension(vec![
+            AdfNode::paragraph(vec![AdfNode::text("not in a frame")]),
+            extension_frame(vec![]),
+            extension_frame(vec![
+                AdfNode::paragraph(vec![AdfNode::text("y")]),
+                node(
+                    "layoutSection",
+                    vec![layout_column(vec![AdfNode::paragraph(vec![])])],
+                ),
+            ]),
+        ])]);
+        let violations = validate_document(&document);
+        assert_eq!(violations.len(), 3, "got: {violations:?}");
+        assert_eq!(
+            unwrap_disallowed(&violations[0]),
+            ("paragraph", "multiBodiedExtension", &[0, 0][..])
+        );
+        let (parent, _, expected, actual, path) = unwrap_arity(&violations[1]);
+        assert_eq!(
+            (parent, expected, actual, path),
+            ("extensionFrame", &Quantifier::OneOrMore, 0, &[0, 1][..])
+        );
+        assert_eq!(
+            unwrap_disallowed(&violations[2]),
+            ("layoutSection", "extensionFrame", &[0, 2, 1][..])
+        );
+    }
+
+    #[test]
+    fn stage0_doc_entry_extends_doc_block_atoms() {
+        let mut expected: Vec<&str> = DOC_BLOCK_ATOMS.to_vec();
+        expected.push("multiBodiedExtension");
+        expected.sort_unstable();
+        assert_eq!(DOC_BLOCK_ATOMS_WITH_STAGE0, expected.as_slice());
+        assert_eq!(
+            content_model("doc").map(|terms| terms[0].atoms),
+            Some(DOC_BLOCK_ATOMS_WITH_STAGE0)
+        );
+    }
+
+    #[test]
+    fn stage0_entries_stay_out_of_the_drift_view() {
+        // The drift detector compares `local_schema_map` with `full.json`,
+        // which does not have the stage-0 nodes.
+        let local = local_schema_map();
+        assert!(!local.contains_key("multiBodiedExtension"));
+        assert!(!local.contains_key("extensionFrame"));
+        assert!(!local["doc"].contains("multiBodiedExtension"));
+        // The runtime model has them.
+        assert!(content_model("multiBodiedExtension").is_some());
+        assert!(content_model("extensionFrame").is_some());
+        assert!(permits_child("doc", "multiBodiedExtension"));
+        assert!(permits_child("multiBodiedExtension", "extensionFrame"));
     }
 
     #[test]
