@@ -1432,7 +1432,7 @@ pub async fn list_comment_replies_yaml(
     })
 }
 
-/// Posts a footer comment to a Confluence page.
+/// Posts a footer comment to a Confluence page or blog post.
 ///
 /// The markdown `content` is converted to ADF before posting.
 pub async fn add_comment_result(
@@ -1454,9 +1454,9 @@ pub async fn add_comment_result(
     to_yaml(&result)
 }
 
-/// Posts an inline (anchored) comment to a Confluence page.
+/// Posts an inline (anchored) comment to a Confluence page or blog post.
 ///
-/// `anchor_text` must appear at least once in the page body; for ambiguous
+/// `anchor_text` must appear at least once in its body; for ambiguous
 /// anchors, `match_index_1based` (1-based) selects which occurrence to bind to.
 pub async fn add_inline_comment_result(
     api: &ConfluenceApi,
@@ -1609,7 +1609,8 @@ pub async fn list_labels_yaml(
     to_yaml(&labels)
 }
 
-/// Adds labels to a Confluence page and returns a YAML confirmation.
+/// Adds labels to a Confluence page or blog post and returns a YAML
+/// confirmation. The request is the same for either; `content_type` names it.
 pub async fn add_labels_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -1630,7 +1631,8 @@ pub async fn add_labels_result(
     to_yaml(&result)
 }
 
-/// Removes labels from a Confluence page and returns a YAML confirmation.
+/// Removes labels from a Confluence page or blog post and returns a YAML
+/// confirmation. The requests are the same for either; `content_type` names it.
 pub async fn remove_labels_result(
     api: &ConfluenceApi,
     content_type: ConfluenceContentType,
@@ -3347,8 +3349,7 @@ async fn run_confluence_read(
     .await
 }
 
-/// Reads a page or blog post. `version` is a page's historical version, which
-/// a blog post read does not take.
+/// Reads a page or blog post, at historical `version` if one is given.
 pub(super) async fn read_content(
     content_type: ConfluenceContentType,
     id: &str,

@@ -2915,13 +2915,13 @@ impl ConfluenceApi {
     pub async fn resolve_anchor_in(
         &self,
         content_type: ConfluenceContentType,
-        page_id: &str,
+        id: &str,
         anchor_text: &str,
         match_index_1based: Option<usize>,
     ) -> Result<InlineAnchor> {
-        let page = self.get_content_of(content_type, page_id).await?;
+        let content = self.get_content_of(content_type, id).await?;
 
-        let adf: AdfDocument = match page.body_adf {
+        let adf: AdfDocument = match content.body_adf {
             Some(value) => serde_json::from_value(value).with_context(|| {
                 format!("Failed to parse {content_type} ADF for anchor resolution")
             })?,
@@ -2932,7 +2932,7 @@ impl ConfluenceApi {
         if match_count == 0 && code_block_contains(&adf, anchor_text) {
             anyhow::bail!(
                 "anchor text {anchor_text:?} appears only in a code block on {content_type} \
-                 {page_id}; Confluence cannot attach an inline comment to code"
+                 {id}; Confluence cannot attach an inline comment to code"
             );
         }
         resolve_anchor_indices(
@@ -2940,7 +2940,7 @@ impl ConfluenceApi {
             match_count,
             match_index_1based,
             content_type,
-            page_id,
+            id,
         )
     }
 
