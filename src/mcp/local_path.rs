@@ -37,9 +37,16 @@ fn resolve_with_home(path: &str, param: &str, home: Option<&Path>) -> Result<Pat
         .strip_prefix('~')
         .filter(|rest| rest.chars().next().is_none_or(std::path::is_separator));
     let expanded = match rest {
-        Some(rest) => home
-            .with_context(|| format!("Cannot expand `~` in {param}: no home directory is known"))?
-            .join(rest.trim_start_matches(std::path::is_separator)),
+        Some(rest) => {
+            let home = home.with_context(|| {
+                format!("Cannot expand `~` in {param}: no home directory is known")
+            })?;
+            // Joining an empty rest would add a trailing separator to `~`.
+            match rest.trim_start_matches(std::path::is_separator) {
+                "" => home.to_path_buf(),
+                rest => home.join(rest),
+            }
+        }
         None => PathBuf::from(path),
     };
     std::path::absolute(&expanded).with_context(|| format!("Invalid {param} {path:?}"))
@@ -70,6 +77,9 @@ mod tests {
         let resolve = |path| resolve_with_home(path, "output_file", Some(home)).unwrap();
         assert_eq!(resolve("~/notes/a.md"), home.join("notes/a.md"));
         assert_eq!(resolve("~"), home);
+        // `Path` equality ignores a trailing separator; the text does not.
+        assert_eq!(resolve("~").as_os_str(), home.as_os_str());
+        assert_eq!(resolve("~/").as_os_str(), home.as_os_str());
         // Only the current user's home: `~user` and an inner `~` are literal.
         assert!(resolve("~other/a.md").ends_with("~other/a.md"));
         assert_eq!(resolve("/tmp/~/a.md"), Path::new("/tmp/~/a.md"));
