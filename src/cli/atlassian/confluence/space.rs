@@ -246,12 +246,15 @@ fn write_space_details(d: &ConfluenceSpaceDetails, out: &mut dyn std::io::Write)
         labels.join(", ")
     };
     writeln!(out, "{:<13}{labels}", "Labels:")?;
-    writeln!(
-        out,
-        "{:<13}{}",
-        "Description:",
-        d.description.as_deref().unwrap_or("-")
-    )?;
+    // A description of several lines keeps them under its first.
+    let description = d
+        .description
+        .as_deref()
+        .unwrap_or("-")
+        .lines()
+        .collect::<Vec<_>>()
+        .join(&format!("\n{:13}", ""));
+    writeln!(out, "{:<13}{description}", "Description:")?;
     writeln!(out, "Permitted operations:")?;
     let groups = group_operations(&d.operations);
     if groups.is_empty() {
@@ -980,6 +983,17 @@ mod tests {
              space       read, administer\n  \
              page        create\n  \
              attachment  create\n"
+        );
+    }
+
+    #[test]
+    fn write_space_details_indents_a_description_of_several_lines() {
+        let mut details = sample_details();
+        details.description = Some("Team space\nOwned by the team".to_string());
+        let out = written(&details);
+        assert!(
+            out.contains("Description: Team space\n             Owned by the team\nPermitted"),
+            "{out}"
         );
     }
 

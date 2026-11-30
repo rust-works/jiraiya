@@ -1222,13 +1222,15 @@ pub enum WatchTarget<'a> {
 
 impl<'a> WatchTarget<'a> {
     /// The target named by whichever one of a content ID, a space key and a
-    /// label name is given; giving none, or more than one, is an error.
+    /// label name is given, trimmed; a blank value counts as not given.
+    /// Giving none, or more than one, is an error.
     pub fn from_parts(
         content_id: Option<&'a str>,
         space_key: Option<&'a str>,
         label: Option<&'a str>,
     ) -> Result<Self> {
-        match (content_id, space_key, label) {
+        let given = |value: Option<&'a str>| value.map(str::trim).filter(|v| !v.is_empty());
+        match (given(content_id), given(space_key), given(label)) {
             (Some(id), None, None) => Ok(Self::Content(id)),
             (None, Some(key), None) => Ok(Self::Space(key)),
             (None, None, Some(name)) => Ok(Self::Label(name)),
@@ -2055,6 +2057,40 @@ pub(crate) struct ConfluencePageStatus {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_target_from_parts_trims_and_ignores_blank_values() {
+        assert_eq!(
+            WatchTarget::from_parts(Some(""), Some(" ENG "), Some("  ")).unwrap(),
+            WatchTarget::Space("ENG")
+        );
+        assert_eq!(
+            WatchTarget::from_parts(Some("12345"), None, Some("")).unwrap(),
+            WatchTarget::Content("12345")
+        );
+        assert_eq!(
+            WatchTarget::from_parts(None, None, Some("release-notes")).unwrap(),
+            WatchTarget::Label("release-notes")
+        );
+        for (content, space, label) in [
+            (None, None, None),
+            (Some(" "), Some(""), None),
+            (Some("12345"), None, Some("release-notes")),
+        ] {
+            let err = WatchTarget::from_parts(content, space, label).unwrap_err();
+            assert!(err.to_string().contains("exactly one"), "{err}");
+        }
+    }
+
+    #[test]
+    fn watch_target_names_what_it_is() {
+        assert_eq!(WatchTarget::Content("12345").to_string(), "page 12345");
+        assert_eq!(WatchTarget::Space("ENG").to_string(), "space ENG");
+        assert_eq!(
+            WatchTarget::Label("release-notes").to_string(),
+            "label release-notes"
+        );
+    }
 
     #[test]
     fn a_title_is_measured_in_utf16_code_units() {

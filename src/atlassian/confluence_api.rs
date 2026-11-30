@@ -831,36 +831,32 @@ impl ConfluenceApi {
     /// creation date and author, and the operations the current user may
     /// perform there.
     ///
-    /// `space` is a space ID when it is all digits, and a key otherwise.
-    /// `GET /wiki/api/v2/spaces/{id}` brings the labels and operations along;
-    /// a list Confluence cut short there is read in full from
-    /// `/spaces/{id}/labels` or `/spaces/{id}/operations`.
+    /// `space` is read as a space ID when it is all digits, and as a key
+    /// otherwise; an all-digit value no space has as its ID is then looked up
+    /// as a key. `GET /wiki/api/v2/spaces/{id}` brings the labels and
+    /// operations along; a list Confluence cut short there is read in full
+    /// from `/spaces/{id}/labels` or `/spaces/{id}/operations`.
     pub async fn get_space(&self, space: &str) -> Result<ConfluenceSpaceDetails> {
         let space = space.trim();
-        let id = if !space.is_empty() && space.bytes().all(|b| b.is_ascii_digit()) {
-            space.to_string()
+        let numeric = !space.is_empty() && space.bytes().all(|b| b.is_ascii_digit());
+        let found = if numeric {
+            self.fetch_space_details(space).await?
         } else {
-            self.resolve_space_id(space).await?
+            None
+        };
+        let entry = if let Some(entry) = found {
+            entry
+        } else {
+            let id = self.resolve_space_id(space).await?;
+            self.fetch_space_details(&id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Space with key \"{space}\" not found"))?
         };
         let space_url = format!(
             "{}/wiki/api/v2/spaces/{}",
             self.client.instance_url(),
-            path_segment("space ID", &id)?
+            path_segment("space ID", &entry.space.id)?
         );
-        let response = self
-            .client
-            .get_json(&format!(
-                "{space_url}?description-format=plain&include-labels=true&include-operations=true"
-            ))
-            .await
-            .context("Failed to fetch Confluence space")?;
-        let entry: ConfluenceSpaceDetailsEntry = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response)
-                .await
-                .with_context(|| format!("Failed to read Confluence space {space}"))?,
-            "Failed to parse Confluence space response",
-        )
-        .await?;
 
         let labels = match entry.labels {
             Some(included) if !included.has_more() => included.results,
@@ -895,6 +891,32 @@ impl ConfluenceApi {
         })
     }
 
+    /// Reads the space with ID `id`, its description, labels and operations
+    /// included; `None` when no space has that ID.
+    async fn fetch_space_details(&self, id: &str) -> Result<Option<ConfluenceSpaceDetailsEntry>> {
+        let url = format!(
+            "{}/wiki/api/v2/spaces/{}?description-format=plain&include-labels=true&include-operations=true",
+            self.client.instance_url(),
+            path_segment("space ID", id)?
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence space")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let entry = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response)
+                .await
+                .with_context(|| format!("Failed to read Confluence space {id}"))?,
+            "Failed to parse Confluence space response",
+        )
+        .await?;
+        Ok(Some(entry))
+    }
+
     /// Reads every operation the current user may perform in a space, from
     /// `{space_url}/operations`.
     async fn get_space_operations(&self, space_url: &str) -> Result<Vec<ConfluenceSpaceOperation>> {
@@ -904,7 +926,9 @@ impl ConfluenceApi {
             .await
             .context("Failed to fetch Confluence space operations")?;
         let resp: ConfluenceSpaceOperationsResponse = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
+            AtlassianClient::ensure_success(response)
+                .await
+                .context("Failed to read Confluence space operations")?,
             "Failed to parse Confluence space operations response",
         )
         .await?;
@@ -9451,11 +9475,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_space_reads_an_all_digit_value_no_space_has_as_its_id_as_a_key() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/2024"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "2024"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "123456"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        space_details_mock(space_details_json(false))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let space = api.get_space("2024").await.unwrap();
+        assert_eq!(space.space.id, "123456");
+    }
+
+    #[tokio::test]
     async fn get_space_reports_a_missing_space() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .and(wiremock::matchers::query_param("keys", "123456"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = api.get_space("123456").await.unwrap_err().to_string();
+        assert!(err.contains("\"123456\" not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_space_reports_a_space_gone_between_lookup_and_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "123456"}]})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = api.get_space("ENG").await.unwrap_err().to_string();
+        assert!(err.contains("\"ENG\" not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_space_reports_a_failed_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
             .expect(1)
             .mount(&server)
             .await;
@@ -9467,7 +9570,27 @@ mod tests {
             err.contains("Failed to read Confluence space 123456"),
             "{err}"
         );
-        assert!(err.contains("404"), "{err}");
+        assert!(err.contains("403"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_space_refuses_an_id_unsafe_in_a_path() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "1/2"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = api.get_space("ENG").await.unwrap_err().to_string();
+        assert!(err.contains("Invalid space ID"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -9518,7 +9641,11 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = api.get_space("123456").await.unwrap_err().to_string();
+        let err = format!("{:#}", api.get_space("123456").await.unwrap_err());
+        assert!(
+            err.contains("Failed to read Confluence space operations"),
+            "{err}"
+        );
         assert!(err.contains("500"), "{err}");
     }
 
