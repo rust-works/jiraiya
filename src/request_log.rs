@@ -1271,22 +1271,17 @@ fn redact_segment(segment: &str, depth: usize, out: &mut String) {
                 out.push('=');
                 out.push_str(&redact_value(value, depth + 1));
             }
-            // A bare key (no `=`) carries no value to leak.
-            None => out.push_str(param),
+            // A bare parameter has no value, but may itself be an encoded
+            // URL (`/redirect?https%3A%2F%2F…`).
+            None => out.push_str(&redact_value(param, depth + 1)),
         }
     }
 }
 
-/// Scrubs a non-secret parameter value at nesting `depth` for a URL nested in
-/// it (rust-works/jiraiya#285).
-///
-/// A value holding a raw `?` or `#` is a URL as written
-/// (`next=https://x/cb?access_token=…`), and its own parameters are redacted.
-/// Any other value holding `%` may be an encoded one
-/// (`next=https%3A%2F%2Fx%2Fcb%3Faccess_token%3D…`): it is decoded and redacted
-/// one level deeper, and re-encoded only when that changed something. A value
-/// with nothing to redact comes back byte-identical. The two branches never
-/// both descend, so the work stays linear in the value's length per level.
+/// Scrubs a non-secret parameter value (or a bare parameter) at nesting
+/// `depth` for a URL nested in it, raw or percent-encoded
+/// (rust-works/jiraiya#285), by [`redact_url_at`] one level down. A value with
+/// nothing to redact comes back byte-identical.
 fn redact_value(value: &str, depth: usize) -> String {
     if depth > MAX_REDACT_DEPTH {
         // Too deep to look inside: anything that could hold a query, an
@@ -1297,18 +1292,31 @@ fn redact_value(value: &str, depth: usize) -> String {
             value.to_string()
         };
     }
-    let redacted = redact_url_at(value, depth);
-    if !value.contains(['?', '#']) && redacted.contains('%') {
-        let decoded = percent_decode_form(&redacted);
+    redact_url_at(value, depth)
+}
+
+/// Scrubs text that may be percent-encoded: the part of a nested value before
+/// any raw `?` or `#`. Holding `%`, it is decoded and redacted one level
+/// deeper, as a URL (`https%3A%2F%2Fx%2Fcb%3Faccess_token%3D…`) or, with an
+/// `=` but no `?` or `#`, as a parameter list (`state=a%3D1%26token%3D…`). It
+/// is re-encoded only when that changed something; otherwise it comes back
+/// byte-identical, its spelling kept.
+fn redact_encoded(text: &str, depth: usize) -> String {
+    if text.contains('%') {
+        let decoded = percent_decode_form(text);
         // A `%` that decodes to nothing new (`100%zz`) has nothing to unwrap.
-        if decoded != redacted {
-            let inner = redact_value(&decoded, depth + 1);
+        if decoded != text {
+            let inner = if decoded.contains(['?', '#']) || !decoded.contains('=') {
+                redact_value(&decoded, depth + 1)
+            } else {
+                redact_pairs(&redact_userinfo(&decoded), depth + 1)
+            };
             if inner != decoded {
                 return url::form_urlencoded::byte_serialize(inner.as_bytes()).collect();
             }
         }
     }
-    redacted
+    text.to_string()
 }
 
 /// Decodes a query value by the form rules [`body_text`] and the key matching
@@ -1322,34 +1330,19 @@ fn percent_decode_form(value: &str) -> String {
 
 /// Replaces the password of every `scheme://user:password@host` the text holds
 /// with `REDACTED`, keeping the user name and host (rust-works/jiraiya#285).
-///
-/// An authority runs from `://` to the next `/`, `?`, `#` or whitespace. Its
-/// userinfo is everything before its last `@` (a password may hold a raw
-/// `@`), and the password is what follows the userinfo's first `:`. Every
-/// `://` is checked, so a URL nested in a query value or glued to prose is
-/// covered too. A user name with no password, or an empty one, is kept.
+/// Every `://` is checked, so a URL nested in a query value or glued to prose
+/// is covered too. See [`password_span`] for where a password lies.
 fn redact_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("://") {
         let (head, after) = rest.split_at(at + "://".len());
         out.push_str(head);
-        let end = after
-            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-            .unwrap_or(after.len());
-        let (authority, tail) = after.split_at(end);
-        let credentials = authority.rsplit_once('@').and_then(|(userinfo, host)| {
-            userinfo
-                .split_once(':')
-                .filter(|(_, password)| !password.is_empty())
-                .map(|(user, _)| (user, host))
-        });
-        rest = match credentials {
-            Some((user, host)) => {
-                out.push_str(user);
-                out.push_str(":REDACTED@");
-                out.push_str(host);
-                tail
+        rest = match password_span(after) {
+            Some((colon, at)) => {
+                out.push_str(&after[..colon]);
+                out.push_str(":REDACTED");
+                &after[at..]
             }
             // Rescan from the authority, which may itself start a URL.
             None => after,
@@ -1357,6 +1350,33 @@ fn redact_userinfo(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where a userinfo password lies in `after`, the text following a `://`: the
+/// index of the `:` before it and of the `@` after it. `None` when there is no
+/// non-empty password.
+///
+/// The authority runs to the next `/`, `?`, `#` or whitespace. When it holds
+/// an `@`, the userinfo is everything before its last `@` (so a password may
+/// hold a raw `@`), and the password follows the userinfo's first `:`. When
+/// it holds none, a password with a raw `/`, `?` or `#` in it
+/// (`user:pa#ss@host`) still ends at the next `@` in the same word, unless the
+/// `:` starts a port (only digits follow it) or the host is an IPv6 literal.
+fn password_span(after: &str) -> Option<(usize, usize)> {
+    let word = &after[..after.find(char::is_whitespace).unwrap_or(after.len())];
+    let end = word.find(['/', '?', '#']).unwrap_or(word.len());
+    let authority = &word[..end];
+    let (colon, at) = if let Some(at) = authority.rfind('@') {
+        (authority[..at].find(':')?, at)
+    } else {
+        let colon = authority.find(':')?;
+        if authority.starts_with('[') || authority[colon + 1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (colon, end + word[end..].find('@')?)
+    };
+    (colon + 1 < at).then_some((colon, at))
 }
 
 /// Redacts secret-bearing query and fragment parameter values in a URL,
@@ -1381,7 +1401,14 @@ fn redact_url_at(url: &str, depth: usize) -> String {
     let (prefix, query) = rest
         .split_once('?')
         .map_or((rest, None), |(prefix, query)| (prefix, Some(query)));
-    let mut out = prefix.to_string();
+    // Inside a value, the part before any raw `?` or `#` (all of a value with
+    // neither) may be percent-encoded. At the top level it is the logged URL's
+    // own scheme, host and path, kept as written so `--url` filtering works.
+    let mut out = if depth > 0 {
+        redact_encoded(prefix, depth)
+    } else {
+        prefix.to_string()
+    };
     if let Some(query) = query {
         out.push('?');
         out.push_str(&redact_pairs(query, depth));
@@ -1988,6 +2015,46 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_url_before_a_raw_question_mark_or_hash_is_redacted() {
+        assert_eq!(
+            redact_url("/p?next=https%3A%2F%2Fx%2Fcb%3Faccess_token%3Ds3cret?"),
+            "/p?next=https%3A%2F%2Fx%2Fcb%3Faccess_token%3DREDACTED?"
+        );
+        assert_eq!(
+            redact_url("/cb#state=%2Fx%3Fsig%3Ds3cret#top"),
+            "/cb#state=%2Fx%3Fsig%3DREDACTED#top"
+        );
+    }
+
+    #[test]
+    fn an_encoded_url_as_a_bare_parameter_is_redacted() {
+        assert_eq!(
+            redact_url("https://h/redirect?https%3A%2F%2Fx%2Fcb%3Faccess_token%3Ds3cret"),
+            "https://h/redirect?https%3A%2F%2Fx%2Fcb%3Faccess_token%3DREDACTED"
+        );
+    }
+
+    #[test]
+    fn an_encoded_parameter_list_in_a_value_is_redacted() {
+        assert_eq!(
+            redact_url("/p?state=a%3D1%26token%3Ds3cret&page=2"),
+            "/p?state=a%3D1%26token%3DREDACTED&page=2"
+        );
+        assert_eq!(
+            redact_url("/p?state=a%3Dhttps%3A%2F%2Fu%3Apw%40h"),
+            "/p?state=a%3Dhttps%3A%2F%2Fu%3AREDACTED%40h"
+        );
+    }
+
+    #[test]
+    fn the_top_level_path_is_kept_as_written() {
+        // Only a nested value is decoded: the logged URL's own path stays
+        // searchable, as before.
+        let url = "https://h/x%3Ftoken%3Dabc/y?page=2";
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
     fn a_doubly_encoded_url_in_a_value_is_redacted() {
         assert_eq!(
             redact_url("/p?next=https%253A%252F%252Fx%252Fcb%253Fsig%253Ds3cret"),
@@ -2032,6 +2099,19 @@ mod tests {
     }
 
     #[test]
+    fn a_userinfo_password_with_a_raw_slash_question_mark_or_hash_is_redacted() {
+        assert_eq!(
+            redact_url("https://bob:pa#ss@h/x"),
+            "https://bob:REDACTED@h/x"
+        );
+        assert_eq!(redact_url("https://bob:p/w@h"), "https://bob:REDACTED@h");
+        assert_eq!(
+            redact_url("https://bob:p?w@h/x?y=1"),
+            "https://bob:REDACTED@h/x?y=1"
+        );
+    }
+
+    #[test]
     fn a_userinfo_password_in_a_nested_url_is_redacted() {
         assert_eq!(
             redact_url("/p?next=https://u:pw@x/cb"),
@@ -2056,6 +2136,10 @@ mod tests {
             "https://u:@h/x",
             "https://h/x@y:z",
             "https://h?x=u:p@h",
+            "https://h:8080/p?email=a@b",
+            "https://h:/p?email=a@b",
+            "https://[::1]:8080/p?email=a@b",
+            "https://h/p?e=a:b@c",
             "mailto:user@example.com",
             "git@github.com:org/repo.git",
             "see https://h and a:b@c",

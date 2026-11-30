@@ -232,16 +232,20 @@ No secret material is written, on any code path:
   filtering still works. Parameters may be separated by `&` or `;`; a secret
   value runs to the next `&`, so a `;` inside it never exposes the rest (and
   anything after it up to that `&` is redacted with it). A URL nested in a
-  parameter value is redacted the same way, whether written as is
-  (`?next=https://host/cb?access_token=…`) or percent-encoded, even more than
-  once (`?next=https%3A%2F%2Fhost%2Fcb%3Faccess_token%3D…`); a value with
-  something redacted inside its encoding is recorded re-encoded. Nesting is
-  followed 16 levels deep (eight encoded URLs); a value deeper than that which
-  could still hold a secret is replaced with `REDACTED` whole.
+  parameter value, or given as a bare parameter, is redacted the same way,
+  whether written as is (`?next=https://host/cb?access_token=…`) or
+  percent-encoded, even more than once
+  (`?next=https%3A%2F%2Fhost%2Fcb%3Faccess_token%3D…`), and so is a
+  percent-encoded parameter list (`?state=a%3D1%26token%3D…`). A value with
+  something redacted inside its encoding is recorded re-encoded, so its
+  spelling can change. The logged URL's own path is kept as written. Nesting
+  is followed 16 levels deep (eight encoded URLs); a value deeper than that
+  which could still hold a secret is replaced with `REDACTED` whole.
 - The password in a URL's userinfo is replaced with `REDACTED`, keeping the
   user name and host: `https://user:secret@host/` is recorded as
-  `https://user:REDACTED@host/`. This applies to every URL, including nested
-  ones, wherever the URL redaction applies.
+  `https://user:REDACTED@host/`, also when the password holds a raw `@`, `/`,
+  `?` or `#`. This applies to every URL, including nested ones, wherever the
+  URL redaction applies.
 - Request and response bodies are recorded only with `JIRAIYA_LOG_BODIES=1`.
   In a JSON body, the value of any key that looks secret-bearing (by the URL
   rules above, or naming an authorization, cookie or credential) is replaced
