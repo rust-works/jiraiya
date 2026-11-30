@@ -1397,6 +1397,19 @@ Confluence's answer to the extra request does not say (it refuses it, or fails),
 the error offers `--blog` as a possibility instead: "If 23456789 is a blog post,
 pass `--blog` for a blog post".
 
+It works the other way round too. Given `--blog` and a page's ID, those
+commands ask once whether a page has the ID, and the error says so:
+
+```text
+Error: 12345678 is a page, not a blog post: drop `--blog` for a page
+```
+
+`confluence read` and `confluence write` take no `--blog`. Given a blog post's
+ID, their error names the command that reads or writes it: "use `confluence
+blog read` for a blog post" (or `confluence blog write`). `blog read` and `blog
+write` given a page's ID name `confluence read` and `confluence write` in the
+same way.
+
 ### Searching
 
 ```bash
