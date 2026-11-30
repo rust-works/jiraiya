@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn print_dry_run_fails_on_disallowed_mark() {
-        // A mention takes no `strong` mark (issue #141).
+        // A mention takes no `strong` mark (issue rust-works/jiraiya#141).
         let adf_json = r#"{
             "version": 1,
             "type": "doc",

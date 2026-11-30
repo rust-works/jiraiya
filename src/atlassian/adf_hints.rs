@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn disallowed_mark_hint_code_on_heading_is_gone() {
-        // Heading text takes `code` (issue #119); no hint claims otherwise.
+        // Heading text takes `code` (issue rust-works/jiraiya#119); no hint claims otherwise.
         assert!(hint_for(&dm("code", "heading")).is_none());
     }
 

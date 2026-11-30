@@ -430,7 +430,8 @@ ADF v1.
 > mark off it: in `**a :mention[X]{id=abc} b**` the text is bold and the
 > mention is not, and a hard break inside bold text carries no mark.
 > Confluence drops these marks when it saves the page and Jira refuses the
-> whole document, so nothing that would be stored is lost. A node read as
+> whole document, so nothing that would be stored is lost; a link left off
+> such a node is logged as a warning. A node read as
 > `:adf-unsupported[]` keeps its own marks unchanged; one that carries a mark
 > it does not take fails validation (`'strong' mark is not permitted on
 > 'mention'`).
