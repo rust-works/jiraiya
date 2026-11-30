@@ -588,7 +588,8 @@ fn change_warning(change: &HrefChange, text: &str, href: &str) -> String {
             "Confluence will replace the address of {text} with the comment's own address, so \
              it will not point to the fragment: a comment keeps no link to a bare fragment; \
              write the page's address before the `#`, such as \
-             `/wiki/spaces/SPACE/pages/123#section` ({href:?})"
+             `/wiki/spaces/SPACE/pages/123{}` ({href:?})",
+            href.escape_debug()
         ),
     }
 }
@@ -1143,32 +1144,56 @@ mod tests {
 
     #[test]
     fn a_comment_s_fragment_warning_says_to_write_the_page_s_address() {
-        let doc = linked("#section");
+        let doc = linked("#top");
         assert_eq!(
             link_warnings(&doc, LinkWrite::Comment),
             [
                 "Confluence will replace the address of the link \"docs\" with the comment's \
                  own address, so it will not point to the fragment: a comment keeps no link to a \
                  bare fragment; write the page's address before the `#`, such as \
-                 `/wiki/spaces/SPACE/pages/123#section` (\"#section\")"
+                 `/wiki/spaces/SPACE/pages/123#top` (\"#top\")"
             ]
         );
         assert!(link_warnings(&doc, LinkWrite::Create).is_empty());
         assert!(link_warnings(&doc, LinkWrite::Update).is_empty());
+
+        let warnings = link_warnings(&linked("#a\tb"), LinkWrite::Comment);
+        assert!(
+            warnings[0].contains("`/wiki/spaces/SPACE/pages/123#a\\tb`"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
-    fn a_fragment_only_of_trimmed_whitespace_is_reported_on_every_request() {
-        // Confluence trims what Java's `Character.isWhitespace` counts.
-        for c in (' '..='\u{3000}').filter(|c| c.is_whitespace()) {
+    fn a_fragment_only_of_trimmed_whitespace_is_stored_as_a_hash() {
+        // On an update and in a comment, Confluence trims what Java's
+        // `Character.isWhitespace` counts; a create stores any whitespace
+        // in a fragment as `#`.
+        let mut whitespace = 0;
+        for c in ('\t'..='\u{3000}').filter(|c| c.is_whitespace()) {
+            whitespace += 1;
             let href = format!("#{c}");
-            let kept = matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}');
-            assert_eq!(
-                href_change(&href, LinkWrite::Update).is_none(),
-                kept,
-                "{href:?}"
-            );
+            let trimmed = !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}');
+            assert!(hash_reason(&href, LinkWrite::Create).is_some(), "{href:?}");
+            for (write, untrimmed) in [
+                (LinkWrite::Update, None),
+                (LinkWrite::Comment, Some(HrefChange::CommentAddress)),
+            ] {
+                let change = href_change(&href, write);
+                if trimmed {
+                    assert_eq!(
+                        change,
+                        Some(HrefChange::Hash(Cow::Borrowed(
+                            "its fragment is only whitespace"
+                        ))),
+                        "{write:?} {href:?}"
+                    );
+                } else {
+                    assert_eq!(change, untrimmed, "{write:?} {href:?}");
+                }
+            }
         }
+        assert_eq!(whitespace, 25);
     }
 
     /// The format characters (Unicode 17's category Cf) and noncharacters
