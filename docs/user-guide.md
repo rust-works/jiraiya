@@ -802,9 +802,10 @@ group restriction when group-level visibility is turned off for the site.
 `worklog edit --clear-visibility` removes a restriction (on its own, or with
 other changes); an `edit` without either flag keeps the current one.
 `worklog add` prints the new worklog's ID and the restriction Jira applied,
-and fails if Jira did not apply the one asked for; `worklog edit` likewise
-fails if Jira's answer does not show the restriction set or removed. The MCP
-`jira_worklog_add` and `jira_worklog_update` tools check the same way.
+and fails if Jira did not apply the one asked for (no restriction, or a
+different group or role); `worklog edit` likewise fails if Jira's answer does
+not show the restriction set or removed. The MCP `jira_worklog_add` and
+`jira_worklog_update` tools check the same way.
 
 ### Attachments
 
