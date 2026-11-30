@@ -298,21 +298,27 @@ impl JiraSearchResult {
     /// match, or `None` when it does.
     #[must_use]
     pub fn truncation_note(&self) -> Option<String> {
-        let shown = self.issues.len();
-        let total = self.total as usize;
-        if self.has_more && total > shown {
-            Some(format!(
-                "Showing {shown} of {total} issues. Raise --limit, or pass 0 for all, to see more."
-            ))
-        } else if self.has_more {
-            Some(format!(
-                "Showing the first {shown} issues; more match. Raise --limit, or pass 0 for all, to see more."
-            ))
-        } else if total > shown {
-            Some(format!("Showing {shown} of {total} issues."))
-        } else {
-            None
-        }
+        listing_note(self.issues.len(), self.total, self.has_more, "issues")
+    }
+}
+
+/// The line a table of `shown` listed `noun` ends with when it does not show
+/// every match (`has_more`, or a `total` above `shown`), or `None` when it
+/// does.
+fn listing_note(shown: usize, total: u32, has_more: bool, noun: &str) -> Option<String> {
+    let total = total as usize;
+    if has_more && total > shown {
+        Some(format!(
+            "Showing {shown} of {total} {noun}. Raise --limit, or pass 0 for all, to see more."
+        ))
+    } else if has_more {
+        Some(format!(
+            "Showing the first {shown} {noun}; more match. Raise --limit, or pass 0 for all, to see more."
+        ))
+    } else if total > shown {
+        Some(format!("Showing {shown} of {total} {noun}."))
+    } else {
+        None
     }
 }
 
@@ -567,8 +573,21 @@ pub struct JiraProject {
 pub struct JiraProjectList {
     /// Projects returned.
     pub projects: Vec<JiraProject>,
-    /// Total number of projects.
+    /// How many projects there are: the count Jira reports, or the number
+    /// returned when Jira reports none.
     pub total: u32,
+    /// Whether more projects exist than were returned: the limit cut the
+    /// list short.
+    pub has_more: bool,
+}
+
+impl JiraProjectList {
+    /// The line a table of these projects ends with when it does not show
+    /// every one, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        listing_note(self.projects.len(), self.total, self.has_more, "projects")
+    }
 }
 
 /// One project's details, from `GET /rest/api/3/project/{projectIdOrKey}`.
@@ -722,8 +741,21 @@ pub struct AgileBoard {
 pub struct AgileBoardList {
     /// Boards returned.
     pub boards: Vec<AgileBoard>,
-    /// Total number of boards.
+    /// How many boards match: the count Jira reports, or the number returned
+    /// when Jira reports none.
     pub total: u32,
+    /// Whether more boards match than were returned: the limit cut the list
+    /// short.
+    pub has_more: bool,
+}
+
+impl AgileBoardList {
+    /// The line a table of these boards ends with when it does not show
+    /// every match, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        listing_note(self.boards.len(), self.total, self.has_more, "boards")
+    }
 }
 
 /// A JIRA agile sprint hit from `GET /rest/agile/1.0/board/{boardId}/sprint`.
@@ -751,8 +783,21 @@ pub struct AgileSprint {
 pub struct AgileSprintList {
     /// Sprints returned.
     pub sprints: Vec<AgileSprint>,
-    /// Total number of sprints.
+    /// How many sprints match: the count Jira reports, or the number
+    /// returned when Jira reports none.
     pub total: u32,
+    /// Whether more sprints match than were returned: the limit cut the list
+    /// short.
+    pub has_more: bool,
+}
+
+impl AgileSprintList {
+    /// The line a table of these sprints ends with when it does not show
+    /// every match, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        listing_note(self.sprints.len(), self.total, self.has_more, "sprints")
+    }
 }
 
 /// A board's configuration, from
@@ -920,7 +965,8 @@ pub struct JiraProjectVersion {
 pub struct JiraProjectVersionList {
     /// Versions returned.
     pub versions: Vec<JiraProjectVersion>,
-    /// Total number of versions.
+    /// Number of versions returned. The listing is not paged or limited, so
+    /// this is every version that matches the filters.
     pub total: u32,
 }
 
@@ -1950,11 +1996,10 @@ pub(crate) struct JiraUserSearchEntry {
 // ── Agile API response structs ─────────────────────────────────────
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct AgileBoardListResponse {
     pub(crate) values: Vec<AgileBoardEntry>,
     #[serde(default)]
-    pub(crate) total: u32,
+    pub(crate) total: Option<u32>,
     #[serde(rename = "isLast", default)]
     pub(crate) is_last: bool,
 }
@@ -1975,11 +2020,10 @@ pub(crate) struct AgileBoardLocation {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct AgileSprintListResponse {
     pub(crate) values: Vec<AgileSprintEntry>,
     #[serde(default)]
-    pub(crate) total: u32,
+    pub(crate) total: Option<u32>,
     #[serde(rename = "isLast", default)]
     pub(crate) is_last: bool,
 }
@@ -2295,10 +2339,10 @@ pub(crate) struct JiraFieldOptionEntry {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct JiraProjectSearchResponse {
     pub(crate) values: Vec<JiraProjectEntry>,
-    pub(crate) total: u32,
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
     #[serde(rename = "isLast", default)]
     pub(crate) is_last: bool,
 }

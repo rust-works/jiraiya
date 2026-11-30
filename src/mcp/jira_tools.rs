@@ -335,16 +335,24 @@ pub(crate) async fn board_list_yaml(
     } else {
         limit as usize
     };
-    let boards: Vec<AgileBoard> = cached
+    let matching: Vec<&AgileBoard> = cached
         .boards
         .iter()
         .filter(|b| project.is_none_or(|p| b.project_key.as_deref() == Some(p)))
         .filter(|b| board_type.is_none_or(|t| b.board_type == t))
+        .collect();
+    let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
+    let has_more = matching.len() > effective_limit;
+    let boards: Vec<AgileBoard> = matching
+        .into_iter()
         .take(effective_limit)
         .cloned()
         .collect();
-    let total = boards.len() as u32;
-    let view = crate::atlassian::jira_types::AgileBoardList { boards, total };
+    let view = crate::atlassian::jira_types::AgileBoardList {
+        boards,
+        total,
+        has_more,
+    };
     serde_norway::to_string(&view).context("Failed to serialize boards as YAML")
 }
 
@@ -1904,14 +1912,19 @@ pub(crate) async fn project_list_yaml(
     } else {
         limit as usize
     };
+    let total = u32::try_from(cached.projects.len()).unwrap_or(u32::MAX);
+    let has_more = cached.projects.len() > effective_limit;
     let projects: Vec<JiraProject> = cached
         .projects
         .iter()
         .take(effective_limit)
         .cloned()
         .collect();
-    let total = projects.len() as u32;
-    let view = crate::atlassian::jira_types::JiraProjectList { projects, total };
+    let view = crate::atlassian::jira_types::JiraProjectList {
+        projects,
+        total,
+        has_more,
+    };
     serde_norway::to_string(&view).context("Failed to serialize projects as YAML")
 }
 
@@ -2167,8 +2180,9 @@ impl JiraiyaServer {
     /// Tool: list agile boards.
     #[tool(
         description = "List JIRA agile boards, optionally filtered by project key and/or board \
-                       type (`scrum`/`kanban`). Returns YAML. Mirrors `jiraiya jira \
-                       board list`."
+                       type (`scrum`/`kanban`). Returns YAML: `boards`, `total` (how many \
+                       boards match) and `has_more` (the limit cut the list). Mirrors \
+                       `jiraiya jira board list`."
     )]
     pub async fn jira_board_list(
         &self,
@@ -2370,8 +2384,9 @@ impl JiraiyaServer {
     /// Tool: list sprints on a board.
     #[tool(
         description = "List sprints on an agile board, optionally filtered by state \
-                       (`active`/`future`/`closed`). Returns YAML. Mirrors `jiraiya \
-                       jira sprint list`."
+                       (`active`/`future`/`closed`). Returns YAML: `sprints`, `total` (how \
+                       many sprints match, as Jira counts them) and `has_more` (the limit \
+                       cut the list). Mirrors `jiraiya jira sprint list`."
     )]
     pub async fn jira_sprint_list(
         &self,
@@ -3239,8 +3254,9 @@ impl JiraiyaServer {
 
     /// Tool: list JIRA projects.
     #[tool(
-        description = "List JIRA projects. Returns YAML. Mirrors `jiraiya jira \
-                       project list`."
+        description = "List JIRA projects. Returns YAML: `projects`, `total` (how many \
+                       projects there are) and `has_more` (the limit cut the list). Mirrors \
+                       `jiraiya jira project list`."
     )]
     pub async fn jira_project_list(
         &self,
@@ -3924,6 +3940,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn board_list_yaml_counts_every_match_when_the_limit_cuts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "Alpha", "type": "scrum",  "location": {"projectKey": "PROJ"}},
+                    {"id": 2, "name": "Beta",  "type": "scrum",  "location": {"projectKey": "PROJ"}},
+                    {"id": 3, "name": "Gamma", "type": "scrum",  "location": {"projectKey": "PROJ"}},
+                    {"id": 4, "name": "Delta", "type": "scrum",  "location": {"projectKey": "OTHER"}}
+                ],
+                "total": 4,
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        // Three boards match the project; the limit shows two of them.
+        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, 2)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Alpha") && yaml.contains("Beta"), "{yaml}");
+        assert!(!yaml.contains("Gamma"), "{yaml}");
+        assert!(yaml.contains("total: 3\nhas_more: true"), "{yaml}");
+
+        // A limit that shows every match has no more.
+        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, 3)
+            .await
+            .unwrap();
+        assert!(yaml.contains("total: 3\nhas_more: false"), "{yaml}");
+    }
+
+    #[tokio::test]
     async fn board_list_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -4234,6 +4285,26 @@ mod tests {
         let yaml = sprint_list_yaml(&client, 1, None, 50).await.unwrap();
         assert!(yaml.contains("S1"));
         assert!(yaml.contains("active"));
+        assert!(yaml.contains("total: 1\nhas_more: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn sprint_list_yaml_reports_jiras_total_when_the_limit_cuts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board/1/sprint"))
+            .and(query_param("maxResults", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [{"id": 10, "name": "S1", "state": "closed"}],
+                "total": 4,
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = sprint_list_yaml(&client, 1, None, 1).await.unwrap();
+        assert!(yaml.contains("total: 4\nhas_more: true"), "{yaml}");
     }
 
     #[tokio::test]
@@ -6257,6 +6328,32 @@ mod tests {
         let yaml = project_list_yaml(&client, &cache, 0).await.unwrap();
         assert!(yaml.contains("PROJ"));
         assert!(yaml.contains("OTHER"));
+    }
+
+    #[tokio::test]
+    async fn project_list_yaml_counts_every_project_when_the_limit_cuts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": "10001", "key": "PROJ", "name": "Project"},
+                    {"id": "10002", "key": "OTHER", "name": "Other"}
+                ],
+                "total": 2,
+                "isLast": true
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        let yaml = project_list_yaml(&client, &cache, 1).await.unwrap();
+        assert!(yaml.contains("PROJ") && !yaml.contains("OTHER"), "{yaml}");
+        assert!(yaml.contains("total: 2\nhas_more: true"), "{yaml}");
+
+        let yaml = project_list_yaml(&client, &cache, 2).await.unwrap();
+        assert!(yaml.contains("total: 2\nhas_more: false"), "{yaml}");
     }
 
     #[tokio::test]
