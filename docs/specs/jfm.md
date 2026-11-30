@@ -1676,8 +1676,13 @@ reads its own attributes:
   `:span[x]{color=#ff0000 bg=#ffff00}`, or `[x]{underline annotation-id=...}`.
 - A span ignores any other attribute, so `[x]{underline color=#ff0000}` is
   underlined and has no colour.
-- A span with none of its own attributes is not a span, and stays as written:
-  `[x]{color=#ff0000}`, `[x]{sub}` and `:span[x]{}` are text. In
+- A bracketed span needs `underline` or `annotation-id` (`annotation-type`
+  defaults to `inlineComment`), and a `:span` at least one of its four. Without
+  them it is not a span, and stays as written: `[x]{color=#ff0000}`, `[x]{sub}`
+  and `:span[x]{}` are text.
+- A colour is `#rrggbb`, or `#rgb`, which is stored as `#rrggbb`; any other is
+  refused when the document is validated (see the Colours note under
+  [Supported Marks](#supported-marks)). In
   `:span[x]{underline}` only the bracketed part `[x]{underline}` is a span, so
   it reads as the text `:span` followed by an underlined `x`.
 - To give text marks from both, put one span inside the other:
@@ -1702,7 +1707,8 @@ comment system. JFM preserves these marks for round-trip fidelity:
 ```
 
 - `annotation-id`: the annotation identifier (required)
-- `annotation-type`: the annotation type, typically `inlineComment` (required)
+- `annotation-type`: the annotation type, typically `inlineComment` (written
+  by ADF to JFM conversion; `inlineComment` when left out)
 - Annotations can coexist with other marks (bold, italic, etc.):
   `[**bold comment**]{annotation-id="abc123" annotation-type=inlineComment}`
 - A bracket of the highlighted text that has no partner is escaped, as in any
@@ -1772,8 +1778,9 @@ Tables use one of two rendering modes depending on cell complexity:
 
 Used when every cell holds one paragraph of inline content (no hard breaks, no
 cell marks such as `border`, no paragraph `localId`), every cell of the first
-row is a `tableHeader` and no other cell is, and the table has no caption and
-no row `localId`:
+row is a `tableHeader` and no other cell is, each paragraph's only mark is the
+alignment of its column's header (none, `center` or `end`, which the separator
+row gives), and the table has no caption and no row `localId`:
 
 ```markdown
 | Header 1 | Header 2 |
@@ -1795,16 +1802,17 @@ the cell, and are the same as a directive cell's (`colspan`, `rowspan`, `bg`,
   comment is placed in it, so most commented tables are read this way.
 - `{}` is a cell whose `attrs` is an empty object, kept so that it writes back
   as it was read.
-- A cell whose text starts with `{` is written `\{` (`| \{x} |`), since a `{`
-  at the start of a cell always opens its attributes. An attribute the cell
-  does not have is ignored.
+- A `{...}` at the start of a cell that reads as attributes always is the
+  cell's attributes, so text that would read so is written `\{` (`| \{x} |`).
+  An attribute the cell does not have is ignored.
 - An empty paragraph is an empty cell (`|  |`).
 
 ### Directive Tables
 
 Used for any other table: when a cell holds more than one paragraph, a hard
-break, a code block, a list or a `border` mark, a paragraph has a `localId`, a
-row has a `localId`, or the table has a caption:
+break, a code block, a list or a `border` mark, a paragraph has a `localId`, an
+indentation or an alignment other than its column header's, a row has a
+`localId`, or the table has a caption:
 
 ```markdown
 ::::table{layout=default}
@@ -2078,7 +2086,7 @@ reference.
   `example.atlassian.net`), an Atlassian Cloud host (`*.atlassian.net`, or the
   legacy `*.jira.com`) takes no path, and a query, a fragment or a user name or password is refused. A
   trailing slash is removed. `http://` is refused unless the host is
-  `localhost`, `127.0.0.1` or `[::1]`, or `JIRAIYA_ALLOW_INSECURE_HTTP=1` is
+  `localhost` or a loopback address (`127.0.0.0/8`, `[::1]`), or `JIRAIYA_ALLOW_INSECURE_HTTP=1` is
   set for a Server/Data Center site on a private network; a Cloud site never
   takes `http://`. See [The instance URL](../configuration.md#the-instance-url).
   A document's
