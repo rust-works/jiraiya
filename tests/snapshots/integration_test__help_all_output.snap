@@ -3113,7 +3113,7 @@ Options:
       --resolution <NAME>
           Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
       --comment <JFM>
-          Add a comment (JFM markdown) with the transition. Delivered in the transition itself when the screen accepts a comment (atomic, satisfies a mandatory-comment screen); otherwise posted as a separate comment
+          Add a comment (JFM markdown) with the transition. Sent in the transition request when the transition has a screen, so both apply or neither does; otherwise posted as a separate comment
       --visibility-type <VISIBILITY_TYPE>
           Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
       --visibility-value <VISIBILITY_VALUE>

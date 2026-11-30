@@ -312,10 +312,10 @@ pub struct JiraTransitionParams {
     /// or `"31"`. Required unless `list` is true.
     #[serde(default)]
     pub transition: Option<String>,
-    /// Optional comment (JFM markdown). Delivered in the transition itself when
-    /// the transition screen accepts a comment (atomic, satisfies a
-    /// mandatory-comment screen); otherwise posted as a separate comment after
-    /// the transition succeeds.
+    /// Optional comment (JFM markdown). Sent in the transition request when
+    /// the transition has a screen, so both apply or neither does; otherwise
+    /// posted as a separate comment after the transition succeeds (before it
+    /// when restricted).
     #[serde(default)]
     pub comment: Option<String>,
     /// Restricts the `comment` to a group or project role, on either path.
@@ -1182,8 +1182,8 @@ async fn run_jira_transition(
         "the `jira_edit` tool",
     )?;
 
-    // The comment rides in the transition when the screen accepts one, else
-    // it is posted separately (a restricted one before the transition).
+    // The comment rides in the transition when it has a screen, else it is
+    // posted separately (a restricted one before the transition).
     let comment = comment.as_ref();
     let on_screen = resolved.comment_on_screen;
     let before = TransitionComment::before(comment, client, key, on_screen).await?;
@@ -1207,7 +1207,7 @@ async fn run_jira_transition(
                 id = matched.id,
             )
         })
-        .map_err(|err| before.transition_failed(key, err))?;
+        .map_err(|err| TransitionComment::transition_failed(comment, on_screen, &before, key, err))?;
 
     let report = TransitionComment::finish(comment, client, key, on_screen, before)
         .await
@@ -1700,9 +1700,9 @@ impl JiraiyaServer {
                        (e.g. \"Fixed\") and/or `custom_fields` (a name→value map); both are checked \
                        against the screen first, and a transition without a screen takes neither \
                        (set fields with `jira_edit` before or after it). Optionally pass \
-                       `comment` (JFM markdown): it rides in the transition when the screen accepts \
-                       a comment (satisfying a mandatory-comment screen), otherwise it is posted \
-                       separately after the transition succeeds. `visibility` restricts that \
+                       `comment` (JFM markdown): it is sent in the transition request when the \
+                       transition has a screen (`has_screen`), so both apply or neither does; \
+                       otherwise it is posted separately after the transition succeeds. `visibility` restricts that \
                        comment to a group or project role on either path, and the result reports \
                        the restriction Jira applied.",
         annotations(
@@ -5359,16 +5359,47 @@ mod tests {
     }
 
     /// Mounts an expanded-transitions GET whose "Resolve" transition (id 21)
-    /// carries the given screen `fields`.
+    /// has a screen with the given `fields`.
     async fn mount_expanded_transitions(server: &MockServer, fields: serde_json::Value) {
+        mount_resolve_transition(server, true, fields).await;
+    }
+
+    /// Mounts an expanded-transitions GET whose "Resolve" transition (id 21)
+    /// has no screen.
+    async fn mount_screenless_transitions(server: &MockServer) {
+        mount_resolve_transition(server, false, serde_json::json!({})).await;
+    }
+
+    async fn mount_resolve_transition(
+        server: &MockServer,
+        has_screen: bool,
+        fields: serde_json::Value,
+    ) {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/PROJ-1/transitions"))
             .and(query_param("expand", "transitions.fields"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "transitions": [
-                    {"id": "21", "name": "Resolve", "hasScreen": true, "fields": fields}
+                    {"id": "21", "name": "Resolve", "hasScreen": has_screen, "fields": fields}
                 ]
             })))
+            .mount(server)
+            .await;
+    }
+
+    /// A screen field as Jira Cloud lists it. Cloud never lists `comment`.
+    fn assignee_field() -> serde_json::Value {
+        serde_json::json!({
+            "assignee": {"name": "Assignee", "schema": {"type": "user", "system": "assignee"}}
+        })
+    }
+
+    /// Mounts a comment POST that must not be sent.
+    async fn refuse_comment_post(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
             .mount(server)
             .await;
     }
@@ -5386,11 +5417,8 @@ mod tests {
     #[tokio::test]
     async fn run_jira_transition_restricts_the_comment_on_the_screen() {
         let server = MockServer::start().await;
-        mount_expanded_transitions(
-            &server,
-            serde_json::json!({"comment": {"name": "Comment", "schema": {"type": "comment"}}}),
-        )
-        .await;
+        mount_expanded_transitions(&server, assignee_field()).await;
+        refuse_comment_post(&server).await;
         Mock::given(method("GET"))
             .and(path("/rest/api/3/myself"))
             .respond_with(
@@ -5462,7 +5490,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_transition_restricts_the_separate_comment() {
         let server = MockServer::start().await;
-        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        mount_screenless_transitions(&server).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/transitions"))
             .and(body_json(serde_json::json!({"transition": {"id": "21"}})))
@@ -5602,48 +5630,115 @@ mod tests {
         assert!(result.contains("Transitioned"));
     }
 
+    /// A comment on a transition with a screen rides in the transition, with
+    /// no separate comment POST, whatever fields the screen lists: the
+    /// screens Jira Cloud lists never include `comment`.
     #[tokio::test]
-    async fn run_jira_transition_comment_rides_in_body_when_screen_accepts_it() {
+    async fn run_jira_transition_comment_rides_in_body_when_the_transition_has_a_screen() {
+        for fields in [assignee_field(), serde_json::json!({})] {
+            let server = MockServer::start().await;
+            mount_expanded_transitions(&server, fields).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+                .and(body_json(serde_json::json!({
+                    "transition": {"id": "21"},
+                    "update": {"comment": [{"add": {"body": {
+                        "type": "doc",
+                        "version": 1,
+                        "content": [{"type": "paragraph", "content": [
+                            {"type": "text", "text": "done"}
+                        ]}]
+                    }}}]}
+                })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            refuse_comment_post(&server).await;
+
+            let client = mock_client(&server.uri());
+            let text = run_jira_transition(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                Some("done"),
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(text, "Transitioned PROJ-1 to \"Resolve\" (id: 21).\n");
+        }
+    }
+
+    /// A transition refused with its comment in it leaves both undone, and
+    /// says so.
+    #[tokio::test]
+    async fn run_jira_transition_refused_with_its_comment_says_neither_applied() {
         let server = MockServer::start().await;
-        mount_expanded_transitions(
-            &server,
-            serde_json::json!({
-                "comment": {"name": "Comment", "schema": {"type": "comment"}}
-            }),
-        )
-        .await;
-        // Comment rides in the transition body; no separate /comment mock, so a
-        // fallback post would 404 and fail the test.
+        mount_expanded_transitions(&server, assignee_field()).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/transitions"))
             .and(body_partial_json(serde_json::json!({
-                "transition": {"id": "21"},
-                "update": {"comment": [{"add": {"body": {"type": "doc"}}}]}
+                "update": {"comment": [{"add": {
+                    "body": {"type": "doc"},
+                    "visibility": {"type": "role", "value": "Administrators"}
+                }}]}
             })))
-            .respond_with(ResponseTemplate::new(204))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": [],
+                "errors": {"comment": "Invalid role level specified"}
+            })))
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"displayName": "Me", "accountId": "me"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"comments": []})),
+            )
+            .mount(&server)
+            .await;
+        refuse_comment_post(&server).await;
 
         let client = mock_client(&server.uri());
-        run_jira_transition(
+        let err = run_jira_transition(
             &client,
             "PROJ-1",
             Some("Resolve"),
             Some("done"),
-            None,
+            Some(&admins_param()),
             None,
             None,
             false,
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.starts_with(
+                "the transition carried its comment, so Jira refused both: PROJ-1 was not \
+                 transitioned and the comment was not added: failed to transition PROJ-1"
+            ),
+            "{chain}"
+        );
+        assert!(chain.contains("Invalid role level specified"), "{chain}");
     }
 
     #[tokio::test]
     async fn run_jira_transition_screenless_refuses_fields_before_sending() {
         let server = MockServer::start().await;
-        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        mount_screenless_transitions(&server).await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(204))
             .expect(0)

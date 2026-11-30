@@ -1,6 +1,6 @@
 //! Resolves `execute --set-field`/`--resolution` inputs against a transition's
 //! screen metadata into a JIRA transition `fields` payload, and reports whether
-//! the screen accepts an in-body comment.
+//! a comment goes in the transition request.
 //!
 //! Transition-screen fields come back in the same [`EditMeta`] shape as the
 //! editmeta used by `jira write`, so scalar resolution reuses
@@ -21,9 +21,15 @@ pub struct ResolvedTransitionFields {
     /// sent in the transition body. Empty when no field inputs were supplied.
     pub fields: BTreeMap<String, serde_json::Value>,
 
-    /// Whether the transition screen exposes a `comment` field. Callers use
-    /// this to decide whether a supplied comment rides in the transition body
-    /// (`update.comment`, atomic) or falls back to a separate comment post.
+    /// Whether a comment goes in the transition request (`update.comment`,
+    /// one atomic request) rather than as a separate comment post: the
+    /// transition has a screen, or its screen lists a `comment` field.
+    ///
+    /// Jira Cloud never lists `comment` among a screen's fields (Comment is
+    /// not a field a screen can hold), yet takes `update.comment` on any
+    /// transition with a screen, so `hasScreen` decides, whatever fields
+    /// the screen lists. A transition without a screen drops a comment sent
+    /// in it, so that one is posted separately.
     pub comment_on_screen: bool,
 }
 
@@ -51,9 +57,10 @@ pub fn resolve_transition_fields(
     edit_hint: &str,
 ) -> Result<ResolvedTransitionFields> {
     let name = &transition.name;
+    let has_screen = transition.has_screen == Some(true);
     let Some(editmeta) = editmeta.filter(|meta| !meta.fields.is_empty()) else {
         if !scalars.is_empty() || resolution.is_some() {
-            let why = if transition.has_screen == Some(true) {
+            let why = if has_screen {
                 "has no fields on its screen"
             } else {
                 "has no screen"
@@ -65,7 +72,7 @@ pub fn resolve_transition_fields(
         }
         return Ok(ResolvedTransitionFields {
             fields: BTreeMap::new(),
-            comment_on_screen: false,
+            comment_on_screen: has_screen,
         });
     };
 
@@ -84,7 +91,7 @@ pub fn resolve_transition_fields(
         );
     }
 
-    let comment_on_screen = editmeta.fields.contains_key("comment");
+    let comment_on_screen = has_screen || editmeta.fields.contains_key("comment");
 
     Ok(ResolvedTransitionFields {
         fields,
@@ -248,20 +255,37 @@ mod tests {
         assert!(err.to_string().contains("collides"));
     }
 
+    /// Whether a comment goes in `transition`, whose screen lists `editmeta`.
+    fn comment_on_screen(transition: &JiraTransition, editmeta: Option<&EditMeta>) -> bool {
+        resolve(&BTreeMap::new(), None, transition, editmeta)
+            .unwrap()
+            .comment_on_screen
+    }
+
     #[test]
-    fn comment_on_screen_detected() {
+    fn a_transition_with_a_screen_takes_the_comment() {
+        // Jira Cloud never lists `comment` among a screen's fields.
+        let fields = meta(&[("resolution", "Resolution", "resolution", None)]);
+        assert!(comment_on_screen(&done(), Some(&fields)));
+        // A screen with no fields listed, either way Jira can say so.
+        assert!(comment_on_screen(&done(), None));
+        assert!(comment_on_screen(&done(), Some(&EditMeta::default())));
+    }
+
+    #[test]
+    fn a_listed_comment_field_takes_the_comment() {
         let with = meta(&[("comment", "Comment", "comment", None)]);
-        let without = meta(&[("resolution", "Resolution", "resolution", None)]);
-        assert!(
-            resolve(&BTreeMap::new(), None, &done(), Some(&with))
-                .unwrap()
-                .comment_on_screen
-        );
-        assert!(
-            !resolve(&BTreeMap::new(), None, &done(), Some(&without))
-                .unwrap()
-                .comment_on_screen
-        );
+        assert!(comment_on_screen(&transition("Resolve", None), Some(&with)));
+    }
+
+    #[test]
+    fn a_transition_without_a_screen_does_not_take_the_comment() {
+        let fields = meta(&[("resolution", "Resolution", "resolution", None)]);
+        for has_screen in [Some(false), None] {
+            let screenless = transition("In Progress", has_screen);
+            assert!(!comment_on_screen(&screenless, Some(&fields)));
+            assert!(!comment_on_screen(&screenless, None));
+        }
     }
 
     #[test]

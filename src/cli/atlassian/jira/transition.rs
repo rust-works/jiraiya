@@ -92,9 +92,9 @@ pub struct ExecuteCommand {
     #[arg(long, value_name = "NAME")]
     pub resolution: Option<String>,
 
-    /// Add a comment (JFM markdown) with the transition. Delivered in the
-    /// transition itself when the screen accepts a comment (atomic, satisfies a
-    /// mandatory-comment screen); otherwise posted as a separate comment.
+    /// Add a comment (JFM markdown) with the transition. Sent in the
+    /// transition request when the transition has a screen, so both apply or
+    /// neither does; otherwise posted as a separate comment.
     #[arg(long, value_name = "JFM")]
     pub comment: Option<String>,
 
@@ -172,8 +172,8 @@ async fn run_execute_transition(
         "`jira write --set-field`",
     )?;
 
-    // The comment rides in the transition when the screen accepts one, else
-    // it is posted separately (a restricted one before the transition).
+    // The comment rides in the transition when it has a screen, else it is
+    // posted separately (a restricted one before the transition).
     let on_screen = resolved.comment_on_screen;
     let before = TransitionComment::before(comment, client, key, on_screen).await?;
     let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
@@ -187,7 +187,9 @@ async fn run_execute_transition(
             in_body_visibility,
         )
         .await
-        .map_err(|err| before.transition_failed(key, err))?;
+        .map_err(|err| {
+            TransitionComment::transition_failed(comment, on_screen, &before, key, err)
+        })?;
 
     let report = TransitionComment::finish(comment, client, key, on_screen, before)
         .await
@@ -209,11 +211,13 @@ const READ_BACK_COMMENTS: u32 = 100;
 
 /// A comment posted with a transition (`transition execute --comment`, MCP
 /// `jira_transition` `comment`), restricted to a group or project role when
-/// asked. It rides in the transition when the screen accepts a comment, so
-/// it lands atomically and satisfies a mandatory-comment screen; otherwise it
-/// is posted as a separate comment: after the transition, or before it when
-/// restricted, so that a restriction Jira refuses (an unknown role, one the
-/// caller is not in) fails before the issue changes.
+/// asked. It rides in the transition request when the transition has a
+/// screen (see
+/// [`ResolvedTransitionFields::comment_on_screen`](crate::atlassian::transition_fields::ResolvedTransitionFields::comment_on_screen)),
+/// so the two apply together or not at all; otherwise it is posted as a
+/// separate comment: after the transition, or before it when restricted, so
+/// that a restriction Jira refuses (an unknown role, one the caller is not
+/// in) fails before the issue changes.
 ///
 /// Jira answers a transition with no body, so a restricted comment that rode
 /// in it is found afterwards among the issue's newest comments (newer than
@@ -244,7 +248,7 @@ pub(crate) enum CommentBefore {
 impl CommentBefore {
     /// `err`, from a transition that failed, saying that its comment was
     /// already posted when it was.
-    pub(crate) fn transition_failed(&self, key: &str, err: anyhow::Error) -> anyhow::Error {
+    fn transition_failed(&self, key: &str, err: anyhow::Error) -> anyhow::Error {
         match self {
             Self::Posted { id, .. } => err.context(format!(
                 "Comment {id} was added to {key} for the transition, but the transition \
@@ -277,8 +281,27 @@ impl TransitionComment {
         }
     }
 
+    /// `err`, from a transition that failed, saying what became of its
+    /// comment: refused with it when it rode in the transition, or already
+    /// added when it was posted first.
+    pub(crate) fn transition_failed(
+        comment: Option<&Self>,
+        on_screen: bool,
+        before: &CommentBefore,
+        key: &str,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        if comment.is_some() && on_screen {
+            return err.context(format!(
+                "the transition carried its comment, so Jira refused both: {key} was not \
+                 transitioned and the comment was not added"
+            ));
+        }
+        before.transition_failed(key, err)
+    }
+
     /// What rides in the transition request: the comment and its restriction
-    /// when the screen accepts a comment.
+    /// when the transition has a screen.
     pub(crate) fn in_transition(
         comment: Option<&Self>,
         on_screen: bool,
@@ -290,7 +313,7 @@ impl TransitionComment {
     }
 
     /// Before the transition: for a restricted comment, posts it when the
-    /// screen does not take a comment, or reads what is needed to find it
+    /// transition has no screen, or reads what is needed to find it
     /// afterwards when it rides in the transition. Anything else does
     /// nothing here.
     pub(crate) async fn before(
@@ -305,19 +328,27 @@ impl TransitionComment {
             return Ok(CommentBefore::Nothing);
         };
         if !on_screen {
-            let posted = async {
-                let created = client
-                    .add_comment(key, &comment.adf, Some(requested))
-                    .await?;
-                let report = comment_added_message(key, &created, Some(requested))?;
-                anyhow::Ok((created.id, report))
-            }
-            .await
-            .context(
-                "the transition's comment, added first, failed, so the issue was not transitioned",
-            )?;
-            let (id, report) = posted;
-            return Ok(CommentBefore::Posted { id, report });
+            let created = client
+                .add_comment(key, &comment.adf, Some(requested))
+                .await
+                .context(
+                    "the transition's comment, added first, failed, so the issue was not \
+                     transitioned",
+                )?;
+            // The comment exists now, just not restricted as asked.
+            let report =
+                comment_added_message(key, &created, Some(requested)).with_context(|| {
+                    format!(
+                    "the transition's comment {id} was added first but not restricted as asked, \
+                     so the issue was not transitioned; fix the comment's restriction or delete \
+                     it",
+                    id = created.id
+                )
+                })?;
+            return Ok(CommentBefore::Posted {
+                id: created.id,
+                report,
+            });
         }
         let account_id = client.get_myself().await?.account_id;
         let newest_id = client
@@ -818,6 +849,36 @@ mod tests {
             .await;
     }
 
+    /// Mounts an expanded-transitions GET whose "Resolve" transition (id 21)
+    /// has no screen.
+    async fn mount_screenless_transitions(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::query_param(
+                "expand",
+                "transitions.fields",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [
+                        {"id": "21", "name": "Resolve", "hasScreen": false, "fields": {}}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// A screen field as Jira Cloud lists it. Cloud never lists `comment`.
+    fn assignee_field() -> serde_json::Value {
+        serde_json::json!({
+            "assignee": {"name": "Assignee", "schema": {"type": "user", "system": "assignee"}}
+        })
+    }
+
     #[tokio::test]
     async fn run_execute_transition_sends_resolution_and_set_field() {
         let server = wiremock::MockServer::start().await;
@@ -864,49 +925,107 @@ mod tests {
         .is_ok());
     }
 
+    /// A comment on a transition with a screen rides in the transition, with
+    /// no separate comment POST, whatever fields the screen lists: the
+    /// screens Jira Cloud lists never include `comment`.
     #[tokio::test]
-    async fn run_execute_transition_comment_in_body_when_screen_accepts_it() {
+    async fn run_execute_transition_comment_in_body_when_the_transition_has_a_screen() {
+        for fields in [assignee_field(), serde_json::json!({})] {
+            let server = wiremock::MockServer::start().await;
+            mount_expanded_transitions(&server, fields).await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(
+                    "/rest/api/3/issue/PROJ-1/transitions",
+                ))
+                .and(wiremock::matchers::body_json(serde_json::json!({
+                    "transition": {"id": "21"},
+                    "update": {"comment": [{"add": {"body": {
+                        "type": "doc",
+                        "version": 1,
+                        "content": [{"type": "paragraph", "content": [
+                            {"type": "text", "text": "all done"}
+                        ]}]
+                    }}}]}
+                })))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            refuse_comment_post(&server).await;
+
+            let client = mock_client(&server.uri());
+            let out = run_execute_transition(
+                &client,
+                "PROJ-1",
+                "Resolve",
+                &[],
+                None,
+                comment("all done", None).as_ref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, "Transitioned PROJ-1 to \"Resolve\".\n");
+        }
+    }
+
+    /// Mounts a comment POST that must not be sent.
+    async fn refuse_comment_post(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    /// A transition refused with its comment in it leaves both undone, and
+    /// says so.
+    #[tokio::test]
+    async fn a_refused_transition_carrying_its_comment_says_neither_applied() {
         let server = wiremock::MockServer::start().await;
-        mount_expanded_transitions(
-            &server,
-            serde_json::json!({
-                "comment": {"name": "Comment", "schema": {"type": "comment"}}
-            }),
-        )
-        .await;
-        // Comment rides in the transition body; there must be NO separate
-        // comment POST (no /comment mock is mounted, so one would 404/panic).
+        mount_expanded_transitions(&server, assignee_field()).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/transitions",
             ))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "transition": {"id": "21"},
                 "update": {"comment": [{"add": {"body": {"type": "doc"}}}]}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(204))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"errorMessages": [], "errors": {"comment": "Invalid role level specified"}}),
+            ))
             .expect(1)
             .mount(&server)
             .await;
+        refuse_comment_post(&server).await;
 
         let client = mock_client(&server.uri());
-        assert!(run_execute_transition(
+        let err = run_execute_transition(
             &client,
             "PROJ-1",
             "Resolve",
             &[],
             None,
-            comment("all done", None).as_ref()
+            comment("note", None).as_ref(),
         )
         .await
-        .is_ok());
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.starts_with(
+                "the transition carried its comment, so Jira refused both: PROJ-1 was not \
+                 transitioned and the comment was not added: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Invalid role level specified"), "{err}");
     }
 
     #[tokio::test]
     async fn run_execute_transition_comment_posted_separately_when_screenless() {
         let server = wiremock::MockServer::start().await;
-        // No screen fields → comment must fall back to a separate POST.
-        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        // No screen → the comment must fall back to a separate POST.
+        mount_screenless_transitions(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/transitions",
@@ -949,8 +1068,7 @@ mod tests {
         mount_expanded_transitions(
             &server,
             serde_json::json!({
-                "resolution": {"name": "Resolution", "schema": {"type": "resolution"}},
-                "comment": {"name": "Comment", "schema": {"type": "comment"}}
+                "resolution": {"name": "Resolution", "schema": {"type": "resolution"}}
             }),
         )
         .await;
@@ -1037,13 +1155,7 @@ mod tests {
     #[tokio::test]
     async fn run_execute_transition_refuses_a_resolution_the_screen_lacks() {
         let server = wiremock::MockServer::start().await;
-        mount_expanded_transitions(
-            &server,
-            serde_json::json!({
-                "comment": {"name": "Comment", "schema": {"type": "comment"}}
-            }),
-        )
-        .await;
+        mount_expanded_transitions(&server, assignee_field()).await;
         refuse_transition_post(&server).await;
 
         let client = mock_client(&server.uri());
@@ -1187,11 +1299,7 @@ mod tests {
         before: Vec<serde_json::Value>,
         after: Vec<serde_json::Value>,
     ) {
-        mount_expanded_transitions(
-            server,
-            serde_json::json!({"comment": {"name": "Comment", "schema": {"type": "comment"}}}),
-        )
-        .await;
+        mount_expanded_transitions(server, assignee_field()).await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/myself"))
             .respond_with(
@@ -1347,7 +1455,7 @@ mod tests {
         status: u16,
         times: u64,
     ) {
-        mount_expanded_transitions(server, serde_json::json!({})).await;
+        mount_screenless_transitions(server).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/transitions",
@@ -1385,7 +1493,8 @@ mod tests {
     }
 
     /// The separate restricted comment is posted before the transition, so
-    /// a restriction Jira dropped stops the transition.
+    /// a restriction Jira dropped stops the transition, and the error says
+    /// the comment exists.
     #[tokio::test]
     async fn a_restriction_jira_dropped_from_the_separate_comment_stops_the_transition() {
         let server = wiremock::MockServer::start().await;
@@ -1394,7 +1503,8 @@ mod tests {
         let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
         assert!(
             err.starts_with(
-                "the transition's comment, added first, failed, so the issue was not transitioned"
+                "the transition's comment c1 was added first but not restricted as asked, so the \
+                 issue was not transitioned; fix the comment's restriction or delete it: "
             ),
             "{err}"
         );
@@ -1402,6 +1512,30 @@ mod tests {
             err.contains("did not restrict it to role Administrators"),
             "{err}"
         );
+    }
+
+    /// A separate restricted comment Jira refuses stops the transition.
+    #[tokio::test]
+    async fn a_refused_separate_comment_stops_the_transition() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_transitions(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"errorMessages": [], "errors": {"commentLevel": "Invalid role level specified"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_transition_post(&server).await;
+        let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
+        assert!(
+            err.starts_with(
+                "the transition's comment, added first, failed, so the issue was not transitioned: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Invalid role level specified"), "{err}");
     }
 
     /// A transition that fails after its restricted comment was posted says
