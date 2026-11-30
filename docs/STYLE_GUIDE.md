@@ -1,7 +1,8 @@
 # Style Guide
 
-Conventions for code, documentation, and other project artifacts in the omni-dev project.
-Each item has a unique ID for easy reference.
+Conventions for code, documentation, and other project artifacts in the jiraiya project.
+The guide was seeded from omni-dev's, so some rules cite omni-dev issues (bare `#N`) in their
+history. Each item has a unique ID for easy reference.
 
 ## Tag-based lookup
 
@@ -1600,11 +1601,11 @@ presence-only status flag). Never pass it to `EnvSource::var`, `var_any`,
 `non_empty_var`, `Settings::get_env_var` or `std::env::var`.
 
 ```rust
-// Good: accepts DATADOG_API_KEY or DATADOG_API_KEY_FILE, returns a Secret.
-let api_key = secret_var(env, DATADOG_API_KEY)?.ok_or(DatadogError::CredentialsNotFound)?;
+// Good: accepts ATLASSIAN_API_TOKEN, _FILE or _COMMAND, returns a Secret.
+let api_token = secret_var(env, ATLASSIAN_API_TOKEN)?.ok_or(AtlassianError::CredentialsNotFound)?;
 
-// Bad: no _FILE support, and a plain String.
-let api_key = env.var(DATADOG_API_KEY).ok_or(DatadogError::CredentialsNotFound)?;
+// Bad: no _FILE or _COMMAND support, and a plain String.
+let api_token = env.var(ATLASSIAN_API_TOKEN).ok_or(AtlassianError::CredentialsNotFound)?;
 ```
 
 The resolver gives every secret a `<NAME>_FILE` companion with one set of rules
