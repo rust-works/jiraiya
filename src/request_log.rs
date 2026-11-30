@@ -2317,6 +2317,7 @@ mod tests {
 
     #[test]
     fn prune_by_age_drops_old_records_and_rewrites_atomically() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2328,6 +2329,7 @@ mod tests {
             http_line("3", "2026-12-31T00:00:00.000Z"),
         );
         std::fs::write(&path, &body).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let cutoff = "2026-06-01T00:00:00.000Z"
@@ -2350,6 +2352,7 @@ mod tests {
         assert!(contents.contains(r#""id":"2""#));
         assert!(contents.contains(r#""id":"3""#));
         // The atomic rewrite lands a fresh 0600 file regardless of the old mode.
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
