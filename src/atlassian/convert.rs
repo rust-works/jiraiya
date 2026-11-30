@@ -25740,6 +25740,17 @@ C
             assert!(marks[0].1.is_empty(), "{md}: {marks:?}");
             crate::atlassian::adf_validated::validate(&doc).unwrap_or_else(|e| panic!("{md}: {e}"));
         }
+        // A link left off a node is a warning; formatting is silent.
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            markdown_to_adf("[:status[DONE]{color=green}](https://example.com)").unwrap();
+            markdown_to_adf("**:status[DONE]{color=green}**").unwrap();
+        });
+        assert_eq!(
+            logs.matches("Left the link off a `status`").count(),
+            1,
+            "{logs}"
+        );
+        assert_eq!(logs.lines().count(), 1, "{logs}");
         // The text in the same span keeps its marks.
         let doc = markdown_to_adf("**a :mention[X]{id=abc} b**").unwrap();
         assert_eq!(
