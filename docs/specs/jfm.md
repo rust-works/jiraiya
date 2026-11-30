@@ -1014,8 +1014,10 @@ conversion:
 The CLI prints each on stderr as a `warning: …` line, and the MCP tools return
 them with their result (see [Warnings](../mcp.md#warnings)), so that a caller
 that cannot see the server's stderr still learns what was lost. This includes
-dry runs and `atlassian_convert`. The warnings of a Confluence write about link
-titles and `href`s (see [Links](#links)) are given the same way.
+dry runs and `atlassian_convert`. A Confluence create's or comment's warnings
+about link titles and `href`s (see [Links](#links)) are given the same way; a
+page write gives them with its other warnings, which an MCP write tool puts at
+the start of its result as `warning:` lines.
 
 An image, or a linked image, is a block when its line holds nothing but it and
 its `{attrs}`. A line with other text beside the image is a paragraph, in which the

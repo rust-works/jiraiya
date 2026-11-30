@@ -18,7 +18,6 @@ use super::{
 };
 use crate::atlassian::adf::{AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
-use crate::atlassian::warnings;
 
 /// The key of a link on the `media`.
 const LINK: &str = "link";
@@ -60,7 +59,11 @@ fn is_editor_attr(key: &str) -> bool {
 ///
 /// A linked image, `[![alt](url)](page)`, is the image with a link on its
 /// `media`, as `{link=page}` writes it.
-pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
+///
+/// Returns the node with the warning for what it drops, an image title, which
+/// ADF has no place for. The caller reports it once it keeps the node: a check
+/// of whether a line is an image does not.
+pub(super) fn parse_media_single_from_line(line: &str) -> Option<(AdfNode, Option<String>)> {
     let line = line.trim();
     if line.starts_with("[![") {
         return parse_linked_image(line);
@@ -85,11 +88,9 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
         return None;
     }
 
-    if let Some(title) = title.filter(|title| !title.is_empty()) {
-        warnings::report(format!(
-            "An image has no title in ADF, so {title:?} is dropped from the image {url}"
-        ));
-    }
+    let dropped = title.filter(|title| !title.is_empty()).map(|title| {
+        format!("An image has no title in ADF, so {title:?} is dropped from the image {url}")
+    });
 
     // Confluence file attachment, or an external image.
     let is_file = attrs.get("type") == Some("file") || attrs.get("id").is_some();
@@ -138,7 +139,7 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     }
 
     let media_marks = media_marks(&attrs);
-    Some(AdfNode {
+    let node = AdfNode {
         node_type: "mediaSingle".to_string(),
         attrs: Some(Value::Object(single)),
         content: Some(vec![AdfNode {
@@ -154,26 +155,27 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
         marks: attrs.get(OUTER_LINK).map(|href| vec![AdfMark::link(href)]),
         local_id: None,
         parameters: None,
-    })
+    };
+    Some((node, dropped))
 }
 
 /// [`parse_media_single_from_line`] for `[![alt](url)](page)`.  Attributes may
 /// follow the image or the link.  `None` if the link holds more than an image,
 /// or the image has a link already.
-fn parse_linked_image(line: &str) -> Option<AdfNode> {
+fn parse_linked_image(line: &str) -> Option<(AdfNode, Option<String>)> {
     let (end, image, written) = try_parse_link(line, 0)?;
     let image = image.trim();
     if !image.starts_with("![") || split_destination(written).0.trim().is_empty() {
         return None;
     }
-    let mut node = parse_media_single_from_line(&format!("{image}{}", &line[end..]))?;
+    let (mut node, dropped) = parse_media_single_from_line(&format!("{image}{}", &line[end..]))?;
     let media = node.content.as_mut()?.first_mut()?;
     let marks = media.marks.get_or_insert_with(Vec::new);
     if marks.iter().any(|mark| mark.mark_type == "link") {
         return None;
     }
     marks.insert(0, link_mark(written));
-    Some(node)
+    Some((node, dropped))
 }
 
 /// The marks of an image's `media`, in the order their keys are written.

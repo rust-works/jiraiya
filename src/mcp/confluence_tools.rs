@@ -22,7 +22,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
-use crate::atlassian::confluence_links::report_link_warnings;
+use crate::atlassian::confluence_links::{link_warnings, report_link_warnings};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -3678,10 +3678,13 @@ pub(super) async fn write_content(
                 None,
                 &adf,
             )?;
-            return Ok(format!(
-                "warning: the {content_type} was not read ({err:#}); only the input was \
-                 checked\n{preview}"
-            ));
+            let mut report = format!(
+                "warning: the {content_type} was not read ({err:#}); only the input was checked\n"
+            );
+            for warning in link_warnings(&content.adf) {
+                report.push_str(&format!("warning: {warning}\n"));
+            }
+            return Ok(report + &preview);
         }
         Err(err) => return Err(err),
     };

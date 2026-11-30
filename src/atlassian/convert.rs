@@ -1399,7 +1399,10 @@ impl<'a> MarkdownParser<'a> {
 
     fn try_image(&mut self) -> Option<AdfNode> {
         let line = self.current_line().trim();
-        let mut node = media::parse_media_single_from_line(line)?;
+        let (mut node, dropped) = media::parse_media_single_from_line(line)?;
+        if let Some(warning) = dropped {
+            warnings::report(warning);
+        }
         self.advance();
 
         // Check for a trailing :::caption directive
@@ -25741,6 +25744,25 @@ C
             markdown_to_adf("![a](https://example.com/a.png)\n\n| a |\n|---|\n| b |").unwrap();
         });
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn an_image_title_is_reported_once_for_each_image() {
+        // Checking whether a line is an image does not report what it drops,
+        // so an image in a list item or after a paragraph warns once.
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            markdown_to_adf(
+                "- ![a](https://example.com/a.png \"t\")\n\ntext\n![b](https://example.com/b.png \"u\")\n\n[![c](https://example.com/c.png \"v\")](https://example.com)",
+            )
+            .unwrap();
+        });
+        for title in [
+            "so \"t\" is dropped",
+            "so \"u\" is dropped",
+            "so \"v\" is dropped",
+        ] {
+            assert_eq!(logs.matches(title).count(), 1, "{title}: {logs}");
+        }
     }
 
     #[test]

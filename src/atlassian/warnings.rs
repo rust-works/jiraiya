@@ -9,8 +9,8 @@
 //! - inside [`collect`] (each MCP tool call), it is kept, once, and handed back
 //!   with the call's output, so the server can return it in band to a client
 //!   that never sees the server's stderr. It is logged as well;
-//! - inside [`print_to_stderr`] (each CLI command), it is printed on stderr as
-//!   a `warning: …` line, like the CLI's other warnings;
+//! - inside [`print_to_stderr`] (each CLI command), it is printed, once, on
+//!   stderr as a `warning: …` line, like the CLI's other warnings;
 //! - outside both, it is logged with [`tracing::warn!`].
 //!
 //! The scope is task-local, like [`crate::request_log::CTX`], so concurrent
@@ -25,8 +25,9 @@ use std::future::Future;
 enum Sink {
     /// Keeps each distinct warning, in the order first reported.
     Collect(Vec<String>),
-    /// Prints each warning on stderr as it is reported.
-    Print,
+    /// Prints each distinct warning on stderr as it is first reported, and
+    /// keeps it so as not to print it again.
+    Print(Vec<String>),
 }
 
 tokio::task_local! {
@@ -44,7 +45,12 @@ pub fn report(message: impl Into<String>) {
                 warnings.push(message.clone());
             }
         }
-        Sink::Print => eprintln!("warning: {message}"),
+        Sink::Print(printed) => {
+            if !printed.contains(&message) {
+                eprintln!("warning: {message}");
+                printed.push(message.clone());
+            }
+        }
     });
     if handled.is_err() {
         tracing::warn!("{message}");
@@ -72,14 +78,15 @@ pub fn collect_sync<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 /// Runs `future` with each warning it reports printed on stderr as a
 /// `warning: …` line.
 pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
-    SINK.scope(RefCell::new(Sink::Print), future).await
+    SINK.scope(RefCell::new(Sink::Print(Vec::new())), future)
+        .await
 }
 
 /// Empties the collecting scope this runs in.
 fn take_collected() -> Vec<String> {
     SINK.with(|sink| match &mut *sink.borrow_mut() {
         Sink::Collect(warnings) => std::mem::take(warnings),
-        Sink::Print => Vec::new(),
+        Sink::Print(_) => Vec::new(),
     })
 }
 
@@ -135,15 +142,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn printing_keeps_nothing_to_collect() {
-        let output = print_to_stderr(async {
+    async fn printing_prints_each_warning_once_and_collects_nothing() {
+        let printed = print_to_stderr(async {
             report("printed");
-            SINK.with(|sink| matches!(&*sink.borrow(), Sink::Print))
+            report("printed");
+            report("again");
+            SINK.with(|sink| match &*sink.borrow() {
+                Sink::Print(printed) => printed.clone(),
+                Sink::Collect(_) => Vec::new(),
+            })
         })
         .await;
-        assert!(output);
+        assert_eq!(printed, ["printed", "again"]);
         let (taken, warnings) =
-            collect_sync(|| SINK.sync_scope(RefCell::new(Sink::Print), take_collected));
+            collect_sync(|| SINK.sync_scope(RefCell::new(Sink::Print(Vec::new())), take_collected));
         assert!(taken.is_empty());
         assert!(warnings.is_empty());
     }

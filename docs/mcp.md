@@ -464,8 +464,9 @@ block. When the call fails, the same `warnings:` list ends the error message.
 Dry runs report them too.
 
 Some tools also start their text with `warning:` lines of their own: a create
-whose frontmatter an argument overrides, a write that leaves part of a
-document out, and a dry run that could not read the site.
+whose frontmatter an argument overrides, a dry run that could not read the
+site, and a page or blog post write that leaves part of a document out or
+whose links Confluence will change.
 
 ### Response size cap
 

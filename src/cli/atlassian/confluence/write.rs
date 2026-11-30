@@ -7,6 +7,7 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_links::link_warnings;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
@@ -157,6 +158,7 @@ impl WriteCommand {
                 eprintln!(
                     "warning: the {content_type} was not read ({err:#}); checking the input alone"
                 );
+                print_write_warnings(&link_warnings(&content.adf));
                 (content.title().unwrap_or_default().to_string(), None)
             }
         };

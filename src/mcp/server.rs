@@ -87,7 +87,6 @@ impl ServerHandler for JiraiyaServer {
                 let started = std::time::Instant::now();
                 let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
                 let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
-                let result = with_warnings(result, &reported);
                 let (exit_code, error) = match &result {
                     Ok(_) => (0, None),
                     Err(e) => (1, Some(e.to_string())),
@@ -99,7 +98,7 @@ impl ServerHandler for JiraiyaServer {
                     error,
                     duration: started.elapsed(),
                 });
-                result
+                with_warnings(result, &reported)
             })
             .await
     }
@@ -178,6 +177,7 @@ fn with_warnings(
             done.content.push(Content::text(block));
             Ok(CallToolResponse::Complete(done))
         }
+        // This server's tools complete their calls; the warnings are logged.
         Ok(other) => Ok(other),
         Err(mut err) => {
             err.message = format!("{}\n\n{block}", err.message.trim_end()).into();
@@ -186,17 +186,45 @@ fn with_warnings(
     }
 }
 
-/// `warnings` as a YAML document with one key, `warnings`. Each is written as
-/// a double-quoted string, which YAML reads as JSON does.
+/// The most warnings a result lists; a last entry counts the rest.
+const MAX_WARNINGS: usize = 50;
+
+/// `warnings` as a YAML document with one key, `warnings`, listing at most
+/// [`MAX_WARNINGS`] of them. Each is a double-quoted YAML string.
 fn warnings_block(warnings: &[String]) -> String {
     let mut block = String::from("warnings:\n");
-    for warning in warnings {
-        block.push_str(&format!(
-            "- {}\n",
-            serde_json::Value::from(warning.as_str())
-        ));
+    for warning in warnings.iter().take(MAX_WARNINGS) {
+        block.push_str(&format!("- {}\n", yaml_quoted(warning)));
+    }
+    if warnings.len() > MAX_WARNINGS {
+        let more = format!("and {} more warnings", warnings.len() - MAX_WARNINGS);
+        block.push_str(&format!("- {}\n", yaml_quoted(&more)));
     }
     block
+}
+
+/// `text` as a double-quoted YAML scalar. A line break, a control character,
+/// a line or paragraph separator and a non-character are escaped, since YAML
+/// folds the first and does not allow the others in a scalar.
+fn yaml_quoted(text: &str) -> String {
+    let mut quoted = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                ) =>
+            {
+                quoted.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 #[cfg(test)]
@@ -235,6 +263,27 @@ mod tests {
             err.message,
             "validation failed\n\nwarnings:\n- \"dropped x\"\n"
         );
+    }
+
+    #[test]
+    fn every_warning_reads_back_as_written() {
+        let odd = "a \"quote\", a \\ backslash, a\nline, a\ttab, \u{85}, \u{2028}, \u{feff}, \u{ffff}, \u{1}, é";
+        let block = warnings_block(&[odd.to_string(), "plain".to_string()]);
+        let parsed: serde_norway::Value = serde_norway::from_str(&block).unwrap();
+        assert_eq!(parsed["warnings"][0].as_str(), Some(odd), "{block}");
+        assert_eq!(parsed["warnings"][1].as_str(), Some("plain"), "{block}");
+        assert_eq!(block.lines().count(), 3, "{block}");
+    }
+
+    #[test]
+    fn a_long_list_of_warnings_is_cut_short() {
+        let many: Vec<String> = (0..MAX_WARNINGS + 7).map(|i| format!("w{i}")).collect();
+        let parsed: serde_norway::Value = serde_norway::from_str(&warnings_block(&many)).unwrap();
+        let listed = parsed["warnings"].as_sequence().unwrap();
+        assert_eq!(listed.len(), MAX_WARNINGS + 1);
+        assert_eq!(listed[MAX_WARNINGS].as_str(), Some("and 7 more warnings"));
+        let exact: Vec<String> = many[..MAX_WARNINGS].to_vec();
+        assert!(!warnings_block(&exact).contains("more warnings"));
     }
 
     #[test]
