@@ -401,7 +401,8 @@ impl AtlassianClient {
     /// itself: their reference points to `PUT` and `DELETE
     /// /rest/api/1.0/filters/{id}/favourite`, whose answer it does not
     /// document. That answer is not read; the filter is read again with
-    /// [`Self::get_filter`].
+    /// [`Self::get_filter`]. The call carries `X-Atlassian-Token: no-check`,
+    /// as the internal (1.0) resources may check for XSRF.
     pub async fn set_filter_favourite(
         &self,
         filter_id: &str,
@@ -413,11 +414,7 @@ impl AtlassianClient {
                 self.instance_url(),
                 path_segment("filter ID", filter_id)?
             );
-            let response = if favourite {
-                self.put_json(&url, &serde_json::json!({})).await?
-            } else {
-                self.delete(&url).await?
-            };
+            let response = self.put_or_delete_no_check(favourite, &url).await?;
             Self::ensure_success(response).await?;
             return self.get_filter(filter_id).await;
         }
@@ -1122,13 +1119,21 @@ mod tests {
                 "GET /rest/api/2/filter/10000".to_string()
             ]
         );
-        assert_eq!(
+        let header = |name: &str| {
             requests[0]
                 .headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok()),
-            Some("Bearer pat")
-        );
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+        };
+        assert_eq!(header("authorization").as_deref(), Some("Bearer pat"));
+        assert_eq!(header("x-atlassian-token").as_deref(), Some("no-check"));
+        if verb == "PUT" {
+            assert_eq!(header("content-type").as_deref(), Some("application/json"));
+            assert_eq!(requests[0].body, b"{}");
+        } else {
+            assert!(requests[0].body.is_empty());
+        }
     }
 
     #[tokio::test]

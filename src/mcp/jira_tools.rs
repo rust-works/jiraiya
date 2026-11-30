@@ -4320,7 +4320,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
                        per change (author, author_account_id, timestamp, items): the author's \
-                       display name and account ID. \
+                       display name and account ID (null on Jira Server and Data Center, \
+                       which have no account IDs). \
                        Reads one issue per call: call it once per issue for several. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(

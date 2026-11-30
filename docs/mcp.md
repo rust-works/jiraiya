@@ -194,10 +194,10 @@ supported on Jira Server/Data Center yet` before sending anything. A
 `dry_run` preview shows the v2 path, and refuses as the call would.
 `jira_search` (and its `count`), `jira_project_list`, `jira_resolution_list`
 and `jira_priority_list` without `project` use their v2 forms there; the count
-is exact, and priorities and resolutions have no `is_default`. So do
-`jira_changelog` (whose authors have no account ID there),
-`jira_project_issue_types`, `jira_project_create_meta` and
-`jira_filter_favourite`. The user guide lists
+is exact, and priorities and resolutions have no `is_default`.
+`jira_changelog`, `jira_project_issue_types`, `jira_project_create_meta` and
+`jira_filter_favourite` also use their Server/Data Center forms; changelog
+authors have no account ID there. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
 ### Confluence (62 tools)

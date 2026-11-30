@@ -792,6 +792,9 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
             vec![],
         )?;
         resolved.site.check(client.instance_url())?;
+        // Refused before the create screen is read, so a dry run refuses as
+        // the create would and nothing is sent.
+        client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
         let plan = plan_create_fields(client, &resolved).await?;
         let mut warnings = resolved.warnings();
         warnings.extend(plan.warnings);
@@ -8122,6 +8125,15 @@ mod tests {
             let params = JiraCreateParams {
                 dry_run,
                 ..jira_create_params(Some("PROJ"), Some("A task"), None, Some("Task"))
+            };
+            assert_rich_text_refusal(&run_jira_create(&client, &params).await.unwrap_err());
+            // A document whose custom fields need the create screen is
+            // refused before that screen is read.
+            let document = "---\ntype: jira\nproject: PROJ\nsummary: A task\nissue_type: Task\n\
+                            custom_fields:\n  Team: Red\n---\n\nBody\n";
+            let params = JiraCreateParams {
+                dry_run,
+                ..jira_create_doc_params(document, None)
             };
             assert_rich_text_refusal(&run_jira_create(&client, &params).await.unwrap_err());
             assert_rich_text_refusal(
