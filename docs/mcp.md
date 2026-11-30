@@ -197,7 +197,12 @@ and `jira_priority_list` without `project` use their v2 forms there; the count
 is exact, and priorities and resolutions have no `is_default`.
 `jira_changelog`, `jira_project_issue_types`, `jira_project_create_meta` and
 `jira_filter_favourite` also use their Server/Data Center forms; changelog
-authors have no account ID there. The user guide lists
+authors have no account ID there. So do `jira_user_search`, `jira_user_get`,
+`jira_user_assignable`, `jira_watcher_list/add/remove`,
+`jira_filter_share_list/add/remove` and `jira_priority_list` with `project`
+(Data Center 9 and later): users are named by user name there, so give a user
+name wherever a tool takes an `account_id`, and read `name` and `key` instead
+of `account_id` in their output. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
 ### Confluence (62 tools)

@@ -101,9 +101,9 @@ Include any context path in the instance URL, e.g.
 `https://jira.example.com/jira`. Configure only one token mode: if both
 `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` are set, loading fails with a
 conflict. With a PAT, Jira commands use REST API v2 where it serves the same
-call as Cloud's v3, in v2's own form where that differs; those that need rich
-text (ADF), Cloud-only endpoints or account IDs are refused before anything is
-sent. See
+call as Cloud's v3, in v2's own form where that differs, naming users by user
+name where Cloud takes an account ID; those that need rich text (ADF),
+Cloud-only endpoints or account IDs are refused before anything is sent. See
 [what works on Jira Server and Data Center](docs/user-guide.md#jira-server-and-data-center).
 Confluence commands use the v1 REST API where it matches Cloud's, and refuse the
 rest the same way: see

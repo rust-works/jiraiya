@@ -384,6 +384,15 @@ jiraiya jira filter share default --set private                     # or authent
   have, and after you answer, checks it still names the same permission. If
   the filter has an edit permission jiraiya cannot write back (one for a
   project you cannot see), it changes nothing and says so.
+- On Server and Data Center (a personal access token) a share carries both who
+  can see the filter and whether they can edit it, and `share list` shows
+  `view` and `edit` for each (the table marks a share that lets edit). `--edit` lists
+  the shares that let edit, `share add --edit` adds a share that lets edit,
+  and `share remove --edit` deletes that share, so the target can no longer
+  see the filter either: share with them again to let them see it. `--user`
+  takes a user name, which is looked up for the key Jira needs; `--group-id`
+  is refused (groups have only names there). `create` and `update` cannot set
+  shares or editors there: Jira sets them one at a time.
 - `update` changes only the fields given and keeps the others;
   `--description ""` clears the description. Only the owner can update a
   filter, and only the owner or a Jira administrator can delete one.
@@ -910,8 +919,9 @@ jiraiya jira worklog delete PROJ-123 10010 --adjust-estimate manual --increase-b
 
 For watchers, `--user` takes an account ID, not a name or email address:
 `jira user search` finds one, and an account ID Jira does not know is reported
-as such. Adding a user who already watches the issue, or removing one who does
-not, changes nothing and says so.
+as such. On Server and Data Center it takes the user name instead. Adding a user
+who already watches the issue, or removing one who does not, changes nothing and
+says so.
 
 `--started` takes an ISO 8601 / RFC 3339 calendar date or date-time, and
 jiraiya sends it in the one form Jira accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm`:
@@ -1036,6 +1046,15 @@ few users or none is not the end. Unless the first page of a hundred fills
 `--limit`, the command reads the other nine up to the thousandth user at once.
 Resolving an `assignee:` does the same.
 
+On Server and Data Center, users have a user name (`name`) and a key rather than
+an account ID, and tables show a `USERNAME` column. Wherever these commands take
+an account ID (`--account-id`, `--user`, `user:` shares), give the user name
+there. `user search --query` matches the start of a user name, display name or
+email, and lists deactivated users too, as on Cloud. `user assignable` reads
+pages of a hundred one after another, since Data Center 9 documents no
+`startAt` for it: it stops at a short page, at a page that brings no new user,
+or at the thousandth user.
+
 A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. Since that list
@@ -1086,34 +1105,43 @@ Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it 
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area                    | Commands                                                                                                                                                                 |
-|-------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                                   |
-| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                         |
-| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                            |
-| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                                                                                        |
-| Attachments             | `attachment list/upload/download/delete`                                                                                                                                 |
-| Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (without `--project`), `resolution list` |
-| Versions and components | every `version` and `component` command                                                                                                                                  |
-| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                                                                        |
-| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share default`                          |
-| Other                   | `auth status`                                                                                                                                                            |
+| Area                    | Commands                                                                                                                                                                                       |
+|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Issues                  | `search` (and `--count`), `changelog`, `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                                                         |
+| Transitions             | `transition list`, and `transition execute` without a comment, a rich-text field or a user field                                                                                               |
+| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`                                                                                  |
+| Votes                   | `vote list/add/remove` (voters are named by user name there)                                                                                                                                   |
+| Users and watchers      | `user search/get/assignable`, `watcher list/add/remove` (by user name: see below)                                                                                                              |
+| Attachments             | `attachment list/upload/download/delete`                                                                                                                                                       |
+| Projects and fields     | `project list`, `project read`, `project issue-types`, `project statuses`, `project create-meta`, `field list`, `priority list` (`--project` needs Data Center 9 or later), `resolution list`  |
+| Versions and components | every `version` and `component` command                                                                                                                                                        |
+| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                                                                                                              |
+| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter favourite/unfavourite`, `filter share list/add/remove` (and `--edit`), `filter share default` |
+| Other                   | `auth status`                                                                                                                                                                                  |
 
 These are refused until each gets its Server/Data Center form:
 
 - **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
   `create`, `comment list/add/edit`, `worklog list`, and a comment on
   `transition execute`, `worklog add` or `worklog edit`.
-- **Cloud-only endpoints**: `priority list --project`, `field options`,
-  `filter list` and `filter list --mine` (Server and Data Center list only
-  favourite filters: use `--favourite`), `move` and every `bulk` command (the
-  bulk endpoints are Cloud-only, even when the issues are picked with
-  `--jql`).
+- **Cloud-only endpoints**: `field options`, `filter list` and
+  `filter list --mine` (Server and Data Center list only favourite filters:
+  use `--favourite`), `move` and every `bulk` command (the bulk endpoints are
+  Cloud-only, even when the issues are picked with `--jql`).
 - **A field only Cloud lets an edit set**: `link parent`.
-- **Account and group IDs**: `user search/assignable/get`,
-  `watcher list/add/remove`, `filter share add/list/remove`, shares or
-  editors on `filter create/update`, and a user field set on
-  `transition execute`.
+- **Account and group IDs**: a user field set on `transition execute`, and
+  `filter share add --group-id` (groups have only names there).
+- **Whole share lists**: shares or editors on `filter create/update`, which
+  Server and Data Center set one share at a time (`filter share add/remove`).
+
+Users are named by user name there. Wherever a command or MCP tool takes an
+account ID on Cloud (`--account-id`, `--user`, `user:` shares, MCP
+`account_id`), give the user name; output shows each user's `name` and `key`
+instead of `account_id`, and tables head that column `USERNAME`. A filter's
+editors are its shares that let edit, so `filter share remove --edit` removes
+the share, view included. `priority list --project` reads
+`/rest/api/2/priority/page`, which only Data Center 9 and later serve; older
+versions answer with an error that says so.
 
 Confluence commands with a personal access token are listed in
 [Confluence Server and Data Center](#confluence-server-and-data-center).
