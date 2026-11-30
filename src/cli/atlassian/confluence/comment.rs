@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_links::report_link_warnings;
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
@@ -678,6 +679,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
             ValidatedAdfDocument::try_new(adf)?
         }
     };
+    report_link_warnings(&validated);
     Ok(validated)
 }
 
@@ -1184,6 +1186,21 @@ mod tests {
         let adf =
             parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm).unwrap();
         assert!(!adf.content.is_empty());
+    }
+
+    #[test]
+    fn parse_input_reports_what_confluence_changes_in_links() {
+        // Issues #124 and #204: a comment body warns about its links.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("comment.md");
+        fs::write(&file_path, "[a](https://example.com \"t\") [b](tel:1)\n").unwrap();
+        let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
+            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
+        });
+        adf.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("link titles"), "{warnings:?}");
+        assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
+use crate::atlassian::confluence_links::report_link_warnings;
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -1434,6 +1435,14 @@ pub async fn list_comment_replies_yaml(
     })
 }
 
+/// Converts a comment body, reporting what Confluence will change in its
+/// links (see [`report_link_warnings`]).
+fn comment_body(content: &str) -> Result<ValidatedAdfDocument> {
+    let adf = body_to_validated_adf(content)?;
+    report_link_warnings(&adf);
+    Ok(adf)
+}
+
 /// Posts a footer comment to a Confluence page or blog post.
 ///
 /// The markdown `content` is converted to ADF before posting.
@@ -1443,7 +1452,7 @@ pub async fn add_comment_result(
     id: &str,
     content: &str,
 ) -> Result<String> {
-    let adf = body_to_validated_adf(content)?;
+    let adf = comment_body(content)?;
     let comment_id = api.add_comment_to(content_type, id, &adf).await?;
 
     let result = CommentAddResult {
@@ -1468,7 +1477,7 @@ pub async fn add_inline_comment_result(
     anchor_text: &str,
     match_index_1based: Option<usize>,
 ) -> Result<String> {
-    let adf = body_to_validated_adf(content)?;
+    let adf = comment_body(content)?;
     let anchor = api
         .resolve_anchor_in(content_type, id, anchor_text, match_index_1based)
         .await?;
@@ -1496,7 +1505,7 @@ pub async fn reply_comment_result(
     kind: CommentKind,
     content: &str,
 ) -> Result<String> {
-    let adf = body_to_validated_adf(content)?;
+    let adf = comment_body(content)?;
     let reply = api.add_comment_reply(comment_id, kind, &adf).await?;
     let result = CommentReplyResult {
         ok: true,
@@ -1529,7 +1538,7 @@ pub async fn edit_comment_result(
     content: &str,
     expected_version: Option<u32>,
 ) -> Result<String> {
-    let adf = body_to_validated_adf(content)?;
+    let adf = comment_body(content)?;
     api.update_page_comment(comment_id, kind, &adf, expected_version)
         .await?;
     let result = MutationResult {
@@ -3490,6 +3499,7 @@ pub(super) async fn create_content(
         ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
+    report_link_warnings(&adf);
 
     if params.dry_run {
         return confluence_create_dry_run(
@@ -4702,6 +4712,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_reports_what_confluence_changes_in_links() {
+        // Issues #124 and #204: a create warns, in both modes, and still sends
+        // the links as written.
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_space_and_page(&server, "54321").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let body = "[desk](tel:+1555 \"Desk\")";
+        let doc = format!(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: T\nspace_key: ENG\n---\n\n{body}\n"
+        );
+        let mut from_content = confluence_create_doc_params("", None);
+        from_content.document = None;
+        from_content.space_key = Some("ENG".to_string());
+        from_content.title = Some("T".to_string());
+        from_content.content = Some(body.to_string());
+        for params in [confluence_create_doc_params(&doc, None), from_content] {
+            let (id, warnings) =
+                crate::atlassian::warnings::collect(run_confluence_create(&params)).await;
+            assert_eq!(id.unwrap(), "54321");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].contains("link titles"), "{warnings:?}");
+            assert!(warnings[1].contains("\"desk\" as `#`"), "{warnings:?}");
+        }
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| sent_adf(&r.body_json().unwrap()))
+            .collect();
+        assert_eq!(sent.len(), 2);
+        for adf in sent {
+            let mark = &adf["content"][0]["content"][0]["marks"][0];
+            assert_eq!(mark["attrs"]["href"], "tel:+1555", "{adf}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn run_confluence_create_reads_content_from_path() {
         // Issue #1093: the page body may come from `content_path` on disk.
         let _lock = env_lock();
@@ -5320,6 +5371,94 @@ mod tests {
         for request in sent {
             assert_eq!(sent_adf(&request), paragraph_adf("Body"), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn comment_tools_report_what_confluence_changes_in_links() {
+        // Issues #124 and #204, for every comment body.
+        let server = wiremock::MockServer::start().await;
+        mock_page_with_anchor(&server, "12345", "the anchored phrase").await;
+        for endpoint in [
+            "/wiki/api/v2/footer-comments",
+            "/wiki/api/v2/inline-comments",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "c9", "parentCommentId": "c1"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        for (verb, endpoint) in [
+            ("GET", "/wiki/api/v2/footer-comments/c9"),
+            ("GET", "/wiki/api/v2/footer-comments/c1"),
+            ("PUT", "/wiki/api/v2/footer-comments/c9"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method(verb))
+                .and(wiremock::matchers::path(endpoint))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "c9",
+                        "version": {"number": 1},
+                        "body": {"atlas_doc_format": {"value": "{}"}}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+        }
+
+        let body = "[a](https://example.com \"t\") and [b](a b)";
+        let api = phase2d_mock_api(&server);
+        let (add, add_warnings) = crate::atlassian::warnings::collect(add_comment_result(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            body,
+        ))
+        .await;
+        let (inline, inline_warnings) =
+            crate::atlassian::warnings::collect(add_inline_comment_result(
+                &api,
+                ConfluenceContentType::Page,
+                "12345",
+                body,
+                "the anchored phrase",
+                None,
+            ))
+            .await;
+        let (reply, reply_warnings) = crate::atlassian::warnings::collect(reply_comment_result(
+            &api,
+            "c1",
+            CommentKind::Footer,
+            body,
+        ))
+        .await;
+        let (edit, edit_warnings) = crate::atlassian::warnings::collect(edit_comment_result(
+            &api,
+            "c9",
+            CommentKind::Footer,
+            body,
+            None,
+        ))
+        .await;
+        for result in [add, inline, reply, edit] {
+            result.unwrap();
+        }
+        for warnings in [add_warnings, inline_warnings, reply_warnings, edit_warnings] {
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(warnings[0].contains("link titles"), "{warnings:?}");
+            assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+        }
+        let sent = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .count();
+        assert_eq!(sent, 4);
     }
 
     #[tokio::test(flavor = "current_thread")]
