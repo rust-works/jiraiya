@@ -744,7 +744,9 @@ pub struct ConfluenceSpaceDetails {
     pub author_id: Option<String>,
     /// The space's labels.
     pub labels: Vec<ConfluenceLabel>,
-    /// What the current user may do in the space.
+    /// What the current user may do in the space. Confluence Server and Data
+    /// Center do not report it, so it is empty and left out there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<ConfluenceSpaceOperation>,
 }
 

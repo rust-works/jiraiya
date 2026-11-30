@@ -71,20 +71,48 @@ pub(crate) fn list_items<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<&'
 /// The result is always on `instance_url`: an absolute link keeps only its path
 /// and query, so credentials are never sent to another host.
 pub(crate) fn confluence_next_url(instance_url: &str, next: &str) -> String {
-    let absolute = next
-        .split_once("://")
-        .filter(|(scheme, _)| matches!(*scheme, "http" | "https"));
-    let path = match absolute {
-        Some((_, rest)) => rest.find('/').map_or("", |start| &rest[start..]),
+    rest_next_url(
+        &format!("{}/wiki", instance_url.trim_end_matches('/')),
+        next,
+    )
+}
+
+/// Resolves a v1 `_links.next` value against `root`, the URL its paths are
+/// relative to: `{instance}/wiki` on Confluence Cloud, the instance URL itself
+/// (which holds any context path) on Server and Data Center.
+///
+/// A link that already starts with the context path of `root` keeps it, and
+/// any other link is appended to `root`. An absolute link keeps only its path
+/// and query, so the result is always on the host of `root`.
+pub(crate) fn rest_next_url(root: &str, next: &str) -> String {
+    let path = match url_path(next) {
+        Some(path) => path,
         None => next,
     };
     let path = path.strip_prefix('/').unwrap_or(path);
-    let base = instance_url.trim_end_matches('/');
-    if path == "wiki" || path.starts_with("wiki/") {
-        format!("{base}/{path}")
+    let root = root.trim_end_matches('/');
+    let (origin, context) = match url_path(root) {
+        Some(context) => (&root[..root.len() - context.len()], context),
+        None => (root, ""),
+    };
+    let context = context.strip_prefix('/').unwrap_or(context);
+    let has_context = !context.is_empty()
+        && path
+            .strip_prefix(context)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if has_context {
+        format!("{origin}/{path}")
     } else {
-        format!("{base}/wiki/{path}")
+        format!("{root}/{path}")
     }
+}
+
+/// The path and query of `url` when it is an absolute `http`/`https` URL
+/// (empty when it has none), `None` when it is not one.
+fn url_path(url: &str) -> Option<&str> {
+    url.split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
+        .map(|(_, rest)| rest.find('/').map_or("", |start| &rest[start..]))
 }
 
 /// Percent-encodes every byte outside the RFC 3986 unreserved set.
@@ -191,6 +219,49 @@ mod tests {
                 format!("{base}{expected}"),
                 "{next}"
             );
+        }
+    }
+
+    #[test]
+    fn rest_next_url_keeps_a_server_context_path_once() {
+        for (root, next, expected) in [
+            (
+                "https://host.example.com/confluence",
+                "/rest/api/space?limit=2&start=2",
+                "https://host.example.com/confluence/rest/api/space?limit=2&start=2",
+            ),
+            (
+                "https://host.example.com/confluence/",
+                "/confluence/rest/api/space?start=2",
+                "https://host.example.com/confluence/rest/api/space?start=2",
+            ),
+            (
+                "https://host.example.com/confluence",
+                "https://other.example.com/confluence/rest/api/x?start=2",
+                "https://host.example.com/confluence/rest/api/x?start=2",
+            ),
+            (
+                "https://host.example.com/confluence",
+                "/confluencex/rest/api/x",
+                "https://host.example.com/confluence/confluencex/rest/api/x",
+            ),
+            (
+                "https://host.example.com",
+                "/rest/api/x?start=2",
+                "https://host.example.com/rest/api/x?start=2",
+            ),
+            (
+                "https://host.example.com/",
+                "rest/api/x",
+                "https://host.example.com/rest/api/x",
+            ),
+            (
+                "https://host.example.com/confluence",
+                "https://other.example.com",
+                "https://host.example.com/confluence/",
+            ),
+        ] {
+            assert_eq!(rest_next_url(root, next), expected, "{root} {next}");
         }
     }
 

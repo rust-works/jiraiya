@@ -517,6 +517,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_dc_space_tree_is_walked_through_v1() {
+        let server = wiremock::MockServer::start().await;
+        for (path, id) in [
+            ("/confluence/rest/api/space/ENG/content/page", "1"),
+            ("/confluence/rest/api/content/1/child/page", "2"),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "results": [{"id": id, "type": "page", "status": "current",
+                                     "title": id}]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/confluence/rest/api/content/2/child/page",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &format!("{}/confluence", server.uri()),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+        run_children(&api, None, Some("ENG"), true, 0, &OutputFormat::Json)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn recursion_walks_folders_through_their_own_endpoint() {
         let (server, api) = setup_api().await;
         for (path, id, content_type) in [

@@ -126,6 +126,8 @@ use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
 };
 
+mod server_dc;
+
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;
 
@@ -1036,7 +1038,9 @@ impl ConfluenceApi {
     /// operations along; a list Confluence cut short there is read in full
     /// from `/spaces/{id}/labels` or `/spaces/{id}/operations`.
     pub async fn get_space(&self, space: &str) -> Result<ConfluenceSpaceDetails> {
-        self.require_cloud("Reading a Confluence space", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_get_space(space).await;
+        }
         let space = space.trim();
         let numeric = !space.is_empty() && space.bytes().all(|b| b.is_ascii_digit());
         let found = if numeric {
@@ -1152,7 +1156,11 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceSpacePage> {
-        self.require_cloud("Listing Confluence spaces", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self
+                .v1_list_spaces(keys, type_, status, cursor, limit)
+                .await;
+        }
         let mut url = format!(
             "{}/wiki/api/v2/spaces?limit={}",
             self.client.instance_url(),
@@ -1208,6 +1216,30 @@ impl ConfluenceApi {
             results,
             next_cursor,
         })
+    }
+
+    /// [`Self::list_space_pages`] for the space with key `space_key`.
+    ///
+    /// On Confluence Cloud it resolves the key to a space ID first. On Server
+    /// and Data Center it lists by key, where only current pages are listed,
+    /// in the server's order, and the cursor is the offset of the next
+    /// response.
+    pub async fn list_space_pages_by_key(
+        &self,
+        space_key: &str,
+        status: Option<&str>,
+        sort: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<PageSummaryPage> {
+        if self.client.is_confluence_server_dc() {
+            return self
+                .v1_space_pages(space_key, status, sort, cursor, limit)
+                .await;
+        }
+        let space_id = self.resolve_space_id(space_key).await?;
+        self.list_space_pages(&space_id, status, sort, cursor, limit)
+            .await
     }
 
     /// Enumerates pages within a Confluence space (one response at a time).
@@ -3179,7 +3211,9 @@ impl ConfluenceApi {
     /// `content_id` may name any of those types. A page is assumed, and the
     /// others are tried when there is no such page.
     pub async fn get_children(&self, content_id: &str) -> Result<Vec<ChildPage>> {
-        self.require_cloud("Listing Confluence child pages", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_children(content_id).await;
+        }
         let mut not_found = None;
         for (_, collection) in TREE_COLLECTIONS {
             match self.list_direct_children(collection, content_id).await {
@@ -3200,7 +3234,15 @@ impl ConfluenceApi {
         content_id: &str,
         content_type: &str,
     ) -> Result<Vec<ChildPage>> {
-        self.require_cloud("Listing Confluence child pages", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            if content_type == PAGE_CONTENT_TYPE {
+                return self.v1_children(content_id).await;
+            }
+            anyhow::bail!(
+                "Cannot list the children of {content_id}: Confluence Server/Data Center have no \
+                 {content_type:?} content"
+            );
+        }
         let Some((_, collection)) = TREE_COLLECTIONS
             .iter()
             .find(|(known, _)| *known == content_type)
@@ -3296,10 +3338,9 @@ impl ConfluenceApi {
     /// Lists the top of a space's content tree: the pages with no parent, and
     /// the folders, whiteboards, databases and embeds with none.
     pub async fn get_space_roots(&self, space_key: &str) -> Result<Vec<ChildPage>> {
-        self.require_cloud(
-            "Listing the top-level pages of a Confluence space",
-            Gap::V1Form,
-        )?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_space_roots(space_key).await;
+        }
         let space_id = self.resolve_space_id(space_key).await?;
         let mut roots = self.get_space_root_pages(&space_id).await?;
         roots.extend(self.get_space_root_containers(space_key).await?);
@@ -3391,7 +3432,7 @@ impl ConfluenceApi {
             let Some(next) = listing.links.and_then(|l| l.next) else {
                 return Ok(all);
             };
-            url = confluence_next_url(self.client.instance_url(), &next);
+            url = self.client.confluence_rest_next_url(&next);
             if !visited.insert(url.clone()) {
                 anyhow::bail!("Incomplete listing of {what}: Confluence repeated a next-page link");
             }
@@ -4085,7 +4126,9 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<Vec<ConfluenceLabel>> {
-        self.require_cloud("Listing Confluence labels", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_labels(id).await;
+        }
         let url = format!("{}/labels", self.content_v2_url(content_type, id)?);
         let what = format!("{content_type} labels");
         let labels: Vec<ConfluenceLabelEntry> = self.drain_listing(url, &what).await?;
@@ -4244,7 +4287,9 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<PageMetadata> {
-        self.require_cloud("Reading Confluence page metadata", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_metadata(content_type, id).await;
+        }
         let url = self.content_v2_url(content_type, id)?;
 
         let response = self
@@ -4294,10 +4339,9 @@ impl ConfluenceApi {
         since: Option<&SinceFilter>,
         limit: u32,
     ) -> Result<(Vec<PageVersion>, bool)> {
-        self.require_cloud(
-            "Listing the versions of a Confluence page or blog post",
-            Gap::V1Form,
-        )?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_versions(content_type, id, since, limit).await;
+        }
         // Page size: cap at 100 per the v2 API; otherwise size to `limit`.
         let page_size = if limit == 0 { 100 } else { limit.min(100) };
         let mut url = format!(
