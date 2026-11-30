@@ -113,8 +113,9 @@ pub struct Profile {
 /// [`Settings::load_mcp`] for the loader and `crate::mcp` for the wiring.
 ///
 /// Unknown keys are ignored rather than rejected. In particular a legacy
-/// `default_model` key, which omni-dev's `ai_chat` tool read and jiraiya never
-/// has, still loads: settings files written for omni-dev keep working.
+/// `default_model` key (omni-dev's `ai_chat` default, which jiraiya never read)
+/// is ignored, so a `settings.json` that still has it, for example one copied
+/// from omni-dev's, loads as before.
 #[derive(Debug, Default, Deserialize)]
 pub struct McpSettings {
     /// Default tracing directive for the server (e.g. `"info"`,
