@@ -56,12 +56,13 @@ use crate::atlassian::jira_types::{
     JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
     JiraWorklogResponse, RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
-use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
+use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
     confluence_next_url, list_items, path_segment, query_list, query_value,
 };
 use crate::atlassian::warnings;
+use crate::atlassian::worklog_started::WorklogStarted;
 use crate::request_log;
 use crate::utils::http::{
     connect_timeout, read_timeout, send_with_retry, send_with_retry_rebuilt, Attempt, Capture,
@@ -12807,6 +12808,199 @@ mod tests {
             .unwrap();
     }
 
+    /// Mounts `GET /myself` answering `status` with `body`, expected `calls`
+    /// times.
+    async fn mount_profile(
+        server: &wiremock::MockServer,
+        status: u16,
+        body: serde_json::Value,
+        calls: u64,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .expect(calls)
+            .mount(server)
+            .await;
+    }
+
+    /// A start time with an offset is sent in Jira's form with the same
+    /// offset, on an add and an update, without reading the profile.
+    #[tokio::test]
+    async fn worklog_writes_convert_a_started_offset_to_jiras_form() {
+        let server = wiremock::MockServer::start().await;
+        mount_profile(&server, 200, serde_json::json!({}), 0).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "2h",
+                "started": "2026-11-29T09:00:00.000+1000"
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "started": "2026-11-29T09:00:00.000+0000"
+            })))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions::default();
+        client
+            .add_worklog(
+                "PROJ-1",
+                "2h",
+                Some("2026-11-29T09:00:00+10:00"),
+                None,
+                &options,
+            )
+            .await
+            .unwrap();
+        client
+            .update_worklog(
+                "PROJ-1",
+                "10010",
+                None,
+                Some("2026-11-29T09:00:00Z"),
+                None,
+                &options,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A start time without an offset is read in the profile's time zone,
+    /// and a bare date is the start of that day there.
+    #[tokio::test]
+    async fn worklog_writes_read_a_started_without_offset_in_the_profile_zone() {
+        let server = wiremock::MockServer::start().await;
+        mount_profile(
+            &server,
+            200,
+            serde_json::json!({"timeZone": " Australia/Sydney "}),
+            2,
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "2h",
+                "started": "2026-11-29T09:00:00.000+1100"
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "started": "2026-06-01T00:00:00.000+1000"
+            })))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions::default();
+        client
+            .add_worklog("PROJ-1", "2h", Some("2026-11-29T09:00"), None, &options)
+            .await
+            .unwrap();
+        client
+            .update_worklog("PROJ-1", "10010", None, Some("2026-06-01"), None, &options)
+            .await
+            .unwrap();
+    }
+
+    /// A start time that cannot be converted sends no write: text that is
+    /// not a date, a time the profile zone repeats, and an offset-less time
+    /// when the profile names no zone, one not known here, or cannot be read.
+    #[tokio::test]
+    async fn worklog_writes_refuse_a_started_they_cannot_convert() {
+        let cases: [(&str, u16, serde_json::Value, &str); 6] = [
+            (
+                "29/11/2026",
+                200,
+                serde_json::json!({}),
+                "the worklog start time \"29/11/2026\" is not an ISO 8601 date or date-time",
+            ),
+            (
+                "2026-04-05T02:30",
+                200,
+                serde_json::json!({"timeZone": "Australia/Sydney"}),
+                "2026-04-05T02:30:00 happens twice in your Jira profile's time zone \
+                 (Australia/Sydney)",
+            ),
+            (
+                "2026-11-29T09:00",
+                200,
+                serde_json::json!({"timeZone": null}),
+                "has no UTC offset, so it is read in your Jira profile's time zone, which \
+                 could not be found; give an offset (e.g. 2026-11-29T09:00:00+10:00): the \
+                 profile names no time zone",
+            ),
+            (
+                "2026-11-29",
+                200,
+                serde_json::json!({"timeZone": " "}),
+                "the profile names no time zone",
+            ),
+            (
+                "2026-11-29",
+                200,
+                serde_json::json!({"timeZone": "Mars/Olympus"}),
+                "your Jira profile's time zone \"Mars/Olympus\" is not known here; give an \
+                 offset",
+            ),
+            (
+                "2026-11-29",
+                500,
+                serde_json::json!({}),
+                "which could not be found; give an offset",
+            ),
+        ];
+        for (started, status, profile, expected) in cases {
+            let server = wiremock::MockServer::start().await;
+            // Text that is not a date fails before the profile is read.
+            let reads = if started.contains('/') { 0 } else { 2 };
+            mount_profile(&server, status, profile, reads).await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(crate::test_support::worklog_reply(201, None))
+                .expect(0)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .respond_with(crate::test_support::worklog_reply(200, None))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let options = WorklogWriteOptions::default();
+            let err = client
+                .add_worklog("PROJ-1", "2h", Some(started), None, &options)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{started}: {err:#}");
+            let err = client
+                .update_worklog("PROJ-1", "10010", None, Some(started), None, &options)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{started}: {err:#}");
+        }
+    }
+
     #[tokio::test]
     async fn add_worklog_api_error() {
         let server = wiremock::MockServer::start().await;
@@ -14575,9 +14769,11 @@ impl AtlassianClient {
     /// same representation [`Self::get_worklogs`] renders back as JFM. An empty
     /// document (from an empty comment) is left out, as no comment. `options`
     /// adds the estimate adjustment and notification as query parameters and
-    /// the visibility restriction to the body. Returns the worklog as Jira
-    /// created it, so callers can report its ID and the restriction Jira
-    /// applied.
+    /// the visibility restriction to the body. `started`, ISO 8601 / RFC 3339
+    /// or Jira's own form, is converted to Jira's form first (a time without
+    /// an offset is read in the user's Jira profile time zone), so a start
+    /// time it refuses sends nothing. Returns the worklog as Jira created it, so
+    /// callers can report its ID and the restriction Jira applied.
     pub async fn add_worklog(
         &self,
         key: &str,
@@ -14597,7 +14793,7 @@ impl AtlassianClient {
         });
 
         if let Some(started) = started {
-            body["started"] = serde_json::Value::String(started.to_string());
+            body["started"] = serde_json::Value::String(self.worklog_started(started).await?);
         }
 
         if let Some(adf) = comment.filter(|adf| !adf.content.is_empty()) {
@@ -14620,6 +14816,48 @@ impl AtlassianClient {
         .await?;
 
         Ok(Self::worklog_from_entry(key, entry))
+    }
+
+    /// A worklog start time, ISO 8601 / RFC 3339 or Jira's own form, in the
+    /// form Jira accepts (see [`WorklogStarted`]). One without a UTC offset is
+    /// read in the user's Jira profile time zone, which is fetched only then;
+    /// a profile with no zone, or one not known here, is an error asking for
+    /// an offset.
+    async fn worklog_started(&self, input: &str) -> Result<String> {
+        let started = WorklogStarted::parse(input)?;
+        if !started.needs_zone() {
+            return started.to_jira(&jiff::tz::TimeZone::UTC, "UTC");
+        }
+        let name = self.profile_time_zone_name().await.with_context(|| {
+            format!(
+                "the worklog start time {input:?} has no UTC offset, so it is read in your \
+                 Jira profile's time zone, which could not be found; give an offset (e.g. \
+                 2026-11-29T09:00:00+10:00)"
+            )
+        })?;
+        let zone = jiff::tz::TimeZone::get(&name).with_context(|| {
+            format!(
+                "the worklog start time {input:?} has no UTC offset, and your Jira profile's \
+                 time zone {name:?} is not known here; give an offset (e.g. \
+                 2026-11-29T09:00:00+10:00)"
+            )
+        })?;
+        started.to_jira(&zone, &format!("your Jira profile's time zone ({name})"))
+    }
+
+    /// The time zone named in the user's Jira profile (`GET /myself`).
+    async fn profile_time_zone_name(&self) -> Result<String> {
+        let url = format!("{}/rest/api/3/myself", self.instance_url);
+        let response = self.get_json(&url).await?;
+        let user: JiraProfileTimeZone = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse the user profile",
+        )
+        .await?;
+        user.time_zone
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .context("the profile names no time zone")
     }
 
     /// The URL of one worklog entry on an issue.
@@ -14652,9 +14890,9 @@ impl AtlassianClient {
     /// document clears it. `options` adds the estimate adjustment and
     /// notification as query parameters and a change to the visibility
     /// restriction to the body: a new one, or `"visibility": null` to remove
-    /// it (the current one is kept when there is no change). Returns the
-    /// worklog as Jira updated it, so callers can check the restriction Jira
-    /// applied.
+    /// it (the current one is kept when there is no change). `started` is
+    /// converted as [`Self::add_worklog`] converts it. Returns the worklog as
+    /// Jira updated it, so callers can check the restriction Jira applied.
     pub async fn update_worklog(
         &self,
         key: &str,
@@ -14680,7 +14918,7 @@ impl AtlassianClient {
         if let Some(started) = started {
             body.insert(
                 "started".to_string(),
-                serde_json::Value::String(started.to_string()),
+                serde_json::Value::String(self.worklog_started(started).await?),
             );
         }
         if let Some(adf) = comment {

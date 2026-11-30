@@ -1652,9 +1652,11 @@ pub struct WorklogAddParams {
     pub key: String,
     /// Time spent (e.g., `1h 30m`, `2d`).
     pub time_spent: String,
-    /// When the work started, in the one form Jira accepts:
-    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. `2026-04-16T09:00:00.000+0000`).
-    /// Jira rejects a bare date or a time without milliseconds and offset.
+    /// When the work started: an ISO 8601 / RFC 3339 date-time (e.g.
+    /// `2026-11-29T09:00:00+10:00`, `2026-11-29T09:00Z`) or Jira's own
+    /// `2026-11-29T09:00:00.000+1000`. A time without an offset
+    /// (`2026-11-29T09:00`) is in the user's Jira profile time zone, and a bare
+    /// date (`2026-11-29`) is the start of that day there.
     #[serde(default)]
     pub started: Option<String>,
     /// Optional comment in JFM markdown, the form `jira_worklog_list` returns.
@@ -1774,9 +1776,9 @@ pub struct WorklogUpdateParams {
     /// New time spent (e.g., `1h 30m`, `2d`). Omit to leave unchanged.
     #[serde(default)]
     pub time_spent: Option<String>,
-    /// New start time, in the one form Jira accepts:
-    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. `2026-04-16T09:00:00.000+0000`).
-    /// Omit to leave unchanged.
+    /// New start time, in the forms `jira_worklog_add` takes: an ISO 8601 /
+    /// RFC 3339 date-time, or one without an offset or a bare date in the
+    /// user's Jira profile time zone. Omit to leave unchanged.
     #[serde(default)]
     pub started: Option<String>,
     /// New comment in JFM markdown, the form `jira_worklog_list` returns. Omit to
@@ -3862,9 +3864,11 @@ impl JiraiyaServer {
     /// Tool: log time on an issue.
     #[tool(
         description = "Log time on a JIRA issue. `time_spent` accepts JIRA's duration format \
-                       (e.g., `1h 30m`, `2d`). The optional `started` takes the one form Jira \
-                       accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. \
-                       `2026-04-16T09:00:00.000+0000`). The optional `comment` is JFM \
+                       (e.g., `1h 30m`, `2d`). The optional `started` is an ISO 8601 / RFC 3339 \
+                       date-time (e.g. `2026-11-29T09:00:00+10:00`, `2026-11-29T09:00Z`, or \
+                       Jira's own `2026-11-29T09:00:00.000+1000`); one without an offset is in \
+                       the user's Jira profile time zone, and a bare date (`2026-11-29`) is the \
+                       start of that day there. The optional `comment` is JFM \
                        markdown, the form \
                        `jira_worklog_list` returns. By default Jira reduces the remaining \
                        estimate by the time logged; `adjust_estimate` changes that (`leave`, \
@@ -3910,7 +3914,7 @@ impl JiraiyaServer {
     #[tool(
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
-                       e.g. `1h 30m`), `started` (`yyyy-MM-ddTHH:mm:ss.SSS±hhmm`), `comment` \
+                       e.g. `1h 30m`), `started` (as `jira_worklog_add` takes it), `comment` \
                        (JFM markdown, the form `jira_worklog_list` returns; an empty string \
                        clears it), `visibility` \
                        ({type: role|group, value: NAME} or {type: group, identifier: \
@@ -7345,6 +7349,64 @@ mod tests {
              time_spent_seconds: 7200\n\
              started: 2026-04-16T09:00:00.000+0000\n"
         );
+    }
+
+    /// `started` is sent in Jira's form: RFC 3339 with its offset, and a time
+    /// without one in the profile's time zone (#320).
+    #[tokio::test]
+    async fn worklog_add_and_update_yaml_convert_started() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"timeZone": "Australia/Sydney"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "started": "2026-11-29T09:00:00.000+0000"
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(body_json(
+                serde_json::json!({"started": "2026-06-01T09:00:00.000+1000"}),
+            ))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let options = WorklogWriteOptions::default();
+        worklog_add_yaml(
+            &client,
+            "PROJ-1",
+            "1h",
+            Some("2026-11-29T09:00:00Z"),
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
+        worklog_update_yaml(
+            &client,
+            "PROJ-1",
+            "100",
+            None,
+            Some("2026-06-01T09:00:00"),
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
     }
 
     /// A JFM worklog comment and the ADF it is sent as.

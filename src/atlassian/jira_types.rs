@@ -2224,6 +2224,14 @@ pub(crate) struct JiraWorklogResponse {
     pub(crate) total: u32,
 }
 
+/// `GET /rest/api/3/myself`, for the time zone a worklog start time
+/// without an offset is read in.
+#[derive(Deserialize)]
+pub(crate) struct JiraProfileTimeZone {
+    #[serde(rename = "timeZone", default)]
+    pub(crate) time_zone: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct JiraWorklogEntry {
     pub(crate) id: String,
