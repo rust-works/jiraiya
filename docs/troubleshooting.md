@@ -167,7 +167,7 @@ Most commands call Cloud endpoints and send Cloud payloads. See
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
 | `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
-| `Page ... is already published`                 | `publish` publishes only a never-published draft. Publish a page's pending changes in the Confluence editor.         |
+| `Page ... is already published`                 | `publish` takes only a never-published draft. Check the page's pending changes in the editor, then publish there.   |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
