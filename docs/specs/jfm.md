@@ -124,8 +124,9 @@ space root.
 
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
-> `--instance <URL>` (when given), otherwise from the
-> `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. A write
+> `--instance <URL>` or `JIRAIYA_INSTANCE` (when given), otherwise from the
+> `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json` (see
+> [Authentication](#authentication)). A write
 > refuses a document that names an issue or page on another site. A create
 > refuses a document from another site when it would use the document's parent
 > (a Confluence `parent_id`, a JIRA `parent`), and otherwise creates it with a
@@ -1785,26 +1786,54 @@ markdown parser would otherwise reinterpret the content.
 
 ## Authentication
 
-- **Methods**:
-  - Atlassian Cloud: HTTP Basic Auth (base64-encoded `email:api_token`)
-  - Server and Data Center: a personal access token (PAT), sent as a Bearer
-    token
-- **Credential sources** (checked in order):
-  1. Environment variables
-  2. `~/.jiraiya/settings.json` `env` map (of the active profile, if any)
-- **Required keys**:
-  - `ATLASSIAN_INSTANCE_URL`
-  - Cloud: `ATLASSIAN_EMAIL` and `ATLASSIAN_API_TOKEN`
-  - Server and Data Center: `ATLASSIAN_PAT`, with no email
-- Configure only one of the two token kinds. `ATLASSIAN_API_TOKEN` and
-  `ATLASSIAN_PAT` also accept `_FILE` and `_COMMAND` forms
-- Same credentials serve both JIRA and Confluence (same Atlassian instance)
+This section summarises which site a command reads from or writes to, and
+with which credentials. [Configuration](../configuration.md) is the full
+reference.
+
+- **Methods** (one at a time):
+  - Atlassian Cloud: HTTP Basic Auth (base64-encoded `email:api_token`), from
+    `ATLASSIAN_EMAIL` and `ATLASSIAN_API_TOKEN`.
+  - Server and Data Center: a personal access token, `ATLASSIAN_PAT`, sent as
+    a Bearer token with no email. See
+    [Server and Data Center personal access tokens](../configuration.md#server-and-data-center-personal-access-tokens).
+  - If both an API token and a PAT are configured, from any source, loading
+    fails with a conflict. jiraiya never switches modes after an
+    authentication failure.
+- **Site**: `ATLASSIAN_INSTANCE_URL`, including any Server/Data Center
+  context path. `--instance <URL>` (on `jira`, `confluence` and
+  `auth status`) or `JIRAIYA_INSTANCE` overrides it. The override changes only
+  the site: the email and token still come from the sources below.
+  `JIRAIYA_INSTANCE` is read from the process environment only, not from
+  `settings.json`; for the MCP server, set it in the client's `env` block. The
+  URL is checked before any credential is sent to it; see
+  [The instance URL](../configuration.md#the-instance-url). A document's
+  frontmatter `instance` does not choose the site; see the note on `instance`
+  under [Confluence Frontmatter Fields](#confluence-frontmatter-fields).
+- **Sources** (checked in order):
+  1. The process environment.
+  2. `~/.jiraiya/settings.json`: the active profile's `env` map, or the base
+     `env` map when no profile is active.
+- **Profiles**: `--profile <name>` or `JIRAIYA_PROFILE` (the flag wins)
+  selects `profiles.<name>.env`. While a profile is active the base `env` map
+  is not consulted, so a key the profile lacks fails rather than sending a
+  base credential to the wrong site. An unknown profile is an error. The MCP
+  server takes no arguments: set `JIRAIYA_PROFILE` in the client's `env`
+  block. See [Profiles](../configuration.md#profiles).
+- **Secret companions**: `ATLASSIAN_API_TOKEN` and `ATLASSIAN_PAT` also accept
+  `<NAME>_FILE` (an absolute path to a file holding the secret) and
+  `<NAME>_COMMAND` (a command whose output is the secret). Set only one of the
+  three spellings in each place. See [Secret sources](../secret-commands.md).
+- The same credentials serve JIRA and Confluence on the same site.
+- `jiraiya auth login` writes these keys. `jiraiya auth status` checks them
+  against the site; the `atlassian_auth_status` MCP tool reports which are
+  set, and the site in use, without contacting it.
 
 ## Error Types
 
-| Error                  | Cause                                          |
-|------------------------|------------------------------------------------|
-| `CredentialsNotFound`  | Credentials missing or incomplete              |
-| `ApiRequestFailed`     | HTTP error from API (includes status + body)   |
-| `InvalidDocument`      | JFM parse error (bad YAML, missing delimiters) |
-| `ConversionError`      | ADF conversion failure                         |
+| Error                 | Cause                                                                                             |
+|-----------------------|---------------------------------------------------------------------------------------------------|
+| `CredentialsNotFound` | Credentials missing or incomplete                                                                 |
+| `CredentialsRejected` | JIRA reported a failed login (`X-Seraph-LoginReason`); Confluence answers with `ApiRequestFailed` |
+| `ApiRequestFailed`    | HTTP error from API (includes status + body)                                                      |
+| `InvalidDocument`     | JFM parse error (bad YAML, missing delimiters)                                                    |
+| `ConversionError`     | ADF conversion failure                                                                            |
