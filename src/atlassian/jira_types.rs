@@ -477,7 +477,8 @@ impl std::fmt::Display for JiraVisibilityType {
 ///
 /// Jira takes a name as `value` and an ID as `identifier`, and refuses a body
 /// that has both. For a group, `identifier` is the group ID (a group name sent
-/// there is reported as an unknown group ID); for a role it is the role name.
+/// there is reported as an unknown group ID); for a role it is the role name,
+/// so a role is only ever given by [`Name`](Self::Name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JiraVisibilityTarget {
     /// Group name or project role name, sent as `value`.
@@ -496,6 +497,28 @@ pub struct JiraVisibility {
     pub ty: JiraVisibilityType,
     /// The group or role, by name or by ID.
     pub target: JiraVisibilityTarget,
+}
+
+impl JiraVisibility {
+    /// A restriction, refusing what Jira would reject with a less clear
+    /// message: a blank name or ID, and a project role given by ID (Jira reads
+    /// a role's `identifier` as its name, so a role ID matches no role).
+    pub fn new(ty: JiraVisibilityType, target: JiraVisibilityTarget) -> anyhow::Result<Self> {
+        let (JiraVisibilityTarget::Name(text) | JiraVisibilityTarget::Id(text)) = &target;
+        if text.trim().is_empty() {
+            anyhow::bail!("the {ty} to restrict the comment to is blank");
+        }
+        if matches!(
+            (ty, &target),
+            (JiraVisibilityType::Role, JiraVisibilityTarget::Id(_))
+        ) {
+            anyhow::bail!(
+                "a project role is given by name (`--visibility-value`, MCP `visibility.value`), \
+                 not by ID; only a group can be given by ID"
+            );
+        }
+        Ok(Self { ty, target })
+    }
 }
 
 impl std::fmt::Display for JiraVisibility {

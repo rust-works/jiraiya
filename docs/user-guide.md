@@ -344,9 +344,11 @@ role a restricted comment is limited to.
 `--visibility-type role|group` restricts a comment to a project role or a group
 as it is added, or changes the restriction on `edit`. Name the role or group
 with `--visibility-value`, or give a group's ID with `--visibility-id`
-(Atlassian prefers IDs for groups, since a group can be renamed). Jira refuses
-a role you do not hold, and a group restriction when the site has turned off
-group-level comment visibility.
+(Atlassian prefers IDs for groups, since a group can be renamed; a role is
+always given by name). `comment add` prints the new comment's ID and the
+restriction Jira applied, and fails if Jira did not apply the one asked for.
+Jira refuses a role you do not hold, and a group restriction when the site has
+turned off group-level comment visibility.
 
 ### Deleting issues
 
