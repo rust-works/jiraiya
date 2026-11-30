@@ -543,9 +543,10 @@ jiraiya jira notify PROJ-123 note.md --subject "Heads up" --to watchers --dry-ru
 ```
 
 `jira notify` emails people about an issue without adding a comment, as
-Jira's "share" does. The body is JFM, read from the file or standard input: it
-is sent as text, as written, and as HTML rendered from it. An empty body sends
-only the subject. Name at least one recipient: `--to` takes any of `reporter`,
+Jira's "share" does. The body is JFM, read from the file or from piped
+standard input (`-` reads standard input even from a terminal): it is sent as
+text, as written, and as HTML rendered from it. An empty body, or no file from
+a terminal, sends only the subject. Name at least one recipient: `--to` takes any of `reporter`,
 `assignee`, `watchers` and `voters` (comma-separated), `--user` an account ID
 (find one with `jira user search`) and `--group` a group name; both repeat.
 A `--user` that is not an account ID is refused before anything is sent.

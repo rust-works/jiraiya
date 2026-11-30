@@ -2964,7 +2964,7 @@ Usage: notify [OPTIONS] --subject <SUBJECT> <KEY> [FILE]
 
 Arguments:
   <KEY>   Issue key (e.g., "PROJ-123")
-  [FILE]  JFM file holding the body (reads from stdin if omitted or "-"; an empty body sends only the subject)
+  [FILE]  JFM file holding the body. Omitted, the body is read from piped stdin, or is empty when stdin is a terminal; "-" always reads stdin. An empty body sends only the subject
 
 Options:
       --subject <SUBJECT>  The email's subject

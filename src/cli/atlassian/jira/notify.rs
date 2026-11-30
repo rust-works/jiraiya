@@ -1,6 +1,6 @@
 //! CLI command for sending a JIRA issue notification.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -16,8 +16,9 @@ pub struct NotifyCommand {
     /// Issue key (e.g., "PROJ-123").
     pub key: String,
 
-    /// JFM file holding the body (reads from stdin if omitted or "-"; an
-    /// empty body sends only the subject).
+    /// JFM file holding the body. Omitted, the body is read from piped
+    /// stdin, or is empty when stdin is a terminal; "-" always reads stdin.
+    /// An empty body sends only the subject.
     pub file: Option<String>,
 
     /// The email's subject.
@@ -45,7 +46,11 @@ pub struct NotifyCommand {
 impl NotifyCommand {
     /// Sends the notification.
     pub async fn execute(self) -> Result<()> {
-        let input = read_input(self.file.as_deref())?;
+        let input = if reads_no_body(self.file.as_deref(), io::stdin().is_terminal()) {
+            String::new()
+        } else {
+            read_input(self.file.as_deref())?
+        };
         let notification = self.notification(&input)?;
         let (client, _instance_url) = create_client()?;
         run_notify(
@@ -63,6 +68,13 @@ impl NotifyCommand {
         let to = NotifyRecipients::new(&self.to, &self.users, &self.groups);
         JiraNotification::from_jfm(&self.subject, input, to)
     }
+}
+
+/// Whether the body is empty without reading anything: no FILE was given and
+/// stdin is a terminal, where reading would wait for input that a
+/// subject-only notification does not need.
+fn reads_no_body(file: Option<&str>, stdin_is_terminal: bool) -> bool {
+    file.is_none() && stdin_is_terminal
 }
 
 /// Sends `notification` about `key`, or with `dry_run` shows the request,
@@ -224,6 +236,14 @@ mod tests {
             "{err:#}"
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_terminal_without_a_file_gives_an_empty_body() {
+        assert!(reads_no_body(None, true));
+        assert!(!reads_no_body(None, false));
+        assert!(!reads_no_body(Some("-"), true));
+        assert!(!reads_no_body(Some("body.md"), true));
     }
 
     #[test]

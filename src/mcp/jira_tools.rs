@@ -1288,7 +1288,7 @@ pub(crate) async fn watcher_remove_yaml(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Vote tools
+// Notification tools
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Parameters for the `jira_notify` tool.
@@ -1334,6 +1334,10 @@ pub(crate) async fn notify_yaml(client: &AtlassianClient, params: &NotifyParams)
     serde_norway::to_string(&NotifySent::new(&params.key, &notification))
         .context("Failed to serialize the notification report as YAML")
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Vote tools
+// ─────────────────────────────────────────────────────────────────────────
 
 /// Parameters for the `jira_vote_list` and `jira_vote_add` tools.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
