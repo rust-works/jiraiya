@@ -13,14 +13,17 @@ use crate::cli::atlassian::helpers::create_client;
 #[derive(Parser)]
 pub struct SearchCommand {
     /// Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'").
-    #[arg(long)]
+    /// Cannot be combined with the filter flags.
+    #[arg(long, conflicts_with_all = ["space", "title"])]
     pub cql: Option<String>,
 
     /// Filter by space key.
     #[arg(long)]
     pub space: Option<String>,
 
-    /// Filter by title (substring match).
+    /// Filter by words in the title. Confluence's `title ~` text search
+    /// matches whole words, not parts of words; for a prefix use --cql with
+    /// a wildcard (e.g. `title ~ "chil*"`).
     #[arg(long)]
     pub title: Option<String>,
 
@@ -43,27 +46,57 @@ impl SearchCommand {
 
     /// Builds a CQL query from the provided flags, or returns the raw `--cql` value.
     fn build_cql(&self) -> Result<String> {
-        if let Some(ref cql) = self.cql {
-            return Ok(cql.clone());
-        }
-
-        let mut clauses = vec!["type = \"page\"".to_string()];
-
-        if let Some(ref space) = self.space {
-            clauses.push(format!("space = {}", cql_literal(space)));
-        }
-        if let Some(ref title) = self.title {
-            clauses.push(format!("title ~ {}", cql_literal(title)));
-        }
-
-        if clauses.len() == 1 && self.space.is_none() && self.title.is_none() {
-            anyhow::bail!(
+        build_cql_from_filters(
+            self.cql.as_deref(),
+            self.space.as_deref(),
+            self.title.as_deref(),
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
                 "Provide --cql for a raw query, or at least one filter flag (--space, --title)"
+            )
+        })
+    }
+}
+
+/// Assembles a CQL query from a raw query or convenience filters.
+///
+/// Returns the raw `cql` verbatim when present; otherwise ANDs a page-type
+/// clause with the `space`/`title` clauses, each value quoted as a CQL
+/// literal. Returns `None` when neither a raw query nor any filter is
+/// supplied, leaving the "nothing provided" error to the caller — the CLI and
+/// the MCP `confluence_search` tool word it differently. Shared so both
+/// surfaces build identical CQL from the same inputs.
+///
+/// A raw query together with a filter is an error: the filters would
+/// otherwise be dropped without a word, and adding them to arbitrary CQL
+/// (which may end in `ORDER BY`) is not safe.
+pub(crate) fn build_cql_from_filters(
+    cql: Option<&str>,
+    space: Option<&str>,
+    title: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(cql) = cql {
+        if space.is_some() || title.is_some() {
+            anyhow::bail!(
+                "a raw CQL query cannot be combined with the space or title filters; \
+                 put those conditions in the query"
             );
         }
-
-        Ok(clauses.join(" AND "))
+        return Ok(Some(cql.to_string()));
     }
+    if space.is_none() && title.is_none() {
+        return Ok(None);
+    }
+
+    let mut clauses = vec!["type = \"page\"".to_string()];
+    if let Some(space) = space {
+        clauses.push(format!("space = {}", cql_literal(space)));
+    }
+    if let Some(title) = title {
+        clauses.push(format!("title ~ {}", cql_literal(title)));
+    }
+    Ok(Some(clauses.join(" AND ")))
 }
 
 /// Searches Confluence pages and displays results.
@@ -229,15 +262,28 @@ mod tests {
     }
 
     #[test]
-    fn build_cql_raw_overrides_flags() {
-        let cmd = SearchCommand {
-            cql: Some("title = \"override\"".to_string()),
-            space: Some("ENG".to_string()),
-            title: Some("ignored".to_string()),
-            limit: 25,
-            output: OutputFormat::Table,
-        };
-        assert_eq!(cmd.build_cql().unwrap(), "title = \"override\"");
+    fn raw_cql_with_a_filter_is_refused() {
+        // Issue #195: the filters were dropped without a word.
+        for (space, title) in [
+            (Some("ENG"), None),
+            (None, Some("auth")),
+            (Some("ENG"), Some("auth")),
+        ] {
+            let err = build_cql_from_filters(Some("type = page ORDER BY title"), space, title)
+                .unwrap_err();
+            assert!(err.to_string().contains("cannot be combined"), "{err}");
+        }
+
+        for flag in ["--space", "--title"] {
+            let parsed = SearchCommand::try_parse_from(["search", "--cql", "x", flag, "y"]);
+            let err = parsed.err().expect("clap should reject the combination");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn build_cql_from_filters_without_input_is_none() {
+        assert_eq!(build_cql_from_filters(None, None, None).unwrap(), None);
     }
 
     // ── print_search_results ───────────────────────────────────────

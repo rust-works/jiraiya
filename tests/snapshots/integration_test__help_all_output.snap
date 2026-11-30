@@ -883,9 +883,9 @@ Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
 Usage: search [OPTIONS]
 
 Options:
-      --cql <CQL>        Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'")
+      --cql <CQL>        Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'"). Cannot be combined with the filter flags
       --space <SPACE>    Filter by space key
-      --title <TITLE>    Filter by title (substring match)
+      --title <TITLE>    Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; for a prefix use --cql with a wildcard (e.g. `title ~ "chil*"`)
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')

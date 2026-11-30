@@ -86,8 +86,21 @@ pub struct ConfluenceReadParams {
 /// Parameters for the `confluence_search` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceSearchParams {
-    /// Confluence CQL query (e.g., `space = ENG AND title ~ "architecture"`).
-    pub cql: String,
+    /// Raw Confluence CQL query (e.g., `space = ENG AND title ~ "architecture"`).
+    /// When provided it is used verbatim, and the convenience filters below
+    /// must be left out. Optional — supply either `cql` or at least one filter.
+    #[serde(default)]
+    pub cql: Option<String>,
+    /// Convenience filter: space key. ANDed with `title` (and a page-type
+    /// clause) when `cql` is not provided.
+    #[serde(default)]
+    pub space: Option<String>,
+    /// Convenience filter: words in the page title, matched by Confluence's
+    /// `title ~` text search — whole words, not parts of words. For a prefix
+    /// use `cql` with a wildcard (e.g. `title ~ "chil*"`). ANDed with `space`
+    /// when `cql` is not provided.
+    #[serde(default)]
+    pub title: Option<String>,
     /// Maximum number of results. Defaults to 20.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -1869,17 +1882,36 @@ impl JiraiyaServer {
     /// Tool: search Confluence pages by CQL.
     #[tool(
         description = "Search Confluence pages using CQL (Confluence Query Language), e.g. \
-                       `space = ENG AND title ~ \"architecture\"`. Returns YAML with matching page IDs, \
-                       titles, and space keys — feed an ID into `confluence_read` for the body. \
-                       Use `confluence_children`/`confluence_space_pages` instead when you want to \
+                       `space = ENG AND title ~ \"architecture\"`. Provide either a raw `cql` \
+                       string, or the convenience filters `space` / `title` (ANDed together, \
+                       pages only, and not combinable with `cql`) — one of the two is required. \
+                       `title` is Confluence's word search: it matches whole words, not parts of \
+                       words; for a prefix use `cql` with a wildcard (`title ~ \"chil*\"`). \
+                       Returns YAML with matching page IDs, titles, and space keys — feed an ID \
+                       into `confluence_read` for the body. Use \
+                       `confluence_children`/`confluence_space_pages` instead when you want to \
                        enumerate a known page tree or space rather than query by text. \
-                       Mirrors `jiraiya confluence search --cql`."
+                       Mirrors `jiraiya confluence search`."
     )]
     pub async fn confluence_search(
         &self,
         Parameters(params): Parameters<ConfluenceSearchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let yaml = run_confluence_search(&params.cql, params.limit.unwrap_or(20))
+        // Reuse the CLI's CQL builder so both surfaces assemble identical
+        // queries from a raw `cql` or the space/title filters.
+        let cql = crate::cli::atlassian::confluence::search::build_cql_from_filters(
+            params.cql.as_deref(),
+            params.space.as_deref(),
+            params.title.as_deref(),
+        )
+        .map_err(|err| McpError::invalid_params(err.to_string(), None))?
+        .ok_or_else(|| {
+            McpError::invalid_params(
+                "Provide a raw `cql` query, or at least one filter (`space`, `title`)".to_string(),
+                None,
+            )
+        })?;
+        let yaml = run_confluence_search(&cql, params.limit.unwrap_or(20))
             .await
             .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -5061,12 +5093,78 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_search(Parameters(ConfluenceSearchParams {
-                cql: "type = page".to_string(),
+                cql: Some("type = page".to_string()),
+                space: None,
+                title: None,
                 limit: None,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_search_handler_builds_cql_from_filters() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::query_param(
+                "cql",
+                r#"type = "page" AND space = "ENG" AND title ~ "auth""#,
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [], "totalSize": 0})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let server = make_server();
+        let result = server
+            .confluence_search(Parameters(ConfluenceSearchParams {
+                cql: None,
+                space: Some("ENG".to_string()),
+                title: Some("auth".to_string()),
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_search_handler_rejects_cql_with_filters_or_no_input() {
+        // Issue #195: `cql` with `space`/`title` must not drop the filters
+        // silently. Rejected before any request: no server is configured.
+        let _lock = env_lock();
+        clear_env();
+        let server = make_server();
+        let cases = [
+            (Some("type = page"), Some("ENG"), None, "cannot be combined"),
+            (
+                Some("type = page"),
+                None,
+                Some("auth"),
+                "cannot be combined",
+            ),
+            (None, None, None, "Provide a raw `cql` query"),
+        ];
+        for (cql, space, title, message) in cases {
+            let err = server
+                .confluence_search(Parameters(ConfluenceSearchParams {
+                    cql: cql.map(str::to_string),
+                    space: space.map(str::to_string),
+                    title: title.map(str::to_string),
+                    limit: None,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains(message), "{}", err.message);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5103,7 +5201,9 @@ mod tests {
         let server = make_server();
         let result = server
             .confluence_search(Parameters(ConfluenceSearchParams {
-                cql: "type = page".to_string(),
+                cql: Some("type = page".to_string()),
+                space: None,
+                title: None,
                 limit: Some(5),
             }))
             .await;
