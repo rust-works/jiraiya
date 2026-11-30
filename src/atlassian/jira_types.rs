@@ -2716,6 +2716,10 @@ pub(crate) struct JiraExpandedChangelogIssue {
 pub(crate) struct JiraExpandedChangelog {
     #[serde(default)]
     pub(crate) histories: Vec<JiraChangelogEntryResponse>,
+    /// How many entries the issue's history has, which may be more than
+    /// `histories` holds when the site caps the expansion.
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
 }
 
 #[derive(Deserialize)]

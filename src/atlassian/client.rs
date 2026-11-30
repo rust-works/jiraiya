@@ -14139,6 +14139,37 @@ impl AtlassianClient {
         .map_err(|error| transport_error(error, "DELETE"))
     }
 
+    /// Sends an authenticated PUT (with an empty JSON object) or DELETE
+    /// carrying `X-Atlassian-Token: no-check`, the XSRF opt-out Atlassian's
+    /// internal REST resources may ask for, and returns the raw response.
+    pub(crate) async fn put_or_delete_no_check(
+        &self,
+        put: bool,
+        url: &str,
+    ) -> Result<reqwest::Response> {
+        let (method, name) = if put {
+            (Method::PUT, "PUT")
+        } else {
+            (Method::DELETE, "DELETE")
+        };
+        send_with_retry(
+            || {
+                let request = self
+                    .request(method.clone(), url)
+                    .header("X-Atlassian-Token", "no-check");
+                if put {
+                    request.json(&serde_json::json!({}))
+                } else {
+                    request
+                }
+            },
+            Self::log_capture(),
+            |attempt| self.log_request(name, url, attempt),
+        )
+        .await
+        .map_err(|error| transport_error(error, name))
+    }
+
     /// Sends an authenticated POST request with a multipart body and returns the raw response.
     ///
     /// A streamed multipart body cannot be replayed, so `build_form` is called
@@ -18270,10 +18301,20 @@ impl AtlassianClient {
                 "Failed to parse changelog response",
             )
             .await?;
-            return Ok(issue
-                .changelog
-                .map(|c| c.histories)
-                .unwrap_or_default()
+            let Some(changelog) = issue.changelog else {
+                return Ok(Vec::new());
+            };
+            let returned = changelog.histories.len();
+            if let Some(total) = changelog.total {
+                if total as usize > returned && effective_limit as usize > returned {
+                    tracing::warn!(
+                        "Jira returned {returned} of the {total} changelog entries of {key}, and \
+                         Server and Data Center cannot page them; the rest are not shown"
+                    );
+                }
+            }
+            return Ok(changelog
+                .histories
                 .into_iter()
                 .take(effective_limit as usize)
                 .map(changelog_entry)
@@ -19742,6 +19783,52 @@ mod server_dc_tests {
         let entries = pat(&server).get_changelog("PROJ-1", 2).await.unwrap();
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["10000", "10001"]);
+    }
+
+    /// A history cut short by the site is shown with a warning. The test is
+    /// synchronous so the warning can be captured on this thread.
+    #[test]
+    fn changelog_warns_when_jira_returns_part_of_the_history() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            let mut issue = changelog_issue();
+            issue["changelog"]["total"] = serde_json::json!(5);
+            changelog_request()
+                .respond_with(ResponseTemplate::new(200).set_body_json(issue))
+                .expect(3)
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = pat(&server);
+        let read = |limit: u32| {
+            let mut count = 0;
+            let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+                count = runtime
+                    .block_on(client.get_changelog("PROJ-1", limit))
+                    .unwrap()
+                    .len();
+            });
+            (count, logs)
+        };
+
+        let (count, logs) = read(0);
+        assert_eq!(count, 3);
+        assert!(
+            logs.contains("Jira returned 3 of the 5 changelog entries of PROJ-1"),
+            "{logs}"
+        );
+        let (count, logs) = read(4);
+        assert_eq!(count, 3);
+        assert!(logs.contains("3 of the 5"), "{logs}");
+        // A limit the returned entries already meet loses nothing.
+        let (count, logs) = read(3);
+        assert_eq!(count, 3);
+        assert!(logs.is_empty(), "{logs}");
     }
 
     #[tokio::test]
