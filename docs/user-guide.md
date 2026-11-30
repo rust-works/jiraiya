@@ -388,6 +388,8 @@ jiraiya jira transition execute PROJ-123 "In Progress"   # name, any case
 jiraiya jira transition execute PROJ-123 21              # or ID
 jiraiya jira transition execute PROJ-123 Done \
   --resolution Done --set-field "Severity=High" --comment "Released in 1.4"
+jiraiya jira transition execute PROJ-123 Done --comment "Internal note" \
+  --visibility-type role --visibility-value Administrators
 ```
 
 `--resolution` and `--set-field` are resolved against the transition's screen,
@@ -399,7 +401,15 @@ cannot set fields or a resolution: set them with `jira write --set-field` before
 or after the transition.
 `--comment` takes JFM Markdown. It travels with the transition when the screen
 accepts a comment, which satisfies a screen that requires one; otherwise it is
-added as a separate comment after the transition.
+added as a separate comment after the transition, and the output names it.
+The [comment visibility flags](#comments) (`--visibility-type` with
+`--visibility-value` or `--visibility-id`) restrict that comment on either path,
+and the output reports the restriction Jira applied. Jira's answer to a
+transition does not include its comment, so a restricted comment that travelled
+with the transition is looked up among the issue's newest comments afterwards
+(one by you, with the same text, newer than the newest before). A restriction
+Jira dropped or changed, or a comment that cannot be found, is an error that says
+the issue was transitioned.
 
 ### Comments
 
