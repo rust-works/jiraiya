@@ -860,7 +860,7 @@ async fn download_page(
                     return false;
                 }
                 stats.clobbered.fetch_add(1, Ordering::Relaxed);
-                let backup_path = config.backup_dir.join(relative_path);
+                let backup_path = join_portable(&config.backup_dir, relative_path);
                 log_entries.lock().await.push(LogEntry {
                     action: "clobbered".to_string(),
                     id: id.to_string(),
@@ -1142,7 +1142,7 @@ fn unused_backup_dir(backups: &Path, timestamp: &str) -> PathBuf {
 
 /// Backs up a file before overwriting it.
 async fn backup_file(source: &Path, backup_dir: &Path, relative_path: &str) -> Result<()> {
-    let dest = backup_dir.join(relative_path);
+    let dest = join_portable(backup_dir, relative_path);
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1164,6 +1164,14 @@ async fn backup_file(source: &Path, backup_dir: &Path, relative_path: &str) -> R
 /// there.
 fn portable_path(path: &str) -> String {
     path.replace('\\', "/")
+}
+
+/// `base` joined with each `/`-separated part of `portable`, so that the path
+/// is shown with the platform's separator throughout.
+fn join_portable(base: &Path, portable: &str) -> PathBuf {
+    portable
+        .split('/')
+        .fold(base.to_path_buf(), |path, part| path.join(part))
 }
 
 /// The manifest in `output_dir`, or `None` if there is no readable one.
@@ -1476,6 +1484,19 @@ mod tests {
         // A path joined with the platform's separator, `\` on Windows.
         let joined = Path::new("1-a").join("2-b").join("index.md");
         assert_eq!(portable_path(&joined.to_string_lossy()), "1-a/2-b/index.md");
+    }
+
+    #[test]
+    fn join_portable_joins_each_part() {
+        let base = Path::new("out");
+        assert_eq!(
+            join_portable(base, "1-a/2-b/index.md"),
+            base.join("1-a").join("2-b").join("index.md")
+        );
+        assert_eq!(
+            join_portable(base, "manifest.json"),
+            base.join("manifest.json")
+        );
     }
 
     #[test]
