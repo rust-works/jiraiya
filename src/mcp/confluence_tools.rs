@@ -2597,7 +2597,13 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let text = (async {
             let (client, _url) = create_client()?;
-            publish_text(&ConfluenceApi::new(client), &params.id, params.dry_run).await
+            publish_text(
+                &ConfluenceApi::new(client),
+                ConfluenceContentType::Page,
+                &params.id,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -2636,9 +2642,14 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceRestoreParams>,
     ) -> Result<CallToolResult, McpError> {
         let text = (async {
-            check_restore_params(&params)?;
+            check_restore_params(ConfluenceContentType::Page, &params)?;
             let (client, _url) = create_client()?;
-            restore_text(&ConfluenceApi::new(client), &params).await
+            restore_text(
+                &ConfluenceApi::new(client),
+                ConfluenceContentType::Page,
+                &params,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -4745,15 +4756,7 @@ fn delete_dry_run_yaml(
     id: &str,
     removal: ContentRemoval,
 ) -> Result<String> {
-    let what = match content_type {
-        ConfluenceContentType::Page => "page ID",
-        ConfluenceContentType::BlogPost => "blog post ID",
-    };
-    let path = format!(
-        "/wiki/api/v2/{}/{}",
-        content_type.collection(),
-        path_segment(what, id)?
-    );
+    let path = content_path(content_type, id)?;
     let preview = DeleteDryRun {
         dry_run: true,
         outcome: format!(
@@ -4822,71 +4825,115 @@ pub(super) async fn delete_or_discard(
     }
 }
 
-/// `/wiki/api/v2/pages/{id}`, the path a page update is sent to.
-fn page_path(id: &str) -> Result<String> {
+/// `/wiki/api/v2/{pages|blogposts}/{id}`, the path an update or delete of a
+/// page or blog post is sent to.
+fn content_path(content_type: ConfluenceContentType, id: &str) -> Result<String> {
+    let what = match content_type {
+        ConfluenceContentType::Page => "page ID",
+        ConfluenceContentType::BlogPost => "blog post ID",
+    };
     Ok(format!(
-        "/wiki/api/v2/pages/{}",
-        path_segment("page ID", id)?
+        "/wiki/api/v2/{}/{}",
+        content_type.collection(),
+        path_segment(what, id)?
     ))
 }
 
-/// Publishes draft `id`, or on a dry run returns the request that would.
-async fn publish_text(api: &ConfluenceApi, id: &str, dry_run: bool) -> Result<String> {
-    let update = api.plan_publish(id).await?;
+/// `warning:` lines for `warnings`, to start a tool's text.
+fn warning_lines<'a>(warnings: impl IntoIterator<Item = &'a String>) -> String {
+    let mut lines = String::new();
+    for warning in warnings {
+        lines.push_str("warning: ");
+        lines.push_str(warning);
+        lines.push('\n');
+    }
+    lines
+}
+
+/// Publishes draft `id`, a page or blog post, or on a dry run returns the
+/// request that would.
+pub(super) async fn publish_text(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    dry_run: bool,
+) -> Result<String> {
+    let update = api.plan_publish_of(content_type, id).await?;
+    let warnings = warning_lines(&update.unchecked);
     if dry_run {
-        return dry_run_request_yaml("PUT", page_path(id)?, Some(update.request_json()));
+        return dry_run_request_yaml(
+            "PUT",
+            content_path(content_type, id)?,
+            Some(update.request_json()),
+        )
+        .map(|preview| warnings + &preview);
     }
     api.send_page_update(&update).await?;
     Ok(format!(
-        "Published page {id} ({}) as version {}.",
+        "{warnings}Published {content_type} {id} ({}) as version {}.",
         update.title, update.version
     ))
 }
 
 /// Refuses the options of a version restore when no version is given.
-fn check_restore_params(params: &ConfluenceRestoreParams) -> Result<()> {
+pub(super) fn check_restore_params(
+    content_type: ConfluenceContentType,
+    params: &ConfluenceRestoreParams,
+) -> Result<()> {
     if params.version.is_none()
         && (params.message.is_some() || params.restore_title || params.detach_comments)
     {
         anyhow::bail!(
             "`message`, `restore_title` and `detach_comments` apply only to restoring a \
-             `version`; without one, the page is restored from the trash"
+             `version`; without one, the {content_type} is restored from the trash"
         );
     }
     Ok(())
 }
 
-/// Restores a page from the trash, or an earlier version of it, or on a dry
-/// run returns the request that would.
-async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> Result<String> {
-    check_restore_params(params)?;
+/// Restores a page or blog post from the trash, or an earlier version of
+/// it, or on a dry run returns the request that would.
+pub(super) async fn restore_text(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    params: &ConfluenceRestoreParams,
+) -> Result<String> {
+    check_restore_params(content_type, params)?;
     let id = params.id.as_str();
     let Some(version) = params.version else {
-        let update = api.plan_trash_restore(id).await?;
+        let update = api.plan_trash_restore_of(content_type, id).await?;
+        let warnings = warning_lines(&update.unchecked);
         if params.dry_run {
-            return dry_run_request_yaml("PUT", page_path(id)?, Some(update.request_json()));
+            return dry_run_request_yaml(
+                "PUT",
+                content_path(content_type, id)?,
+                Some(update.request_json()),
+            )
+            .map(|preview| warnings + &preview);
         }
         api.send_page_update(&update).await?;
         return Ok(format!(
-            "Restored page {id} ({}) from the trash.",
+            "{warnings}Restored {content_type} {id} ({}) from the trash.",
             update.title
         ));
     };
 
     let restore = api
-        .plan_version_restore(id, version, params.message.as_deref(), params.restore_title)
+        .plan_version_restore_of(
+            content_type,
+            id,
+            version,
+            params.message.as_deref(),
+            params.restore_title,
+        )
         .await?;
     let on_detach = if params.detach_comments {
         OnDetach::Allow
     } else {
         OnDetach::Refuse(Some("set `detach_comments: true`"))
     };
-    let mut warnings = String::new();
-    for warning in check_restore_anchors(api, &restore, on_detach).await? {
-        warnings.push_str("warning: ");
-        warnings.push_str(&warning);
-        warnings.push('\n');
-    }
+    let anchors = check_restore_anchors(api, &restore, on_detach).await?;
+    let warnings = warning_lines(restore.unchecked.iter().chain(&anchors));
     if params.dry_run {
         // The request names only the version, not the title it brings back.
         // A JSON string is a YAML double-quoted scalar.
@@ -4909,7 +4956,7 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
         .map(|title| format!(" and its title {title:?}"))
         .unwrap_or_default();
     Ok(format!(
-        "{warnings}Restored version {version}{title} of page {id} as version {made}."
+        "{warnings}Restored version {version}{title} of {content_type} {id} as version {made}."
     ))
 }
 
@@ -12416,9 +12463,14 @@ mod tests {
     #[tokio::test]
     async fn publish_text_publishes_the_draft() {
         let server = lifecycle_server("draft").await;
-        let text = publish_text(&phase2d_mock_api(&server), "12345", false)
-            .await
-            .unwrap();
+        let text = publish_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(text, "Published page 12345 (Plan) as version 1.");
         let puts = received_with(&server, "PUT").await;
         let body: serde_json::Value = puts[0].body_json().unwrap();
@@ -12430,9 +12482,14 @@ mod tests {
     #[tokio::test]
     async fn publish_text_dry_run_returns_the_request() {
         let server = lifecycle_server("draft").await;
-        let yaml = publish_text(&phase2d_mock_api(&server), "12345", true)
-            .await
-            .unwrap();
+        let yaml = publish_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            true,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("dry_run: true"), "{yaml}");
         assert!(yaml.contains("method: PUT"), "{yaml}");
         assert!(yaml.contains("path: /wiki/api/v2/pages/12345"), "{yaml}");
@@ -12447,18 +12504,27 @@ mod tests {
         let drafts = lifecycle_server_with("draft", holders.clone()).await;
         let trashed = lifecycle_server_with("trashed", holders).await;
         for dry_run in [true, false] {
-            let error = publish_text(&phase2d_mock_api(&drafts), "12345", dry_run)
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = publish_text(
+                &phase2d_mock_api(&drafts),
+                ConfluenceContentType::Page,
+                "12345",
+                dry_run,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.starts_with("Page 12345 was not published: its title \"Plan\" is taken"),
                 "{error}"
             );
-            let error = restore_text(&phase2d_mock_api(&trashed), &restore_params(None, dry_run))
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = restore_text(
+                &phase2d_mock_api(&trashed),
+                ConfluenceContentType::Page,
+                &restore_params(None, dry_run),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.starts_with(
                     "Page 12345 was not restored from the trash: its title \"Plan\" is taken"
@@ -12502,9 +12568,14 @@ mod tests {
     #[tokio::test]
     async fn publish_text_refuses_a_published_page() {
         let server = lifecycle_server("current").await;
-        let error = publish_text(&phase2d_mock_api(&server), "12345", false)
-            .await
-            .unwrap_err();
+        let error = publish_text(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("already published"), "{error}");
         assert!(received_with(&server, "PUT").await.is_empty());
     }
@@ -12513,15 +12584,23 @@ mod tests {
     async fn restore_text_restores_a_trashed_page() {
         let server = lifecycle_server("trashed").await;
         let api = phase2d_mock_api(&server);
-        let preview = restore_text(&api, &restore_params(None, true))
-            .await
-            .unwrap();
+        let preview = restore_text(
+            &api,
+            ConfluenceContentType::Page,
+            &restore_params(None, true),
+        )
+        .await
+        .unwrap();
         assert!(preview.contains("method: PUT"), "{preview}");
         assert!(received_with(&server, "PUT").await.is_empty());
 
-        let text = restore_text(&api, &restore_params(None, false))
-            .await
-            .unwrap();
+        let text = restore_text(
+            &api,
+            ConfluenceContentType::Page,
+            &restore_params(None, false),
+        )
+        .await
+        .unwrap();
         assert_eq!(text, "Restored page 12345 (Plan) from the trash.");
         let body: serde_json::Value = received_with(&server, "PUT").await[0].body_json().unwrap();
         assert_eq!(body["status"], "current");
@@ -12535,7 +12614,9 @@ mod tests {
         let mut params = restore_params(Some(2), true);
         params.message = Some("Back".to_string());
         params.restore_title = true;
-        let preview = restore_text(&api, &params).await.unwrap();
+        let preview = restore_text(&api, ConfluenceContentType::Page, &params)
+            .await
+            .unwrap();
         assert!(preview.contains("method: POST"), "{preview}");
         assert!(
             preview.contains("path: /wiki/rest/api/content/12345/version"),
@@ -12551,7 +12632,9 @@ mod tests {
         assert!(received_with(&server, "POST").await.is_empty());
 
         params.dry_run = false;
-        let text = restore_text(&api, &params).await.unwrap();
+        let text = restore_text(&api, ConfluenceContentType::Page, &params)
+            .await
+            .unwrap();
         assert_eq!(
             text,
             "Restored version 2 and its title \"Plan\" of page 12345 as version 4."
@@ -12589,7 +12672,10 @@ mod tests {
             let api = phase2d_mock_api(&server);
             let mut params = restore_params(Some(2), dry_run);
             params.restore_title = true;
-            let error = restore_text(&api, &params).await.unwrap_err().to_string();
+            let error = restore_text(&api, ConfluenceContentType::Page, &params)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(
                 error.starts_with(
                     "Version 2 of page 12345 was not restored: its title \"Old\" is taken in \
@@ -12605,18 +12691,18 @@ mod tests {
     fn version_options_need_a_version() {
         let mut params = restore_params(None, false);
         params.restore_title = true;
-        assert!(check_restore_params(&params).is_err());
+        assert!(check_restore_params(ConfluenceContentType::Page, &params).is_err());
         params.restore_title = false;
         params.message = Some("m".to_string());
-        assert!(check_restore_params(&params).is_err());
+        assert!(check_restore_params(ConfluenceContentType::Page, &params).is_err());
         params.message = None;
         params.detach_comments = true;
-        assert!(check_restore_params(&params)
+        assert!(check_restore_params(ConfluenceContentType::Page, &params)
             .unwrap_err()
             .to_string()
             .contains("`detach_comments`"));
         params.version = Some(1);
-        check_restore_params(&params).unwrap();
+        check_restore_params(ConfluenceContentType::Page, &params).unwrap();
     }
 
     /// [`lifecycle_server`] for a current page whose body has open inline
@@ -12684,10 +12770,14 @@ mod tests {
         for dry_run in [true, false] {
             let server = commented_lifecycle_server().await;
             let api = phase2d_mock_api(&server);
-            let error = restore_text(&api, &restore_params(Some(2), dry_run))
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = restore_text(
+                &api,
+                ConfluenceContentType::Page,
+                &restore_params(Some(2), dry_run),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.starts_with(
                     "Refusing to restore version 2 of page 12345: its body lacks the highlight \
@@ -12712,13 +12802,17 @@ mod tests {
         let warning = "warning: detaching 1 open inline comment from the text of page 12345 \
                        (comment 101 on \"pending\"); `comment reanchor` attaches one to text \
                        again\n";
-        let preview = restore_text(&api, &params).await.unwrap();
+        let preview = restore_text(&api, ConfluenceContentType::Page, &params)
+            .await
+            .unwrap();
         assert!(preview.starts_with(warning), "{preview}");
         assert!(preview.contains("versionNumber: 2"), "{preview}");
         assert!(received_with(&server, "POST").await.is_empty());
 
         params.dry_run = false;
-        let text = restore_text(&api, &params).await.unwrap();
+        let text = restore_text(&api, ConfluenceContentType::Page, &params)
+            .await
+            .unwrap();
         assert_eq!(
             text,
             format!("{warning}Restored version 2 of page 12345 as version 4.")

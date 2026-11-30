@@ -19,8 +19,9 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    create_content, delete_or_discard, parse_format, read_content, write_content,
-    ConfluenceCreateParams, DeleteOptions, WriteOptions,
+    check_restore_params, create_content, delete_or_discard, parse_format, publish_text,
+    read_content, restore_text, write_content, ConfluenceCreateParams, ConfluenceRestoreParams,
+    DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
@@ -208,6 +209,60 @@ pub struct ConfluenceBlogDeleteParams {
     /// delete would be refused. Does not need `confirm`. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_blog_publish` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogPublishParams {
+    /// Confluence blog post ID.
+    pub id: String,
+    /// return the would-be request (method, path, body) without publishing
+    /// the blog post. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_blog_restore` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceBlogRestoreParams {
+    /// Confluence blog post ID.
+    pub id: String,
+    /// Restores this earlier version of a published blog post, as a new
+    /// version. Omit it to restore the blog post from the trash instead.
+    #[serde(default)]
+    pub version: Option<u32>,
+    /// The message of the new version that restoring `version` makes.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Also restores the title the version had (with `version`). Refused
+    /// when another blog post of the space published on the same date holds
+    /// that title now. Defaults to `false`, which keeps the current title.
+    #[serde(default)]
+    pub restore_title: bool,
+    /// Restores a `version` that lacks the highlight of open inline comments
+    /// the current body has, detaching them from the text: they stay open but
+    /// highlight nothing. Without it such a restore is refused, dry run
+    /// included. Defaults to `false`.
+    #[serde(default)]
+    pub detach_comments: bool,
+    /// return the would-be request (method, path, body) without restoring
+    /// anything, after the checks the restore makes, inline comments
+    /// included. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl From<ConfluenceBlogRestoreParams> for ConfluenceRestoreParams {
+    fn from(params: ConfluenceBlogRestoreParams) -> Self {
+        Self {
+            id: params.id,
+            version: params.version,
+            message: params.message,
+            restore_title: params.restore_title,
+            detach_comments: params.detach_comments,
+            dry_run: params.dry_run,
+        }
+    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -485,6 +540,95 @@ impl JiraiyaServer {
                 dry_run: params.dry_run,
             },
         )
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+
+    /// Tool: publish a draft blog post.
+    #[tool(
+        description = "Publish a Confluence draft blog post that has never been published (one \
+                       created with `status: draft`) as version 1. `confluence_blog_write` never \
+                       publishes: it updates a draft as a draft. A published blog post is \
+                       refused: its unpublished changes must be published in the Confluence \
+                       editor, as the draft the API returns for it can be out of date. A trashed \
+                       blog post is refused too, and so is a draft whose title another blog post \
+                       of the space published on the same date holds: the date is today's in \
+                       the site's time zone, and when it cannot be told the title is not \
+                       checked and the result starts with a `warning:` line saying why. Set \
+                       `dry_run: true` to read the blog post, check its title and return the \
+                       request that would be sent (method, path, body) without publishing. \
+                       Mirrors `jiraiya confluence blog publish --force` (and `--dry-run`).",
+        annotations(
+            title = "Publish Confluence blog post draft",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_blog_publish(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogPublishParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = (async {
+            let (client, _url) = create_client()?;
+            publish_text(
+                &ConfluenceApi::new(client),
+                ConfluenceContentType::BlogPost,
+                &params.id,
+                params.dry_run,
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+
+    /// Tool: restore a blog post from the trash, or an earlier version.
+    #[tool(
+        description = "Restore a Confluence blog post. Without `version`, restores a trashed \
+                       blog post (one deleted with `confluence_blog_delete`) as it was, at its \
+                       old version; a blog post that is not in the trash is refused, and so is \
+                       one whose title another blog post of the space published on the same \
+                       date has taken since (Confluence would restore it, leaving two with that \
+                       title on that date). With `version`, restores that earlier version of a \
+                       published blog post on the server: Confluence makes a new version holding \
+                       that version's body exactly, with `message` as its message, keeping the \
+                       current title unless `restore_title: true`, which is refused when another \
+                       blog post of the same date holds the old title now. A version whose body \
+                       lacks the highlight of an open inline comment would detach the comment \
+                       (it stays open but highlights nothing), so it is refused, dry run \
+                       included, unless `detach_comments: true`; the result then starts with \
+                       `warning:` lines naming them. Find version numbers with \
+                       `confluence_history` and `blog: true`. Set `dry_run: true` to read the \
+                       blog post and return the request that would be sent (method, path, body) \
+                       without restoring anything. Mirrors `jiraiya confluence blog restore \
+                       --force` (and `--dry-run`).",
+        annotations(
+            title = "Restore Confluence blog post",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_blog_restore(
+        &self,
+        Parameters(params): Parameters<ConfluenceBlogRestoreParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let params = ConfluenceRestoreParams::from(params);
+        let text = (async {
+            check_restore_params(ConfluenceContentType::BlogPost, &params)?;
+            let (client, _url) = create_client()?;
+            restore_text(
+                &ConfluenceApi::new(client),
+                ConfluenceContentType::BlogPost,
+                &params,
+            )
+            .await
+        })
         .await
         .map_err(tool_error)?;
         Ok(CallToolResult::success(vec![Content::text(text)]))
@@ -1249,5 +1393,253 @@ mod tests {
             );
         }
         assert!(!wrote(&server).await);
+    }
+
+    // ── confluence_blog_publish, confluence_blog_restore (rust-works/jiraiya#250) ──
+
+    /// A site whose blog post 777, titled Launch, is `status` at `version`
+    /// with the web link of a post of `date` (none for a draft), in space
+    /// ENG (ID 98765). The site is in UTC when `zone`, and no other blog post
+    /// holds the title. Credentials point at it while the guard lives.
+    async fn lifecycle_site(
+        status: &str,
+        version: u32,
+        date: Option<&str>,
+        zone: bool,
+    ) -> (wiremock::MockServer, EnvGuard, tempfile::TempDir) {
+        let server = wiremock::MockServer::start().await;
+        let webui = date.map_or_else(
+            || "/pages/resumedraft.action?draftId=777".to_string(),
+            |date| format!("/spaces/ENG/blog/{date}/777/launch"),
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("version", "1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Kickoff", "status": "historical",
+                    "spaceId": "98765", "version": {"number": 1}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Launch", "status": status,
+                    "spaceId": "98765", "version": {"number": version},
+                    "body": {"atlas_doc_format": {"value": ADF}},
+                    "_links": {"webui": webui}
+                })),
+            )
+            .mount(&server)
+            .await;
+        crate::test_support::mount_space_title_holders(&server, "98765", serde_json::json!([]))
+            .await;
+        if zone {
+            crate::test_support::mount_blog_title_lookup(&server, "98765", serde_json::json!([]))
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/777/version",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"number": 4})),
+            )
+            .mount(&server)
+            .await;
+        let guard = EnvGuard::take();
+        let home = guard.set_credentials(&server.uri());
+        (server, guard, home)
+    }
+
+    /// The requests `server` received that change something.
+    async fn changes(server: &wiremock::MockServer) -> Vec<(String, Option<serde_json::Value>)> {
+        received(server)
+            .await
+            .into_iter()
+            .filter(|(request, _)| !request.starts_with("GET "))
+            .collect()
+    }
+
+    fn restore(version: Option<u32>, dry_run: bool) -> ConfluenceBlogRestoreParams {
+        ConfluenceBlogRestoreParams {
+            id: "777".to_string(),
+            version,
+            message: None,
+            restore_title: false,
+            detach_comments: false,
+            dry_run,
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_puts_the_draft_blog_post_as_version_1() {
+        let _now = crate::atlassian::blog_date::fix_now("2026-11-30T12:00:00Z".parse().unwrap());
+        let (server, _guard, _home) = lifecycle_site("draft", 1, None, true).await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_publish(Parameters(ConfluenceBlogPublishParams {
+                id: "777".to_string(),
+                dry_run: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&result),
+            "Published blog post 777 (Launch) as version 1."
+        );
+        let sent = changes(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT /wiki/api/v2/blogposts/777");
+        let body = sent[0].1.as_ref().unwrap();
+        assert_eq!(body["status"], "current");
+        assert_eq!(body["version"]["number"], 1);
+        assert!(received(&server).await.iter().any(|(request, _)| request
+            == "GET /wiki/api/v2/spaces/98765/blogposts?title=Launch&status=current&limit=250"));
+    }
+
+    #[tokio::test]
+    async fn a_publish_dry_run_warns_of_a_title_it_could_not_check() {
+        let (server, _guard, _home) = lifecycle_site("draft", 1, None, false).await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_publish(Parameters(ConfluenceBlogPublishParams {
+                id: "777".to_string(),
+                dry_run: true,
+            }))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with(
+                "warning: the title was not checked against the blog posts of space ENG: the \
+                 site's time zone could not be read"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("path: /wiki/api/v2/blogposts/777"), "{text}");
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn publish_refuses_a_published_blog_post() {
+        let (server, _guard, _home) = lifecycle_site("current", 2, Some("2026/11/29"), true).await;
+        let err = JiraiyaServer::new()
+            .confluence_blog_publish(Parameters(ConfluenceBlogPublishParams {
+                id: "777".to_string(),
+                dry_run: false,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("Blog post 777 is already published"),
+            "{err:?}"
+        );
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_puts_a_trashed_blog_post_back() {
+        let (server, _guard, _home) = lifecycle_site("trashed", 2, Some("2026/11/29"), true).await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(restore(None, false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&result),
+            "Restored blog post 777 (Launch) from the trash."
+        );
+        let sent = changes(&server).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT /wiki/api/v2/blogposts/777");
+        assert_eq!(sent[0].1.as_ref().unwrap()["version"]["number"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_restore_dry_run_warns_of_a_blog_post_without_a_date() {
+        let (server, _guard, _home) = lifecycle_site("trashed", 2, None, true).await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(restore(None, true)))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with(
+                "warning: the title was not checked against the blog posts of space ENG: the \
+                 blog post's web link carries no date"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("method: PUT"), "{text}");
+        assert!(text.contains("path: /wiki/api/v2/blogposts/777"), "{text}");
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_with_a_version_restores_it_on_the_server() {
+        let (server, _guard, _home) = lifecycle_site("current", 3, Some("2026/11/29"), true).await;
+        let mut params = restore(Some(1), true);
+        params.restore_title = true;
+        let preview = text(
+            &JiraiyaServer::new()
+                .confluence_blog_restore(Parameters(params))
+                .await
+                .unwrap(),
+        );
+        assert!(
+            preview.contains("path: /wiki/rest/api/content/777/version"),
+            "{preview}"
+        );
+        assert!(
+            preview.ends_with("restored_title: \"Kickoff\"\n"),
+            "{preview}"
+        );
+        assert!(changes(&server).await.is_empty());
+
+        let mut params = restore(Some(1), false);
+        params.message = Some("back".to_string());
+        let result = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(params))
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&result),
+            "Restored version 1 of blog post 777 as version 4."
+        );
+        assert_eq!(
+            changes(&server).await,
+            [(
+                "POST /wiki/rest/api/content/777/version".to_string(),
+                Some(serde_json::json!({
+                    "operationKey": "restore",
+                    "params": {"versionNumber": 1, "message": "back", "restoreTitle": false}
+                }))
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_version_options_without_a_version() {
+        let (server, _guard, _home) = lifecycle_site("trashed", 2, Some("2026/11/29"), true).await;
+        let mut params = restore(None, false);
+        params.restore_title = true;
+        let err = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(params))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("without one, the blog post is restored from the trash"),
+            "{err:?}"
+        );
+        assert!(received(&server).await.is_empty());
     }
 }
