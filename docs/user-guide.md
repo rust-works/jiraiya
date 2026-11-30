@@ -926,6 +926,10 @@ the page first:
   Use `confluence move` to move a page.
 - Drafts stay drafts: `confluence publish` publishes one. Trashed and archived
   pages are not written.
+- A body that drops the `annotation-id` span of an open inline comment is
+  refused, naming the comments, since Confluence would keep them open but
+  attached to no text. `--detach-comments` writes it anyway. A span kept around
+  reworded text only warns.
 
 To go back to an old version, restore it with `confluence restore --version`
 (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
@@ -1269,7 +1273,8 @@ jiraiya confluence comment reanchor 12345678 --comment 555 \
 ```
 
 When you edit a page as JFM, keep the `annotation-id` spans around commented
-text, so that the comments stay attached.
+text, so that the comments stay attached. A write that drops the span of an
+open comment is refused unless you pass `--detach-comments`.
 
 ### Labels, watchers and restrictions
 
@@ -1440,7 +1445,7 @@ jiraiya convert from-adf page.json > page.md
   `atlassian_convert` MCP tool runs the same check, and `validate: false` skips
   it there.
 - `from-adf --strip-local-ids` omits `localId` attributes, for easier reading.
-  Do not write such output back: Confluence uses the IDs to keep inline comments
-  in place.
+  Do not write such output back: the IDs identify task items and other stateful
+  nodes. It keeps the `annotation-id` spans of inline comments.
 
 `jiraiya resources show specs/jfm` prints the JFM specification.
