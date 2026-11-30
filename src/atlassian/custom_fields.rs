@@ -461,15 +461,19 @@ impl std::fmt::Display for UserWithoutAccountId {
         match &self.given {
             Some(text) => write!(
                 f,
-                "user field '{field}': {text:?} is not an account ID ({ACCOUNT_ID_FORMS})"
+                "user field '{field}': {text:?} is not an account ID: {ACCOUNT_ID_FORMS}. A user \
+                 is not looked up by display name"
             )?,
-            None => write!(f, "user field '{field}': the user has no `account_id`")?,
+            None => write!(
+                f,
+                "user field '{field}': the user has no `account_id`, and a user is not looked \
+                 up by display name"
+            )?,
         }
         write!(
             f,
-            ", and a user is not looked up by display name. Give the account ID, alone or as \
-             `{{name: ..., account_id: ...}}`; `jira user search` (MCP: `jira_user_search`) \
-             finds it"
+            ". Give the account ID, alone or as `{{name: ..., account_id: ...}}`; `jira user \
+             search` (MCP: `jira_user_search`) finds it"
         )
     }
 }
@@ -565,16 +569,28 @@ pub(crate) fn account_id_of(value: &serde_norway::Value, field: &str) -> Result<
     let not_a_user = || {
         anyhow!("expected an account ID, or a mapping with `account_id`, for user field '{field}'")
     };
+    // No account ID is a number, but one of digits only (or digits and an
+    // `e`) written without quotes reads as one, and only a whole number
+    // keeps the digits as written.
+    let number = |n: &serde_norway::Number| {
+        if n.is_u64() {
+            Ok(n.to_string())
+        } else {
+            Err(anyhow!(
+                "the account ID {n} for user field '{field}' must be written in quotes"
+            ))
+        }
+    };
     let text = match value {
         Y::String(s) => match flow_collection(s) {
             Some(user @ Y::Mapping(_)) => return account_id_of(&user, field),
             Some(_) => return Err(not_a_user()),
             None => s.trim().to_string(),
         },
-        Y::Number(n) => n.to_string(),
+        Y::Number(n) => number(n)?,
         Y::Mapping(user) => match user.get("account_id").or_else(|| user.get("accountId")) {
             Some(Y::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            Some(Y::Number(n)) => n.to_string(),
+            Some(Y::Number(n)) => number(n)?,
             _ => return Err(without(None)),
         },
         _ => return Err(not_a_user()),
@@ -2875,10 +2891,9 @@ content:
                 format!("['{CAROL_ID}', carol2]").as_str(),
                 Some("carol2"),
             ),
-            // A number is never one, quoted or not.
+            // A number is never one.
             ("Reviewer", "5570581234", Some("5570581234")),
-            ("Reviewer", "{account_id: -5}", Some("-5")),
-            ("Approvers", "[1.5]", Some("1.5")),
+            ("Approvers", "[{account_id: 42}]", Some("42")),
         ] {
             let err = user_payload(name, yaml).unwrap_err();
             let without = err.downcast_ref::<UserWithoutAccountId>();
@@ -2891,10 +2906,10 @@ content:
         assert_eq!(
             format!("{err:#}"),
             "Failed to convert custom field 'Reviewer' (customfield_20) to API value: user \
-             field 'Reviewer': \"Carol Example\" is not an account ID (an account ID is a \
+             field 'Reviewer': \"Carol Example\" is not an account ID: an account ID is a \
              number, a colon and a UUID (`123456:00000000-0000-0000-0000-000000000000`), 24 \
-             hexadecimal digits, or `qm:` and a service desk customer's ID), and a user is not \
-             looked up by display name. Give the account ID, alone or as `{name: ..., \
+             hexadecimal digits, or `qm:` and a service desk customer's ID. A user is not looked \
+             up by display name. Give the account ID, alone or as `{name: ..., \
              account_id: ...}`; `jira user search` (MCP: `jira_user_search`) finds it"
         );
         let err = user_payload("Reviewer", "{name: Carol Example}").unwrap_err();
@@ -2922,6 +2937,25 @@ content:
                 format!("{err:#}").contains(&format!(
                     "expected an account ID, or a mapping with `account_id`, for user field \
                      '{name}'"
+                )),
+                "{yaml}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_account_id_read_as_a_number_other_than_a_whole_one_needs_quotes() {
+        // Such as a hexadecimal ID of digits and an `e`.
+        for yaml in ["-5", "1.5", "{account_id: -5}", "[1.5]", "1e23"] {
+            let name = if yaml.starts_with('[') {
+                "Approvers"
+            } else {
+                "Reviewer"
+            };
+            let err = user_payload(name, yaml).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "for user field '{name}' must be written in quotes"
                 )),
                 "{yaml}: {err:#}"
             );

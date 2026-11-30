@@ -27,6 +27,12 @@ pub(crate) const ACCOUNT_ID_FORMS: &str = "an account ID is a number, a colon an
      (`123456:00000000-0000-0000-0000-000000000000`), 24 hexadecimal digits, or `qm:` and a \
      service desk customer's ID";
 
+/// The error a user lookup records for a value that cannot be an account ID,
+/// which it does not send.
+pub(crate) const NOT_AN_ACCOUNT_ID: &str = "not an account ID, so it was not looked up: an \
+     account ID is a number, a colon and a UUID, 24 hexadecimal digits, or `qm:` and a service \
+     desk customer's ID";
+
 /// Whether `id` has the shape of an Atlassian account ID: see the
 /// [module documentation](self) for the forms.
 pub(crate) fn is_account_id(id: &str) -> bool {
@@ -190,15 +196,16 @@ mod tests {
                 .map(drop)),
             refusal("The watcher", name)
         );
-        let ids = ["0123456789abcdef01234567".to_string(), name.to_string()];
-        assert_eq!(
-            err(client.get_jira_users(&ids).await.map(drop)),
-            refusal("The user to look up", name)
-        );
-        assert_eq!(
-            err(client.get_confluence_users(&ids).await.map(drop)),
-            refusal("The user to look up", name)
-        );
+        // A user lookup keeps going, with a stub for the value.
+        let ids = [name.to_string()];
+        let jira = client.get_jira_users(&ids).await.unwrap().users;
+        assert_eq!(jira.len(), 1);
+        assert_eq!(jira[0].account_id, name);
+        assert_eq!(jira[0].error.as_deref(), Some(NOT_AN_ACCOUNT_ID));
+        let confluence = client.get_confluence_users(&ids).await.unwrap().users;
+        assert_eq!(confluence.len(), 1);
+        assert_eq!(confluence[0].account_id, name);
+        assert_eq!(confluence[0].error.as_deref(), Some(NOT_AN_ACCOUNT_ID));
         let owner = FilterListScope::Search {
             name: None,
             owner_account_id: Some(name.to_string()),
@@ -246,6 +253,34 @@ mod tests {
             refusal("The user", name)
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_user_lookup_sends_the_account_ids_and_stubs_the_rest() {
+        const ID: &str = "0123456789abcdef01234567";
+        let server = wiremock::MockServer::start().await;
+        for path in ["/rest/api/3/user", "/wiki/rest/api/user"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .and(wiremock::matchers::query_param("accountId", ID))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"accountId": ID, "displayName": "Alice"}),
+                    ),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let ids = ["carol2".to_string(), ID.to_string()];
+        let jira = client.get_jira_users(&ids).await.unwrap().users;
+        assert_eq!(jira[0].error.as_deref(), Some(NOT_AN_ACCOUNT_ID));
+        assert_eq!(jira[1].display_name.as_deref(), Some("Alice"));
+        assert!(jira[1].error.is_none());
+        let confluence = client.get_confluence_users(&ids).await.unwrap().users;
+        assert_eq!(confluence[0].error.as_deref(), Some(NOT_AN_ACCOUNT_ID));
+        assert_eq!(confluence[1].display_name.as_deref(), Some("Alice"));
     }
 
     #[test]

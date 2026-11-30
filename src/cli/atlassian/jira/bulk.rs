@@ -1570,7 +1570,7 @@ pub(crate) mod tests {
             let (result, out) =
                 run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
             let err = format!("{:#}", result.unwrap_err());
-            assert!(err.contains("is not an account ID ("), "{value}: {err}");
+            assert!(err.contains("is not an account ID: "), "{value}: {err}");
             assert!(out.is_empty(), "{out}");
         }
         let sent = server.received_requests().await.unwrap();

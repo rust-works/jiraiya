@@ -14,7 +14,7 @@ use reqwest::{header::HeaderValue, Client, Method, RequestBuilder};
 
 use tokio_util::io::ReaderStream;
 
-use crate::atlassian::account_id::require_account_id;
+use crate::atlassian::account_id::{is_account_id, require_account_id, NOT_AN_ACCOUNT_ID};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::auth::{AtlassianAuth, AuthMode};
@@ -16415,14 +16415,28 @@ impl AtlassianClient {
     ///
     /// Each ID is fetched independently via [`Self::get_jira_user`]; per-ID
     /// failures become stub records, so the batch only errors on a genuine auth
-    /// failure (or transport error). Results preserve request order.
+    /// failure (or transport error). A value that cannot be an account ID
+    /// (see [`crate::atlassian::account_id`]) is not sent, and becomes a stub
+    /// that says so. Results preserve request order.
     pub async fn get_jira_users(&self, account_ids: &[String]) -> Result<JiraUserGetResults> {
-        if self.jira_user_id() == JiraUserId::AccountId {
-            for id in account_ids {
-                require_account_id("The user to look up", id)?;
+        // A value that cannot be an account ID is not sent; its stub says why.
+        // Server and Data Center name users by user name instead.
+        let by_account_id = self.jira_user_id() == JiraUserId::AccountId;
+        let lookups = account_ids.iter().map(|id| async move {
+            if !by_account_id || is_account_id(id) {
+                return self.get_jira_user(id).await;
             }
-        }
-        let lookups = account_ids.iter().map(|id| self.get_jira_user(id));
+            Ok(JiraUserRecord {
+                account_id: id.clone(),
+                name: None,
+                key: None,
+                display_name: None,
+                email_address: None,
+                active: None,
+                account_type: None,
+                error: Some(NOT_AN_ACCOUNT_ID.to_string()),
+            })
+        });
         let users = futures::future::join_all(lookups)
             .await
             .into_iter()
@@ -16492,10 +16506,20 @@ impl AtlassianClient {
             "Looking up a Confluence user by account ID",
             ConfluenceServerDcGap::AccountIds,
         )?;
-        for id in account_ids {
-            require_account_id("The user to look up", id)?;
-        }
-        let lookups = account_ids.iter().map(|id| self.get_confluence_user(id));
+        // A value that cannot be an account ID is not sent; its stub says why.
+        let lookups = account_ids.iter().map(|id| async move {
+            if is_account_id(id) {
+                return self.get_confluence_user(id).await;
+            }
+            Ok(ConfluenceUserRecord {
+                account_id: id.clone(),
+                display_name: None,
+                email: None,
+                account_type: None,
+                active: None,
+                error: Some(NOT_AN_ACCOUNT_ID.to_string()),
+            })
+        });
         let users = futures::future::join_all(lookups)
             .await
             .into_iter()

@@ -1783,8 +1783,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "`reporter_account_id` \"Bob Example\" is not an account ID \
-                 ({ACCOUNT_ID_FORMS}). Find the account ID with `jira user search` (MCP: \
+                "`reporter_account_id` \"Bob Example\" is not an account ID: \
+                 {ACCOUNT_ID_FORMS}. Find the account ID with `jira user search` (MCP: \
                  `jira_user_search`)"
             )
         );
