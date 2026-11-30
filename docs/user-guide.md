@@ -50,9 +50,11 @@ results left, the table ends with a line saying so, and YAML or JSON output has
 | `confluence comment list`, `confluence comment replies`                             | 25                |
 | `confluence history`                                                                | 20                |
 | `confluence space list`, `confluence space pages`, `confluence attachment list`     | 25 per page       |
+| `confluence template list`                                                         | 25 per page       |
 
-The last three return one page of 1 to 250 results and a `next_cursor`; pass it
-back with `--cursor` for the next page, or use `--limit 0` for all of them.
+The last four return one page of results and a `next_cursor` (1 to 250 for the
+first three); pass it back with `--cursor` for the next page, or use
+`--limit 0` for all of them.
 
 ### Commands that ask first
 
@@ -1285,6 +1287,48 @@ task failed; `--no-wait` prints the task ID instead. `confluence long-task
 status TASK_ID` shows a task's progress or result (`-o yaml` or `-o json` for
 every field); a task that is not finished when the wait runs out is still
 running and can be checked there.
+
+### Templates
+
+```bash
+jiraiya confluence template list                       # the global templates
+jiraiya confluence template list --space ENG           # the space's templates
+jiraiya confluence template list --blueprints          # blueprint templates
+jiraiya confluence template read 123456                # the body as JFM
+jiraiya confluence template read 123456 --format storage
+
+jiraiya confluence create --template 123456 --space ENG --title "Retro 12" \
+  --var date=2026-12-01 --var "attendees=Ann, Bo"
+jiraiya confluence create --template 123456 --space ENG --title "Retro 12" --dry-run
+```
+
+`template list` lists content templates: the global ones, or a space's with
+`--space`. `--blueprints` lists blueprint templates (those that come with
+Confluence and its apps) instead. Each shows its ID, name, space (or
+`(global)`), labels and description; it pages like `space list`.
+
+`template read` prints a template's body. JFM, the default, is the body alone,
+with no frontmatter, so it can be edited and created with `confluence create
+FILE --space KEY --title TITLE`. A template variable reads as
+`:extension[]{type=com.atlassian.confluence.template key=variable ...}`, and
+placeholder text (shown in the editor until you type over it) as
+`:placeholder[...]`. `--format adf` prints ADF JSON, and `--format storage` the
+storage format Confluence keeps the template in.
+
+`create --template ID` creates a published page from the template's body,
+under `--parent` if given, and then adds the template's labels to it. It takes
+no input file and needs `--space` and `--title`. Confluence's API does not fill
+template variables, so jiraiya does: `--var NAME=VALUE` puts VALUE on the page
+as text (a newline starts a new line). A variable given no value shows on the
+page as `{NAME}`, with a warning, since Confluence would otherwise show nothing
+in its place; a `--var` the template has no variable for is an error, before
+anything is sent. Placeholder text is kept: Confluence shows it in the editor
+and not on the published page. `--dry-run` reads the template, makes the
+create's checks and prints the page that would be created, with its labels.
+
+Templates are read through the v1 REST API (`/wiki/rest/api/template`), since
+REST API v2 has none. With a personal access token (Server or Data Center), the
+template commands and `create --template` are refused before anything is sent.
 
 ### Deleting pages
 

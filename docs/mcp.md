@@ -205,7 +205,7 @@ name wherever a tool takes an `account_id`, and read `name` and `key` instead
 of `account_id` in their output. The user guide lists
 [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
 
-### Confluence (62 tools)
+### Confluence (64 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -223,6 +223,7 @@ of `account_id` in their output. The user guide lists
 | Tasks        | `confluence_task_list`, `confluence_task_get`, `confluence_task_update` (complete or reopen)                                                                                                                                                                                                                                                |
 | Watchers     | `confluence_watcher_add`, `confluence_watcher_remove`, `confluence_watcher_status` (a page, a space or a label)                                                                                                                                                                                                                             |
 | Restrictions | `confluence_restriction_get`, `confluence_restriction_grant`, `confluence_restriction_revoke`                                                                                                                                                                                                                                               |
+| Templates    | `confluence_template_list` (global, a space's, or blueprints), `confluence_template_read` (JFM, ADF or storage format); `confluence_create` with `template_id` creates a page from one                                                                                                                                                      |
 
 `confluence_history`, `confluence_compare`, `confluence_comment_list`,
 `confluence_comment_add`, `confluence_comment_add_inline`,
