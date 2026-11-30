@@ -1,0 +1,1132 @@
+//! Builds a bulk edit's `editedFieldsInput` from field names and text values.
+//!
+//! So `jiraiya jira bulk edit --set-field Labels=a,b` (and the `set_fields`,
+//! `add_fields` and `remove_fields` of the `jira_bulk_edit` MCP tool) need no
+//! hand-written request.
+//!
+//! The fields come from `GET /rest/api/3/bulk/issues/fields`
+//! ([`AtlassianClient::bulk_editable_fields`](crate::atlassian::client::AtlassianClient::bulk_editable_fields)),
+//! which names each field's type: a system field's ID (`labels`, `priority`,
+//! `duedate`, ...) or a custom field's plugin key. The type decides which
+//! `editedFieldsInput` bucket the value goes in and how its text is read, with
+//! the readers `--set-field` uses elsewhere
+//! ([`crate::atlassian::custom_fields`]): a list field takes `a,b` or
+//! `[a, b]`, a number field a number, a rich-text field JFM. Values Jira knows
+//! by ID (priorities, issue types, select options, components, versions) are
+//! matched against the options the field lists, by name or ID.
+
+use anyhow::{bail, Context, Result};
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::custom_fields::{
+    list_elements, number_from_text, parse_set_field, rich_text_scalar_to_api_value,
+};
+use crate::atlassian::jira_bulk::BulkEditableField;
+
+/// What a [`FieldEdit`] does to its field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldEditOp {
+    /// Sets the field; replaces every value of a multi-value field. An empty
+    /// value clears the field.
+    Set,
+    /// Adds values to a multi-value field (labels, components, versions).
+    Add,
+    /// Removes values from a multi-value field.
+    Remove,
+}
+
+impl FieldEditOp {
+    /// How the operation is named in messages.
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Add => "add to",
+            Self::Remove => "remove from",
+        }
+    }
+}
+
+/// One field to change, by name or ID, with its value as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldEdit {
+    /// The field's name (any case) or ID.
+    pub name: String,
+    /// The value: text, or null for an empty value.
+    pub value: serde_norway::Value,
+    /// What to do with it.
+    pub op: FieldEditOp,
+}
+
+/// Parses `NAME=VALUE` arguments (`--set-field`, `--add-field`,
+/// `--remove-field`) into edits, in that order.
+///
+/// # Errors
+///
+/// When an argument has no `=` or no name.
+pub fn parse_field_edits(
+    set: &[String],
+    add: &[String],
+    remove: &[String],
+) -> Result<Vec<FieldEdit>> {
+    let mut edits = Vec::new();
+    for (args, op) in [
+        (set, FieldEditOp::Set),
+        (add, FieldEditOp::Add),
+        (remove, FieldEditOp::Remove),
+    ] {
+        for arg in args {
+            let (name, value) = parse_set_field(arg)?;
+            edits.push(FieldEdit { name, value, op });
+        }
+    }
+    Ok(edits)
+}
+
+/// Turns name-to-text maps (the MCP tool's `set_fields`, `add_fields` and
+/// `remove_fields`) into edits. An empty text is an empty value, as on the
+/// command line.
+#[must_use]
+pub fn field_edits_from_maps<'a>(
+    maps: impl IntoIterator<Item = (FieldEditOp, &'a std::collections::BTreeMap<String, String>)>,
+) -> Vec<FieldEdit> {
+    maps.into_iter()
+        .flat_map(|(op, map)| {
+            map.iter().map(move |(name, text)| FieldEdit {
+                name: name.trim().to_string(),
+                value: if text.is_empty() {
+                    serde_norway::Value::Null
+                } else {
+                    serde_norway::Value::String(text.clone())
+                },
+                op,
+            })
+        })
+        .collect()
+}
+
+/// Reads the fields `keys` can be bulk edited in and builds the
+/// `editedFieldsInput` and `selectedActions` for `edits` against them (see
+/// [`build_field_edits`]).
+///
+/// # Errors
+///
+/// When the request fails, or as [`build_field_edits`].
+pub async fn resolve_field_edits(
+    client: &AtlassianClient,
+    keys: &[String],
+    edits: &[FieldEdit],
+) -> Result<(serde_json::Value, Vec<String>)> {
+    if edits.is_empty() {
+        bail!("Name at least one field to change");
+    }
+    let fields = client.bulk_editable_fields(keys, None).await?;
+    build_field_edits(edits, &fields)
+}
+
+/// How a field's value is sent, by the field's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Labels,
+    Components,
+    Versions,
+    Version,
+    Priority,
+    IssueType,
+    Status,
+    SingleSelect,
+    MultiSelect,
+    Date,
+    DateTime,
+    Number,
+    Text,
+    Url,
+    RichText,
+    User,
+    Users,
+    Group,
+    Groups,
+    OriginalEstimate,
+    TimeTracking,
+    Color,
+}
+
+impl Kind {
+    /// The kind of a field type as `GET /rest/api/3/bulk/issues/fields`
+    /// names it, or `None` for a type a value cannot be given for.
+    fn of(field_type: &str) -> Option<Self> {
+        const CUSTOM: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
+        let kind = match field_type {
+            "labels" => Self::Labels,
+            "components" => Self::Components,
+            "versions" | "fixVersions" => Self::Versions,
+            "priority" => Self::Priority,
+            "issuetype" => Self::IssueType,
+            "status" => Self::Status,
+            "duedate" => Self::Date,
+            "summary" => Self::Text,
+            "description" | "environment" => Self::RichText,
+            "assignee" | "reporter" => Self::User,
+            "timeoriginalestimate" => Self::OriginalEstimate,
+            "timetracking" => Self::TimeTracking,
+            "com.pyxis.greenhopper.jira:jsw-story-points" => Self::Number,
+            "com.pyxis.greenhopper.jira:jsw-issue-color" => Self::Color,
+            other => match other.strip_prefix(CUSTOM)? {
+                "labels" => Self::Labels,
+                "multiversion" => Self::Versions,
+                "version" => Self::Version,
+                "select" | "radiobuttons" => Self::SingleSelect,
+                "multiselect" | "multicheckboxes" => Self::MultiSelect,
+                "datepicker" => Self::Date,
+                "datetime" => Self::DateTime,
+                "float" => Self::Number,
+                "textfield" => Self::Text,
+                "url" => Self::Url,
+                "textarea" => Self::RichText,
+                "userpicker" => Self::User,
+                "multiuserpicker" => Self::Users,
+                "grouppicker" => Self::Group,
+                "multigrouppicker" => Self::Groups,
+                _ => return None,
+            },
+        };
+        Some(kind)
+    }
+
+    /// Whether the field takes `ADD` and `REMOVE` (and is cleared with
+    /// `REMOVE_ALL`).
+    const fn is_multi_value(self) -> bool {
+        matches!(self, Self::Labels | Self::Components | Self::Versions)
+    }
+}
+
+/// Where an edit goes in `editedFieldsInput`.
+enum Slot {
+    /// An entry appended to a list bucket (`labelsFields`, ...).
+    List(&'static str, serde_json::Value),
+    /// A bucket holding one object (`priority`, `multiselectComponents`, ...).
+    Single(&'static str, serde_json::Value),
+}
+
+/// Builds `editedFieldsInput` and `selectedActions` for `edits`, resolving
+/// each name against `fields` (what `GET /rest/api/3/bulk/issues/fields`
+/// lists for the selected issues).
+///
+/// # Errors
+///
+/// When there are no edits; a name matches no field, or more than one; a
+/// field is named twice, cannot be bulk edited on these issues, or is of a
+/// type no value can be given for; a value does not read as the field's type
+/// or names no option the field offers; an add or remove names a field that
+/// is not multi-value; or an empty value is given for a field that cannot be
+/// cleared.
+pub fn build_field_edits(
+    edits: &[FieldEdit],
+    fields: &[BulkEditableField],
+) -> Result<(serde_json::Value, Vec<String>)> {
+    if edits.is_empty() {
+        bail!("Name at least one field to change");
+    }
+    let mut input = serde_json::Map::new();
+    let mut actions: Vec<String> = Vec::new();
+    for edit in edits {
+        let field = find_field(&edit.name, fields)?;
+        if actions.contains(&field.id) {
+            bail!(
+                "Field \"{}\" ({}) is named more than once; change each field once",
+                field.name,
+                field.id
+            );
+        }
+        let slot = edit_slot(edit, field).with_context(|| {
+            format!(
+                "Cannot {} field \"{}\" ({}) in a bulk edit",
+                edit.op.verb(),
+                field.name,
+                field.id
+            )
+        })?;
+        match slot {
+            Slot::List(bucket, entry) => {
+                let list = input
+                    .entry(bucket)
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let serde_json::Value::Array(items) = list {
+                    items.push(entry);
+                }
+            }
+            Slot::Single(bucket, value) => {
+                input.insert(bucket.to_string(), value);
+            }
+        }
+        actions.push(field.id.clone());
+    }
+    Ok((serde_json::Value::Object(input), actions))
+}
+
+/// Finds the field `name` names: by exact ID, then exact name, then name in
+/// any case.
+fn find_field<'a>(name: &str, fields: &'a [BulkEditableField]) -> Result<&'a BulkEditableField> {
+    let field = if let Some(field) = fields.iter().find(|f| f.id == name) {
+        field
+    } else {
+        let exact: Vec<_> = fields.iter().filter(|f| f.name == name).collect();
+        let matches = if exact.is_empty() {
+            fields
+                .iter()
+                .filter(|f| f.name.eq_ignore_ascii_case(name))
+                .collect()
+        } else {
+            exact
+        };
+        match matches.as_slice() {
+            [only] => *only,
+            [] => bail!(
+                "No field called \"{name}\" can be bulk edited on these issues. The fields: {}",
+                if fields.is_empty() {
+                    "none".to_string()
+                } else {
+                    fields
+                        .iter()
+                        .map(|f| format!("\"{}\" ({})", f.name, f.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+            several => bail!(
+                "More than one field is called \"{name}\" ({}); name it by ID",
+                several
+                    .iter()
+                    .map(|f| f.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    };
+    if let Some(why) = &field.unavailable {
+        bail!(
+            "Field \"{}\" ({}) cannot be bulk edited on these issues: {why}",
+            field.name,
+            field.id
+        );
+    }
+    Ok(field)
+}
+
+/// The bucket and entry for one edit.
+fn edit_slot(edit: &FieldEdit, field: &BulkEditableField) -> Result<Slot> {
+    let Some(kind) = Kind::of(&field.field_type) else {
+        bail!(
+            "its type ({}) cannot be given a value here; write the edit as Jira's \
+             `editedFieldsInput` instead (`--edits` on the command line, `edits` in the MCP tool)",
+            field.field_type
+        );
+    };
+    let id = field.id.as_str();
+    let text = match &edit.value {
+        serde_norway::Value::Null => None,
+        value => Some(value),
+    };
+    if kind.is_multi_value() {
+        return multi_value_slot(kind, edit.op, text, field);
+    }
+    if edit.op != FieldEditOp::Set {
+        bail!("only labels, components and versions take values added or removed; set it instead");
+    }
+    let Some(value) = text else {
+        return clear_slot(kind, id);
+    };
+    let as_text = || scalar_text(value);
+    let slot = match kind {
+        Kind::Priority => Slot::Single(
+            "priority",
+            serde_json::json!({"priorityId": resolve_option(field, &as_text()?)?}),
+        ),
+        Kind::IssueType => Slot::Single(
+            "issueType",
+            serde_json::json!({"issueTypeId": resolve_option(field, &as_text()?)?}),
+        ),
+        Kind::Status => Slot::Single(
+            "status",
+            serde_json::json!({"statusId": resolve_option(field, &as_text()?)?}),
+        ),
+        Kind::Version => Slot::List(
+            "singleVersionPickerFields",
+            serde_json::json!({"fieldId": id, "version": {"versionId": resolve_option(field, &as_text()?)?}}),
+        ),
+        Kind::SingleSelect => Slot::List(
+            "singleSelectFields",
+            serde_json::json!({"fieldId": id, "option": {"optionId": numeric_id(&resolve_option(field, &as_text()?)?)?}}),
+        ),
+        Kind::MultiSelect => {
+            let options = list_elements(value, &field.name)?
+                .iter()
+                .map(|v| {
+                    Ok(serde_json::json!({"optionId": numeric_id(&resolve_option(field, v)?)?}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Slot::List(
+                "multipleSelectFields",
+                serde_json::json!({"fieldId": id, "options": options}),
+            )
+        }
+        Kind::Date => Slot::List(
+            "datePickerFields",
+            serde_json::json!({"fieldId": id, "date": {"formattedDate": as_text()?}}),
+        ),
+        Kind::DateTime => Slot::List(
+            "dateTimePickerFields",
+            serde_json::json!({"fieldId": id, "dateTime": {"formattedDateTime": as_text()?}}),
+        ),
+        Kind::Number => {
+            let text = as_text()?;
+            let Some(number) = number_from_text(&text) else {
+                bail!("it takes a number, not \"{text}\"");
+            };
+            Slot::List(
+                "clearableNumberFields",
+                serde_json::json!({"fieldId": id, "value": number}),
+            )
+        }
+        Kind::Text => Slot::List(
+            "singleLineTextFields",
+            serde_json::json!({"fieldId": id, "text": as_text()?}),
+        ),
+        Kind::Url => Slot::List(
+            "urlFields",
+            serde_json::json!({"fieldId": id, "url": as_text()?}),
+        ),
+        Kind::RichText => Slot::List(
+            "richTextFields",
+            serde_json::json!({
+                "fieldId": id,
+                "richText": {"adfValue": rich_text_scalar_to_api_value(value, &field.name, id)?},
+            }),
+        ),
+        Kind::User => Slot::List(
+            "singleSelectClearableUserPickerFields",
+            serde_json::json!({"fieldId": id, "user": {"accountId": as_text()?}}),
+        ),
+        Kind::Users => {
+            let users: Vec<_> = list_elements(value, &field.name)?
+                .into_iter()
+                .map(|account| serde_json::json!({"accountId": account}))
+                .collect();
+            Slot::List(
+                "multipleSelectClearableUserPickerFields",
+                serde_json::json!({"fieldId": id, "users": users}),
+            )
+        }
+        Kind::Group => Slot::List(
+            "singleGroupPickerFields",
+            serde_json::json!({"fieldId": id, "group": {"groupName": as_text()?}}),
+        ),
+        Kind::Groups => {
+            let groups: Vec<_> = list_elements(value, &field.name)?
+                .into_iter()
+                .map(|group| serde_json::json!({"groupName": group}))
+                .collect();
+            Slot::List(
+                "multipleGroupPickerFields",
+                serde_json::json!({"fieldId": id, "groups": groups}),
+            )
+        }
+        Kind::OriginalEstimate => Slot::Single(
+            "originalEstimateField",
+            serde_json::json!({"originalEstimateField": as_text()?}),
+        ),
+        Kind::TimeTracking => Slot::Single(
+            "timeTrackingField",
+            serde_json::json!({"timeRemaining": as_text()?}),
+        ),
+        Kind::Color => Slot::List(
+            "colorFields",
+            serde_json::json!({"fieldId": id, "color": {"name": as_text()?}}),
+        ),
+        Kind::Labels | Kind::Components | Kind::Versions => {
+            return multi_value_slot(kind, edit.op, Some(value), field);
+        }
+    };
+    Ok(slot)
+}
+
+/// The entry for a labels, components or versions field. Setting replaces
+/// the values; an empty set removes them all.
+fn multi_value_slot(
+    kind: Kind,
+    op: FieldEditOp,
+    value: Option<&serde_norway::Value>,
+    field: &BulkEditableField,
+) -> Result<Slot> {
+    let (option, values) = match (op, value) {
+        (FieldEditOp::Set, None) => ("REMOVE_ALL", Vec::new()),
+        (FieldEditOp::Set, Some(v)) => ("REPLACE", list_elements(v, &field.name)?),
+        (FieldEditOp::Add, Some(v)) => ("ADD", list_elements(v, &field.name)?),
+        (FieldEditOp::Remove, Some(v)) => ("REMOVE", list_elements(v, &field.name)?),
+        (FieldEditOp::Add | FieldEditOp::Remove, None) => bail!("name the values"),
+    };
+    if values.is_empty() && option != "REMOVE_ALL" {
+        bail!("name the values");
+    }
+    let id = field.id.as_str();
+    let slot = match kind {
+        Kind::Labels => Slot::List(
+            "labelsFields",
+            serde_json::json!({
+                "fieldId": id,
+                "bulkEditMultiSelectFieldOption": option,
+                "labels": values.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            }),
+        ),
+        Kind::Components => {
+            let components = values
+                .iter()
+                .map(|v| {
+                    Ok(serde_json::json!({"componentId": numeric_id(&resolve_option(field, v)?)?}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Slot::Single(
+                "multiselectComponents",
+                serde_json::json!({
+                    "fieldId": id,
+                    "bulkEditMultiSelectFieldOption": option,
+                    "components": components,
+                }),
+            )
+        }
+        _ => {
+            let versions = values
+                .iter()
+                .map(|v| Ok(serde_json::json!({"versionId": resolve_option(field, v)?})))
+                .collect::<Result<Vec<_>>>()?;
+            Slot::List(
+                "multipleVersionPickerFields",
+                serde_json::json!({
+                    "fieldId": id,
+                    "bulkEditMultiSelectFieldOption": option,
+                    "versions": versions,
+                }),
+            )
+        }
+    };
+    Ok(slot)
+}
+
+/// The entry that clears a field: the value left out, for the number and
+/// user fields whose value the API makes optional, and an empty date (Jira
+/// answers a date left out with HTTP 500).
+fn clear_slot(kind: Kind, id: &str) -> Result<Slot> {
+    let slot = match kind {
+        Kind::Number => Slot::List("clearableNumberFields", serde_json::json!({"fieldId": id})),
+        Kind::Date => Slot::List(
+            "datePickerFields",
+            serde_json::json!({"fieldId": id, "date": {"formattedDate": ""}}),
+        ),
+        Kind::User => Slot::List(
+            "singleSelectClearableUserPickerFields",
+            serde_json::json!({"fieldId": id}),
+        ),
+        Kind::Users => Slot::List(
+            "multipleSelectClearableUserPickerFields",
+            serde_json::json!({"fieldId": id}),
+        ),
+        _ => bail!("it cannot be cleared; give a value"),
+    };
+    Ok(slot)
+}
+
+/// A value as one piece of text.
+fn scalar_text(value: &serde_norway::Value) -> Result<String> {
+    match value {
+        serde_norway::Value::String(s) => Ok(s.trim().to_string()),
+        serde_norway::Value::Number(n) => Ok(n.to_string()),
+        serde_norway::Value::Bool(b) => Ok(b.to_string()),
+        _ => bail!("it takes a single value"),
+    }
+}
+
+/// The ID of the option `value` names: an option's ID, its exact name, or
+/// its name in any case. A number is taken as an ID when the field lists no
+/// options, as Jira does not list versions or components.
+fn resolve_option(field: &BulkEditableField, value: &str) -> Result<String> {
+    let value = value.trim();
+    let options = &field.options;
+    if let Some(option) = options.iter().find(|o| o.id == value) {
+        return Ok(option.id.clone());
+    }
+    let exact: Vec<_> = options.iter().filter(|o| o.name == value).collect();
+    let matches = if exact.is_empty() {
+        options
+            .iter()
+            .filter(|o| o.name.eq_ignore_ascii_case(value))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [only] => Ok(only.id.clone()),
+        [] if options.is_empty()
+            && !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Ok(value.to_string())
+        }
+        [] if options.is_empty() => {
+            bail!("Jira lists no options for it, so name \"{value}\" by its numeric ID")
+        }
+        [] => bail!(
+            "\"{value}\" is not one of its options: {}",
+            options
+                .iter()
+                .map(|o| format!("\"{}\" (id: {})", o.name, o.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        several => bail!(
+            "more than one of its options is called \"{value}\" ({}); give the ID",
+            several
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// An option or component ID, which the API takes as a number.
+fn numeric_id(id: &str) -> Result<serde_json::Value> {
+    id.parse::<i64>()
+        .map(serde_json::Value::from)
+        .with_context(|| format!("option ID \"{id}\" is not a number"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::jira_bulk::BulkFieldOption;
+    use std::collections::BTreeMap;
+
+    const CUSTOM: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
+
+    fn field(id: &str, name: &str, field_type: &str) -> BulkEditableField {
+        BulkEditableField {
+            id: id.to_string(),
+            name: name.to_string(),
+            field_type: field_type.to_string(),
+            required: false,
+            multi_select_options: vec![],
+            unavailable: None,
+            options: vec![],
+        }
+    }
+
+    fn with_options(mut f: BulkEditableField, options: &[(&str, &str)]) -> BulkEditableField {
+        f.options = options
+            .iter()
+            .map(|(id, name)| BulkFieldOption {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+            })
+            .collect();
+        f
+    }
+
+    fn custom(id: &str, name: &str, kind: &str) -> BulkEditableField {
+        field(id, name, &format!("{CUSTOM}{kind}"))
+    }
+
+    /// Every field type the builder knows, as a bulk fields listing.
+    fn catalogue() -> Vec<BulkEditableField> {
+        vec![
+            field("labels", "Labels", "labels"),
+            custom("customfield_1", "Tags", "labels"),
+            with_options(
+                field("components", "Components", "components"),
+                &[("10", "Backend"), ("11", "Frontend")],
+            ),
+            field("fixVersions", "Fix versions", "fixVersions"),
+            with_options(
+                field("versions", "Affects versions", "versions"),
+                &[("20", "1.0")],
+            ),
+            with_options(
+                custom("customfield_2", "Target", "version"),
+                &[("21", "2.0")],
+            ),
+            with_options(
+                field("priority", "Priority", "priority"),
+                &[("1", "Highest"), ("2", "High")],
+            ),
+            with_options(
+                field("issuetype", "Issue Type", "issuetype"),
+                &[("10114", "Task")],
+            ),
+            with_options(field("status", "Status", "status"), &[("3", "Done")]),
+            with_options(
+                custom("customfield_3", "Team size", "select"),
+                &[("100", "Small"), ("101", "Large")],
+            ),
+            with_options(
+                custom("customfield_4", "Flagged", "multicheckboxes"),
+                &[("10000", "Impediment"), ("10001", "Blocked")],
+            ),
+            field("duedate", "Due date", "duedate"),
+            custom("customfield_5", "Start date", "datepicker"),
+            custom("customfield_6", "Deadline", "datetime"),
+            field(
+                "customfield_7",
+                "Story point estimate",
+                "com.pyxis.greenhopper.jira:jsw-story-points",
+            ),
+            custom("customfield_8", "Code name", "textfield"),
+            custom("customfield_9", "Docs", "url"),
+            field("environment", "Environment", "environment"),
+            custom("customfield_10", "Notes", "textarea"),
+            field("assignee", "Assignee", "assignee"),
+            custom("customfield_11", "Reviewers", "multiuserpicker"),
+            custom("customfield_12", "Owning group", "grouppicker"),
+            custom("customfield_13", "Groups", "multigrouppicker"),
+            field(
+                "timeoriginalestimate",
+                "Original estimate",
+                "timeoriginalestimate",
+            ),
+            field("timetracking", "Time tracking", "timetracking"),
+            field(
+                "customfield_14",
+                "Issue color",
+                "com.pyxis.greenhopper.jira:jsw-issue-color",
+            ),
+            field(
+                "customfield_15",
+                "Rank",
+                "com.pyxis.greenhopper.jira:gh-lexo-rank",
+            ),
+            custom("customfield_16", "Region", "cascadingselect"),
+        ]
+    }
+
+    fn set(name: &str, value: &str) -> FieldEdit {
+        FieldEdit {
+            name: name.to_string(),
+            value: if value.is_empty() {
+                serde_norway::Value::Null
+            } else {
+                serde_norway::Value::String(value.to_string())
+            },
+            op: FieldEditOp::Set,
+        }
+    }
+
+    fn op(name: &str, value: &str, op: FieldEditOp) -> FieldEdit {
+        FieldEdit {
+            op,
+            ..set(name, value)
+        }
+    }
+
+    fn build(edits: &[FieldEdit]) -> Result<(serde_json::Value, Vec<String>)> {
+        build_field_edits(edits, &catalogue())
+    }
+
+    fn err(edits: &[FieldEdit]) -> String {
+        format!("{:#}", build(edits).unwrap_err())
+    }
+
+    #[test]
+    fn labels_set_add_remove_and_clear() {
+        let (input, actions) = build(&[set("Labels", "a, b")]).unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({"labelsFields": [{
+                "fieldId": "labels", "bulkEditMultiSelectFieldOption": "REPLACE",
+                "labels": [{"name": "a"}, {"name": "b"}],
+            }]})
+        );
+        assert_eq!(actions, ["labels"]);
+
+        let (input, actions) = build(&[
+            op("labels", "[x]", FieldEditOp::Add),
+            op("tags", "y,z", FieldEditOp::Remove),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({"labelsFields": [
+                {"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD",
+                 "labels": [{"name": "x"}]},
+                {"fieldId": "customfield_1", "bulkEditMultiSelectFieldOption": "REMOVE",
+                 "labels": [{"name": "y"}, {"name": "z"}]},
+            ]})
+        );
+        assert_eq!(actions, ["labels", "customfield_1"]);
+
+        let (input, _) = build(&[set("Labels", "")]).unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({"labelsFields": [{
+                "fieldId": "labels", "bulkEditMultiSelectFieldOption": "REMOVE_ALL", "labels": [],
+            }]})
+        );
+    }
+
+    #[test]
+    fn multi_value_edits_need_values() {
+        assert!(err(&[op("Labels", "", FieldEditOp::Add)]).contains("name the values"));
+        assert!(err(&[set("Labels", " , ")]).contains("name the values"));
+        assert!(err(&[op("Labels", "", FieldEditOp::Remove)])
+            .starts_with("Cannot remove from field \"Labels\" (labels) in a bulk edit"));
+        let mapping = FieldEdit {
+            name: "Labels".to_string(),
+            value: serde_norway::from_str("{a: b}").unwrap(),
+            op: FieldEditOp::Set,
+        };
+        assert!(err(&[mapping]).contains("comma-separated"));
+    }
+
+    #[test]
+    fn components_and_versions_resolve_names_to_ids() {
+        let (input, actions) = build(&[
+            op("Components", "backend, 11", FieldEditOp::Add),
+            set("Fix versions", "30, 31"),
+            op("Affects versions", "1.0", FieldEditOp::Remove),
+            set("Target", "2.0"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "multiselectComponents": {
+                    "fieldId": "components", "bulkEditMultiSelectFieldOption": "ADD",
+                    "components": [{"componentId": 10}, {"componentId": 11}],
+                },
+                "multipleVersionPickerFields": [
+                    {"fieldId": "fixVersions", "bulkEditMultiSelectFieldOption": "REPLACE",
+                     "versions": [{"versionId": "30"}, {"versionId": "31"}]},
+                    {"fieldId": "versions", "bulkEditMultiSelectFieldOption": "REMOVE",
+                     "versions": [{"versionId": "20"}]},
+                ],
+                "singleVersionPickerFields": [
+                    {"fieldId": "customfield_2", "version": {"versionId": "21"}},
+                ],
+            })
+        );
+        assert_eq!(
+            actions,
+            ["components", "fixVersions", "versions", "customfield_2"]
+        );
+        assert!(err(&[set("Fix versions", "next")]).contains("by its numeric ID"));
+        assert!(err(&[set("Components", "Mobile")]).contains(
+            "\"Mobile\" is not one of its options: \"Backend\" (id: 10), \"Frontend\" (id: 11)"
+        ));
+    }
+
+    #[test]
+    fn priority_issue_type_and_status_resolve_by_name_or_id() {
+        let (input, actions) = build(&[
+            set("priority", "high"),
+            set("Issue Type", "10114"),
+            set("Status", "Done"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "priority": {"priorityId": "2"},
+                "issueType": {"issueTypeId": "10114"},
+                "status": {"statusId": "3"},
+            })
+        );
+        assert_eq!(actions, ["priority", "issuetype", "status"]);
+        assert!(err(&[set("Priority", "Urgent")]).contains("not one of its options"));
+        assert!(err(&[set("Priority", "")]).contains("cannot be cleared"));
+    }
+
+    #[test]
+    fn options_with_duplicate_names_need_an_id() {
+        let fields = [with_options(
+            custom("customfield_3", "Size", "select"),
+            &[("1", "S"), ("2", "s")],
+        )];
+        // An exact name wins over a case-insensitive one.
+        let (input, _) = build_field_edits(&[set("Size", "s")], &fields).unwrap();
+        assert_eq!(input["singleSelectFields"][0]["option"]["optionId"], 2);
+        let fields = [with_options(
+            custom("customfield_3", "Size", "select"),
+            &[("1", "S"), ("2", "S")],
+        )];
+        let e = build_field_edits(&[set("Size", "s")], &fields).unwrap_err();
+        assert!(format!("{e:#}").contains("more than one of its options is called \"s\" (1, 2)"));
+    }
+
+    #[test]
+    fn select_fields_send_numeric_option_ids() {
+        let (input, _) = build(&[
+            set("Team size", "Large"),
+            set("Flagged", "Impediment, blocked"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "singleSelectFields": [{"fieldId": "customfield_3", "option": {"optionId": 101}}],
+                "multipleSelectFields": [{"fieldId": "customfield_4",
+                    "options": [{"optionId": 10000}, {"optionId": 10001}]}],
+            })
+        );
+        let fields = [with_options(
+            custom("customfield_3", "Size", "select"),
+            &[("abc", "S")],
+        )];
+        let e = build_field_edits(&[set("Size", "S")], &fields).unwrap_err();
+        assert!(format!("{e:#}").contains("option ID \"abc\" is not a number"));
+        assert!(err(&[set("Flagged", "Nope")]).contains("not one of its options"));
+    }
+
+    #[test]
+    fn dates_numbers_text_and_urls() {
+        let (input, _) = build(&[
+            set("Due date", "2026-12-31"),
+            set("Start date", "2026-12-01"),
+            set("Deadline", "2026-12-01T10:00:00.000+0000"),
+            set("Story point estimate", "2.5"),
+            set("Code name", "Fix: the bug"),
+            set("Docs", "https://example.com/docs"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "datePickerFields": [
+                    {"fieldId": "duedate", "date": {"formattedDate": "2026-12-31"}},
+                    {"fieldId": "customfield_5", "date": {"formattedDate": "2026-12-01"}},
+                ],
+                "dateTimePickerFields": [{"fieldId": "customfield_6",
+                    "dateTime": {"formattedDateTime": "2026-12-01T10:00:00.000+0000"}}],
+                "clearableNumberFields": [{"fieldId": "customfield_7", "value": 2.5}],
+                "singleLineTextFields": [{"fieldId": "customfield_8", "text": "Fix: the bug"}],
+                "urlFields": [{"fieldId": "customfield_9", "url": "https://example.com/docs"}],
+            })
+        );
+        assert!(
+            err(&[set("Story point estimate", "many")]).contains("it takes a number, not \"many\"")
+        );
+    }
+
+    #[test]
+    fn rich_text_takes_jfm_or_raw_adf() {
+        let (input, actions) = build(&[
+            set("Environment", "# Heading"),
+            set("Notes", "{type: doc, version: 1, content: []}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input["richTextFields"][0]["richText"]["adfValue"]["content"][0]["type"],
+            "heading"
+        );
+        assert_eq!(
+            input["richTextFields"][1],
+            serde_json::json!({"fieldId": "customfield_10",
+                "richText": {"adfValue": {"type": "doc", "version": 1, "content": []}}})
+        );
+        assert_eq!(actions, ["environment", "customfield_10"]);
+        assert!(err(&[set("Environment", "")]).contains("cannot be cleared"));
+    }
+
+    #[test]
+    fn users_groups_estimates_and_colours() {
+        let (input, _) = build(&[
+            set("Assignee", "abc123"),
+            set("Reviewers", "a1, b2"),
+            set("Owning group", "devs"),
+            set("Groups", "[devs, ops]"),
+            set("Original estimate", "2h"),
+            set("Time tracking", "1h 30m"),
+            set("Issue color", "purple"),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "singleSelectClearableUserPickerFields": [
+                    {"fieldId": "assignee", "user": {"accountId": "abc123"}}],
+                "multipleSelectClearableUserPickerFields": [{"fieldId": "customfield_11",
+                    "users": [{"accountId": "a1"}, {"accountId": "b2"}]}],
+                "singleGroupPickerFields": [
+                    {"fieldId": "customfield_12", "group": {"groupName": "devs"}}],
+                "multipleGroupPickerFields": [{"fieldId": "customfield_13",
+                    "groups": [{"groupName": "devs"}, {"groupName": "ops"}]}],
+                "originalEstimateField": {"originalEstimateField": "2h"},
+                "timeTrackingField": {"timeRemaining": "1h 30m"},
+                "colorFields": [{"fieldId": "customfield_14", "color": {"name": "purple"}}],
+            })
+        );
+    }
+
+    #[test]
+    fn clearing_leaves_out_an_optional_value() {
+        let (input, _) = build(&[
+            set("Story point estimate", ""),
+            set("Due date", ""),
+            set("Assignee", ""),
+            set("Reviewers", ""),
+        ])
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "clearableNumberFields": [{"fieldId": "customfield_7"}],
+                "datePickerFields": [{"fieldId": "duedate", "date": {"formattedDate": ""}}],
+                "singleSelectClearableUserPickerFields": [{"fieldId": "assignee"}],
+                "multipleSelectClearableUserPickerFields": [{"fieldId": "customfield_11"}],
+            })
+        );
+        assert!(err(&[set("Code name", "")]).contains("cannot be cleared"));
+    }
+
+    #[test]
+    fn add_and_remove_need_a_multi_value_field() {
+        let e = err(&[op("Priority", "High", FieldEditOp::Add)]);
+        assert!(
+            e.starts_with("Cannot add to field \"Priority\" (priority) in a bulk edit"),
+            "{e}"
+        );
+        assert!(e.contains("only labels, components and versions"), "{e}");
+    }
+
+    #[test]
+    fn unsupported_unavailable_unknown_and_repeated_fields_are_refused() {
+        let e = err(&[set("Rank", "x")]);
+        assert!(
+            e.contains(
+                "its type (com.pyxis.greenhopper.jira:gh-lexo-rank) cannot be given a value"
+            ),
+            "{e}"
+        );
+        assert!(err(&[set("Region", "x")]).contains("`editedFieldsInput`"));
+
+        let mut dev = field("customfield_20", "Development", "x");
+        dev.unavailable = Some("NOTE: no bulk".to_string());
+        let e = build_field_edits(&[set("Development", "x")], &[dev]).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("cannot be bulk edited on these issues: NOTE: no bulk"));
+
+        let e = err(&[set("Nope", "x")]);
+        assert!(e.starts_with("No field called \"Nope\""), "{e}");
+        assert!(e.contains("\"Labels\" (labels)"), "{e}");
+        let e = build_field_edits(&[set("Nope", "x")], &[]).unwrap_err();
+        assert!(e.to_string().ends_with("The fields: none"));
+
+        let e = err(&[set("Labels", "a"), op("labels", "b", FieldEditOp::Add)]);
+        assert!(e.contains("is named more than once"), "{e}");
+
+        assert!(build(&[]).unwrap_err().to_string().contains("at least one"));
+    }
+
+    #[test]
+    fn names_match_exactly_before_any_case() {
+        let fields = [
+            custom("customfield_1", "Team", "textfield"),
+            custom("customfield_2", "team", "textfield"),
+            custom("customfield_3", "Area", "textfield"),
+            custom("customfield_4", "AREA", "textfield"),
+        ];
+        let (_, actions) = build_field_edits(&[set("team", "x")], &fields).unwrap();
+        assert_eq!(actions, ["customfield_2"]);
+        let e = build_field_edits(&[set("area", "x")], &fields).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("More than one field is called \"area\" (customfield_3, customfield_4)"));
+    }
+
+    #[test]
+    fn a_mapping_value_is_not_a_single_value() {
+        let edit = FieldEdit {
+            name: "Code name".to_string(),
+            value: serde_norway::from_str("{a: b}").unwrap(),
+            op: FieldEditOp::Set,
+        };
+        assert!(err(&[edit]).contains("it takes a single value"));
+        let edit = FieldEdit {
+            name: "Code name".to_string(),
+            value: serde_norway::Value::Bool(true),
+            op: FieldEditOp::Set,
+        };
+        assert_eq!(
+            build(&[edit]).unwrap().0["singleLineTextFields"][0]["text"],
+            "true"
+        );
+        let edit = FieldEdit {
+            name: "Code name".to_string(),
+            value: serde_norway::from_str("7").unwrap(),
+            op: FieldEditOp::Set,
+        };
+        assert_eq!(
+            build(&[edit]).unwrap().0["singleLineTextFields"][0]["text"],
+            "7"
+        );
+    }
+
+    #[test]
+    fn parses_arguments_and_maps_into_edits() {
+        let edits = parse_field_edits(
+            &["Labels=a,b".to_string(), "Due date=".to_string()],
+            &["Tags=x".to_string()],
+            &["Components=y".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            edits,
+            [
+                set("Labels", "a,b"),
+                set("Due date", ""),
+                op("Tags", "x", FieldEditOp::Add),
+                op("Components", "y", FieldEditOp::Remove),
+            ]
+        );
+        assert!(parse_field_edits(&["nope".to_string()], &[], &[]).is_err());
+
+        let set_map = BTreeMap::from([
+            (" Labels ".to_string(), "a".to_string()),
+            ("Due date".to_string(), String::new()),
+        ]);
+        let add_map = BTreeMap::from([("Tags".to_string(), "x".to_string())]);
+        let edits =
+            field_edits_from_maps([(FieldEditOp::Set, &set_map), (FieldEditOp::Add, &add_map)]);
+        assert_eq!(
+            edits,
+            [
+                set("Labels", "a"),
+                set("Due date", ""),
+                op("Tags", "x", FieldEditOp::Add),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_known_type_has_a_kind() {
+        for f in catalogue() {
+            let known = Kind::of(&f.field_type).is_some();
+            let unsupported = matches!(f.name.as_str(), "Rank" | "Region");
+            assert_eq!(known, !unsupported, "{}", f.field_type);
+        }
+        assert_eq!(Kind::of("summary"), Some(Kind::Text));
+        assert_eq!(Kind::of("description"), Some(Kind::RichText));
+        assert_eq!(Kind::of("reporter"), Some(Kind::User));
+        assert_eq!(
+            Kind::of(&format!("{CUSTOM}radiobuttons")),
+            Some(Kind::SingleSelect)
+        );
+        assert_eq!(
+            Kind::of(&format!("{CUSTOM}multiselect")),
+            Some(Kind::MultiSelect)
+        );
+        assert_eq!(Kind::of(&format!("{CUSTOM}float")), Some(Kind::Number));
+        assert_eq!(Kind::of(&format!("{CUSTOM}userpicker")), Some(Kind::User));
+        assert_eq!(
+            Kind::of(&format!("{CUSTOM}multiversion")),
+            Some(Kind::Versions)
+        );
+    }
+}

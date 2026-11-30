@@ -1730,20 +1730,23 @@ jiraiya jira bulk edit - Edits fields on many issues at once (mirrors the `jira_
 
 Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
 
-Usage: edit [OPTIONS] --edits <FILE> [KEY]...
+Usage: edit [OPTIONS] [KEY]...
 
 Arguments:
   [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
 
 Options:
-      --jql <JQL>          Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
-      --edits <FILE>       File holding the edits (`editedFieldsInput`), JSON or YAML; `-` reads standard input
-      --action <FIELD_ID>  A field ID to edit (`selectedActions`). Can be used multiple times. By default the fields are taken from the edits: each entry's `fieldId`, or the field a `priority`, `issueType`, `status`, `originalEstimateField` or `timeTrackingField` entry sets
-      --no-notify          Sends no bulk change notification email. Jira sends one by default
-      --wait               Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
-      --force              Skips the confirmation prompt
-      --dry-run            Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
-  -h, --help               Print help
+      --jql <JQL>                  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --edits <FILE>               File holding the edits (`editedFieldsInput`), JSON or YAML; `-` reads standard input. Use it, or the `--set-field`, `--add-field` and `--remove-field` flags
+      --set-field <NAME=VALUE>     Sets a field, by name (any case) or ID: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type: list fields (labels, components, versions, multi-selects, users) take comma-separated values (`Labels=a,b`) or a list (`Labels=[a, b]`) and replace what the issues have; options, priorities, issue types, components and versions are named or given by ID; rich-text fields take JFM markdown. An empty VALUE clears a list, number, date or user field
+      --add-field <NAME=VALUE>     Adds values to a labels, components or versions field, keeping the ones the issues have: `--add-field "Labels=triaged"`. Can be used multiple times
+      --remove-field <NAME=VALUE>  Removes values from a labels, components or versions field: `--remove-field "Labels=stale"`. Can be used multiple times
+      --action <FIELD_ID>          A field ID to edit (`selectedActions`), with `--edits`. Can be used multiple times. By default the fields are taken from the edits: each entry's `fieldId`, or the field a `priority`, `issueType`, `status`, `originalEstimateField` or `timeTrackingField` entry sets
+      --no-notify                  Sends no bulk change notification email. Jira sends one by default
+      --wait                       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force                      Skips the confirmation prompt
+      --dry-run                    Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help                       Print help
 
 
 ================================================================================

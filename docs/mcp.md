@@ -309,21 +309,21 @@ run of a link removal or a bulk change does not need `confirm`.
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
 
-| Tool                          | What a dry run reads                                                                                 |
-|-------------------------------|------------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document            |
-| `jira_edit`                   | the edit screen, to resolve field names and values                                                   |
-| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                               |
-| `jira_move`                   | the issues `jql` matches; the destination project's issue types                                      |
-| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                    |
-| `jira_bulk_edit`              | the issues `jql` matches                                                                             |
-| `confluence_create`           | the space; the pages that may hold the title; the parent                                             |
-| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))          |
-| `confluence_publish`          | the page                                                                                             |
-| `confluence_restore`          | the page                                                                                             |
-| `confluence_blog_create`      | the space                                                                                            |
-| `confluence_blog_write`       | the blog post                                                                                        |
-| `confluence_comment_reanchor` | the page and its inline comments                                                                     |
+| Tool                          | What a dry run reads                                                                           |
+|-------------------------------|------------------------------------------------------------------------------------------------|
+| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document      |
+| `jira_edit`                   | the edit screen, to resolve field names and values                                             |
+| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                         |
+| `jira_move`                   | the issues `jql` matches; the destination project's issue types                                |
+| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                              |
+| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps |
+| `confluence_create`           | the space; the pages that may hold the title; the parent                                       |
+| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))    |
+| `confluence_publish`          | the page                                                                                       |
+| `confluence_restore`          | the page                                                                                       |
+| `confluence_blog_create`      | the space                                                                                      |
+| `confluence_blog_write`       | the blog post                                                                                  |
+| `confluence_comment_reanchor` | the page and its inline comments                                                               |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
@@ -393,12 +393,20 @@ operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
   each workflow the issues use and transitions them. Only transitions that need
   no field input are offered; `jira_bulk_transition_list` shows them, grouped by
   workflow.
-- **`jira_bulk_edit`** takes the API's `editedFieldsInput` object as `edits`,
-  for example
-  `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`.
-  `jira_bulk_fields` lists the field IDs and the multi-value options (`ADD`,
-  `REMOVE`, `REPLACE`, `REMOVE_ALL`). The fields to change (`actions`) are taken
-  from `edits` unless given.
+- **`jira_bulk_edit`** names the fields to change in `set_fields`,
+  `add_fields` and `remove_fields`, maps of field name (any case) or ID to a
+  text value read by the field's type, for example
+  `{"set_fields": {"Priority": "High", "Due date": "2026-12-31"}, "add_fields": {"Labels": "triaged"}}`.
+  `set_fields` replaces a list field's values (`a,b` or `[a, b]`), and an
+  empty value clears a list, number, date or user field; `add_fields` and
+  `remove_fields` work on labels, components and versions. Priorities, issue
+  types, select options, components and versions are named or given by ID, and
+  rich-text fields take JFM. The names are resolved against
+  `jira_bulk_fields`, which lists the fields, their IDs and the `options` they
+  offer. Instead of the maps, `edits` takes the API's `editedFieldsInput`
+  object, for example
+  `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`,
+  with the fields to change (`actions`) taken from it unless given.
 
 Each requires `confirm: true` unless `dry_run` is set, and
 `send_notification` (default `true`) controls Jira's bulk change email. Jira runs

@@ -18,6 +18,7 @@ use crate::atlassian::jira_bulk::{
     transition_request_body, wait_for_bulk_task, BulkEditableField, BulkOperation,
     BulkTaskProgress, BulkTransitionGroup, WAIT_INTERVAL, WAIT_TIMEOUT,
 };
+use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -387,9 +388,10 @@ fn write_transition_groups(
 
 /// Edits fields on many issues at once.
 ///
-/// The edits file holds the API's `editedFieldsInput` object, as JSON or YAML;
-/// `jira bulk fields` lists the field IDs and the multi-value options. For
-/// example, to add a label:
+/// Name the fields with `--set-field`, `--add-field` and `--remove-field`, or
+/// pass the API's `editedFieldsInput` object as `--edits FILE` (JSON or YAML);
+/// `jira bulk fields` lists the fields, their IDs and options. For example,
+/// to add a label with `--edits`:
 ///
 /// `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`
 #[derive(Parser)]
@@ -399,15 +401,47 @@ pub struct EditCommand {
     pub selection: IssueSelectionArgs,
 
     /// File holding the edits (`editedFieldsInput`), JSON or YAML; `-` reads
-    /// standard input.
-    #[arg(long, value_name = "FILE")]
-    pub edits: String,
+    /// standard input. Use it, or the `--set-field`, `--add-field` and
+    /// `--remove-field` flags.
+    #[arg(
+        long,
+        value_name = "FILE",
+        required_unless_present_any = ["set_fields", "add_fields", "remove_fields"],
+        conflicts_with_all = ["set_fields", "add_fields", "remove_fields"]
+    )]
+    pub edits: Option<String>,
 
-    /// A field ID to edit (`selectedActions`). Can be used multiple times. By
-    /// default the fields are taken from the edits: each entry's `fieldId`,
-    /// or the field a `priority`, `issueType`, `status`,
+    /// Sets a field, by name (any case) or ID: `--set-field "NAME=VALUE"`.
+    /// Can be used multiple times. VALUE is text, read by the field's type:
+    /// list fields (labels, components, versions, multi-selects, users) take
+    /// comma-separated values (`Labels=a,b`) or a list (`Labels=[a, b]`) and
+    /// replace what the issues have; options, priorities, issue types,
+    /// components and versions are named or given by ID; rich-text fields
+    /// take JFM markdown. An empty VALUE clears a list, number, date or user
+    /// field.
+    #[arg(long = "set-field", value_name = "NAME=VALUE")]
+    pub set_fields: Vec<String>,
+
+    /// Adds values to a labels, components or versions field, keeping the
+    /// ones the issues have: `--add-field "Labels=triaged"`. Can be used
+    /// multiple times.
+    #[arg(long = "add-field", value_name = "NAME=VALUE")]
+    pub add_fields: Vec<String>,
+
+    /// Removes values from a labels, components or versions field:
+    /// `--remove-field "Labels=stale"`. Can be used multiple times.
+    #[arg(long = "remove-field", value_name = "NAME=VALUE")]
+    pub remove_fields: Vec<String>,
+
+    /// A field ID to edit (`selectedActions`), with `--edits`. Can be used
+    /// multiple times. By default the fields are taken from the edits: each
+    /// entry's `fieldId`, or the field a `priority`, `issueType`, `status`,
     /// `originalEstimateField` or `timeTrackingField` entry sets.
-    #[arg(long = "action", value_name = "FIELD_ID")]
+    #[arg(
+        long = "action",
+        value_name = "FIELD_ID",
+        conflicts_with_all = ["set_fields", "add_fields", "remove_fields"]
+    )]
     pub actions: Vec<String>,
 
     /// Notification, wait, confirmation and dry-run flags.
@@ -419,11 +453,15 @@ impl EditCommand {
     /// Executes the bulk edit.
     pub async fn execute(self) -> Result<()> {
         let (client, _) = create_client()?;
-        let edits = read_input(Some(&self.edits))?;
+        let edits = self
+            .edits
+            .as_deref()
+            .map(|e| read_input(Some(e)))
+            .transpose()?;
         let mut reader = io::BufReader::new(io::stdin());
         self.run_with_io(
             &client,
-            &edits,
+            edits.as_deref(),
             WaitPolicy::default(),
             &mut reader,
             &mut io::stdout(),
@@ -431,21 +469,36 @@ impl EditCommand {
         .await
     }
 
+    /// Runs the edit; `edits` is the `--edits` file's text, when given.
     pub(crate) async fn run_with_io(
         &self,
         client: &AtlassianClient,
-        edits: &str,
+        edits: Option<&str>,
         wait: WaitPolicy,
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let edits = parse_edits(edits)?;
-        let actions = if self.actions.is_empty() {
-            derive_edit_actions(&edits)?
+        let (keys, edits, actions) = if let Some(text) = edits {
+            let edits = parse_edits(text)?;
+            let actions = if self.actions.is_empty() {
+                derive_edit_actions(&edits)?
+            } else {
+                self.actions.clone()
+            };
+            (self.selection.resolve(client).await?, edits, actions)
         } else {
-            self.actions.clone()
+            let field_edits =
+                parse_field_edits(&self.set_fields, &self.add_fields, &self.remove_fields)?;
+            if field_edits.is_empty() {
+                bail!(
+                    "Name the change: pass --set-field, --add-field or --remove-field, or the \
+                     edits as --edits FILE"
+                );
+            }
+            let keys = self.selection.resolve(client).await?;
+            let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
+            (keys, edits, actions)
         };
-        let keys = self.selection.resolve(client).await?;
         let submission = Submission {
             operation: BulkOperation::Edit,
             summary: format!(
@@ -1069,12 +1122,18 @@ pub(crate) mod tests {
         let client = mock_client(&server.uri());
         let cmd = EditCommand {
             selection: selection(&["P-1", "P-2"]),
-            edits: "-".to_string(),
+            edits: Some("-".to_string()),
+            set_fields: vec![],
+            add_fields: vec![],
+            remove_fields: vec![],
             actions: vec![],
             write: forced(),
         };
-        let (result, out) =
-            run_out(async |r, w| cmd.run_with_io(&client, LABEL_EDITS, FAST, r, w).await).await;
+        let (result, out) = run_out(async |r, w| {
+            cmd.run_with_io(&client, Some(LABEL_EDITS), FAST, r, w)
+                .await
+        })
+        .await;
         result.unwrap();
         assert!(out.contains("Submitted bulk edit task 77."), "{out}");
     }
@@ -1084,7 +1143,10 @@ pub(crate) mod tests {
         let client = mock_client("http://127.0.0.1:1");
         let cmd = EditCommand {
             selection: selection(&["P-1"]),
-            edits: "-".to_string(),
+            edits: Some("-".to_string()),
+            set_fields: vec![],
+            add_fields: vec![],
+            remove_fields: vec![],
             actions: vec!["customfield_1".to_string()],
             write: BulkWriteArgs::default(),
         };
@@ -1092,7 +1154,7 @@ pub(crate) mod tests {
         let mut output = Vec::new();
         cmd.run_with_io(
             &client,
-            r#"{"urlFields": [{"url": "https://example.com"}]}"#,
+            Some(r#"{"urlFields": [{"url": "https://example.com"}]}"#),
             FAST,
             &mut input,
             &mut output,
@@ -1104,6 +1166,127 @@ pub(crate) mod tests {
             out.contains("Edit customfield_1 on 1 issue (P-1)? [y/N]"),
             "{out}"
         );
+    }
+
+    fn set_field_cmd(set: &[&str], add: &[&str], write: BulkWriteArgs) -> EditCommand {
+        let strings = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect();
+        EditCommand {
+            selection: selection(&["P-1", "P-2"]),
+            edits: None,
+            set_fields: strings(set),
+            add_fields: strings(add),
+            remove_fields: vec![],
+            actions: vec![],
+            write,
+        }
+    }
+
+    async fn mount_editable_fields(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(query_param("issueIdsOrKeys", "P-1,P-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "labels", "name": "Labels", "type": "labels",
+                     "multiSelectFieldOptions": ["ADD", "REMOVE", "REPLACE", "REMOVE_ALL"]},
+                    {"id": "priority", "name": "Priority", "type": "priority",
+                     "fieldOptions": [{"id": "1", "priority": "Highest"},
+                                      {"id": "2", "priority": "High"}]},
+                    {"id": "duedate", "name": "Due date", "type": "duedate"},
+                ],
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn edit_by_field_name_resolves_the_fields_and_sends_their_buckets() {
+        let server = MockServer::start().await;
+        mount_editable_fields(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {
+                    "priority": {"priorityId": "2"},
+                    "datePickerFields": [
+                        {"fieldId": "duedate", "date": {"formattedDate": "2026-12-31"}}],
+                    "labelsFields": [{"fieldId": "labels",
+                        "bulkEditMultiSelectFieldOption": "ADD",
+                        "labels": [{"name": "a"}, {"name": "b"}]}],
+                },
+                "selectedActions": ["priority", "duedate", "labels"],
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = set_field_cmd(
+            &["priority=high", "Due date=2026-12-31"],
+            &["Labels=a,b"],
+            BulkWriteArgs {
+                no_notify: true,
+                ..forced()
+            },
+        );
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("Submitted bulk edit task 77."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_by_field_name_refuses_a_bad_value_before_the_prompt() {
+        let server = MockServer::start().await;
+        mount_editable_fields(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = set_field_cmd(&["Priority=Urgent"], &[], BulkWriteArgs::default());
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("\"Urgent\" is not one of its options: \"Highest\" (id: 1)"),
+            "{err}"
+        );
+        assert!(out.is_empty(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_needs_edits_or_a_field() {
+        let client = mock_client("http://127.0.0.1:1");
+        let cmd = set_field_cmd(&[], &[], forced());
+        let (result, _) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("pass --set-field, --add-field or --remove-field"));
+        let cmd = set_field_cmd(&["no equals sign"], &[], forced());
+        let (result, _) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("NAME=VALUE"));
+    }
+
+    #[test]
+    fn edit_flags_conflict_with_edits_and_one_is_required() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            edit: EditCommand,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from([&["x", "P-1"], args].concat());
+        assert!(parse(&["--set-field", "Labels=a"]).is_ok());
+        assert!(parse(&["--add-field", "Labels=a", "--remove-field", "Labels=b"]).is_ok());
+        assert!(parse(&["--edits", "f.yaml", "--action", "labels"]).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--edits", "f.yaml", "--set-field", "Labels=a"]).is_err());
+        assert!(parse(&["--set-field", "Labels=a", "--action", "labels"]).is_err());
     }
 
     #[test]
@@ -1195,6 +1378,7 @@ pub(crate) mod tests {
             required: false,
             multi_select_options: vec!["ADD".to_string()],
             unavailable: Some("NOTE: none".to_string()),
+            options: vec![],
         }];
         assert_every_write_failure_propagates(|w| write_fields(&fields, w));
     }
@@ -1482,7 +1666,10 @@ pub(crate) mod tests {
         BulkCommand {
             command: BulkSubcommands::Edit(EditCommand {
                 selection: selection(&["P-1"]),
-                edits: edits.to_string_lossy().into_owned(),
+                edits: Some(edits.to_string_lossy().into_owned()),
+                set_fields: vec![],
+                add_fields: vec![],
+                remove_fields: vec![],
                 actions: vec![],
                 write: forced(),
             }),

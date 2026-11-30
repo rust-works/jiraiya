@@ -10,6 +10,7 @@
 //! The writes change up to 1,000 issues at once, so like the deleting tools
 //! they refuse to run without `confirm: true`, unless `dry_run` is set.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -29,6 +30,7 @@ use crate::atlassian::jira_bulk::{
     move_request_body, plan_bulk_transition, resolve_issue_selection, resolve_issue_type,
     transition_request_body, wait_for_bulk_task, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
 };
+use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task: `None` returns at once.
@@ -212,12 +214,32 @@ pub struct BulkEditParams {
     /// JQL query selecting the issues instead of `keys`.
     #[serde(default)]
     pub jql: Option<String>,
-    /// The API's `editedFieldsInput` object, e.g. `{"labelsFields":
-    /// [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD",
-    /// "labels": [{"name": "triaged"}]}]}` or `{"priority": {"priorityId":
-    /// "2"}}`. `jira_bulk_fields` lists the field IDs and multi-value options.
-    pub edits: serde_json::Value,
-    /// Field IDs to edit (`selectedActions`). By default taken from `edits`.
+    /// Fields to set, by name (any case) or ID, each to a text value read by
+    /// the field's type, e.g. `{"Labels": "a, b", "Priority": "High", "Due
+    /// date": "2026-12-31"}`. List fields take comma-separated values or
+    /// `[a, b]` and replace what the issues have; options, priorities, issue
+    /// types, components and versions are named or given by ID; rich-text
+    /// fields take JFM. An empty value clears a list, number, date or user
+    /// field. Use these (with `add_fields` and `remove_fields`) or `edits`.
+    #[serde(default)]
+    pub set_fields: BTreeMap<String, String>,
+    /// Values to add to labels, components or versions fields, by field name
+    /// or ID, e.g. `{"Labels": "triaged"}`.
+    #[serde(default)]
+    pub add_fields: BTreeMap<String, String>,
+    /// Values to remove from labels, components or versions fields, by field
+    /// name or ID.
+    #[serde(default)]
+    pub remove_fields: BTreeMap<String, String>,
+    /// The API's `editedFieldsInput` object, instead of the `*_fields` maps,
+    /// e.g. `{"labelsFields": [{"fieldId": "labels",
+    /// "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name":
+    /// "triaged"}]}]}` or `{"priority": {"priorityId": "2"}}`.
+    /// `jira_bulk_fields` lists the field IDs and multi-value options.
+    #[serde(default)]
+    pub edits: Option<serde_json::Value>,
+    /// Field IDs to edit (`selectedActions`), with `edits`. By default taken
+    /// from `edits`.
     #[serde(default)]
     pub actions: Option<Vec<String>>,
     /// Whether Jira emails a bulk change notification. Defaults to `true`.
@@ -308,14 +330,40 @@ pub(crate) async fn bulk_edit_yaml(
     wait: Wait,
 ) -> Result<String> {
     require_confirm("edit issues", params.confirm, params.dry_run)?;
-    let actions = match &params.actions {
-        Some(actions) if !actions.is_empty() => actions.clone(),
-        _ => derive_edit_actions(&params.edits)?,
+    let field_edits = field_edits_from_maps([
+        (FieldEditOp::Set, &params.set_fields),
+        (FieldEditOp::Add, &params.add_fields),
+        (FieldEditOp::Remove, &params.remove_fields),
+    ]);
+    let explicit_actions = params.actions.as_ref().filter(|a| !a.is_empty());
+    let (keys, edits, actions) = match (&params.edits, field_edits.is_empty()) {
+        (Some(_), false) => {
+            bail!("Pass `edits` or `set_fields`/`add_fields`/`remove_fields`, not both")
+        }
+        (None, true) => bail!(
+            "Name the change: pass `set_fields`, `add_fields` or `remove_fields`, or Jira's \
+             `editedFieldsInput` as `edits`"
+        ),
+        (Some(edits), true) => {
+            let actions = match explicit_actions {
+                Some(actions) => actions.clone(),
+                None => derive_edit_actions(edits)?,
+            };
+            let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+            (keys, edits.clone(), actions)
+        }
+        (None, false) => {
+            if explicit_actions.is_some() {
+                bail!("`actions` goes with `edits`; the `*_fields` maps name their own fields");
+            }
+            let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+            let (edits, actions) = resolve_field_edits(client, &keys, &field_edits).await?;
+            (keys, edits, actions)
+        }
     };
-    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let body = edit_request_body(
         &keys,
-        &params.edits,
+        &edits,
         &actions,
         params.send_notification.unwrap_or(true),
     );
@@ -432,16 +480,20 @@ impl JiraiyaServer {
     /// Tool: edit fields on many issues at once.
     #[tool(
         description = "Edit fields on many JIRA issues at once (Jira bulk edit). Select issues \
-                       with `keys` or `jql` (1 to 1,000). `edits` is the API's \
-                       `editedFieldsInput` object, e.g. {\"labelsFields\": [{\"fieldId\": \
-                       \"labels\", \"bulkEditMultiSelectFieldOption\": \"ADD\", \"labels\": \
-                       [{\"name\": \"triaged\"}]}]}; `jira_bulk_fields` lists the field IDs and \
-                       multi-value options. `actions` (the field IDs to change) is derived from \
-                       `edits` unless given. Requires `confirm: true`; `dry_run: true` returns \
-                       the request instead. Returns YAML {operation, issue_count, task_id}, \
-                       plus `progress` and any `failure` when `wait: true` (it waits up to 60 \
-                       s). Mirrors `jiraiya \
-                       jira bulk edit`."
+                       with `keys` or `jql` (1 to 1,000). Name the fields in `set_fields`, \
+                       `add_fields` and `remove_fields`: maps of field name (any case) or ID to \
+                       a text value read by the field's type, e.g. {\"set_fields\": \
+                       {\"Priority\": \"High\", \"Labels\": \"a, b\"}, \"add_fields\": \
+                       {\"Components\": \"Backend\"}}. List fields take comma-separated values \
+                       and `set_fields` replaces them (an empty value clears a list, number, date \
+                       or user field); add and remove work on labels, components and versions; \
+                       options, priorities and issue types are named or given by ID; rich text \
+                       is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
+                       optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
+                       the fields. Requires `confirm: true`; `dry_run: true` returns the request \
+                       instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
+                       and any `failure` when `wait: true` (it waits up to 60 s). Mirrors \
+                       `jiraiya jira bulk edit`."
     )]
     pub async fn jira_bulk_edit(
         &self,
@@ -728,7 +780,10 @@ mod tests {
         let mut params = BulkEditParams {
             keys: keys(&["P-1"]),
             jql: None,
-            edits: serde_json::json!({"priority": {"priorityId": "2"}}),
+            edits: Some(serde_json::json!({"priority": {"priorityId": "2"}})),
+            set_fields: BTreeMap::new(),
+            add_fields: BTreeMap::new(),
+            remove_fields: BTreeMap::new(),
             actions: None,
             send_notification: None,
             wait: false,
@@ -748,6 +803,95 @@ mod tests {
         params.dry_run = false;
         let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
         assert!(err.to_string().contains("Refusing to edit issues"), "{err}");
+    }
+
+    fn field_edit_params(set: &[(&str, &str)], add: &[(&str, &str)]) -> BulkEditParams {
+        let map = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        BulkEditParams {
+            keys: keys(&["P-1"]),
+            jql: None,
+            edits: None,
+            set_fields: map(set),
+            add_fields: map(add),
+            remove_fields: BTreeMap::new(),
+            actions: None,
+            send_notification: Some(false),
+            wait: false,
+            dry_run: false,
+            confirm: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_by_field_name_sends_the_resolved_buckets() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "labels", "name": "Labels", "type": "labels"},
+                    {"id": "customfield_1", "name": "Story points",
+                     "type": "com.pyxis.greenhopper.jira:jsw-story-points"},
+                ],
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {
+                    "clearableNumberFields": [{"fieldId": "customfield_1", "value": 3}],
+                    "labelsFields": [{"fieldId": "labels",
+                        "bulkEditMultiSelectFieldOption": "REMOVE",
+                        "labels": [{"name": "stale"}]}],
+                },
+                "selectedActions": ["customfield_1", "labels"],
+                "selectedIssueIdsOrKeys": ["P-1"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = field_edit_params(&[("story points", "3")], &[]);
+        params.remove_fields = BTreeMap::from([("Labels".to_string(), "stale".to_string())]);
+        let yaml = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        assert!(yaml.contains("task_id: '77'"), "{yaml}");
+
+        // A dry run reads the fields too, and shows the request.
+        params.dry_run = true;
+        params.confirm = false;
+        let preview = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        assert!(preview.contains("clearableNumberFields"), "{preview}");
+    }
+
+    #[tokio::test]
+    async fn edit_takes_edits_or_field_maps_but_not_both() {
+        let client = mock_client("http://127.0.0.1:1");
+        let mut params = field_edit_params(&[("Labels", "a")], &[]);
+        params.edits = Some(serde_json::json!({"priority": {"priorityId": "2"}}));
+        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+
+        let params = field_edit_params(&[], &[]);
+        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        assert!(err.to_string().contains("Name the change"), "{err}");
+
+        let mut params = field_edit_params(&[], &[("Labels", "a")]);
+        params.actions = Some(keys(&["labels"]));
+        let err = bulk_edit_yaml(&client, &params, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("`actions` goes with `edits`"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -873,7 +1017,10 @@ mod tests {
             .jira_bulk_edit(Parameters(BulkEditParams {
                 keys: keys(&["P-1"]),
                 jql: None,
-                edits: serde_json::json!({}),
+                edits: Some(serde_json::json!({})),
+                set_fields: BTreeMap::new(),
+                add_fields: BTreeMap::new(),
+                remove_fields: BTreeMap::new(),
                 actions: None,
                 send_notification: None,
                 wait: false,
@@ -940,7 +1087,10 @@ mod tests {
             .jira_bulk_edit(Parameters(BulkEditParams {
                 keys: keys(&["P-1"]),
                 jql: None,
-                edits: serde_json::json!({"priority": {"priorityId": "2"}}),
+                edits: Some(serde_json::json!({"priority": {"priorityId": "2"}})),
+                set_fields: BTreeMap::new(),
+                add_fields: BTreeMap::new(),
+                remove_fields: BTreeMap::new(),
                 actions: None,
                 send_notification: None,
                 wait: false,
