@@ -550,7 +550,8 @@ What a JFM conversion drops (an image's title, the address of an image inside a
 link, and the others listed under
 [conversion warnings](specs/jfm.md#conversion-warnings)), and what Confluence
 will change in a create's or comment's links (a link's title, an `href` it
-stores as `#`; see [Links](specs/jfm.md#links)), and a worklog comment
+stores as `#`, a fragment link a comment replaces with its own address; see
+[Links](specs/jfm.md#links)), and a worklog comment
 `jira_worklog_list` cannot render, come back as one more text content block
 after the tool's own output, which is left as it is:
 

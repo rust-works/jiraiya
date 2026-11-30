@@ -6,19 +6,25 @@
 //!
 //! - it discards every link's `title` (rust-works/jiraiya#124);
 //! - it replaces an `href` it will not store with `#`, so the link goes
-//!   nowhere (rust-works/jiraiya#204).
+//!   nowhere (rust-works/jiraiya#204);
+//! - it changes a link to a bare fragment (`#…`) in a way that depends on the
+//!   request ([`LinkWrite`]): on a create it treats one like any relative
+//!   address, on an update it keeps one but drops U+FFFE and U+FFFF from it,
+//!   and in a comment it replaces one with the comment's own address
+//!   (rust-works/jiraiya#292).
 //!
-//! Neither is refused, because a page as Confluence stored it must still write
-//! back. Instead [`link_warnings`] says what will be lost, for page writes
-//! (through their plan), creates and comments.
+//! None of this is refused, because a page as Confluence stored it must still
+//! write back. Instead [`link_warnings`] says what will be lost, for page
+//! writes (through their plan), creates and comments.
 //!
-//! [`rewritten_href`] encodes what Confluence Cloud was observed to do with
-//! some 200 forms of `href` written to a test page and read back
-//! (rust-works/jiraiya#204), and with every format character, every
-//! noncharacter and a sample of every other category of character outside
-//! ASCII (rust-works/jiraiya#278). An `href` it does not recognise is taken to
-//! be kept, so a form it misses goes unreported rather than being reported
-//! wrongly.
+//! `href_change` encodes what Confluence Cloud was observed to do with some
+//! 200 forms of `href` written to a test page and read back
+//! (rust-works/jiraiya#204), with every format character, every noncharacter
+//! and a sample of every other category of character outside ASCII
+//! (rust-works/jiraiya#278), and with some 400 bare fragments sent through
+//! every kind of request (rust-works/jiraiya#292). An `href` it does not
+//! recognise is taken to be kept, so a form it misses goes unreported rather
+//! than being reported wrongly.
 //!
 //! A control character that XML 1.0 forbids is different: in an `href`, a
 //! link's `title` or another attribute, Confluence refuses the whole body with
@@ -51,17 +57,33 @@ const KEPT_SCHEMES: [&str; 20] = [
 /// the colon, in lowercase.
 const HOST_SCHEMES: [&str; 4] = ["ftp", "ftps", "http", "https"];
 
-/// The warnings for what Confluence will change in `doc`'s links: one for link
-/// titles, if any link has one, then one for each link whose `href` it
-/// replaces with `#`, in document order.
-pub fn link_warnings(doc: &AdfDocument) -> Vec<String> {
-    let mut found = Found::default();
+/// The kind of request a body is sent to Confluence with. Confluence changes a
+/// link to a bare fragment (`#…`) differently on each (rust-works/jiraiya#292).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkWrite {
+    /// Creating a page or blog post.
+    Create,
+    /// Updating a page or blog post.
+    Update,
+    /// Adding, replying to or editing a comment, footer or inline.
+    Comment,
+}
+
+/// The warnings for what Confluence will change in `doc`'s links when it is
+/// sent with `write`: one for link titles, if any link has one, then one for
+/// each link whose `href` it changes, in document order.
+pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
+    let mut found = Found {
+        write,
+        titled: false,
+        changed: Vec::new(),
+    };
     found.visit(&doc.content);
     let mut warnings = Vec::new();
     if found.titled {
         warnings.push(LINK_TITLE_WARNING.to_string());
     }
-    for warning in found.rewritten {
+    for warning in found.changed {
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }
@@ -69,12 +91,12 @@ pub fn link_warnings(doc: &AdfDocument) -> Vec<String> {
     warnings
 }
 
-/// Checks a body sent to Confluence without a write plan (a create or a
-/// comment): refuses one [`check_control_characters`] refuses, then reports
-/// [`link_warnings`] through [`warnings::report`].
-pub fn check_links(doc: &AdfDocument) -> Result<()> {
+/// Checks a body sent to Confluence with `write` without a write plan (a
+/// create or a comment): refuses one [`check_control_characters`] refuses,
+/// then reports [`link_warnings`] through [`warnings::report`].
+pub fn check_links(doc: &AdfDocument, write: LinkWrite) -> Result<()> {
     check_control_characters(doc)?;
-    for warning in link_warnings(doc) {
+    for warning in link_warnings(doc, write) {
         warnings::report(warning);
     }
     Ok(())
@@ -261,14 +283,78 @@ fn same_link(node: &AdfNode, link: &AdfMark) -> bool {
     node.marks.iter().flatten().any(|mark| mark == link)
 }
 
-/// Why Confluence replaces `href` with `#`, or `None` when it keeps it.
+/// What Confluence does to an `href` it does not store as written.
+#[derive(Debug, PartialEq, Eq)]
+enum HrefChange {
+    /// It stores the `href` as `#`, so the link points nowhere, for this
+    /// reason.
+    Hash(Cow<'static, str>),
+    /// On an update, it drops these characters (U+FFFE, U+FFFF) from a bare
+    /// fragment and stores what is left.
+    Dropped {
+        /// Each distinct character dropped, in order.
+        chars: Vec<char>,
+        /// The `href` without them.
+        stored: String,
+    },
+    /// In a comment, it replaces a bare fragment with the comment's own
+    /// address.
+    CommentAddress,
+}
+
+/// What Confluence does to `href` in a body sent with `write`, or `None` when
+/// it keeps it.
 ///
-/// A bare `#` is not reported: Confluence replaces it with the page's own
-/// address, which is where it pointed.
-pub fn rewritten_href(href: &str) -> Option<Cow<'static, str>> {
+/// Confluence takes an `href` to be a bare fragment when it starts with `#`
+/// and holds no other `#`; it treats any other `href` the same on every
+/// request. A bare `#` is not reported: Confluence keeps it, or on a create replaces
+/// it with the page's own address, which is where it pointed.
+fn href_change(href: &str, write: LinkWrite) -> Option<HrefChange> {
+    if href == "#" {
+        return None;
+    }
+    let fragment = href.strip_prefix('#').filter(|rest| !rest.contains('#'));
+    if let (Some(fragment), LinkWrite::Update | LinkWrite::Comment) = (fragment, write) {
+        if fragment.chars().all(is_trimmed) {
+            return Some(HrefChange::Hash(Cow::Borrowed(
+                "its fragment is only whitespace",
+            )));
+        }
+        if write == LinkWrite::Comment {
+            return Some(HrefChange::CommentAddress);
+        }
+        return dropped_characters(href);
+    }
     known_reason(href)
         .map(Cow::Borrowed)
         .or_else(|| unkept_character(href))
+        .map(HrefChange::Hash)
+}
+
+/// Whether Confluence trims `c` from a fragment: Java's
+/// `Character.isWhitespace`, which unlike [`char::is_whitespace`] leaves out
+/// U+0085 and the no-break spaces U+00A0, U+2007 and U+202F. Java also counts
+/// U+001C to U+001F, left out here since Confluence refuses them in any
+/// attribute.
+fn is_trimmed(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
+/// The characters Confluence drops from a bare fragment on an update, U+FFFE
+/// and U+FFFF, if `href` holds any; it keeps every other noncharacter.
+fn dropped_characters(href: &str) -> Option<HrefChange> {
+    let dropped = |c: &char| matches!(c, '\u{fffe}' | '\u{ffff}');
+    let mut chars: Vec<char> = Vec::new();
+    for c in href.chars().filter(dropped) {
+        if !chars.contains(&c) {
+            chars.push(c);
+        }
+    }
+    if chars.is_empty() {
+        return None;
+    }
+    let stored = href.chars().filter(|c| !dropped(c)).collect();
+    Some(HrefChange::Dropped { chars, stored })
 }
 
 /// A character outside ASCII that is not a letter, a number or a space.
@@ -282,14 +368,12 @@ static UNKEPT_CHARACTER: LazyLock<Regex> =
 /// Outside ASCII, Confluence keeps only letters and numbers in an address
 /// (and spaces in an absolute one), so an invisible format character such as
 /// U+200B, a noncharacter, a combining mark, a dash, a curly quote or an emoji
-/// makes it store the address as `#` (rust-works/jiraiya#278). A bare fragment
-/// keeps every character. Confluence's Unicode tables are older than
-/// [`regex`]'s: a letter or number added in Unicode 15.1 or 16.0 goes
-/// unreported, although Confluence drops the address for it too.
+/// makes it store the address as `#` (rust-works/jiraiya#278). This holds for
+/// a bare fragment only on a create; [`href_change`] handles one sent
+/// otherwise. Confluence's Unicode tables are older than [`regex`]'s: a letter
+/// or number added in Unicode 15.1 or 16.0 goes unreported, although
+/// Confluence drops the address for it too.
 fn unkept_character(href: &str) -> Option<Cow<'static, str>> {
-    if href.starts_with('#') {
-        return None;
-    }
     let mut found: Vec<char> = Vec::new();
     let mut in_host = false;
     let host = host_range(href);
@@ -396,14 +480,17 @@ fn known_reason(href: &str) -> Option<&'static str> {
     None
 }
 
-/// Why Confluence replaces a relative `href` (a path, query or fragment) with
-/// `#`, or `None` when it keeps it.
+/// Why Confluence replaces a relative `href` (a path, query or fragment, or
+/// on a create a bare fragment) with `#`, or `None` when it keeps it.
 fn relative_reason(href: &str) -> Option<&'static str> {
     if href.chars().any(char::is_whitespace) {
         return Some("a relative address cannot hold a space; write one as `%20`");
     }
     if href.contains(['(', ')']) {
         return Some("a relative address cannot hold `(` or `)`; write them as `%28` and `%29`");
+    }
+    if href.contains(':') {
+        return Some("a relative address cannot hold `:`; write it as `%3A`");
     }
     None
 }
@@ -420,12 +507,13 @@ fn split_scheme(href: &str) -> Option<(&str, &str)> {
 }
 
 /// What [`link_warnings`] finds in a document.
-#[derive(Default)]
 struct Found {
+    /// The request the document is sent with.
+    write: LinkWrite,
     /// Whether any link has a title.
     titled: bool,
-    /// A warning for each link whose `href` Confluence replaces.
-    rewritten: Vec<String>,
+    /// A warning for each link whose `href` Confluence changes.
+    changed: Vec<String>,
 }
 
 impl Found {
@@ -457,20 +545,51 @@ impl Found {
         self.close(run);
     }
 
-    /// Records the warning for a finished link, if Confluence rewrites it.
+    /// Records the warning for a finished link, if Confluence changes it.
     fn close(&mut self, run: Option<(&str, String)>) {
         let Some((href, text)) = run else { return };
-        if let Some(reason) = rewritten_href(href) {
+        if let Some(change) = href_change(href, self.write) {
             let text = if text.trim().is_empty() {
                 "a link".to_string()
             } else {
                 format!("the link \"{}\"", text.trim())
             };
-            self.rewritten.push(format!(
-                "Confluence will store the address of {text} as `#`, so it will point nowhere: \
-                 {reason} ({href:?})"
-            ));
+            self.changed.push(change_warning(&change, &text, href));
         }
+    }
+}
+
+/// The warning that Confluence will make `change` to `href`, the address of
+/// the link described by `text`.
+fn change_warning(change: &HrefChange, text: &str, href: &str) -> String {
+    match change {
+        HrefChange::Hash(reason) => format!(
+            "Confluence will store the address of {text} as `#`, so it will point nowhere: \
+             {reason} ({href:?})"
+        ),
+        HrefChange::Dropped { chars, stored } => {
+            let names: Vec<String> = chars.iter().map(|&c| code_point(c)).collect();
+            let encoded: Vec<String> = chars.iter().map(|&c| percent_encoded(c)).collect();
+            let pronoun = if chars.len() == 1 { "it" } else { "them" };
+            let target = if stored[1..].chars().all(is_trimmed) {
+                "the page itself".to_string()
+            } else {
+                format!("{stored:?}")
+            };
+            format!(
+                "Confluence will drop {} from the address of {text}, so it will point to \
+                 {target}: it keeps neither U+FFFE nor U+FFFF in a fragment; percent-encode \
+                 {pronoun} as {} or remove {pronoun} ({href:?})",
+                and_list(&names),
+                and_list(&encoded)
+            )
+        }
+        HrefChange::CommentAddress => format!(
+            "Confluence will replace the address of {text} with the comment's own address, so \
+             it will not point to the fragment: a comment keeps no link to a bare fragment; \
+             write the page's address before the `#`, such as \
+             `/wiki/spaces/SPACE/pages/123#section` ({href:?})"
+        ),
     }
 }
 
@@ -491,10 +610,13 @@ mod tests {
     use super::*;
     use crate::atlassian::convert::markdown_to_adf;
 
-    /// `href`s Confluence Cloud stored as sent, read back from a test page.
+    /// The kinds of request, each of which Confluence Cloud was probed with.
+    const WRITES: [LinkWrite; 3] = [LinkWrite::Create, LinkWrite::Update, LinkWrite::Comment];
+
+    /// `href`s Confluence Cloud stored as sent, read back from a test page
+    /// created with them, a page updated with them and a comment. Bare
+    /// fragments are in [`FRAGMENTS`].
     const KEPT: &[&str] = &[
-        "#section",
-        "#a\"b",
         "/wiki/spaces/X/pages/1",
         "relative/path.html",
         "../up.html",
@@ -581,18 +703,6 @@ mod tests {
         "facetime:x",
         "urn:isbn:1",
         "mvn:x",
-        "#",
-        "#a\u{ad}b",
-        "#a\u{200b}b",
-        "#a\u{202e}b",
-        "#a\u{feff}b",
-        "#\u{2066}a\u{2069}",
-        "#a\u{fdd0}b",
-        "#a\u{10ffff}b",
-        "#a\u{2014}b",
-        "#a\u{20ac}b",
-        "#a\u{301}b",
-        "#a\u{1f600}b",
         "https://example.com/a\u{a0}\u{2009}b",
         "https://example.com/a\u{3000}b",
         "https://example.com/a\u{1680}b",
@@ -610,9 +720,17 @@ mod tests {
         "https://example.com/a%E2%80%8Bb",
         "https://example.com/cafe%CC%81",
         "a%E2%80%8Bb",
+        "a%3Ab",
+        "/wiki/a%3Ab",
+        "?q=a%3Ab",
+        "a/b%3Ac",
+        "/wiki/spaces/X/pages/1#section",
+        "https://example.com/x#section",
     ];
 
-    /// `href`s Confluence Cloud stored as `#`, read back from a test page.
+    /// `href`s Confluence Cloud stored as `#`, read back from a test page
+    /// created with them, a page updated with them and a comment. Bare
+    /// fragments are in [`FRAGMENTS`].
     const REWRITTEN: &[&str] = &[
         "",
         "  ",
@@ -620,8 +738,6 @@ mod tests {
         "my file.pdf",
         "www.example.com/x y",
         "/abs path",
-        "#a b",
-        "# ",
         " #x",
         " a",
         "a ",
@@ -629,21 +745,26 @@ mod tests {
         "a\rb",
         "a\u{a0}b",
         "a\u{2003}b",
-        "#a\u{a0}b",
         "a#b c",
         "?q=a b",
         "./a b",
         "a(b)",
         "a)",
         "(a",
-        "#a(b)",
         "/wiki/a(b)",
         "a<b",
         "a>b",
         "a|b",
         "a`b",
-        "#a<b",
-        "#a|b",
+        "/wiki/a:b",
+        "/a:b",
+        "a/b:c",
+        "?q=a:b",
+        "./a:b",
+        "a#b:c",
+        "1a:b",
+        "//example.com:80/x",
+        "/wiki/x#a b",
         "https://example.com/a\nb",
         "https://example.com/a\tb",
         "https://example.com/a\rb",
@@ -802,24 +923,259 @@ mod tests {
         "/wiki/a\u{20ac}b",
     ];
 
+    /// What Confluence Cloud stored for a bare fragment.
+    #[derive(Clone, Copy, Debug)]
+    enum Stored {
+        /// The fragment as sent.
+        Kept,
+        /// The page's own address, for a bare `#` on a create.
+        PageAddress,
+        /// `#`.
+        Hash,
+        /// The fragment without U+FFFE and U+FFFF, as given (with the page's
+        /// own address for a bare `#`).
+        Dropped(&'static str),
+        /// The comment's own address.
+        CommentAddress,
+    }
+
+    use Stored::{CommentAddress, Dropped, Hash, Kept, PageAddress};
+
+    /// Bare fragments, each with what Confluence Cloud stored for it on a page
+    /// created with it, on a page updated with it, and in a comment (added,
+    /// replied, edited, footer or inline). Blog posts behave as pages. One
+    /// change is not reported: an update stores a carriage return in a
+    /// fragment as a line feed (`#a\rb` becomes `#a\nb`).
+    const FRAGMENTS: &[(&str, Stored, Stored, Stored)] = &[
+        ("#", PageAddress, Kept, Kept),
+        ("#section", Kept, Kept, CommentAddress),
+        ("#a\"b", Kept, Kept, CommentAddress),
+        ("#a\\b", Kept, Kept, CommentAddress),
+        ("#a%20b", Kept, Kept, CommentAddress),
+        ("#a%3Ab", Kept, Kept, CommentAddress),
+        ("#a%EF%BF%BEb", Kept, Kept, CommentAddress),
+        ("#a{b}[c]^~", Kept, Kept, CommentAddress),
+        ("#caf\u{e9}", Kept, Kept, CommentAddress),
+        ("#\u{65e5}\u{672c}", Kept, Kept, CommentAddress),
+        ("#a b", Hash, Kept, CommentAddress),
+        ("#x ", Hash, Kept, CommentAddress),
+        ("# x", Hash, Kept, CommentAddress),
+        ("#a(b)", Hash, Kept, CommentAddress),
+        ("#a<b", Hash, Kept, CommentAddress),
+        ("#a>b", Hash, Kept, CommentAddress),
+        ("#a|b", Hash, Kept, CommentAddress),
+        ("#a`b", Hash, Kept, CommentAddress),
+        ("#a:b", Hash, Kept, CommentAddress),
+        ("#:", Hash, Kept, CommentAddress),
+        ("#a/b:c", Hash, Kept, CommentAddress),
+        ("#a\tb", Hash, Kept, CommentAddress),
+        ("#a\nb", Hash, Kept, CommentAddress),
+        ("#a\u{7f}b", Hash, Kept, CommentAddress),
+        ("#a\u{85}b", Hash, Kept, CommentAddress),
+        ("#a\u{9f}b", Hash, Kept, CommentAddress),
+        ("#a\u{2028}b", Hash, Kept, CommentAddress),
+        ("#a\u{a0}b", Hash, Kept, CommentAddress),
+        ("#a\u{2003}b", Hash, Kept, CommentAddress),
+        ("#\u{a0}", Hash, Kept, CommentAddress),
+        ("#\u{2007}", Hash, Kept, CommentAddress),
+        ("#\u{202f}", Hash, Kept, CommentAddress),
+        ("#\u{85}", Hash, Kept, CommentAddress),
+        ("#a\u{ad}b", Hash, Kept, CommentAddress),
+        ("#a\u{200b}b", Hash, Kept, CommentAddress),
+        ("#a\u{202e}b", Hash, Kept, CommentAddress),
+        ("#a\u{feff}b", Hash, Kept, CommentAddress),
+        ("#\u{2066}a\u{2069}", Hash, Kept, CommentAddress),
+        ("#a\u{fdd0}b", Hash, Kept, CommentAddress),
+        ("#a\u{1fffe}b", Hash, Kept, CommentAddress),
+        ("#a\u{10ffff}b", Hash, Kept, CommentAddress),
+        ("#a\u{2014}b", Hash, Kept, CommentAddress),
+        ("#a\u{20ac}b", Hash, Kept, CommentAddress),
+        ("#a\u{301}b", Hash, Kept, CommentAddress),
+        ("#a\u{1f600}b", Hash, Kept, CommentAddress),
+        ("#a\u{fffe}b", Hash, Dropped("#ab"), CommentAddress),
+        ("#a\u{ffff}b", Hash, Dropped("#ab"), CommentAddress),
+        ("#a\u{fffe}\u{ffff}b", Hash, Dropped("#ab"), CommentAddress),
+        ("#a b\u{fffe}", Hash, Dropped("#a b"), CommentAddress),
+        (
+            "#a\u{fffe}\u{200b}b",
+            Hash,
+            Dropped("#a\u{200b}b"),
+            CommentAddress,
+        ),
+        ("#\u{fffe}", Hash, Dropped("#"), CommentAddress),
+        ("# \u{fffe}", Hash, Dropped("# "), CommentAddress),
+        (
+            "#\u{2003}\u{fffe}",
+            Hash,
+            Dropped("#\u{2003}"),
+            CommentAddress,
+        ),
+        ("# ", Hash, Hash, Hash),
+        ("#  ", Hash, Hash, Hash),
+        ("#\t", Hash, Hash, Hash),
+        ("#\n", Hash, Hash, Hash),
+        ("#\r", Hash, Hash, Hash),
+        ("#\u{2003}", Hash, Hash, Hash),
+        ("#\u{3000}", Hash, Hash, Hash),
+        ("#\u{2028}", Hash, Hash, Hash),
+        ("#\u{2029}", Hash, Hash, Hash),
+        ("#\u{1680}", Hash, Hash, Hash),
+        ("#\u{205f}", Hash, Hash, Hash),
+        ("#\u{2000}", Hash, Hash, Hash),
+        ("#\u{200a}", Hash, Hash, Hash),
+        // A second `#` makes it an ordinary relative address.
+        ("#a#b", Kept, Kept, Kept),
+        ("##", Kept, Kept, Kept),
+        ("#a#b c", Hash, Hash, Hash),
+        ("# #", Hash, Hash, Hash),
+        ("#a#b(c)", Hash, Hash, Hash),
+        ("#a#b\u{2014}", Hash, Hash, Hash),
+        ("#a#b\u{fffe}", Hash, Hash, Hash),
+    ];
+
+    /// Whether `change` is what jiraiya should report for `stored`.
+    fn reports(change: Option<&HrefChange>, stored: Stored) -> bool {
+        match (stored, change) {
+            (Kept | PageAddress, None)
+            | (Hash, Some(HrefChange::Hash(_)))
+            | (CommentAddress, Some(HrefChange::CommentAddress)) => true,
+            (Dropped(want), Some(HrefChange::Dropped { stored, .. })) => stored == want,
+            _ => false,
+        }
+    }
+
+    /// The reason Confluence stores `href` as `#` when sent with `write`.
+    fn hash_reason(href: &str, write: LinkWrite) -> Option<String> {
+        match href_change(href, write) {
+            Some(HrefChange::Hash(reason)) => Some(reason.into_owned()),
+            _ => None,
+        }
+    }
+
     #[test]
     fn hrefs_confluence_keeps_are_not_reported() {
-        for href in KEPT {
-            assert_eq!(rewritten_href(href), None, "{href:?}");
+        for write in WRITES {
+            for href in KEPT {
+                assert_eq!(href_change(href, write), None, "{write:?} {href:?}");
+            }
         }
     }
 
     #[test]
     fn hrefs_confluence_replaces_are_reported() {
-        for href in REWRITTEN {
-            assert!(rewritten_href(href).is_some(), "{href:?}");
+        for write in WRITES {
+            for href in REWRITTEN {
+                assert!(hash_reason(href, write).is_some(), "{write:?} {href:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_bare_fragment_is_reported_as_each_request_stores_it() {
+        for &(href, create, update, comment) in FRAGMENTS {
+            for (write, stored) in [
+                (LinkWrite::Create, create),
+                (LinkWrite::Update, update),
+                (LinkWrite::Comment, comment),
+            ] {
+                let change = href_change(href, write);
+                assert!(
+                    reports(change.as_ref(), stored),
+                    "{write:?} {href:?}: {change:?}, stored {stored:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_fragment_on_a_create_has_the_reasons_of_a_relative_address() {
+        for (href, reason) in [
+            ("#a b", "`%20`"),
+            ("#a(b)", "`%28`"),
+            ("#a:b", "`%3A`"),
+            ("#a|b", "`|`"),
+            ("#a\tb", "control character"),
+            ("#a\u{200b}b", "U+200B"),
+            ("#a\u{fffe}b", "U+FFFE"),
+        ] {
+            let got = hash_reason(href, LinkWrite::Create).unwrap();
+            assert!(got.contains(reason), "{href:?}: {got}");
+        }
+        assert_eq!(
+            hash_reason("# ", LinkWrite::Update).unwrap(),
+            "its fragment is only whitespace"
+        );
+    }
+
+    #[test]
+    fn dropped_characters_are_named_once_each_in_order() {
+        assert_eq!(
+            href_change("#\u{ffff}a\u{fffe}\u{ffff}", LinkWrite::Update),
+            Some(HrefChange::Dropped {
+                chars: vec!['\u{ffff}', '\u{fffe}'],
+                stored: "#a".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_dropped_character_warning_names_the_characters_and_what_is_left() {
+        let doc = linked("#a\u{fffe}b");
+        assert_eq!(
+            link_warnings(&doc, LinkWrite::Update),
+            [
+                "Confluence will drop U+FFFE from the address of the link \"docs\", so it will \
+                 point to \"#ab\": it keeps neither U+FFFE nor U+FFFF in a fragment; \
+                 percent-encode it as `%EF%BF%BE` or remove it (\"#a\\u{fffe}b\")"
+            ]
+        );
+        let doc = linked("# \u{ffff}\u{fffe}");
+        assert_eq!(
+            link_warnings(&doc, LinkWrite::Update),
+            [
+                "Confluence will drop U+FFFF and U+FFFE from the address of the link \"docs\", \
+                 so it will point to the page itself: it keeps neither U+FFFE nor U+FFFF in a \
+                 fragment; percent-encode them as `%EF%BF%BF` and `%EF%BF%BE` or remove them \
+                 (\"# \\u{ffff}\\u{fffe}\")"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_s_fragment_warning_says_to_write_the_page_s_address() {
+        let doc = linked("#section");
+        assert_eq!(
+            link_warnings(&doc, LinkWrite::Comment),
+            [
+                "Confluence will replace the address of the link \"docs\" with the comment's \
+                 own address, so it will not point to the fragment: a comment keeps no link to a \
+                 bare fragment; write the page's address before the `#`, such as \
+                 `/wiki/spaces/SPACE/pages/123#section` (\"#section\")"
+            ]
+        );
+        assert!(link_warnings(&doc, LinkWrite::Create).is_empty());
+        assert!(link_warnings(&doc, LinkWrite::Update).is_empty());
+    }
+
+    #[test]
+    fn a_fragment_only_of_trimmed_whitespace_is_reported_on_every_request() {
+        // Confluence trims what Java's `Character.isWhitespace` counts.
+        for c in (' '..='\u{3000}').filter(|c| c.is_whitespace()) {
+            let href = format!("#{c}");
+            let kept = matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}');
+            assert_eq!(
+                href_change(&href, LinkWrite::Update).is_none(),
+                kept,
+                "{href:?}"
+            );
         }
     }
 
     /// The format characters (Unicode 17's category Cf) and noncharacters
     /// written to a test page, each of which Confluence Cloud stored as `#` in
-    /// an absolute URL, a relative path and a query, and kept in a bare
-    /// fragment (dropping U+FFFE and U+FFFF from one). A sample of every other
+    /// an absolute URL, a relative path and a query, and in a bare fragment on
+    /// a create. An update kept each in a bare fragment, except that it
+    /// dropped U+FFFE and U+FFFF from one. A sample of every other
     /// category outside ASCII was stored as `#` the same way, except letters,
     /// numbers and, in an absolute URL, spaces; `KEPT` and `REWRITTEN` hold
     /// examples of each.
@@ -863,15 +1219,27 @@ mod tests {
         let probed = probed_format_and_noncharacters();
         assert_eq!(probed.len(), 170 + 66);
         for c in probed {
+            let fragment = format!("#a{c}b");
             for href in [
                 format!("https://example.com/a{c}b"),
                 format!("a{c}b"),
                 format!("?q=a{c}b"),
+                fragment.clone(),
             ] {
-                let reason = rewritten_href(&href).unwrap_or_default();
+                let reason = hash_reason(&href, LinkWrite::Create).unwrap_or_default();
                 assert!(reason.contains(&code_point(c)), "{href:?}: {reason}");
             }
-            assert_eq!(rewritten_href(&format!("#a{c}b")), None, "{c:?}");
+            let dropped = matches!(c, '\u{fffe}' | '\u{ffff}');
+            assert_eq!(
+                href_change(&fragment, LinkWrite::Update).is_some(),
+                dropped,
+                "{c:?}"
+            );
+            assert_eq!(
+                href_change(&fragment, LinkWrite::Comment),
+                Some(HrefChange::CommentAddress),
+                "{c:?}"
+            );
         }
     }
 
@@ -886,7 +1254,7 @@ mod tests {
             "https://example.com/a\u{2ebf0}b",
             "https://example.com/a\u{10d45}b",
         ] {
-            assert_eq!(rewritten_href(href), None, "{href:?}");
+            assert_eq!(href_change(href, LinkWrite::Create), None, "{href:?}");
         }
     }
 
@@ -908,7 +1276,7 @@ mod tests {
     fn a_format_character_warning_names_the_link_and_escapes_the_character() {
         let doc = linked("https://example.com/a\u{200b}b");
         assert_eq!(
-            link_warnings(&doc),
+            link_warnings(&doc, LinkWrite::Update),
             [
                 "Confluence will store the address of the link \"docs\" as `#`, so it will \
                  point nowhere: it holds U+200B, and outside ASCII Confluence keeps only a \
@@ -933,6 +1301,7 @@ mod tests {
             ("smb://h\\x", "backslash"),
             ("a b", "`%20`"),
             ("a(b)", "`%28`"),
+            ("/a:b", "`%3A`"),
             ("a\u{200b}b", "U+200B"),
             ("https://example.com/a\u{2014}b", "`%E2%80%94`"),
             ("a\u{1f600}b", "`%F0%9F%98%80`"),
@@ -960,7 +1329,7 @@ mod tests {
                 "percent-encode it as `%C2%AD`",
             ),
         ] {
-            let got = rewritten_href(href).unwrap();
+            let got = hash_reason(href, LinkWrite::Create).unwrap();
             assert!(got.contains(reason), "{href:?}: {got}");
         }
     }
@@ -969,7 +1338,7 @@ mod tests {
     fn a_link_names_its_text_and_address() {
         let doc = markdown_to_adf("Call [**our** desk](tel:+1555) now").unwrap();
         assert_eq!(
-            link_warnings(&doc),
+            link_warnings(&doc, LinkWrite::Update),
             [
                 "Confluence will store the address of the link \"our desk\" as `#`, so it will \
                  point nowhere: Confluence keeps no link of that scheme (\"tel:+1555\")"
@@ -983,7 +1352,7 @@ mod tests {
             "- [a](https://example.com \"t\")\n\n> [x](tel:1) and [x](tel:1)\n\n| [y](a b) |\n|---|\n| [z](https://example.com) |",
         )
         .unwrap();
-        let warnings = link_warnings(&doc);
+        let warnings = link_warnings(&doc, LinkWrite::Update);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert_eq!(warnings[0], LINK_TITLE_WARNING);
         assert!(warnings[1].contains("\"x\""), "{warnings:?}");
@@ -1001,7 +1370,7 @@ mod tests {
             ]}]
         }))
         .unwrap();
-        let warnings = link_warnings(&doc);
+        let warnings = link_warnings(&doc, LinkWrite::Update);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("address of a link as"), "{warnings:?}");
     }
@@ -1010,7 +1379,7 @@ mod tests {
     fn a_title_in_parentheses_and_an_autolink_are_checked_like_any_link() {
         // rust-works/jiraiya#123: both are read as links.
         let doc = markdown_to_adf("[a](https://example.com (t)) and <tel:+1555>").unwrap();
-        let warnings = link_warnings(&doc);
+        let warnings = link_warnings(&doc, LinkWrite::Update);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert_eq!(warnings[0], LINK_TITLE_WARNING);
         assert!(warnings[1].contains("\"tel:+1555\""), "{warnings:?}");
@@ -1019,22 +1388,22 @@ mod tests {
     #[test]
     fn a_plain_document_has_no_link_warnings() {
         let doc = markdown_to_adf("[a](https://example.com) and [b](#top) and text").unwrap();
-        assert!(link_warnings(&doc).is_empty());
+        assert!(link_warnings(&doc, LinkWrite::Update).is_empty());
     }
 
     #[test]
     fn check_links_reports_each_warning() {
         let doc = markdown_to_adf("[a](https://example.com \"t\") [b](tel:1)").unwrap();
-        let (checked, reported) = warnings::collect_sync(|| check_links(&doc));
+        let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
         checked.unwrap();
-        assert_eq!(reported, link_warnings(&doc));
+        assert_eq!(reported, link_warnings(&doc, LinkWrite::Update));
         assert_eq!(reported.len(), 2);
     }
 
     #[test]
     fn check_links_refuses_before_reporting() {
         let doc = linked("tel:1\u{1}");
-        let (checked, reported) = warnings::collect_sync(|| check_links(&doc));
+        let (checked, reported) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
         assert!(checked.is_err());
         assert!(reported.is_empty(), "{reported:?}");
     }

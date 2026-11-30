@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_links::check_links;
+use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
@@ -679,7 +679,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
             ValidatedAdfDocument::try_new(adf)?
         }
     };
-    check_links(&validated)?;
+    check_links(&validated, LinkWrite::Comment)?;
     Ok(validated)
 }
 
@@ -1201,6 +1201,23 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("link titles"), "{warnings:?}");
         assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn parse_input_reports_a_bare_fragment_as_a_comment_stores_it() {
+        // Issue #292: a comment replaces a bare fragment with its own address.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("comment.md");
+        fs::write(&file_path, "See [top](#top) and [page](/wiki/x#top)\n").unwrap();
+        let (adf, warnings) = crate::atlassian::warnings::collect_sync(|| {
+            parse_comment_input(Some(file_path.to_str().unwrap()), ContentFormat::Jfm)
+        });
+        adf.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("\"top\" with the comment's own address"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

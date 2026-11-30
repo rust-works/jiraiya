@@ -632,15 +632,15 @@ A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 The URL is the link mark's `href`, which the ADF schema types as a plain
 string, so any URL is accepted: an absolute URL, a fragment such as
 `[top](#section)`, or a relative reference such as
-`[x](/wiki/spaces/ENG/overview)`. Confluence stores fragments and relative
+`[x](/wiki/spaces/ENG/overview)`. Confluence stores most fragments and relative
 references as written, and replaces an `href` it cannot keep (such as `tel:`
 or `javascript:` links, or a bare path with a space) with `#`; Jira stores any
 `href` as written.
 
 A page write, a create and a comment on Confluence warn, naming the link's text,
-when an `href` is one Confluence replaces with `#`, and still send it as
-written, so a page as Confluence stored it writes back. These are, as observed
-on Confluence Cloud:
+when Confluence will change an `href`, and still send it as written, so a page
+as Confluence stored it writes back. Confluence replaces these with `#`, as
+observed on Confluence Cloud (for a bare fragment, see below):
 
 - an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
   character such as U+0085, the separator U+2028 or U+2029, or `<`, `>`, `|`
@@ -653,8 +653,8 @@ on Confluence Cloud:
   host is an IP address in brackets (`http://[::1]/`) or starts with `-`, `_`
   or `.`;
 - an absolute URL with a backslash;
-- outside a bare fragment, a character outside ASCII other than a letter, a
-  number or a space (rust-works/jiraiya#278). So an invisible format character
+- a character outside ASCII other than a letter, a number or a space
+  (rust-works/jiraiya#278). So an invisible format character
   (the soft hyphen U+00AD, U+200B to U+200F, the bidi controls U+202A to U+202E
   and U+2066 to U+2069, U+2060, U+FEFF, and the rest of Unicode category Cf),
   a noncharacter (U+FDD0 to U+FDEF, U+FFFE, U+FFFF and the last two code
@@ -665,16 +665,40 @@ on Confluence Cloud:
   (`%E2%80%8B` for U+200B), which Confluence keeps, or, when one is in the
   host, says to remove it. A precomposed letter such
   as `é`, a letter or digit of any script and, in an absolute URL, a space
-  such as U+00A0 are kept, and so is any of these characters in a bare
-  fragment (`#a—b`), except that Confluence drops U+FFFE and U+FFFF from one.
-  Confluence's Unicode tables are 15.0's, so it also replaces an
+  such as U+00A0 are kept. Confluence's Unicode tables are 15.0's, so it also
+  replaces an
   `href` holding a letter or number added in Unicode 15.1 or 16.0; jiraiya's
   tables are 16.0's, so it does not warn about one;
-- a relative path, query or fragment with whitespace (`a b`, `#a b`) or a
-  parenthesis (`a(b)`). An absolute URL may hold either, and a relative one
-  `%20`, `%28` and `%29`.
+- a relative path or query with whitespace (`a b`, `/wiki/x#a b`), a
+  parenthesis (`a(b)`) or a colon (`/wiki/a:b`, `?q=a:b`,
+  `//example.com:80/x`). An absolute URL may hold any of these, and a relative
+  one `%20`, `%28`, `%29` and `%3A`.
 
-A bare `#` becomes the page's own address, and is not reported.
+A link to a bare fragment (an `href` that starts with `#` and holds no other
+`#`) is changed according to the request that sends it
+(rust-works/jiraiya#292):
+
+- **Creating a page or blog post** treats it as any relative address, so
+  everything above applies: `#a b`, `#a(b)`, `#a:b`, `#a|b`, `#a\tb` and
+  `#a—b` become `#`, while `#section`, `#a"b` and `#café` are kept.
+- **Updating a page or blog post** keeps it as written, even `#a b`, `#a<b`,
+  `#a(b)`, `#a—b` and a format character, with two exceptions. Confluence
+  drops U+FFFE and U+FFFF from it (`#a` U+FFFE `b` becomes `#ab`), which gets
+  its own warning, naming the characters, the address that is left and their
+  percent-encodings (`%EF%BF%BE`, `%EF%BF%BF`), which are kept. When nothing is
+  left, the link points to the page itself. It also stores a carriage return
+  in one as a line feed, which is not reported.
+- **A comment** (added, replied to or edited, footer or inline) replaces it
+  with the comment's own address, so `[top](#top)` no longer points to `#top`.
+  Write the page's address before the `#` instead
+  (`[top](/wiki/spaces/ENG/pages/123#top)`), which a comment keeps.
+
+On an update and in a comment, a fragment that is only whitespace (`# `,
+`#\t`, `#` U+3000, or another character Java counts as whitespace, which
+leaves out U+00A0, U+2007, U+202F and U+0085) becomes `#`. A bare `#` itself is
+kept, or on a create becomes the page's own address, and is not reported. An
+`href` with a second `#` (`#a#b`) is an ordinary relative address on every
+request.
 
 An `href` holding any other control character, one of U+0000 to U+001F except a
 tab, a line feed and a carriage return, makes Confluence refuse the whole page

@@ -7,7 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_links::check_links;
+use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
 use crate::cli::atlassian::format::ContentFormat;
@@ -151,7 +151,7 @@ impl CreateCommand {
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
-        check_links(&adf)?;
+        check_links(&adf, LinkWrite::Create)?;
 
         let space = self
             .space
@@ -385,6 +385,31 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.space, "ENG");
         assert_eq!(params.title, "New Page");
+    }
+
+    #[test]
+    fn resolving_reports_a_bare_fragment_as_a_create_stores_it() {
+        // Issue #292: a create treats a bare fragment as a relative address.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jfm = temp_dir.path().join("page.md");
+        fs::write(
+            &jfm,
+            "---\ntype: confluence\ntitle: T\nspace_key: ENG\n---\n\n[top](#top) [gap](#a(b))\n",
+        )
+        .unwrap();
+        let cmd = CreateCommand {
+            file: Some(jfm.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            space: None,
+            title: None,
+            parent: None,
+            dry_run: false,
+        };
+        let (params, warnings) = crate::atlassian::warnings::collect_sync(|| cmd.resolve_params());
+        params.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("\"gap\" as `#`"), "{warnings:?}");
+        assert!(warnings[0].contains("`%28`"), "{warnings:?}");
     }
 
     #[test]
