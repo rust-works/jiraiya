@@ -10346,7 +10346,7 @@ mod tests {
         assert!(error.to_string().contains("cannot be combined"), "{error}");
     }
 
-    // ── Issue #196: a delete's dry run says what the delete does ────────
+    // ── rust-works/jiraiya#196: a delete's dry run says what it does ──
 
     /// A server holding page 12345 and blog post 777 in `status`; any
     /// `DELETE` it receives would succeed.
