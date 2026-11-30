@@ -17,8 +17,9 @@ use crate::cli::atlassian::helpers::create_client;
 
 /// Lists version history (metadata only) for a Confluence page or blog post.
 ///
-/// Authors are returned as Atlassian account IDs — resolve them to display
-/// names with `jiraiya confluence user get`.
+/// On Confluence Cloud, authors are Atlassian account IDs: resolve them to
+/// display names with `jiraiya confluence user get`. On Server/Data Center
+/// they are user names.
 #[derive(Parser)]
 pub struct HistoryCommand {
     /// Confluence page ID, or blog post ID with `--blog`.

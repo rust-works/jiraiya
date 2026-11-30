@@ -6,7 +6,6 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::api::{AtlassianApi, ContentMetadata};
 use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, DELETE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
@@ -67,35 +66,33 @@ impl DeleteCommand {
     ) -> Result<()> {
         // The plan the question was asked about, when one was asked.
         let mut asked = None;
+        api.ensure_removal_supported(self.draft)?;
         if !self.force || self.dry_run {
-            let item = api
+            // When the ID is the other content type's, the read's error names
+            // the command that deletes it.
+            let (title, status) = api
                 .hint_content_type(
-                    api.content(content_type).get_content(&self.id).await,
+                    api.removal_subject(content_type, &self.id).await,
                     content_type,
                     &self.id,
                     DELETE_CLI,
                 )
                 .await?;
-            let status = match &item.metadata {
-                ContentMetadata::Confluence { status, .. } => status.as_deref(),
-                ContentMetadata::Jira { .. } => None,
-            }
-            .unwrap_or("current");
             let removal =
-                ContentRemoval::plan(content_type, &self.id, status, self.purge, self.draft)
+                ContentRemoval::plan(content_type, &self.id, &status, self.purge, self.draft)
                     .map_err(|e| {
                         if self.dry_run {
                             let verb = if self.draft { "Discarding" } else { "Deleting" };
                             e.context(format!(
                                 "{verb} {content_type} {} ({}) would be refused",
-                                self.id, item.title
+                                self.id, title
                             ))
                         } else {
                             e
                         }
                     })?;
             let (prompt, dry_run_message) =
-                removal_messages(content_type, &self.id, &item.title, status, removal);
+                removal_messages(content_type, &self.id, &title, &status, removal);
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -245,6 +242,72 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
         (server, api)
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_under_a_pat_reads_the_status_without_the_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/content/12345"))
+            .and(query_param("status", "any"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "12345", "type": "blogpost", "status": "current", "title": "News"
+            })))
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: false,
+            dry_run: true,
+            purge: true,
+            draft: false,
+        };
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(
+            ConfluenceContentType::BlogPost,
+            &api,
+            &server.uri(),
+            &mut input,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("News"), "{output}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_draft_is_refused_under_a_pat_before_any_request() {
+        let server = MockServer::start().await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: false,
+            dry_run: true,
+            purge: false,
+            draft: true,
+        };
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let error = cmd
+            .execute_with_io(
+                ConfluenceContentType::Page,
+                &api,
+                &server.uri(),
+                &mut input,
+                &mut output,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Discarding a Confluence draft is not supported"),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

@@ -123,7 +123,7 @@ use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
-    confluence_next_url, list_items, path_segment, query_list, query_value,
+    confluence_next_url, list_items, path_segment, query_list, query_value, rest_next_url,
 };
 
 mod server_dc;
@@ -1870,6 +1870,33 @@ impl ConfluenceApi {
             .await
     }
 
+    /// [`Self::list_blog_posts`] in the space with key `space_key`, or across
+    /// the site.
+    ///
+    /// On Confluence Cloud it resolves the key to a space ID first. On Server
+    /// and Data Center it lists by key, the server's order, with no sort, and
+    /// the cursor is the offset of the next response.
+    pub async fn list_blog_posts_by_key(
+        &self,
+        space_key: Option<&str>,
+        status: Option<&str>,
+        sort: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<BlogPostSummaryPage> {
+        if self.client.is_confluence_server_dc() {
+            return self
+                .v1_blog_posts(space_key, status, sort, cursor, limit)
+                .await;
+        }
+        let space_id = match space_key {
+            Some(key) => Some(self.resolve_space_id(key).await?),
+            None => None,
+        };
+        self.list_blog_posts(space_id.as_deref(), status, sort, cursor, limit)
+            .await
+    }
+
     /// Lists blog posts, in one space or across the site (one response at a
     /// time).
     ///
@@ -2690,6 +2717,75 @@ impl ConfluenceApi {
         }
     }
 
+    /// Fails, before anything is sent, when deleting a page or blog post
+    /// (with `draft`, discarding a draft) has no form on the site: on Server
+    /// and Data Center, discarding a draft.
+    pub fn ensure_removal_supported(&self, draft: bool) -> Result<()> {
+        if draft {
+            self.require_cloud("Discarding a Confluence draft", Gap::V1Form)?;
+        }
+        Ok(())
+    }
+
+    /// The title and status (`current` when Confluence does not say) of page
+    /// or blog post `id`, read before deleting it is confirmed.
+    ///
+    /// On Confluence Cloud the item is read as [`AtlassianApi::get_content`]
+    /// reads it. On Server and Data Center its body is not read:
+    /// `GET /rest/api/content/{id}?status=any` gives the title and status.
+    pub async fn removal_subject(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<(String, String)> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_removal_subject(content_type, id).await;
+        }
+        let item = self.content(content_type).get_content(id).await?;
+        let status = match &item.metadata {
+            ContentMetadata::Confluence { status, .. } => status.clone(),
+            ContentMetadata::Jira { .. } => None,
+        };
+        Ok((item.title, status.unwrap_or_else(|| "current".to_string())))
+    }
+
+    /// The path, under the instance URL, of each `DELETE` that `removal` of
+    /// page or blog post `id` sends, in order: under `/wiki/api/v2` on
+    /// Confluence Cloud and `/rest/api/content` on Server and Data Center.
+    pub fn removal_paths(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        removal: ContentRemoval,
+    ) -> Result<Vec<String>> {
+        let (path, queries) = if self.client.is_confluence_server_dc() {
+            (
+                format!("/rest/api/content/{}", path_segment("content ID", id)?),
+                server_dc::v1_queries(removal),
+            )
+        } else {
+            let what = match content_type {
+                ConfluenceContentType::Page => "page ID",
+                ConfluenceContentType::BlogPost => "blog post ID",
+            };
+            (
+                format!(
+                    "/wiki/api/v2/{}/{}",
+                    content_type.collection(),
+                    path_segment(what, id)?
+                ),
+                removal.queries(),
+            )
+        };
+        Ok(queries
+            .iter()
+            .map(|query| match query {
+                Some(query) => format!("{path}?{query}"),
+                None => path.clone(),
+            })
+            .collect())
+    }
+
     /// Deletes a Confluence page: moves it to the trash, or with `purge`
     /// deletes it permanently.
     ///
@@ -2736,7 +2832,7 @@ impl ConfluenceApi {
         purge: bool,
         draft: bool,
     ) -> Result<ContentRemoval> {
-        self.require_cloud("Deleting a Confluence page or blog post", Gap::V1Form)?;
+        self.ensure_removal_supported(draft)?;
         let status = self.content_status(content_type, id).await?;
         ContentRemoval::plan(content_type, id, &status, purge, draft)
     }
@@ -2751,7 +2847,12 @@ impl ConfluenceApi {
         id: &str,
         removal: ContentRemoval,
     ) -> Result<()> {
-        self.require_cloud("Deleting a Confluence page or blog post", Gap::V1Form)?;
+        self.ensure_removal_supported(removal == ContentRemoval::Discard)?;
+        if self.client.is_confluence_server_dc() {
+            return self
+                .v1_remove(id, content_type.capitalized(), removal)
+                .await;
+        }
         for (i, query) in removal.queries().iter().enumerate() {
             let sent = self.send_content_delete(content_type, id, *query).await;
             if i == 0 {
@@ -2775,10 +2876,9 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<String> {
-        self.require_cloud(
-            "Reading the status of a Confluence page or blog post",
-            Gap::V1Form,
-        )?;
+        if self.client.is_confluence_server_dc() {
+            return Ok(self.v1_removal_subject(content_type, id).await?.1);
+        }
         let response = self
             .client
             .get_json(&self.content_v2_url(content_type, id)?)
@@ -4043,7 +4143,9 @@ impl ConfluenceApi {
     ///
     /// `DELETE /wiki/api/v2/{segment}/{id}`.
     pub async fn delete_page_comment(&self, comment_id: &str, kind: CommentKind) -> Result<()> {
-        self.require_cloud("Deleting a Confluence comment", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_delete_comment(comment_id, kind).await;
+        }
         let url = self.comment_url(comment_id, kind)?;
 
         let response = self.client.delete(&url).await?;
@@ -4538,7 +4640,6 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
-        self.require_cloud("Uploading a Confluence attachment", Gap::V1Form)?;
         // Attachment creation is v1-only: the v2 API has no
         // attachment-creation endpoint, and POSTing to
         // `/wiki/api/v2/pages/{id}/attachments` returns HTTP 405.
@@ -4601,7 +4702,6 @@ impl ConfluenceApi {
         comment: Option<&str>,
         minor_edit: bool,
     ) -> Result<ConfluenceAttachment> {
-        self.require_cloud("Updating a Confluence attachment", Gap::V1Form)?;
         let url = format!(
             "{}/child/attachment/{}/data",
             self.content_url(page_id)?,
@@ -4666,6 +4766,9 @@ impl ConfluenceApi {
         collection: &str,
         content_id: &str,
     ) -> Result<Vec<ConfluenceAttachmentEntry>> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_attachments(content_id).await;
+        }
         let url = format!(
             "{}/wiki/api/v2/{collection}/{}/attachments?limit=250",
             self.client.instance_url(),
@@ -4681,6 +4784,9 @@ impl ConfluenceApi {
         &self,
         content_id: &str,
     ) -> Result<Vec<ConfluenceAttachmentEntry>> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_attachments(content_id).await;
+        }
         let [usual, others @ ..] = ATTACHMENT_COLLECTIONS;
         let not_found = match self.content_attachments(usual, content_id).await {
             Err(error) if is_not_found(&error) => error,
@@ -4768,7 +4874,9 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
-        self.require_cloud("Listing Confluence attachments", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_list_attachments(page_id, cursor, limit).await;
+        }
         let mut not_found = None;
         for collection in ATTACHMENT_COLLECTIONS {
             match self
@@ -4794,7 +4902,9 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
-        self.require_cloud("Listing Confluence attachments", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_list_attachments(id, cursor, limit).await;
+        }
         self.list_attachments_in(content_type.collection(), id, cursor, limit)
             .await
     }
@@ -4857,7 +4967,9 @@ impl ConfluenceApi {
     /// When `purge` is true, permanently purges (requires space admin);
     /// otherwise the attachment is moved to trash.
     pub async fn delete_attachment(&self, attachment_id: &str, purge: bool) -> Result<()> {
-        self.require_cloud("Deleting a Confluence attachment", Gap::V1Form)?;
+        if self.client.is_confluence_server_dc() {
+            return self.v1_delete_attachment(attachment_id, purge).await;
+        }
         let mut url = self.attachment_url(attachment_id)?;
         if purge {
             url.push_str("?purge=true");
@@ -4876,12 +4988,14 @@ impl ConfluenceApi {
     /// [`ConfluenceApi::list_attachments`], including the `download_url`
     /// needed by [`ConfluenceApi::download_attachment_bytes`].
     pub async fn get_attachment(&self, attachment_id: &str) -> Result<ConfluenceAttachment> {
-        self.require_cloud("Reading a Confluence attachment", Gap::V1Form)?;
         Ok(self.get_attachment_entry(attachment_id).await?.into())
     }
 
     /// The v2 attachment record behind [`Self::get_attachment`].
     async fn get_attachment_entry(&self, attachment_id: &str) -> Result<ConfluenceAttachmentEntry> {
+        if self.client.is_confluence_server_dc() {
+            return self.v1_attachment(attachment_id).await;
+        }
         let url = self.attachment_url(attachment_id)?;
 
         let response = self
@@ -4907,7 +5021,6 @@ impl ConfluenceApi {
         &self,
         attachment: &ConfluenceAttachment,
     ) -> Result<Vec<u8>> {
-        self.require_cloud("Downloading a Confluence attachment", Gap::V1Form)?;
         let link = attachment.download_url.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
                 "Attachment {} ({}) has no download URL",
@@ -4915,7 +5028,11 @@ impl ConfluenceApi {
                 attachment.title
             )
         })?;
-        let url = resolve_attachment_download_url(self.client.instance_url(), link);
+        let url = if self.client.is_confluence_server_dc() {
+            rest_next_url(self.client.instance_url(), link)
+        } else {
+            resolve_attachment_download_url(self.client.instance_url(), link)
+        };
         self.client.get_bytes(&url).await
     }
 
@@ -4929,7 +5046,6 @@ impl ConfluenceApi {
         &self,
         attachment_id: &str,
     ) -> Result<(ConfluenceAttachment, Vec<u8>)> {
-        self.require_cloud("Downloading a Confluence attachment", Gap::V1Form)?;
         let attachment = self.get_attachment(attachment_id).await?;
         let bytes = self.download_attachment_bytes(&attachment).await?;
         Ok((attachment, bytes))

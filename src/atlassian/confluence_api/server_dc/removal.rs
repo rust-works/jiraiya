@@ -1,0 +1,414 @@
+//! The Confluence Server and Data Center forms of deleting pages, blog posts,
+//! attachments and comments.
+//!
+//! `DELETE /rest/api/content/{id}` deletes content of any type there: it
+//! moves current content that can be trashed (pages, blog posts,
+//! attachments) to the trash, with `status=trashed` purges trashed content,
+//! and deletes other content (comments) permanently. Cloud's v2 endpoints
+//! each take one type and answer 404 for an ID of another, so here the
+//! content is read first, and its type checked, before anything is deleted.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use super::type_noun;
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_api::{is_not_found, ConfluenceApi, ContentRemoval};
+use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
+
+/// The v1 query that purges trashed content.
+const PURGE: &str = "status=trashed";
+
+/// The v1 query string of each `DELETE` that `removal` sends, in order.
+/// Discarding a draft has no v1 form in jiraiya.
+pub(in crate::atlassian::confluence_api) fn v1_queries(
+    removal: ContentRemoval,
+) -> &'static [Option<&'static str>] {
+    match removal {
+        ContentRemoval::Trash => &[None],
+        ContentRemoval::TrashThenPurge => &[None, Some(PURGE)],
+        ContentRemoval::Purge => &[Some(PURGE)],
+        ContentRemoval::Discard => &[],
+    }
+}
+
+/// v1 content, as far as a delete reads it.
+#[derive(Deserialize)]
+struct V1Removable {
+    #[serde(rename = "type", default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    extensions: Option<V1CommentExtensions>,
+}
+
+/// The `extensions` of a v1 comment.
+#[derive(Deserialize)]
+struct V1CommentExtensions {
+    #[serde(default)]
+    location: Option<String>,
+}
+
+impl ConfluenceApi {
+    /// The title and status of page or blog post `id` on Server and Data
+    /// Center: `GET /rest/api/content/{id}?status=any`, which finds current
+    /// and trashed content. Fails when `id` is content of another type.
+    pub(in crate::atlassian::confluence_api) async fn v1_removal_subject(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<(String, String)> {
+        let Some(found) = self.v1_content::<V1Removable>(id, "?status=any").await? else {
+            anyhow::bail!(
+                "{} {id} not found or insufficient permissions. Confluence returns 404 when the \
+                 API user cannot see the {content_type}.",
+                content_type.capitalized()
+            );
+        };
+        if let Some(found) = found
+            .content_type
+            .as_deref()
+            .filter(|found| *found != content_type.as_str())
+        {
+            anyhow::bail!(
+                "Confluence content {id} is a {}, not a {content_type}, so nothing was deleted",
+                type_noun(found)
+            );
+        }
+        let status = found.status.unwrap_or_else(|| "current".to_string());
+        Ok((found.title, status))
+    }
+
+    /// Sends the v1 `DELETE` requests of `removal` for content `id`, which
+    /// `what` names in errors, in order. Only a purge follows another
+    /// request, the move to the trash, so its failure says the content was
+    /// left in the trash.
+    pub(in crate::atlassian::confluence_api) async fn v1_remove(
+        &self,
+        id: &str,
+        what: &str,
+        removal: ContentRemoval,
+    ) -> Result<()> {
+        let url = self.content_url(id)?;
+        for (i, query) in v1_queries(removal).iter().enumerate() {
+            let url = match query {
+                Some(query) => format!("{url}?{query}"),
+                None => url.clone(),
+            };
+            let sent = self.v1_delete(&url, what, id).await;
+            if i == 0 {
+                sent?;
+            } else {
+                sent.with_context(|| format!("{what} {id} was moved to the trash but not purged"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One v1 `DELETE` of content `id`, which `what` names.
+    async fn v1_delete(&self, url: &str, what: &str, id: &str) -> Result<()> {
+        let response = self.client.delete(url).await?;
+        match AtlassianClient::ensure_success(response).await {
+            Err(error) if is_not_found(&error) => anyhow::bail!(
+                "{what} {id} not found or insufficient permissions. Confluence returns 404 when \
+                 the API user lacks the space permission to delete it."
+            ),
+            sent => sent.map(drop),
+        }
+    }
+
+    /// [`Self::delete_page_comment`] on Server and Data Center: the comment
+    /// is read (`GET /rest/api/content/{id}`), and must be a comment, of
+    /// `kind` when Confluence gives its location, before
+    /// `DELETE /rest/api/content/{id}` deletes it. Comments do not go to the
+    /// trash, there as on Cloud.
+    pub(in crate::atlassian::confluence_api) async fn v1_delete_comment(
+        &self,
+        id: &str,
+        kind: CommentKind,
+    ) -> Result<()> {
+        let Some(found) = self.v1_content::<V1Removable>(id, "").await? else {
+            anyhow::bail!("No Confluence comment has ID {id}, so nothing was deleted");
+        };
+        match found.content_type.as_deref() {
+            Some("comment") | None => {}
+            Some(other) => anyhow::bail!(
+                "Confluence content {id} is a {}, not a comment, so nothing was deleted",
+                type_noun(other)
+            ),
+        }
+        if let Some(location) = found.extensions.and_then(|x| x.location) {
+            let footer = location == "footer";
+            if footer != (kind == CommentKind::Footer) {
+                let asked = match kind {
+                    CommentKind::Footer => "a footer",
+                    CommentKind::Inline => "an inline",
+                };
+                anyhow::bail!(
+                    "Comment {id} is not {asked} comment (Confluence gives its location as \
+                     {location:?}), so nothing was deleted"
+                );
+            }
+        }
+        let url = self.content_url(id)?;
+        self.v1_delete(&url, "Comment", id).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use serde_json::{json, Value};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::super::tests::{pat, sent, CONTEXT};
+    use super::*;
+    use crate::atlassian::confluence_api::ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
+    use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
+
+    /// Answers `GET {CONTEXT}/rest/api/content/{id}` with `body`.
+    async fn content(server: &MockServer, id: &str, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("{CONTEXT}/rest/api/content/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Answers every `DELETE` with `status`.
+    async fn deletes(server: &MockServer, status: u16) {
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(server)
+            .await;
+    }
+
+    /// v1 content `12345` of `content_type` in `status`.
+    fn item(content_type: &str, status: &str) -> Value {
+        json!({"id": "12345", "type": content_type, "status": status, "title": "A title"})
+    }
+
+    #[test]
+    fn each_removal_has_its_v1_queries() {
+        assert_eq!(v1_queries(Trash), [None]);
+        assert_eq!(v1_queries(TrashThenPurge), [None, Some("status=trashed")]);
+        assert_eq!(v1_queries(Purge), [Some("status=trashed")]);
+        assert!(v1_queries(Discard).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pages_and_blog_posts_are_deleted_by_their_status() {
+        for (content_type, type_name) in [(Page, "page"), (BlogPost, "blogpost")] {
+            for (status, purge, deletes_sent) in [
+                ("current", false, vec![""]),
+                ("current", true, vec!["", "?status=trashed"]),
+                ("trashed", true, vec!["?status=trashed"]),
+            ] {
+                let server = MockServer::start().await;
+                content(&server, "12345", item(type_name, status)).await;
+                deletes(&server, 204).await;
+                pat(&server)
+                    .delete_content(content_type, "12345", purge)
+                    .await
+                    .unwrap();
+                let mut expected =
+                    vec!["GET /confluence/rest/api/content/12345?status=any".to_string()];
+                expected.extend(
+                    deletes_sent
+                        .iter()
+                        .map(|query| format!("DELETE /confluence/rest/api/content/12345{query}")),
+                );
+                assert_eq!(
+                    sent(&server).await,
+                    expected,
+                    "{type_name} {status} {purge}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_refuses_another_type_a_trashed_item_and_a_missing_one() {
+        let server = MockServer::start().await;
+        content(&server, "12345", item("blogpost", "current")).await;
+        content(&server, "777", item("page", "trashed")).await;
+        deletes(&server, 204).await;
+        let api = pat(&server);
+        for (id, expected) in [
+            (
+                "12345",
+                "Confluence content 12345 is a blog post, not a page, so nothing was deleted",
+            ),
+            ("777", "Page 777 is already in the trash"),
+            ("404", "Page 404 not found or insufficient permissions"),
+        ] {
+            let error = api.delete_page(id, false).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_says_what_was_left() {
+        let server = MockServer::start().await;
+        deletes(&server, 404).await;
+        let error = pat(&server)
+            .send_removal(BlogPost, "12345", Trash)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Blog post 12345 not found or insufficient permissions"),
+            "{error}"
+        );
+
+        server.reset().await;
+        Mock::given(method("DELETE"))
+            .and(query_param("status", "trashed"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        deletes(&server, 204).await;
+        let error = pat(&server)
+            .send_removal(Page, "12345", TrashThenPurge)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Page 12345 was moved to the trash but not purged"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_subject_of_a_removal_is_read_without_its_body() {
+        let server = MockServer::start().await;
+        content(&server, "12345", json!({"id": "12345", "title": "A title"})).await;
+        let api = pat(&server);
+        assert_eq!(
+            api.removal_subject(Page, "12345").await.unwrap(),
+            ("A title".to_string(), "current".to_string())
+        );
+        assert_eq!(
+            sent(&server).await,
+            ["GET /confluence/rest/api/content/12345?status=any"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_removal_paths_follow_the_deployment() {
+        let server = MockServer::start().await;
+        assert_eq!(
+            pat(&server)
+                .removal_paths(BlogPost, "12345", TrashThenPurge)
+                .unwrap(),
+            [
+                "/rest/api/content/12345",
+                "/rest/api/content/12345?status=trashed"
+            ]
+        );
+        let cloud = ConfluenceApi::new(
+            AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap(),
+        );
+        assert_eq!(
+            cloud.removal_paths(BlogPost, "12345", Purge).unwrap(),
+            ["/wiki/api/v2/blogposts/12345?purge=true"]
+        );
+        assert_eq!(
+            cloud.removal_paths(Page, "12345", Trash).unwrap(),
+            ["/wiki/api/v2/pages/12345"]
+        );
+        assert!(cloud.removal_paths(Page, "1/2", Trash).is_err());
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_deleted_once_its_type_and_kind_are_checked() {
+        let server = MockServer::start().await;
+        content(
+            &server,
+            "c1",
+            json!({"id": "c1", "type": "comment", "extensions": {"location": "footer"}}),
+        )
+        .await;
+        content(
+            &server,
+            "c2",
+            json!({"id": "c2", "type": "comment", "extensions": {"location": "inline"}}),
+        )
+        .await;
+        content(&server, "c3", json!({"id": "c3", "type": "comment"})).await;
+        content(&server, "12345", item("page", "current")).await;
+        deletes(&server, 204).await;
+        let api = pat(&server);
+        api.delete_page_comment("c1", CommentKind::Footer)
+            .await
+            .unwrap();
+        api.delete_page_comment("c2", CommentKind::Inline)
+            .await
+            .unwrap();
+        api.delete_page_comment("c3", CommentKind::Inline)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /confluence/rest/api/content/c1",
+                "DELETE /confluence/rest/api/content/c1",
+                "GET /confluence/rest/api/content/c2",
+                "DELETE /confluence/rest/api/content/c2",
+                "GET /confluence/rest/api/content/c3",
+                "DELETE /confluence/rest/api/content/c3",
+            ]
+        );
+
+        server.reset().await;
+        content(
+            &server,
+            "c1",
+            json!({"id": "c1", "type": "comment", "extensions": {"location": "footer"}}),
+        )
+        .await;
+        content(
+            &server,
+            "c2",
+            json!({"id": "c2", "type": "comment", "extensions": {"location": "inline"}}),
+        )
+        .await;
+        content(&server, "12345", item("page", "current")).await;
+        deletes(&server, 204).await;
+        for (id, kind, expected) in [
+            (
+                "c2",
+                CommentKind::Footer,
+                "Comment c2 is not a footer comment (Confluence gives its location as \"inline\")",
+            ),
+            (
+                "c1",
+                CommentKind::Inline,
+                "Comment c1 is not an inline comment (Confluence gives its location as \"footer\")",
+            ),
+            (
+                "12345",
+                CommentKind::Footer,
+                "Confluence content 12345 is a page, not a comment",
+            ),
+            (
+                "404",
+                CommentKind::Footer,
+                "No Confluence comment has ID 404",
+            ),
+        ] {
+            let error = api
+                .delete_page_comment(id, kind)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(sent(&server).await.iter().all(|r| r.starts_with("GET ")));
+    }
+}

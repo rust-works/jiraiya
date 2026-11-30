@@ -127,14 +127,16 @@ pub struct ListCommand {
     #[arg(long)]
     pub space: Option<String>,
 
-    /// Filter by status: `current`, `trashed` or `deleted`. Confluence cannot
-    /// list drafts.
+    /// Filter by status: `current`, `trashed` or `deleted` (on Server/Data
+    /// Center, `current` or `trashed`). Several are separated by commas.
+    /// Confluence cannot list drafts.
     #[arg(long)]
     pub status: Option<String>,
 
     /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
     /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
-    /// Passed through to the Confluence v2 API verbatim.
+    /// Passed through to the Confluence Cloud API verbatim. Confluence
+    /// Server/Data Center cannot sort, and refuse it.
     // `allow_hyphen_values` keeps clap from misreading descending values like
     // `-created-date` as a short flag.
     #[arg(long, allow_hyphen_values = true)]
@@ -164,13 +166,9 @@ impl ListCommand {
 
 /// Lists one response of blog posts and displays it.
 async fn run_list(api: &ConfluenceApi, cmd: &ListCommand) -> Result<()> {
-    let space_id = match cmd.space.as_deref() {
-        Some(key) => Some(api.resolve_space_id(key).await?),
-        None => None,
-    };
     let posts = api
-        .list_blog_posts(
-            space_id.as_deref(),
+        .list_blog_posts_by_key(
+            cmd.space.as_deref(),
             cmd.status.as_deref(),
             cmd.sort.as_deref(),
             cmd.cursor.as_deref(),
@@ -625,6 +623,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed_paths(&server).await, ["/wiki/api/v2/blogposts"]);
+    }
+
+    #[tokio::test]
+    async fn list_reads_a_spaces_blog_posts_by_key_under_a_pat() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/content"))
+            .and(wiremock::matchers::query_param("spaceKey", "ENG"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "5", "title": "News"}]})),
+            )
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let mut cmd = list_command(Some("ENG"), OutputFormat::Table);
+        cmd.sort = None;
+        run_list(&api, &cmd).await.unwrap();
+        let sent: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}?{}", r.url.path(), r.url.query().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "/rest/api/content?type=blogpost&expand=space,history&limit=10&spaceKey=ENG\
+                  &status=current"
+            ]
+        );
     }
 
     #[test]
