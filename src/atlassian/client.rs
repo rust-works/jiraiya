@@ -49,8 +49,8 @@ use crate::atlassian::jira_types::{
     JiraSearchResponse, JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry,
     JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
     JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVisibility,
-    JiraVisibilityChange, JiraWatcherList, JiraWorklog, JiraWorklogList, JiraWorklogResponse,
-    RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
+    JiraVisibilityChange, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
+    JiraWorklogResponse, RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -10830,16 +10830,112 @@ mod tests {
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(
+                201,
+                Some(serde_json::json!({
+                    "type": "role",
+                    "value": "Administrators",
+                    "identifier": "Administrators"
+                })),
+            ))
             .expect(1)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client
+        let created = client
             .add_worklog("PROJ-1", "2h", None, None, &WorklogWriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(created.id, "10010");
+        assert_eq!(created.author, "Alice");
+        assert_eq!(created.time_spent, "2h");
+        assert_eq!(created.time_spent_seconds, 7200);
+        assert_eq!(created.comment, None);
+        assert_eq!(
+            created.visibility,
+            Some(JiraReportedVisibility {
+                ty: "role".to_string(),
+                value: Some("Administrators".to_string()),
+                identifier: Some("Administrators".to_string()),
+            })
+        );
+    }
+
+    /// The worklog Jira returns from an update is parsed, its restriction
+    /// included, so callers can check it.
+    #[tokio::test]
+    async fn update_worklog_returns_the_updated_worklog() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .respond_with(crate::test_support::worklog_reply(
+                200,
+                Some(serde_json::json!({"type": "group", "value": "team", "identifier": "0000"})),
+            ))
+            .expect(1)
+            .mount(&server)
             .await;
-        assert!(result.is_ok());
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let updated = client
+            .update_worklog(
+                "PROJ-1",
+                "10010",
+                Some("2h"),
+                None,
+                None,
+                &WorklogWriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.id, "10010");
+        assert_eq!(
+            updated.visibility.map(|v| v.to_string()).as_deref(),
+            Some("group team")
+        );
+    }
+
+    /// A success whose body is not a worklog is an error that says the write
+    /// happened, so an add is not retried blind and logged twice.
+    #[tokio::test]
+    async fn worklog_writes_report_an_unreadable_response() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions::default();
+        let err = client
+            .add_worklog("PROJ-1", "2h", None, None, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Jira added the worklog, but its response could not be read; check with \
+                 `jira worklog list` before adding it again"
+            ),
+            "{err:#}"
+        );
+        let err = client
+            .update_worklog("PROJ-1", "10010", Some("2h"), None, None, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Jira updated the worklog, but its response could not be read; check it with \
+                 `jira worklog list`"
+            ),
+            "{err:#}"
+        );
     }
 
     /// A worklog comment in JFM, and the ADF it converts to.
@@ -10874,7 +10970,7 @@ mod tests {
                 "started": "2026-04-16T09:00:00.000+0000",
                 "comment": comment_json
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -10902,7 +10998,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"timeSpent": "2h"}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -10975,7 +11071,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"timeSpent": "2h"}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11006,7 +11102,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"comment": comment_json}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11037,7 +11133,7 @@ mod tests {
             .and(wiremock::matchers::body_json(serde_json::json!({
                 "comment": {"version": 1, "type": "doc", "content": []}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11196,7 +11292,7 @@ mod tests {
                 "timeSpent": "1h",
                 "visibility": {"type": "role", "value": "Developers"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11229,7 +11325,7 @@ mod tests {
                 "timeSpent": "1h",
                 "visibility": {"type": "group", "identifier": "0000-group-id"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11258,7 +11354,7 @@ mod tests {
     async fn worklog_writes_without_options_send_no_query() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .mount(&server)
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
@@ -11294,7 +11390,7 @@ mod tests {
                 "timeSpent": "3h",
                 "visibility": {"type": "role", "value": "Developers"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -11327,7 +11423,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"visibility": null}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -12601,36 +12697,7 @@ impl AtlassianClient {
             .worklogs
             .into_iter()
             .take(effective_limit as usize)
-            .map(|w| {
-                let (comment, comment_unrendered) =
-                    match Self::extract_worklog_comment(w.comment.as_ref()) {
-                        Ok(comment) => (comment, None),
-                        Err(err) => {
-                            warnings::report(format!(
-                                "worklog {} on {key} has a comment that could not be rendered \
-                                 as JFM ({err}); writing a comment to the worklog replaces it",
-                                w.id
-                            ));
-                            (
-                                None,
-                                Some(format!(
-                                    "the worklog has a comment that could not be rendered as \
-                                     JFM: {err}"
-                                )),
-                            )
-                        }
-                    };
-                JiraWorklog {
-                    id: w.id,
-                    author: w.author.and_then(|a| a.display_name).unwrap_or_default(),
-                    time_spent: w.time_spent.unwrap_or_default(),
-                    time_spent_seconds: w.time_spent_seconds,
-                    started: w.started.unwrap_or_default(),
-                    comment,
-                    comment_unrendered,
-                    visibility: w.visibility,
-                }
-            })
+            .map(|w| Self::worklog_from_entry(key, w))
             .collect();
 
         Ok(JiraWorklogList {
@@ -12639,13 +12706,51 @@ impl AtlassianClient {
         })
     }
 
+    /// A worklog as the CLI and MCP report it, from Jira's worklog object on
+    /// issue `key`.
+    ///
+    /// A comment that cannot be rendered as JFM is left out of `comment`,
+    /// marked in `comment_unrendered`, and reported through
+    /// [`warnings::report`], so the worklog does not read as having none.
+    fn worklog_from_entry(key: &str, w: JiraWorklogEntry) -> JiraWorklog {
+        let (comment, comment_unrendered) = match Self::extract_worklog_comment(w.comment.as_ref())
+        {
+            Ok(comment) => (comment, None),
+            Err(err) => {
+                warnings::report(format!(
+                    "worklog {} on {key} has a comment that could not be rendered as JFM \
+                     ({err}); writing a comment to the worklog replaces it",
+                    w.id
+                ));
+                (
+                    None,
+                    Some(format!(
+                        "the worklog has a comment that could not be rendered as JFM: {err}"
+                    )),
+                )
+            }
+        };
+        JiraWorklog {
+            id: w.id,
+            author: w.author.and_then(|a| a.display_name).unwrap_or_default(),
+            time_spent: w.time_spent.unwrap_or_default(),
+            time_spent_seconds: w.time_spent_seconds,
+            started: w.started.unwrap_or_default(),
+            comment,
+            comment_unrendered,
+            visibility: w.visibility,
+        }
+    }
+
     /// Adds a worklog entry to a JIRA issue.
     ///
     /// The comment is an ADF document (converted from JFM by the caller), the
     /// same representation [`Self::get_worklogs`] renders back as JFM. An empty
     /// document (from an empty comment) is left out, as no comment. `options`
     /// adds the estimate adjustment and notification as query parameters and
-    /// the visibility restriction to the body.
+    /// the visibility restriction to the body. Returns the worklog as Jira
+    /// created it, so callers can report its ID and the restriction Jira
+    /// applied.
     pub async fn add_worklog(
         &self,
         key: &str,
@@ -12653,7 +12758,7 @@ impl AtlassianClient {
         started: Option<&str>,
         comment: Option<&ValidatedAdfDocument>,
         options: &WorklogWriteOptions,
-    ) -> Result<()> {
+    ) -> Result<JiraWorklog> {
         let url = format!(
             "{}/worklog{}",
             self.issue_url(key)?,
@@ -12680,9 +12785,14 @@ impl AtlassianClient {
 
         let response = self.post_json(&url, &body).await?;
 
-        Self::ensure_success(response).await?;
+        let entry: JiraWorklogEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Jira added the worklog, but its response could not be read; check with \
+             `jira worklog list` before adding it again",
+        )
+        .await?;
 
-        Ok(())
+        Ok(Self::worklog_from_entry(key, entry))
     }
 
     /// The URL of one worklog entry on an issue.
@@ -12715,7 +12825,9 @@ impl AtlassianClient {
     /// document clears it. `options` adds the estimate adjustment and
     /// notification as query parameters and a change to the visibility
     /// restriction to the body: a new one, or `"visibility": null` to remove
-    /// it (the current one is kept when there is no change).
+    /// it (the current one is kept when there is no change). Returns the
+    /// worklog as Jira updated it, so callers can check the restriction Jira
+    /// applied.
     pub async fn update_worklog(
         &self,
         key: &str,
@@ -12724,7 +12836,7 @@ impl AtlassianClient {
         started: Option<&str>,
         comment: Option<&ValidatedAdfDocument>,
         options: &WorklogWriteOptions,
-    ) -> Result<()> {
+    ) -> Result<JiraWorklog> {
         let url = format!(
             "{}{}",
             self.worklog_url(key, worklog_id)?,
@@ -12762,9 +12874,14 @@ impl AtlassianClient {
             .put_json(&url, &serde_json::Value::Object(body))
             .await?;
 
-        Self::ensure_success(response).await?;
+        let entry: JiraWorklogEntry = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Jira updated the worklog, but its response could not be read; check it with \
+             `jira worklog list`",
+        )
+        .await?;
 
-        Ok(())
+        Ok(Self::worklog_from_entry(key, entry))
     }
 
     /// Deletes a worklog entry from a JIRA issue.

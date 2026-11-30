@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{
-    JiraVisibilityChange, JiraWorklogList, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
-    WorklogWriteOptions,
+    JiraVisibilityChange, JiraWorklog, JiraWorklogList, WorklogEstimate, WorklogEstimateMode,
+    WorklogWrite, WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::OutputFormat;
@@ -237,11 +237,70 @@ async fn run_add_worklog(
     comment: Option<&ValidatedAdfDocument>,
     options: &WorklogWriteOptions,
 ) -> Result<()> {
-    client
+    let created = client
         .add_worklog(key, time_spent, started, comment, options)
         .await?;
-    println!("Worklog added to {key} ({time_spent}).");
+    check_worklog_added(key, &created, options.visibility.as_ref())?;
+    println!("{}", worklog_added_message(key, time_spent, &created));
     Ok(())
+}
+
+/// What `worklog add` reports: the new worklog's ID, which `worklog edit`
+/// takes, and the restriction Jira says it applied.
+fn worklog_added_message(key: &str, time_spent: &str, created: &JiraWorklog) -> String {
+    let id = &created.id;
+    match &created.visibility {
+        Some(applied) => {
+            format!("Worklog {id} added to {key} ({time_spent}, restricted to {applied}).")
+        }
+        None => format!("Worklog {id} added to {key} ({time_spent})."),
+    }
+}
+
+/// Checks that a new worklog, as Jira returned it, has the restriction that
+/// was asked for: one asked for but missing from Jira's answer leaves the
+/// worklog visible to everyone who can see the issue.
+pub(crate) fn check_worklog_added(
+    key: &str,
+    created: &JiraWorklog,
+    requested: Option<&JiraVisibilityChange>,
+) -> Result<()> {
+    let id = &created.id;
+    check_worklog_visibility(&format!("added worklog {id} to {key}"), created, requested)
+}
+
+/// Checks that an edited worklog, as Jira returned it, has the restriction
+/// change that was asked for: a restriction asked for but missing leaves the
+/// worklog visible to everyone who can see the issue, and one asked to be
+/// removed but still there leaves it hidden from them.
+pub(crate) fn check_worklog_edited(
+    key: &str,
+    updated: &JiraWorklog,
+    change: Option<&JiraVisibilityChange>,
+) -> Result<()> {
+    let id = &updated.id;
+    check_worklog_visibility(&format!("updated worklog {id} on {key}"), updated, change)
+}
+
+/// Compares the restriction Jira reports on `worklog` with `change`; `done`
+/// says what Jira did (`"added worklog 10010 to PROJ-123"`). No change asked
+/// for always passes.
+fn check_worklog_visibility(
+    done: &str,
+    worklog: &JiraWorklog,
+    change: Option<&JiraVisibilityChange>,
+) -> Result<()> {
+    match (change, &worklog.visibility) {
+        (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
+            "Jira {done} but did not restrict it to {requested}, so everyone who can see the \
+             issue can see it. Restrict it with `jira worklog edit` or remove it with \
+             `jira worklog delete`"
+        ),
+        (Some(JiraVisibilityChange::Remove), Some(kept)) => {
+            anyhow::bail!("Jira {done} but kept its restriction to {kept}, so only they can see it")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Edits an existing worklog entry on a JIRA issue.
@@ -339,9 +398,10 @@ async fn run_edit_worklog(
     comment: Option<&ValidatedAdfDocument>,
     options: &WorklogWriteOptions,
 ) -> Result<()> {
-    client
+    let updated = client
         .update_worklog(key, worklog_id, time_spent, started, comment, options)
         .await?;
+    check_worklog_edited(key, &updated, options.visibility.as_ref())?;
     println!("Worklog {worklog_id} updated on {key}.");
     Ok(())
 }
@@ -989,7 +1049,7 @@ mod tests {
                 "timeSpent": "15m",
                 "comment": jfm_comment_adf()
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -1017,7 +1077,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"comment": jfm_comment_adf()}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -1308,7 +1368,7 @@ mod tests {
                 "started": "2026-04-16T09:00:00.000+0000",
                 "comment": jfm_comment_adf()
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -1740,7 +1800,10 @@ mod tests {
                 "timeSpent": "1h",
                 "visibility": {"type": "role", "value": "Developers"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(
+                201,
+                Some(serde_json::json!({"type": "role", "value": "Developers"})),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -1793,7 +1856,10 @@ mod tests {
             .and(wiremock::matchers::body_json(serde_json::json!({
                 "visibility": {"type": "group", "value": "team"}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(
+                200,
+                Some(serde_json::json!({"type": "group", "value": "team"})),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -1845,7 +1911,7 @@ mod tests {
             .and(wiremock::matchers::body_json(
                 serde_json::json!({"visibility": null}),
             ))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -1867,7 +1933,7 @@ mod tests {
                 "/rest/api/3/issue/PROJ-1/worklog/10010",
             ))
             .and(wiremock::matchers::body_json(serde_json::json!({})))
-            .respond_with(wiremock::ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -2043,5 +2109,179 @@ mod tests {
              -----  ------  -----  ----------  ----------  -------\n\
              10002  Bob     1h     2026-04-16  role Dev    -\n"
         );
+    }
+
+    /// A restriction to the `Administrators` role, as asked for.
+    fn restrict_admins() -> JiraVisibilityChange {
+        JiraVisibilityChange::Restrict(JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Administrators".to_string()),
+        })
+    }
+
+    /// A worklog as Jira returned it, restricted to the `Administrators` role
+    /// when `restricted`.
+    fn returned_worklog(restricted: bool) -> JiraWorklog {
+        let mut worklog = sample_worklog("10010", "Alice", "2h", 7200, "2026-04-16", None);
+        if restricted {
+            worklog.visibility = Some(JiraReportedVisibility {
+                ty: "role".to_string(),
+                value: Some("Administrators".to_string()),
+                identifier: Some("Administrators".to_string()),
+            });
+        }
+        worklog
+    }
+
+    #[test]
+    fn worklog_added_message_names_the_worklog_and_its_restriction() {
+        assert_eq!(
+            worklog_added_message("PROJ-1", "2h", &returned_worklog(false)),
+            "Worklog 10010 added to PROJ-1 (2h)."
+        );
+        assert_eq!(
+            worklog_added_message("PROJ-1", "2h", &returned_worklog(true)),
+            "Worklog 10010 added to PROJ-1 (2h, restricted to role Administrators)."
+        );
+    }
+
+    #[test]
+    fn check_worklog_added_fails_when_jira_did_not_restrict_it() {
+        let restrict = restrict_admins();
+        check_worklog_added("PROJ-1", &returned_worklog(false), None).unwrap();
+        check_worklog_added("PROJ-1", &returned_worklog(true), Some(&restrict)).unwrap();
+        let err = check_worklog_added("PROJ-1", &returned_worklog(false), Some(&restrict))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Jira added worklog 10010 to PROJ-1 but did not restrict it to role \
+             Administrators, so everyone who can see the issue can see it. Restrict it with \
+             `jira worklog edit` or remove it with `jira worklog delete`"
+        );
+    }
+
+    #[test]
+    fn check_worklog_edited_compares_the_restriction_with_the_change() {
+        let restrict = restrict_admins();
+        let remove = JiraVisibilityChange::Remove;
+        // No change asked for: whatever Jira reports is kept.
+        check_worklog_edited("PROJ-1", &returned_worklog(false), None).unwrap();
+        check_worklog_edited("PROJ-1", &returned_worklog(true), None).unwrap();
+        // The change applied.
+        check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&restrict)).unwrap();
+        check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&remove)).unwrap();
+        // The change ignored.
+        let err = check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&restrict))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "Jira updated worklog 10010 on PROJ-1 but did not restrict it to role \
+                 Administrators, so everyone who can see the issue can see it."
+            ),
+            "{err}"
+        );
+        let err = check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&remove))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Jira updated worklog 10010 on PROJ-1 but kept its restriction to role \
+             Administrators, so only they can see it"
+        );
+    }
+
+    /// `worklog add` fails, naming the new worklog, when Jira's answer does
+    /// not carry the restriction asked for.
+    #[tokio::test]
+    async fn run_add_worklog_fails_when_jira_ignores_the_restriction() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "2h",
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = WorklogWriteOptions {
+            visibility: Some(restrict_admins()),
+            ..WorklogWriteOptions::default()
+        };
+        let err = run_add_worklog(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "2h",
+            None,
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("Jira added worklog 10010 to PROJ-1 but did not restrict it"),
+            "{err}"
+        );
+    }
+
+    /// `worklog edit --clear-visibility` fails when Jira's answer still
+    /// carries the restriction, and a restriction Jira left off fails too.
+    #[tokio::test]
+    async fn run_edit_worklog_fails_when_jira_ignores_the_change() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"visibility": null}),
+            ))
+            .respond_with(crate::test_support::worklog_reply(
+                200,
+                Some(serde_json::json!({"type": "role", "value": "Administrators"})),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        for (change, expected) in [
+            (
+                JiraVisibilityChange::Remove,
+                "kept its restriction to role Administrators",
+            ),
+            (
+                restrict_admins(),
+                "did not restrict it to role Administrators",
+            ),
+        ] {
+            let options = WorklogWriteOptions {
+                visibility: Some(change),
+                ..WorklogWriteOptions::default()
+            };
+            let err = run_edit_worklog(&client, "PROJ-1", "10010", None, None, None, &options)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("Jira updated worklog 10010 on PROJ-1 but "),
+                "{err}"
+            );
+            assert!(err.contains(expected), "{err}");
+        }
     }
 }

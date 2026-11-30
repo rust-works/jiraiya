@@ -38,6 +38,7 @@ use crate::atlassian::jira_types::{
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::worklog::{check_worklog_added, check_worklog_edited};
 use crate::mcp::jira_core_tools::{visibility_change, JiraVisibilityParam};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
 use crate::utils::path::attachment_destinations;
@@ -1671,9 +1672,10 @@ pub(crate) async fn worklog_add_yaml(
     options: &WorklogWriteOptions,
 ) -> Result<String> {
     let comment = comment.map(body_to_validated_adf).transpose()?;
-    client
+    let created = client
         .add_worklog(key, time_spent, started, comment.as_ref(), options)
         .await?;
+    check_worklog_added(key, &created, options.visibility.as_ref())?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -1697,7 +1699,7 @@ pub(crate) async fn worklog_update_yaml(
         ));
     }
     let comment = comment.map(body_to_validated_adf).transpose()?;
-    client
+    let updated = client
         .update_worklog(
             key,
             worklog_id,
@@ -1707,6 +1709,7 @@ pub(crate) async fn worklog_update_yaml(
             options,
         )
         .await?;
+    check_worklog_edited(key, &updated, options.visibility.as_ref())?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -5987,7 +5990,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/worklog"))
             .and(header("content-type", "application/json"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
@@ -6082,7 +6085,7 @@ mod tests {
                 "timeSpent": "1h",
                 "comment": worklog_adf()
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .respond_with(crate::test_support::worklog_reply(201, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -6105,7 +6108,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
             .and(body_json(serde_json::json!({"comment": worklog_adf()})))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -6167,7 +6170,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
             .and(body_json(serde_json::json!({"comment": worklog_adf()})))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -6392,7 +6395,10 @@ mod tests {
             .and(body_json(serde_json::json!({
                 "visibility": {"type": "role", "value": "Developers"}
             })))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(
+                200,
+                Some(serde_json::json!({"type": "role", "value": "Developers"})),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -6418,6 +6424,85 @@ mod tests {
         assert!(yaml.contains("ok"));
     }
 
+    /// `jira_worklog_add` fails, naming the new worklog, when Jira's answer
+    /// does not carry the restriction asked for.
+    #[tokio::test]
+    async fn worklog_add_yaml_fails_when_jira_ignores_the_restriction() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "visibility": {"type": "role", "value": "Developers"}
+            })))
+            .respond_with(crate::test_support::worklog_reply(201, None))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = WorklogWriteOptions {
+            visibility: Some(restrict(
+                JiraVisibilityType::Role,
+                JiraVisibilityTarget::Name("Developers".to_string()),
+            )),
+            ..WorklogWriteOptions::default()
+        };
+        let err = worklog_add_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "1h",
+            None,
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with(
+                "Jira added worklog 10010 to PROJ-1 but did not restrict it to role Developers"
+            ),
+            "{err}"
+        );
+    }
+
+    /// `jira_worklog_update` fails when Jira's answer keeps a restriction
+    /// asked to be removed.
+    #[tokio::test]
+    async fn worklog_update_yaml_fails_when_jira_keeps_a_removed_restriction() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/10010"))
+            .and(body_json(serde_json::json!({"visibility": null})))
+            .respond_with(crate::test_support::worklog_reply(
+                200,
+                Some(serde_json::json!({"type": "role", "value": "Developers"})),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = WorklogWriteOptions {
+            visibility: Some(JiraVisibilityChange::Remove),
+            ..WorklogWriteOptions::default()
+        };
+        let err = worklog_update_yaml(
+            &mock_client(&server.uri()),
+            "PROJ-1",
+            "10010",
+            None,
+            None,
+            None,
+            &options,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Jira updated worklog 10010 on PROJ-1 but kept its restriction to role Developers, \
+             so only they can see it"
+        );
+    }
+
     /// `clear_visibility: true` is something to update on its own, and goes
     /// out as `"visibility": null`; it is refused alongside `visibility`.
     #[tokio::test(flavor = "current_thread")]
@@ -6426,7 +6511,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
             .and(body_json(serde_json::json!({"visibility": null})))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -6466,7 +6551,7 @@ mod tests {
             .and(query_param("adjustEstimate", "new"))
             .and(query_param("newEstimate", "1d"))
             .and(body_json(serde_json::json!({})))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(crate::test_support::worklog_reply(200, None))
             .expect(1)
             .mount(&server)
             .await;
@@ -6500,7 +6585,10 @@ mod tests {
                 "timeSpent": "1h",
                 "visibility": {"type": "group", "value": "team"}
             })))
-            .respond_with(ResponseTemplate::new(201))
+            .respond_with(crate::test_support::worklog_reply(
+                201,
+                Some(serde_json::json!({"type": "group", "value": "team"})),
+            ))
             .expect(1)
             .mount(&server)
             .await;
