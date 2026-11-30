@@ -13776,8 +13776,9 @@ impl AtlassianClient {
     /// `fields` is a map of stable JIRA field id → API-shaped value (e.g.
     /// `resolution` → `{"name": "Fixed"}`); it is omitted from the body when
     /// empty. When `comment` is `Some`, it is added via the transition
-    /// `update.comment` operation so it lands atomically with the transition —
-    /// the only way to satisfy a transition screen that mandates a comment.
+    /// `update.comment` operation so it lands atomically with the transition.
+    /// Jira takes it only on a transition with a screen, and drops it on one
+    /// without.
     /// `comment_visibility` restricts that comment to a group or project role,
     /// in the same shape [`Self::add_comment`] sends; it is ignored without a
     /// comment.
