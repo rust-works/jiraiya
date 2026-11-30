@@ -1438,6 +1438,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_issue_type_change_reuses_the_edit_screen_read_for_custom_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let doc = document(
+            "summary: Old summary\nissue_type: story\ncustom_fields:\n  Points: 13\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"customfield_1": 13, "issuetype": {"name": "Story"}})
+        );
+    }
+
+    #[tokio::test]
     async fn null_clears_an_editable_custom_field() {
         let server = MockServer::start().await;
         mount_editmeta(&server).await;
