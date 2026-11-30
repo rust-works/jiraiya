@@ -1413,8 +1413,8 @@ Error: 12345678 is a page, not a blog post: drop `--blog` for a page
 `confluence blog read` for a blog post" (or `confluence blog write`, `blog
 edit`, `blog delete`, `blog publish` or `blog restore`). The `blog` commands
 given a page's ID name the page commands in the same way. Each asks only after
-its first read of the ID fails, so a dry run or a declined prompt gives the
-same error and changes nothing.
+its first read of the ID fails, which comes before any prompt, so a dry run
+gives the same error and nothing is asked or changed.
 
 ### Searching
 
