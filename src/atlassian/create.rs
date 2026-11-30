@@ -195,8 +195,26 @@ const SUMMARY_TWICE: &str = "--set-field sets the summary, which --summary (the 
     parameter) already supplies; give the summary once";
 
 /// Why a create cannot be sent without a summary.
-const SUMMARY_REQUIRED: &str = "Summary is required: set `summary:` in the frontmatter, pass an \
-    explicit summary, or set the Summary field with --set-field";
+const SUMMARY_REQUIRED: &str =
+    "Summary is required: set `summary:` in the frontmatter, or pass an explicit summary";
+
+/// Why a create whose `--set-field`s may hold the summary cannot be sent.
+const SUMMARY_NOT_A_FIELD: &str = "Summary is required: none of the --set-field values is the \
+    summary; set `summary:` in the frontmatter, pass --summary, or add --set-field \
+    'Summary=...'";
+
+/// Whether resolved create `fields` give the summary. An empty one, which
+/// would clear it, is an error: a new issue needs a summary.
+pub fn summary_field(fields: &BTreeMap<String, serde_json::Value>) -> Result<bool> {
+    match fields.get("summary") {
+        None => Ok(false),
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => Ok(true),
+        Some(serde_json::Value::Null | serde_json::Value::String(_)) => {
+            anyhow::bail!("The Summary field is empty, and a new issue needs a summary")
+        }
+        Some(_) => Ok(true),
+    }
+}
 
 /// A notice as a warning line.
 fn warning(notice: &str) -> String {
@@ -441,8 +459,8 @@ pub async fn plan_create_fields(
     if create.summary_explicit && field_summary {
         anyhow::bail!(SUMMARY_TWICE);
     }
-    if create.summary.is_none() && !field_summary {
-        anyhow::bail!(SUMMARY_REQUIRED);
+    if !summary_field(&explicit)? && create.summary.is_none() {
+        anyhow::bail!(SUMMARY_NOT_A_FIELD);
     }
 
     let mut plan = CreateFields {
@@ -1507,7 +1525,34 @@ mod tests {
         let error = plan_create_fields(&client(&server), &create)
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), SUMMARY_REQUIRED);
+        assert_eq!(error.to_string(), SUMMARY_NOT_A_FIELD);
+    }
+
+    #[tokio::test]
+    async fn an_empty_summary_field_is_rejected() {
+        // It would clear the summary, the document's included.
+        for frontmatter in ["", "summary: S\n"] {
+            let doc = format!("---\nproject: PROJ\n{frontmatter}---\n\nB\n");
+            let create =
+                resolve_jira_create(&doc, None, None, None, vec![("Summary".into(), "".into())])
+                    .unwrap();
+            let server = create_site().await;
+            let error = plan_create_fields(&client(&server), &create)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("is empty"), "{error}");
+        }
+    }
+
+    #[test]
+    fn summary_field_reads_the_resolved_fields() {
+        let fields = |value: serde_json::Value| BTreeMap::from([("summary".to_string(), value)]);
+        assert!(!summary_field(&BTreeMap::new()).unwrap());
+        assert!(summary_field(&fields("Fix it".into())).unwrap());
+        assert!(summary_field(&fields(serde_json::json!(5))).unwrap());
+        for empty in [serde_json::Value::Null, " ".into()] {
+            assert!(summary_field(&fields(empty)).is_err());
+        }
     }
 
     #[tokio::test]
