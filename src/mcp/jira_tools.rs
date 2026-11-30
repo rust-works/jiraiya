@@ -578,7 +578,7 @@ pub struct SprintIssuesParams {
 pub struct SprintAddParams {
     /// Sprint ID.
     pub sprint_id: u64,
-    /// Issue keys to add to the sprint.
+    /// Issue keys to add to the sprint, sent at most 50 per request.
     pub issue_keys: Vec<String>,
 }
 
@@ -660,9 +660,9 @@ pub(crate) async fn sprint_add_yaml(
     sprint_id: u64,
     issue_keys: &[String],
 ) -> Result<String> {
-    let refs: Vec<&str> = issue_keys.iter().map(String::as_str).collect();
-    client.add_issues_to_sprint(sprint_id, &refs).await?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    let issues = issue_refs(issue_keys)?;
+    let results = client.add_issues_to_sprint(sprint_id, &issues).await?;
+    serde_norway::to_string(&results).context("Failed to serialize results as YAML")
 }
 
 pub(crate) async fn sprint_create_yaml(
@@ -2187,8 +2187,10 @@ impl JiraiyaServer {
 
     /// Tool: add issues to a sprint.
     #[tool(
-        description = "Add one or more issues to a JIRA sprint by issue key. Returns YAML \
-                       `{status: ok}` on success. Mirrors `jiraiya jira sprint add`."
+        description = "Add one or more issues to a JIRA sprint by issue key. Sends at most 50 \
+                       issues per request. Returns YAML `{succeeded, failed, issues: [{issue, ok, \
+                       errors}]}`; check `failed`, since Jira can add some issues and not others. \
+                       Mirrors `jiraiya jira sprint add`."
     )]
     pub async fn jira_sprint_add(
         &self,
@@ -4042,7 +4044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sprint_add_yaml_returns_status_ok() {
+    async fn sprint_add_yaml_returns_the_result_per_issue() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/rest/agile/1.0/sprint/3/issue"))
@@ -4050,14 +4052,52 @@ mod tests {
                 serde_json::json!({"issues": ["PROJ-1", "PROJ-2"]}),
             ))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = sprint_add_yaml(&client, 3, &["PROJ-1".to_string(), "PROJ-2".to_string()])
+        let yaml = sprint_add_yaml(&client, 3, &["PROJ-1".to_string(), " PROJ-2 ".to_string()])
             .await
             .unwrap();
-        assert!(yaml.contains("status"));
-        assert!(yaml.contains("ok"));
+        let value: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(value["succeeded"], 2, "{yaml}");
+        assert_eq!(value["failed"], 0, "{yaml}");
+        assert_eq!(value["issues"][1]["issue"], "PROJ-2", "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn sprint_add_yaml_sends_at_most_fifty_issues_a_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/agile/1.0/sprint/3/issue"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let keys: Vec<String> = (1..=101).map(|n| format!("PROJ-{n}")).collect();
+        let yaml = sprint_add_yaml(&mock_client(&server.uri()), 3, &keys)
+            .await
+            .unwrap();
+        assert!(yaml.contains("succeeded: 101"), "{yaml}");
+        let sizes: Vec<usize> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                body["issues"].as_array().unwrap().len()
+            })
+            .collect();
+        assert_eq!(sizes, [50, 50, 1]);
+    }
+
+    #[tokio::test]
+    async fn sprint_add_yaml_refuses_an_empty_issue_list() {
+        let err = sprint_add_yaml(&mock_client("http://127.0.0.1:1"), 3, &[" ".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("names no issue"), "{err}");
     }
 
     #[tokio::test]

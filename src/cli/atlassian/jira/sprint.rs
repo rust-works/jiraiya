@@ -9,6 +9,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileSprint, AgileSprintList};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::rank::{parse_issue_list, report_issue_results};
 use crate::cli::atlassian::jira::search::{
     print_issue_table, resolve_selected_fields, selected_ids,
 };
@@ -168,21 +169,29 @@ pub struct AddCommand {
     #[arg(long)]
     pub sprint_id: u64,
 
-    /// Comma-separated issue keys (e.g., "PROJ-1,PROJ-2").
+    /// Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"). Sent at most 50
+    /// per request.
     #[arg(long)]
     pub issues: String,
+
+    /// Output format for the per-issue results.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
 }
 
 impl AddCommand {
     /// Parses issue keys and adds them to the sprint.
     pub async fn execute(self) -> Result<()> {
-        let keys = parse_issue_keys(&self.issues);
-        if keys.is_empty() {
-            anyhow::bail!("No issue keys provided. Use --issues KEY1,KEY2,...");
-        }
-
+        let keys = parse_issue_list(&self.issues)?;
         let (client, _instance_url) = create_client()?;
-        run_add_to_sprint(&client, self.sprint_id, &keys).await
+        run_add_to_sprint(
+            &client,
+            self.sprint_id,
+            &keys,
+            &self.output,
+            &mut std::io::stdout(),
+        )
+        .await
     }
 }
 
@@ -395,16 +404,22 @@ async fn run_sprint_issues(
     Ok(())
 }
 
-/// Adds issues to a sprint.
+/// Adds issues to a sprint and reports the result for each issue.
 async fn run_add_to_sprint(
     client: &AtlassianClient,
     sprint_id: u64,
     keys: &[String],
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    client.add_issues_to_sprint(sprint_id, &key_refs).await?;
-    println!("Added {} issue(s) to sprint {sprint_id}.", keys.len());
-    Ok(())
+    let results = client.add_issues_to_sprint(sprint_id, &key_refs).await?;
+    report_issue_results(
+        &results,
+        output,
+        &format!("added to sprint {sprint_id}"),
+        out,
+    )
 }
 
 /// Creates a new sprint on a board.
@@ -447,16 +462,6 @@ async fn run_update_sprint(
         .await?;
     println!("Updated sprint {sprint_id}.");
     Ok(())
-}
-
-/// Parses a comma-separated list of issue keys.
-fn parse_issue_keys(input: &str) -> Vec<String> {
-    input
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
 }
 
 /// Prints sprints as a formatted table.
@@ -561,38 +566,6 @@ mod tests {
             labels: vec![],
             custom_fields: vec![],
         }
-    }
-
-    // ── parse_issue_keys ───────────────────────────────────────────
-
-    #[test]
-    fn parse_keys_basic() {
-        let keys = parse_issue_keys("PROJ-1,PROJ-2,PROJ-3");
-        assert_eq!(keys, vec!["PROJ-1", "PROJ-2", "PROJ-3"]);
-    }
-
-    #[test]
-    fn parse_keys_with_whitespace() {
-        let keys = parse_issue_keys("PROJ-1, PROJ-2 , PROJ-3");
-        assert_eq!(keys, vec!["PROJ-1", "PROJ-2", "PROJ-3"]);
-    }
-
-    #[test]
-    fn parse_keys_single() {
-        let keys = parse_issue_keys("PROJ-1");
-        assert_eq!(keys, vec!["PROJ-1"]);
-    }
-
-    #[test]
-    fn parse_keys_empty() {
-        let keys = parse_issue_keys("");
-        assert!(keys.is_empty());
-    }
-
-    #[test]
-    fn parse_keys_trailing_comma() {
-        let keys = parse_issue_keys("PROJ-1,PROJ-2,");
-        assert_eq!(keys, vec!["PROJ-1", "PROJ-2"]);
     }
 
     // ── format_date ────────────────────────────────────────────────
@@ -726,6 +699,7 @@ mod tests {
             command: SprintSubcommands::Add(AddCommand {
                 sprint_id: 10,
                 issues: "PROJ-1,PROJ-2".to_string(),
+                output: OutputFormat::Table,
             }),
         };
         assert!(matches!(cmd.command, SprintSubcommands::Add(_)));
@@ -1082,13 +1056,98 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"issues": ["PROJ-1", "PROJ-2"]}),
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = mock_client(&server.uri());
         let keys = vec!["PROJ-1".to_string(), "PROJ-2".to_string()];
-        assert!(run_add_to_sprint(&client, 10, &keys).await.is_ok());
+        let mut out = Vec::new();
+        run_add_to_sprint(&client, 10, &keys, &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "2 issue(s) added to sprint 10.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_add_to_sprint_sends_fifty_issues_a_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let keys: Vec<String> = (1..=75).map(|n| format!("PROJ-{n}")).collect();
+        let mut out = Vec::new();
+        run_add_to_sprint(
+            &mock_client(&server.uri()),
+            10,
+            &keys,
+            &OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let sizes: Vec<usize> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                body["issues"].as_array().unwrap().len()
+            })
+            .collect();
+        assert_eq!(sizes, [50, 25]);
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["succeeded"], 75);
+        assert_eq!(json["issues"][74]["issue"], "PROJ-75");
+    }
+
+    #[tokio::test]
+    async fn run_add_to_sprint_lists_the_issues_jira_refused() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_json(serde_json::json!({
+                    "entries": [
+                        {"issueKey": "PROJ-1", "status": 200},
+                        {"issueKey": "PROJ-2", "status": 403, "errors": ["No permission"]}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let keys = vec!["PROJ-1".to_string(), "PROJ-2".to_string()];
+        let mut out = Vec::new();
+        let err = run_add_to_sprint(
+            &mock_client(&server.uri()),
+            10,
+            &keys,
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1 issue(s) added to sprint 10.\nPROJ-2: No permission\n"
+        );
+        assert_eq!(
+            err.to_string(),
+            "1 of 2 issue(s) were not added to sprint 10"
+        );
     }
 
     #[tokio::test]
@@ -1102,7 +1161,9 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let keys = vec!["PROJ-1".to_string()];
-        let err = run_add_to_sprint(&client, 999, &keys).await.unwrap_err();
+        let err = run_add_to_sprint(&client, 999, &keys, &OutputFormat::Table, &mut Vec::new())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("400"));
     }
 

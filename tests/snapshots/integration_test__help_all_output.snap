@@ -2643,12 +2643,13 @@ jiraiya jira sprint add - Adds issues to a sprint (mirrors the `jira_sprint_add`
 
 Adds issues to a sprint (mirrors the `jira_sprint_add` MCP tool)
 
-Usage: add --sprint-id <SPRINT_ID> --issues <ISSUES>
+Usage: add [OPTIONS] --sprint-id <SPRINT_ID> --issues <ISSUES>
 
 Options:
       --sprint-id <SPRINT_ID>  Sprint ID
-      --issues <ISSUES>        Comma-separated issue keys (e.g., "PROJ-1,PROJ-2")
-  -h, --help                   Print help
+      --issues <ISSUES>        Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"). Sent at most 50 per request
+  -o, --output <OUTPUT>        Output format for the per-issue results [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help                   Print help (see more with '--help')
 
 
 ================================================================================
