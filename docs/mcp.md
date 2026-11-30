@@ -187,12 +187,12 @@ refuses the release while any remain. `jira_version_delete` takes
 `move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
 custom fields as well as fix and affected versions; that needs Jira Cloud.
 
-### Confluence (59 tools)
+### Confluence (61 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk)            |
-| Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_delete`                                                                                                                                                                                                                 |
+| Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_delete`, `confluence_blog_publish`, `confluence_blog_restore`                                                                                                                                                           |
 | To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                              |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                         |
 | Comments     | `confluence_comment_list`, `confluence_comment_replies`, `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor` |
@@ -236,7 +236,8 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   [`*_to_file` tools](#_to_file-tools).
 - `destructiveHint` is `true` for a call that can delete, remove or revoke
   something, overwrite existing content or field values, or run a workflow
-  transition. `confluence_restore` (whose `version` form replaces the body)
+  transition. `confluence_restore` and `confluence_blog_restore` (whose
+  `version` form replaces the body)
   and `confluence_attachment_update` count as overwrites, and
   `jira_link_parent` counts as a removal, since `remove: true` takes an
   issue out of its parent. That includes every
@@ -464,9 +465,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
 `confluence_create`, `confluence_write`, `confluence_delete`,
 `confluence_publish`, `confluence_restore`, `confluence_blog_create`,
-`confluence_blog_write`, `confluence_blog_delete`,
-`confluence_comment_reanchor`, `confluence_folder_create` and
-`confluence_folder_delete`.
+`confluence_blog_write`, `confluence_blog_delete`, `confluence_blog_publish`,
+`confluence_blog_restore`, `confluence_comment_reanchor`,
+`confluence_folder_create` and `confluence_folder_delete`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -515,6 +516,8 @@ where that call would fail before writing. These read from the site:
 | `confluence_blog_create`      | the space                                                                                                                                           |
 | `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes                                                                                   |
 | `confluence_blog_delete`      | the blog post's status                                                                                                                              |
+| `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                      |
+| `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                          |
 | `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
 | `confluence_folder_create`    | the space; the parent                                                                                                                               |
 | `confluence_folder_delete`    | the folder's status                                                                                                                                 |

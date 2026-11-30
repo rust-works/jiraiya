@@ -1219,6 +1219,9 @@ jiraiya confluence blog write 23456789 post.md            # asks first
 jiraiya confluence blog create post.md --space ENG --title "Release notes"
 jiraiya confluence blog delete 23456789                   # to the trash; asks first
 jiraiya confluence blog delete 23456789 --draft           # discard a draft; asks first
+jiraiya confluence blog publish 23456789 --dry-run        # publish a draft
+jiraiya confluence blog restore 23456789                  # from the trash; asks first
+jiraiya confluence blog restore 23456789 --version 2 --restore-title
 ```
 
 Blog posts are read, written, created and deleted as pages are, and the same
@@ -1234,7 +1237,13 @@ posts of the post's date, dry runs included (see
 never been published is discarded with `blog delete --draft`, as a draft page
 is with `delete --draft`: it is deleted permanently, and `blog delete` without
 `--draft` refuses it. Its question and dry run say what the delete will do, as
-for a page.
+for a page. `blog publish` and `blog restore` publish a draft blog post and
+restore a trashed one, or an earlier version, as `publish` and `restore` do
+for a page (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
+Their title checks compare the blog posts of one date: the day of publishing
+for a draft, the post's own date for a restore. Confluence would restore a
+blog post whose title another post of its date has taken since, leaving two;
+`blog restore` refuses it instead.
 
 The history, comment and label commands take `--blog` to work on a blog post
 instead of a page; `attachment list` finds a blog post's attachments by itself:
