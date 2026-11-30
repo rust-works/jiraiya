@@ -219,7 +219,9 @@ fn missing_panel_type_flagged_via_public_api() {
 }
 
 #[test]
-fn code_mark_on_heading_text_flagged_via_public_api() {
+fn code_mark_on_heading_text_validates_via_public_api() {
+    // Heading text takes `code`, alone or with `link`, as the schema says
+    // and Confluence and Jira store it (issue #119).
     let json = r#"{
         "version": 1,
         "type": "doc",
@@ -228,29 +230,67 @@ fn code_mark_on_heading_text_flagged_via_public_api() {
                 "type": "heading",
                 "attrs": {"level": 2},
                 "content": [
-                    {"type": "text", "text": "hi", "marks": [{"type": "code"}]}
+                    {"type": "text", "text": "Run "},
+                    {"type": "text", "text": "cargo build", "marks": [{"type": "code"}]},
+                    {"type": "text", "text": " docs", "marks": [
+                        {"type": "code"},
+                        {"type": "link", "attrs": {"href": "https://example.com"}}
+                    ]}
+                ]
+            }
+        ]
+    }"#;
+    let doc = AdfDocument::from_json_str(json).unwrap();
+    assert_eq!(validate_document(&doc), vec![]);
+}
+
+#[test]
+fn inline_macro_marks_validate_via_public_api() {
+    // Issue #141: an inline macro's own `fragment` and `dataConsumer` marks.
+    let json = r#"{
+        "version": 1,
+        "type": "doc",
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "inlineExtension",
+                     "attrs": {"extensionKey": "anchor", "extensionType": "com.atlassian.confluence.macro.core"},
+                     "marks": [
+                        {"type": "fragment", "attrs": {"localId": "f1", "name": "frag"}},
+                        {"type": "dataConsumer", "attrs": {"sources": ["x"]}}
+                     ]}
+                ]
+            }
+        ]
+    }"#;
+    let doc = AdfDocument::from_json_str(json).unwrap();
+    assert_eq!(validate_document(&doc), vec![]);
+}
+
+#[test]
+fn text_mark_on_mention_flagged_naming_the_mention_via_public_api() {
+    let json = r#"{
+        "version": 1,
+        "type": "doc",
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "hi "},
+                    {"type": "mention", "attrs": {"id": "abc"},
+                     "marks": [{"type": "strong"}]}
                 ]
             }
         ]
     }"#;
     let doc = AdfDocument::from_json_str(json).unwrap();
     let violations = validate_document(&doc);
-    let disallowed_marks: Vec<&AdfSchemaViolation> = violations
-        .iter()
-        .filter(|v| matches!(v, AdfSchemaViolation::DisallowedMark { .. }))
-        .collect();
-    assert_eq!(disallowed_marks.len(), 1, "got: {violations:?}");
-    match disallowed_marks[0] {
-        AdfSchemaViolation::DisallowedMark {
-            mark_type,
-            parent_type,
-            ..
-        } => {
-            assert_eq!(mark_type, "code");
-            assert_eq!(parent_type, "heading");
-        }
-        other => unreachable!("filtered to DisallowedMark, got {other:?}"),
-    }
+    assert_eq!(violations.len(), 1, "got: {violations:?}");
+    assert_eq!(
+        violations[0].to_string(),
+        "ADF schema violation at /0/1: 'strong' mark is not permitted on 'mention'"
+    );
 }
 
 #[test]

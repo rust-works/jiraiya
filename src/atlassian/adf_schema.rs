@@ -236,15 +236,17 @@ pub enum AdfSchemaViolation {
 
     /// A mark appears in a context that does not permit it.
     ///
-    /// Examples: `code` mark on text inside a `heading`, `border` mark on a
-    /// `paragraph` (block marks like `border` are tableCell-only).
+    /// Examples: any mark on text inside a `codeBlock`, `strong` on a
+    /// `mention`, `border` mark on a `paragraph` (block marks like `border`
+    /// are tableCell-only).
     DisallowedMark {
         /// The `mark_type` of the offending mark.
         mark_type: String,
-        /// The context that rejects this mark — for inline marks, the
-        /// inline-content parent (e.g. `"heading"`); for block marks, the
-        /// node whose own `marks` array contains the mark (e.g.
-        /// `"paragraph"`).
+        /// The context that rejects this mark — for marks on text, the
+        /// inline-content parent (e.g. `"codeBlock"`); for marks on any
+        /// other node, inline (e.g. `"mention"`) or block (e.g.
+        /// `"paragraph"`), the node whose own `marks` array contains the
+        /// mark.
         parent_type: String,
         /// For inline-mark violations, the position of the inline node
         /// within its parent. `None` for block-mark violations.
@@ -2123,14 +2125,14 @@ mod tests {
     #[test]
     fn display_format_for_disallowed_mark() {
         let v = AdfSchemaViolation::DisallowedMark {
-            mark_type: "code".into(),
-            parent_type: "heading".into(),
+            mark_type: "strong".into(),
+            parent_type: "codeBlock".into(),
             inline_index: Some(0),
             path: vec![0, 1],
         };
         assert_eq!(
             v.to_string(),
-            "ADF schema violation at /0/1: 'code' mark is not permitted on 'heading'"
+            "ADF schema violation at /0/1: 'strong' mark is not permitted on 'codeBlock'"
         );
     }
 
