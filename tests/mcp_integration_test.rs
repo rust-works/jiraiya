@@ -897,6 +897,58 @@ async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn atlassian_convert_to_adf_validates_unless_told_not_to() -> Result<()> {
+    let (client, server_handle) = spawn_server().await;
+    let call = |validate: Option<bool>| {
+        let mut args = serde_json::json!({
+            "content": "> > nested\n",
+            "direction": "to-adf",
+            "compact": true,
+        });
+        if let Some(validate) = validate {
+            args["validate"] = serde_json::Value::Bool(validate);
+        }
+        client.call_tool(
+            CallToolRequestParams::new("atlassian_convert")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+
+    // By default the nesting is refused, as `jiraiya convert to-adf` refuses it.
+    let message = match call(None).await {
+        Ok(result) => {
+            assert!(
+                result.is_error.unwrap_or(false),
+                "expected a tool error for invalid ADF: {result:?}"
+            );
+            format!("{result:?}")
+        }
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        message.contains("cannot be a child of `blockquote`"),
+        "{message}"
+    );
+
+    // `validate: false` returns the ADF unchecked, like `--no-validate`.
+    let result = call(Some(false)).await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text.matches(r#""type":"blockquote""#).count(), 2, "{text}");
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
 /// Spawns the `jiraiya-mcp` binary, sends a single MCP `initialize`
 /// request on stdin, closes stdin, and expects the process to exit cleanly.
 /// Exercises `src/mcp_server.rs::main` end-to-end so it shows up in coverage.

@@ -6,16 +6,14 @@
 //! `confluence_tools.rs`.
 
 use super::truncate::whole_document_result;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
     ErrorData as McpError,
 };
 use serde::Deserialize;
 
-use crate::atlassian::adf::AdfDocument;
-use crate::atlassian::convert::{adf_to_markdown_with_options, markdown_to_adf, RenderOptions};
-use crate::atlassian::document::markdown_body;
+use crate::cli::atlassian::convert::{adf_json_to_jfm, jfm_to_adf_json};
 
 use super::error::tool_error;
 use super::server::JiraiyaServer;
@@ -32,6 +30,13 @@ pub struct AtlassianConvertParams {
     /// When `direction = to-adf`, emit compact JSON instead of pretty-printed.
     #[serde(default)]
     pub compact: Option<bool>,
+    /// When `direction = to-adf`, check the converted document against the
+    /// ADF content model and fail with every violation (and its line:column
+    /// in the markdown) instead of returning ADF a write tool would refuse.
+    /// Defaults to `true`; `false` returns the ADF unchecked, for inspection,
+    /// like `jiraiya convert to-adf --no-validate`.
+    #[serde(default)]
+    pub validate: Option<bool>,
     /// When `direction = from-adf`, strip `localId` attributes from output
     /// for better readability. For reading only — do NOT write stripped output
     /// back to Confluence, as `localId`s anchor inline comments and dropping
@@ -51,8 +56,11 @@ impl JiraiyaServer {
                        convert JFM markdown into an ADF JSON document (e.g. `# Title` becomes \
                        `{\"version\":1,\"type\":\"doc\",\"content\":[...]}`), or \"from-adf\" to \
                        render an ADF JSON document back into JFM markdown. Use it to preview or \
-                       inspect the ADF a JIRA/Confluence write tool would send. Output is the \
-                       converted document (JSON for to-adf, markdown for from-adf). Mirrors \
+                       inspect the ADF a JIRA/Confluence write tool would send. to-adf checks \
+                       the result against the ADF content model, as the write tools do, and \
+                       fails listing every violation with its line:column; pass \
+                       `validate: false` to get the ADF unchecked. Output is the converted \
+                       document (JSON for to-adf, markdown for from-adf). Mirrors \
                        `jiraiya convert to-adf` / `from-adf`."
     )]
     pub async fn atlassian_convert(
@@ -67,25 +75,16 @@ impl JiraiyaServer {
 /// Runs the conversion described by `params`.
 ///
 /// Split out of the tool handler so it can be unit-tested directly without
-/// spinning up an MCP server.
+/// spinning up an MCP server. The conversion itself is the `convert` command's
+/// ([`jfm_to_adf_json`], [`adf_json_to_jfm`]), so the two cannot drift.
 fn run_convert(params: &AtlassianConvertParams) -> Result<String> {
     match params.direction.as_str() {
-        "to-adf" => {
-            let doc = markdown_to_adf(&markdown_body(&params.content)?)?;
-            let compact = params.compact.unwrap_or(false);
-            if compact {
-                serde_json::to_string(&doc).context("Failed to serialize ADF JSON")
-            } else {
-                serde_json::to_string_pretty(&doc).context("Failed to serialize ADF JSON")
-            }
-        }
-        "from-adf" => {
-            let doc = AdfDocument::from_json_str(&params.content)?;
-            let opts = RenderOptions {
-                strip_local_ids: params.strip_local_ids.unwrap_or(false),
-            };
-            adf_to_markdown_with_options(&doc, &opts)
-        }
+        "to-adf" => jfm_to_adf_json(
+            &params.content,
+            params.compact.unwrap_or(false),
+            params.validate.unwrap_or(true),
+        ),
+        "from-adf" => adf_json_to_jfm(&params.content, params.strip_local_ids.unwrap_or(false)),
         other => anyhow::bail!("Invalid direction \"{other}\": must be \"to-adf\" or \"from-adf\""),
     }
 }
@@ -101,6 +100,7 @@ mod tests {
             content: "# Title\n\nBody text.".to_string(),
             direction: "to-adf".to_string(),
             compact: None,
+            validate: None,
             strip_local_ids: None,
         };
         let out = run_convert(&params).unwrap();
@@ -116,6 +116,7 @@ mod tests {
                 content: content.to_string(),
                 direction: "to-adf".to_string(),
                 compact: Some(true),
+                validate: None,
                 strip_local_ids: None,
             })
             .unwrap()
@@ -131,6 +132,7 @@ mod tests {
             content: "Plain body".to_string(),
             direction: "to-adf".to_string(),
             compact: Some(true),
+            validate: None,
             strip_local_ids: None,
         };
         let out = run_convert(&params).unwrap();
@@ -145,6 +147,7 @@ mod tests {
             content: adf.to_string(),
             direction: "from-adf".to_string(),
             compact: None,
+            validate: None,
             strip_local_ids: None,
         };
         let out = run_convert(&params).unwrap();
@@ -168,6 +171,7 @@ mod tests {
             content: adf.to_string(),
             direction: "from-adf".to_string(),
             compact: None,
+            validate: None,
             strip_local_ids: Some(true),
         };
         let out = run_convert(&params).unwrap();
@@ -180,6 +184,7 @@ mod tests {
             content: "not json".to_string(),
             direction: "from-adf".to_string(),
             compact: None,
+            validate: None,
             strip_local_ids: None,
         };
         assert!(run_convert(&params).is_err());
@@ -191,10 +196,83 @@ mod tests {
             content: "x".to_string(),
             direction: "sideways".to_string(),
             compact: None,
+            validate: None,
             strip_local_ids: None,
         };
         let err = run_convert(&params).unwrap_err();
         assert!(err.to_string().contains("direction"));
+    }
+
+    /// Nested blockquotes: converts, but violates the ADF content model.
+    const NESTED_QUOTE: &str = "> > nested\n";
+
+    fn to_adf(content: &str, validate: Option<bool>) -> Result<String> {
+        run_convert(&AtlassianConvertParams {
+            content: content.to_string(),
+            direction: "to-adf".to_string(),
+            compact: Some(true),
+            validate,
+            strip_local_ids: None,
+        })
+    }
+
+    #[test]
+    fn to_adf_validates_by_default_like_the_convert_command() {
+        let err = to_adf(NESTED_QUOTE, None).unwrap_err().to_string();
+        assert!(err.contains("invalid ADF nesting"), "{err}");
+        assert!(
+            err.contains("`blockquote` cannot be a child of `blockquote`"),
+            "{err}"
+        );
+        assert!(err.contains("at line 1, column 5"), "{err}");
+        // The same error, word for word, as `jiraiya convert to-adf`.
+        let cli = jfm_to_adf_json(NESTED_QUOTE, true, true).unwrap_err();
+        assert_eq!(err, cli.to_string());
+        assert_eq!(
+            to_adf(NESTED_QUOTE, Some(true)).unwrap_err().to_string(),
+            err
+        );
+    }
+
+    #[test]
+    fn to_adf_validates_the_body_of_a_whole_document() {
+        let document = "---\ntype: jira\nkey: PROJ-1\n---\n\n> > nested\n";
+        let err = to_adf(document, None).unwrap_err().to_string();
+        assert!(
+            err.contains("`blockquote` cannot be a child of `blockquote`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn to_adf_validate_false_returns_the_unchecked_adf() {
+        let out = to_adf(NESTED_QUOTE, Some(false)).unwrap();
+        assert_eq!(out.matches(r#""type":"blockquote""#).count(), 2, "{out}");
+        assert_eq!(out, jfm_to_adf_json(NESTED_QUOTE, true, false).unwrap());
+    }
+
+    #[test]
+    fn to_adf_accepts_what_the_validator_allows() {
+        // `code` on heading text is valid ADF (#119); validation must not
+        // reject it.
+        let out = to_adf("## Run `cargo build`\n", None).unwrap();
+        assert!(out.contains(r#""type":"heading""#), "{out}");
+        assert!(out.contains(r#""type":"code""#), "{out}");
+    }
+
+    #[test]
+    fn from_adf_ignores_validate() {
+        // `validate` is a to-adf option: from-adf renders as before.
+        let adf = r#"{"version":1,"type":"doc","content":[{"type":"blockquote","content":[{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"nested"}]}]}]}]}"#;
+        let out = run_convert(&AtlassianConvertParams {
+            content: adf.to_string(),
+            direction: "from-adf".to_string(),
+            compact: None,
+            validate: Some(true),
+            strip_local_ids: None,
+        })
+        .unwrap();
+        assert!(out.contains("nested"), "{out}");
     }
 
     #[test]
@@ -215,11 +293,37 @@ mod tests {
                 content: "# Title\n\nBody.".to_string(),
                 direction: "to-adf".to_string(),
                 compact: None,
+                validate: None,
                 strip_local_ids: None,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn atlassian_convert_handler_invalid_adf_returns_tool_error() {
+        let server = JiraiyaServer::new();
+        let err = server
+            .atlassian_convert(Parameters(AtlassianConvertParams {
+                content: NESTED_QUOTE.to_string(),
+                direction: "to-adf".to_string(),
+                compact: None,
+                validate: None,
+                strip_local_ids: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("invalid ADF nesting"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("at line 1, column 5"),
+            "{}",
+            err.message
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -230,6 +334,7 @@ mod tests {
                 content: "x".to_string(),
                 direction: "sideways".to_string(),
                 compact: None,
+                validate: None,
                 strip_local_ids: None,
             }))
             .await;

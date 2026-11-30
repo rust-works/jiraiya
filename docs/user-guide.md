@@ -1134,7 +1134,9 @@ jiraiya convert from-adf page.json > page.md
 ```
 
 - `to-adf` drops the frontmatter of a whole document and checks the result
-  against the Confluence content model; `--no-validate` skips the check.
+  against the Confluence content model; `--no-validate` skips the check. The
+  `atlassian_convert` MCP tool runs the same check, and `validate: false` skips
+  it there.
 - `from-adf --strip-local-ids` omits `localId` attributes, for easier reading.
   Do not write such output back: Confluence uses the IDs to keep inline comments
   in place.

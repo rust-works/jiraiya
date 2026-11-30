@@ -177,7 +177,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Tool                    | Purpose                                                                                                | CLI equivalent        |
 |-------------------------|--------------------------------------------------------------------------------------------------------|-----------------------|
 | `atlassian_auth_status` | Credential presence, auth mode, configuration state, instance and source. Contacts no server.           | `jiraiya auth status` |
-| `atlassian_convert`     | JFM ↔ ADF conversion, offline.                                                                         | `jiraiya convert`     |
+| `atlassian_convert`     | JFM ↔ ADF conversion, offline. `to-adf` validates the result; `validate: false` skips it.              | `jiraiya convert`     |
 | `log_search`            | Search the local request log (filters and `oneline`/`json`/`full` output; no follow mode).             | `jiraiya log`         |
 
 ## Resources
