@@ -74,6 +74,11 @@ pub struct ConfluenceBlogReadParams {
     /// Defaults to false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// Read a specific historical version instead of the current head (e.g.
+    /// `3`). `confluence_history` with `blog: true` lists them; omit for the
+    /// latest.
+    #[serde(default)]
+    pub version: Option<u32>,
 }
 
 /// Parameters for the `confluence_blog_create` tool.
@@ -254,7 +259,8 @@ impl JiraiyaServer {
                        frontmatter says `content_type: blogpost` so that the document cannot be \
                        written to a page by mistake. Preserve its `localId` attributes when \
                        editing: they anchor inline comments. Pass format=\"adf\" for the raw ADF \
-                       JSON. When `output_file` is set, the content is written to that path and a \
+                       JSON. Pass `version` to read that historical version instead of the latest. \
+                       When `output_file` is set, the content is written to that path and a \
                        short YAML summary is returned; an existing file is refused unless \
                        `overwrite` is true. Use `confluence_read` for a page. Mirrors \
                        `jiraiya confluence blog read`."
@@ -271,7 +277,7 @@ impl JiraiyaServer {
             &params.id,
             format,
             output_file.as_ref(),
-            None,
+            params.version,
         )
         .await
         .map_err(tool_error)?;
@@ -571,6 +577,7 @@ mod tests {
                 format: None,
                 output_file: None,
                 overwrite: None,
+                version: None,
             }))
             .await
             .unwrap();
@@ -580,6 +587,35 @@ mod tests {
             "{document}"
         );
         assert!(document.contains("Hello"), "{document}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_with_a_version_reads_that_version_of_the_blog_post() {
+        let (server, _guard, _home) = mock_site().await;
+        let result = JiraiyaServer::new()
+            .confluence_blog_read(Parameters(ConfluenceBlogReadParams {
+                id: "777".to_string(),
+                format: Some("adf".to_string()),
+                output_file: None,
+                overwrite: None,
+                version: Some(1),
+            }))
+            .await
+            .unwrap();
+        assert!(text(&result).contains("Hello"));
+        let sent: Vec<String> = received(&server)
+            .await
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(
+            sent.contains(
+                &"GET /wiki/api/v2/blogposts/777?body-format=atlas_doc_format&version=1"
+                    .to_string()
+            ),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|r| r.contains("/pages/")), "{sent:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

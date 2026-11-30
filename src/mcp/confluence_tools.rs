@@ -436,8 +436,11 @@ pub struct ConfluenceChildrenParams {
 /// Parameters for the `confluence_history` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceHistoryParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// Filter to versions at or after this point. Accepts a numeric version
     /// number (e.g. `"5"`) or an ISO 8601 date or timestamp (e.g.
     /// `"2026-01-01T00:00:00Z"`). Without an offset it is UTC; a date alone is
@@ -1150,13 +1153,19 @@ fn parse_on_conflict(raw: Option<&str>) -> Result<OnConflict> {
 /// schema.
 pub async fn fetch_history_yaml(
     api: &ConfluenceApi,
-    page_id: &str,
+    content_type: ConfluenceContentType,
+    id: &str,
     since: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let history =
-        crate::cli::atlassian::confluence::history::fetch_history(api, page_id, since, limit)
-            .await?;
+    let history = crate::cli::atlassian::confluence::history::fetch_history(
+        api,
+        content_type,
+        id,
+        since,
+        limit,
+    )
+    .await?;
     to_yaml(&history)
 }
 
@@ -2442,14 +2451,16 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Lists version history (metadata only) for a Confluence page.
+    /// Lists version history (metadata only) for a Confluence page or blog post.
     #[tool(
-        description = "List version history (metadata only) for a Confluence page. \
+        description = "List version history (metadata only) for a Confluence page, or a \
+                       blog post with `blog: true`. \
                        Returns version number, timestamp, author account ID, edit \
                        message, and minor-edit flag for each version, newest-first. \
                        Resolve those author account IDs to display names with \
                        `confluence_user_get`. Does NOT fetch version bodies — use \
-                       `confluence_read` for content. `since` filters to versions at or \
+                       `confluence_read` (`confluence_blog_read` for a blog post) with \
+                       `version` for content. `since` filters to versions at or \
                        after a numeric version (\"5\") or ISO 8601 date \
                        (\"2026-01-01T00:00:00Z\"). `limit` defaults to 20; `0` means \
                        unlimited. Mirrors `jiraiya confluence history`."
@@ -2462,6 +2473,7 @@ impl JiraiyaServer {
         let api = ConfluenceApi::new(client);
         let yaml = fetch_history_yaml(
             &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
             &params.id,
             params.since.as_deref(),
             params.limit.unwrap_or(20),
@@ -3260,7 +3272,7 @@ pub(super) async fn read_content(
     let (client, instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let item = match version {
-        Some(v) => api.get_page_at_version(id, v).await?,
+        Some(v) => api.get_content_at_version(content_type, id, v).await?,
         None => api.content(content_type).get_content(id).await?,
     };
     let label = format_label(&format);
@@ -6910,11 +6922,61 @@ mod tests {
         .await;
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        let yaml = fetch_history_yaml(&api, "12", None, 20).await.unwrap();
+        let yaml = fetch_history_yaml(&api, ConfluenceContentType::Page, "12", None, 20)
+            .await
+            .unwrap();
         assert!(yaml.contains("page:"));
         assert!(yaml.contains("title: Sample"));
         assert!(yaml.contains("number: 2"));
         assert!(yaml.contains("truncated: false"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_history_of_a_blog_post_reads_the_blogposts_collection() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "1", "version": {"number": 2}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/versions",
+            ))
+            .and(wiremock::matchers::query_param("limit", "20"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a"},
+                        {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "a"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_history(Parameters(ConfluenceHistoryParams {
+                id: "777".to_string(),
+                blog: true,
+                since: None,
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        let yaml = result.content[0].as_text().unwrap().text.clone();
+        assert!(yaml.contains("content_type: blogpost"), "{yaml}");
+        assert!(yaml.contains("title: Release notes"), "{yaml}");
+        assert!(yaml.contains("number: 1"), "{yaml}");
     }
 
     #[tokio::test]
@@ -6922,7 +6984,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = fetch_history_yaml(&api, "12", Some("garbage"), 20)
+        let err = fetch_history_yaml(&api, ConfluenceContentType::Page, "12", Some("garbage"), 20)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Invalid `since`"));
@@ -6946,6 +7008,7 @@ mod tests {
         let result = make_server()
             .confluence_history(Parameters(ConfluenceHistoryParams {
                 id: "12".to_string(),
+                blog: false,
                 since: None,
                 limit: Some(20),
             }))
@@ -6963,6 +7026,7 @@ mod tests {
         let result = make_server()
             .confluence_history(Parameters(ConfluenceHistoryParams {
                 id: "12".to_string(),
+                blog: false,
                 since: Some("garbage".to_string()),
                 limit: None,
             }))
@@ -6982,6 +7046,7 @@ mod tests {
         let result = make_server()
             .confluence_history(Parameters(ConfluenceHistoryParams {
                 id: "12".to_string(),
+                blog: false,
                 since: None,
                 limit: None,
             }))

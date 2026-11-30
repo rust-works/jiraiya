@@ -1,6 +1,7 @@
-//! CLI command for listing Confluence page version history.
+//! CLI command for listing the version history of a Confluence page or blog
+//! post.
 //!
-//! Returns metadata only (no body) for each version of a page, matching the
+//! Returns metadata only (no body) for each version, matching the
 //! `get_page_history` semantics requested in issue #708.
 
 use anyhow::{Context, Result};
@@ -8,18 +9,24 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{PageMetadata, PageVersion, SinceFilter};
+use crate::atlassian::confluence_types::{
+    ConfluenceContentType, PageMetadata, PageVersion, SinceFilter,
+};
 use crate::cli::atlassian::format::{output_as, JsonlSerialize, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
-/// Lists version history (metadata only) for a Confluence page.
+/// Lists version history (metadata only) for a Confluence page or blog post.
 ///
 /// Authors are returned as Atlassian account IDs — resolve them to display
 /// names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct HistoryCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Filter to versions at or after this point. Accepts a numeric version
     /// number (e.g. `5`) or an ISO 8601 date or timestamp (e.g.
@@ -37,22 +44,27 @@ pub struct HistoryCommand {
     pub output: OutputFormat,
 }
 
-/// Page metadata header included in the structured output.
+/// Page or blog post metadata header included in the structured output.
 #[derive(Debug, Clone, Serialize)]
 pub struct PageInfo {
-    /// Page ID.
+    /// Page or blog post ID.
     pub id: String,
-    /// Page title.
+    /// `blogpost` for a blog post; omitted for a page.
+    #[serde(skip_serializing_if = "ConfluenceContentType::is_page")]
+    pub content_type: ConfluenceContentType,
+    /// Title.
     pub title: String,
     /// Current (latest) version number, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_version: Option<u32>,
 }
 
-impl From<PageMetadata> for PageInfo {
-    fn from(m: PageMetadata) -> Self {
+impl PageInfo {
+    /// The header of `content_type` content described by `m`.
+    fn new(content_type: ConfluenceContentType, m: PageMetadata) -> Self {
         Self {
             id: m.id,
+            content_type,
             title: m.title,
             current_version: m.current_version,
         }
@@ -62,7 +74,8 @@ impl From<PageMetadata> for PageInfo {
 /// YAML/JSON output shape for `confluence history`.
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryOutput {
-    /// Page metadata (id, title, current version).
+    /// Page or blog post metadata (id, title, current version). Named `page`
+    /// for either.
     pub page: PageInfo,
     /// Versions matching the request, newest-first.
     pub versions: Vec<PageVersion>,
@@ -89,6 +102,7 @@ impl HistoryCommand {
     async fn run(self, api: &ConfluenceApi) -> Result<()> {
         run_history(
             api,
+            ConfluenceContentType::from_blog_flag(self.blog),
             &self.id,
             self.since.as_deref(),
             self.limit,
@@ -98,15 +112,16 @@ impl HistoryCommand {
     }
 }
 
-/// Fetches and prints the version history for a page.
+/// Fetches and prints the version history for a page or blog post.
 pub async fn run_history(
     api: &ConfluenceApi,
-    page_id: &str,
+    content_type: ConfluenceContentType,
+    id: &str,
     since: Option<&str>,
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let history = fetch_history(api, page_id, since, limit).await?;
+    let history = fetch_history(api, content_type, id, since, limit).await?;
 
     if output_as(&history, output)? {
         return Ok(());
@@ -116,11 +131,13 @@ pub async fn run_history(
     Ok(())
 }
 
-/// Builds the [`HistoryOutput`] for the given page, filter, and limit. Used
-/// by both the CLI and the MCP tool so the schema stays in lockstep.
+/// Builds the [`HistoryOutput`] for the given page or blog post, filter, and
+/// limit. Used by both the CLI and the MCP tool so the schema stays in
+/// lockstep.
 pub async fn fetch_history(
     api: &ConfluenceApi,
-    page_id: &str,
+    content_type: ConfluenceContentType,
+    id: &str,
     since: Option<&str>,
     limit: u32,
 ) -> Result<HistoryOutput> {
@@ -129,13 +146,13 @@ pub async fn fetch_history(
         .transpose()
         .context("Invalid `since` value")?;
 
-    let metadata = api.get_page_metadata(page_id).await?;
+    let metadata = api.get_metadata_of(content_type, id).await?;
     let (versions, truncated) = api
-        .list_page_versions(page_id, parsed_since.as_ref(), limit)
+        .list_versions_of(content_type, id, parsed_since.as_ref(), limit)
         .await?;
 
     Ok(HistoryOutput {
-        page: PageInfo::from(metadata),
+        page: PageInfo::new(content_type, metadata),
         versions,
         truncated,
     })
@@ -143,15 +160,7 @@ pub async fn fetch_history(
 
 /// Renders a table view of the version history.
 fn print_table(history: &HistoryOutput) {
-    println!(
-        "PAGE: {} ({}){}",
-        history.page.title,
-        history.page.id,
-        match history.page.current_version {
-            Some(v) => format!(" — current version {v}"),
-            None => String::new(),
-        }
-    );
+    println!("{}", table_heading(&history.page));
 
     if history.versions.is_empty() {
         println!("No versions found.");
@@ -201,6 +210,23 @@ fn print_table(history: &HistoryOutput) {
     if history.truncated {
         println!("(truncated — increase --limit or pass --since to scope further)");
     }
+}
+
+/// The line that heads the table: what the history is of.
+fn table_heading(page: &PageInfo) -> String {
+    let kind = match page.content_type {
+        ConfluenceContentType::Page => "PAGE",
+        ConfluenceContentType::BlogPost => "BLOG POST",
+    };
+    format!(
+        "{kind}: {} ({}){}",
+        page.title,
+        page.id,
+        match page.current_version {
+            Some(v) => format!(" — current version {v}"),
+            None => String::new(),
+        }
+    )
 }
 
 #[cfg(test)]
@@ -254,11 +280,14 @@ mod tests {
 
     #[test]
     fn page_info_from_metadata_copies_fields() {
-        let info = PageInfo::from(PageMetadata {
-            id: "1".to_string(),
-            title: "T".to_string(),
-            current_version: Some(5),
-        });
+        let info = PageInfo::new(
+            ConfluenceContentType::Page,
+            PageMetadata {
+                id: "1".to_string(),
+                title: "T".to_string(),
+                current_version: Some(5),
+            },
+        );
         assert_eq!(info.id, "1");
         assert_eq!(info.title, "T");
         assert_eq!(info.current_version, Some(5));
@@ -268,6 +297,7 @@ mod tests {
     fn page_info_serialize_skips_missing_version() {
         let info = PageInfo {
             id: "1".to_string(),
+            content_type: ConfluenceContentType::Page,
             title: "T".to_string(),
             current_version: None,
         };
@@ -279,6 +309,7 @@ mod tests {
     fn history_command_defaults() {
         let cmd = HistoryCommand {
             id: "12345".to_string(),
+            blog: false,
             since: None,
             limit: 20,
             output: OutputFormat::Table,
@@ -302,9 +333,16 @@ mod tests {
             ]),
         )
         .await;
-        run_history(&api, "12", None, 20, &OutputFormat::Table)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            20,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -319,9 +357,16 @@ mod tests {
             ]),
         )
         .await;
-        run_history(&api, "12", None, 20, &OutputFormat::Json)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            20,
+            &OutputFormat::Json,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -329,9 +374,16 @@ mod tests {
         let (server, api) = setup_api().await;
         mount_metadata(&server, "12", 1).await;
         mount_versions(&server, "12", serde_json::json!([])).await;
-        run_history(&api, "12", None, 20, &OutputFormat::Yaml)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            20,
+            &OutputFormat::Yaml,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -346,9 +398,16 @@ mod tests {
             ]),
         )
         .await;
-        run_history(&api, "12", None, 20, &OutputFormat::Jsonl)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            20,
+            &OutputFormat::Jsonl,
+        )
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -359,6 +418,7 @@ mod tests {
         let history = HistoryOutput {
             page: PageInfo {
                 id: "1".to_string(),
+                content_type: ConfluenceContentType::Page,
                 title: "T".to_string(),
                 current_version: None,
             },
@@ -379,9 +439,16 @@ mod tests {
         let (server, api) = setup_api().await;
         mount_metadata(&server, "12", 1).await;
         mount_versions(&server, "12", serde_json::json!([])).await;
-        run_history(&api, "12", None, 20, &OutputFormat::Table)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            20,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -398,21 +465,37 @@ mod tests {
             ]),
         )
         .await;
-        let history = fetch_history(&api, "12", None, 2).await.unwrap();
+        let history = fetch_history(&api, ConfluenceContentType::Page, "12", None, 2)
+            .await
+            .unwrap();
         assert!(history.truncated);
         assert_eq!(history.versions.len(), 2);
         // Render — exercises the table truncation branch.
-        run_history(&api, "12", None, 2, &OutputFormat::Table)
-            .await
-            .unwrap();
+        run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            None,
+            2,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn run_history_invalid_since_rejected() {
         let (_server, api) = setup_api().await;
-        let err = run_history(&api, "12", Some("nope"), 20, &OutputFormat::Json)
-            .await
-            .unwrap_err();
+        let err = run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            Some("nope"),
+            20,
+            &OutputFormat::Json,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("Invalid `since`"));
     }
 
@@ -430,7 +513,9 @@ mod tests {
             ]),
         )
         .await;
-        let history = fetch_history(&api, "12", Some("4"), 0).await.unwrap();
+        let history = fetch_history(&api, ConfluenceContentType::Page, "12", Some("4"), 0)
+            .await
+            .unwrap();
         assert_eq!(
             history
                 .versions
@@ -455,9 +540,15 @@ mod tests {
             ]),
         )
         .await;
-        let history = fetch_history(&api, "12", Some("2026-05-01"), 0)
-            .await
-            .unwrap();
+        let history = fetch_history(
+            &api,
+            ConfluenceContentType::Page,
+            "12",
+            Some("2026-05-01"),
+            0,
+        )
+        .await
+        .unwrap();
         assert_eq!(history.versions.len(), 1);
         assert_eq!(history.versions[0].number, 3);
     }
@@ -470,8 +561,82 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
             .await;
-        let err = fetch_history(&api, "99", None, 20).await.unwrap_err();
+        let err = fetch_history(&api, ConfluenceContentType::Page, "99", None, 20)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn fetch_history_of_a_blog_post_reads_the_blogposts_collection() {
+        let (server, api) = setup_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "1", "version": {"number": 2}
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/versions",
+            ))
+            .and(wiremock::matchers::query_param("limit", "20"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a"},
+                        {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "a"}
+                    ]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let history = fetch_history(&api, ConfluenceContentType::BlogPost, "777", None, 20)
+            .await
+            .unwrap();
+        assert_eq!(history.page.content_type, ConfluenceContentType::BlogPost);
+        assert_eq!(history.versions.len(), 2);
+        let json = serde_json::to_value(&history).unwrap();
+        assert_eq!(json["page"]["content_type"], "blogpost");
+        assert_eq!(
+            table_heading(&history.page),
+            "BLOG POST: Release notes (777) — current version 2"
+        );
+        run_history(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            None,
+            20,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn a_pages_history_names_a_page_and_omits_the_content_type() {
+        let page = PageInfo {
+            id: "12".to_string(),
+            content_type: ConfluenceContentType::Page,
+            title: "T".to_string(),
+            current_version: None,
+        };
+        assert_eq!(table_heading(&page), "PAGE: T (12)");
+        let json = serde_json::to_value(&page).unwrap();
+        assert!(json.get("content_type").is_none(), "{json}");
+    }
+
+    #[test]
+    fn history_takes_blog() {
+        let cmd = HistoryCommand::try_parse_from(["history", "777", "--blog"]).unwrap();
+        assert!(cmd.blog);
     }
 
     #[test]
@@ -479,6 +644,7 @@ mod tests {
         let history = HistoryOutput {
             page: PageInfo {
                 id: "1".to_string(),
+                content_type: ConfluenceContentType::Page,
                 title: "T".to_string(),
                 current_version: Some(2),
             },
