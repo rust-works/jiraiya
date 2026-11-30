@@ -29,7 +29,7 @@ use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
     ConfluenceContentType, ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition,
-    PageStatus, PageSummaryPage, SearchExcerpt, PAGE_CONTENT_TYPE,
+    NewFolder, PageStatus, PageSummaryPage, SearchExcerpt, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -185,8 +185,8 @@ pub struct ConfluenceCreateParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Optional parent page ID for nesting under an existing page. Overrides
-    /// frontmatter `parent_id:`.
+    /// Optional ID of the page or folder to create the page under (e.g.
+    /// `12345678`). Overrides frontmatter `parent_id:`.
     #[serde(default)]
     pub parent_id: Option<String>,
     /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
@@ -325,8 +325,8 @@ pub struct ConfluenceRestoreParams {
 pub struct ConfluenceMoveParams {
     /// ID of the Confluence page to move.
     pub page_id: String,
-    /// Target page ID — new parent for `position: "append"`, or sibling
-    /// reference for `"before"`/`"after"`.
+    /// Target page or folder ID — new parent for `position: "append"`, or
+    /// sibling reference for `"before"`/`"after"`.
     pub target_id: String,
     /// Position relative to the target. Defaults to `"append"`.
     /// Accepted values: `"append"` (target becomes new parent), `"before"`,
@@ -965,6 +965,49 @@ pub struct ConfluenceTaskUpdateParams {
     pub task_id: String,
     /// The new status: `complete` or `incomplete` (reopen).
     pub status: String,
+}
+
+/// Parameters for the `confluence_folder_create` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceFolderCreateParams {
+    /// Key of the space to create the folder in (e.g. `ENG`).
+    pub space_key: String,
+    /// Folder title (e.g. `Release notes`). Must not be blank, and no other
+    /// folder of the space may have it.
+    pub title: String,
+    /// ID of the page or folder to create the folder under (e.g. `12345678`).
+    /// Omitted, Confluence puts the folder under the space's home page.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Makes the create's checks (the title, the space, the parent) and
+    /// returns the request that would be sent (method, path, body) without
+    /// creating the folder. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for the `confluence_folder_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceFolderGetParams {
+    /// Folder ID (e.g. `12345678`), as `confluence_children` lists it with
+    /// `type: folder`. A page's ID is not a folder's.
+    pub id: String,
+}
+
+/// Parameters for the `confluence_folder_delete` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceFolderDeleteParams {
+    /// Folder ID (e.g. `12345678`).
+    pub id: String,
+    /// Must be `true` to confirm this destructive operation. Not needed with
+    /// `dry_run`. Defaults to `false`.
+    #[serde(default)]
+    pub confirm: bool,
+    /// Reads the folder and returns what the delete would do, and the request
+    /// it would send, without deleting anything; fails where the delete would
+    /// be refused. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// Parameters for the `confluence_compare` tool.
@@ -3789,9 +3832,174 @@ impl JiraiyaServer {
             .map_err(tool_error)?;
         Ok(build_truncated_result(text))
     }
+
+    /// Tool: create a Confluence folder.
+    #[tool(
+        description = "Create a Confluence folder, which holds pages and other folders, in \
+                       space `space_key`, e.g. `{space_key: \"ENG\", title: \"Release notes\"}`. \
+                       Give `parent_id` (a page or folder ID) to nest it; without one, \
+                       Confluence puts it under the space's home page. A blank title, or one \
+                       another folder of the space has, is refused. Returns the new folder as \
+                       YAML (`id`, `title`, `space_key`, `parent_id`, `parent_type`, `url`). \
+                       Put pages in it with `confluence_create`'s `parent_id` or \
+                       `confluence_move`'s `target_id`. Set `dry_run: true` to make the \
+                       create's checks (title, space, parent) and return the request that \
+                       would be sent (method, path, body) without creating the folder. \
+                       Mirrors `jiraiya confluence folder create` (and its `--dry-run`).",
+        annotations(
+            title = "Create Confluence folder",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_folder_create(
+        &self,
+        Parameters(params): Parameters<ConfluenceFolderCreateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            folder_create_text(&ConfluenceApi::new(client), &params).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: show a Confluence folder.
+    #[tool(
+        description = "Fetch a Confluence folder by ID (e.g. \"12345678\"; \
+                       `confluence_children` lists folders with `type: folder`). Returns YAML: \
+                       `id`, `title`, `status` (`current` or `trashed`), `space_key`, \
+                       `space_id`, `parent_id` and `parent_type` (`page` or `folder`), \
+                       `ancestors` (each `id` and `type`, from the top of the space down to \
+                       the parent) and `url`. A trashed folder has no parent or ancestors. A \
+                       page ID is not found here: use `confluence_read` for a page, and \
+                       `confluence_children` for what a folder holds. \
+                       Mirrors `jiraiya confluence folder get`.",
+        annotations(
+            title = "Get Confluence folder",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_folder_get(
+        &self,
+        Parameters(params): Parameters<ConfluenceFolderGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            to_yaml(&ConfluenceApi::new(client).get_folder(&params.id).await?)
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: move a Confluence folder to the trash. Requires `confirm: true`.
+    #[tool(
+        description = "Move a Confluence folder to the space's trash. Only the folder is \
+                       deleted: Confluence moves its pages and folders up to the folder's \
+                       parent, and the reply names where they went. A folder already in the \
+                       trash is refused, as is one in any other status but `current`: this \
+                       tool never purges. Requires `confirm: true`. Set `dry_run: true` (no \
+                       `confirm` needed) to read the folder and return what the delete would \
+                       do (`outcome`) and the request it would send, or the reason it would \
+                       be refused, without deleting anything. Use `confluence_delete` for a \
+                       page. Mirrors `jiraiya confluence folder delete --force` (and \
+                       `--dry-run`).",
+        annotations(
+            title = "Delete Confluence folder",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_folder_delete(
+        &self,
+        Parameters(params): Parameters<ConfluenceFolderDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let text = run_confluence_folder_delete(&params)
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(text))
+    }
 }
 
 // ── Internal run_* helpers ──────────────────────────────────────────
+
+/// Creates the folder `params` describe, or with `dry_run` returns the
+/// request after the create's checks.
+async fn folder_create_text(
+    api: &ConfluenceApi,
+    params: &ConfluenceFolderCreateParams,
+) -> Result<String> {
+    let new = api
+        .check_new_folder(
+            &params.space_key,
+            &params.title,
+            params.parent_id.as_deref(),
+        )
+        .await?;
+    if params.dry_run {
+        return dry_run_request_yaml("POST", NewFolder::PATH.to_string(), Some(new.body()));
+    }
+    to_yaml(&api.create_folder(&new).await?)
+}
+
+/// Runs `confluence_folder_delete`: refuses without `confirm` (unless a dry
+/// run) before building the client.
+async fn run_confluence_folder_delete(params: &ConfluenceFolderDeleteParams) -> Result<String> {
+    if !params.confirm && !params.dry_run {
+        anyhow::bail!(
+            "confluence_folder_delete moves folder {} to the trash — pass `confirm: true` to \
+             proceed.",
+            params.id
+        );
+    }
+    let (client, _url) = create_client()?;
+    folder_delete_text(&ConfluenceApi::new(client), params).await
+}
+
+/// Moves folder `params.id` to the trash, or with `dry_run` says what that
+/// would do.
+async fn folder_delete_text(
+    api: &ConfluenceApi,
+    params: &ConfluenceFolderDeleteParams,
+) -> Result<String> {
+    let id = &params.id;
+    if params.dry_run {
+        let folder = api
+            .plan_folder_delete(id)
+            .await
+            .with_context(|| format!("Deleting folder {id} would be refused"))?;
+        let preview = DeleteDryRun {
+            dry_run: true,
+            outcome: format!(
+                "Folder {id} ({}) would be moved to the trash. Its pages and folders would move \
+                 up to {}, not be deleted.",
+                folder.title,
+                folder.children_destination()
+            ),
+            requests: vec![DeleteDryRunRequest {
+                method: "DELETE",
+                path: format!("{}/{}", NewFolder::PATH, path_segment("folder ID", id)?),
+            }],
+        };
+        return serde_norway::to_string(&preview)
+            .context("Failed to serialize dry-run preview as YAML");
+    }
+    let folder = api.delete_folder(id).await?;
+    Ok(format!(
+        "Moved folder {id} ({}) to the trash. Its pages and folders moved up to {}.",
+        folder.title,
+        folder.children_destination()
+    ))
+}
 
 async fn run_confluence_read(
     id: &str,
@@ -12396,5 +12604,229 @@ mod tests {
             !requests.iter().any(|r| r.url.path().contains("/pages/")),
             "{requests:?}"
         );
+    }
+
+    // ── rust-works/jiraiya#166: folders ────────────────────────────────
+
+    fn folder_create_params(
+        parent_id: Option<&str>,
+        dry_run: bool,
+    ) -> ConfluenceFolderCreateParams {
+        ConfluenceFolderCreateParams {
+            space_key: "ENG".to_string(),
+            title: "Plans".to_string(),
+            parent_id: parent_id.map(String::from),
+            dry_run,
+        }
+    }
+
+    fn folder_delete_params(confirm: bool, dry_run: bool) -> ConfluenceFolderDeleteParams {
+        ConfluenceFolderDeleteParams {
+            id: "555".to_string(),
+            confirm,
+            dry_run,
+        }
+    }
+
+    /// The requests of `method` the server received.
+    async fn requests_of(server: &wiremock::MockServer, method: &str) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == method)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_create_posts_the_folder_and_returns_it() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder_space(&server).await;
+        crate::test_support::mount_parent(&server, "100", "current", 98765, "ENG").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/folders"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"spaceId": "98765", "title": "Plans", "parentId": "100"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(crate::test_support::folder_json("555", "current")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_folder_create(Parameters(folder_create_params(Some("100"), false)))
+            .await
+            .unwrap();
+
+        let yaml = result_text(&result);
+        assert!(yaml.contains("id: \"555\""), "{yaml}");
+        assert!(yaml.contains("space_key: ENG"), "{yaml}");
+        assert!(yaml.contains("parent_type: page"), "{yaml}");
+        assert!(!yaml.contains("ancestors"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_create_dry_run_returns_the_request_and_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder_space(&server).await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let yaml = folder_create_text(&api, &folder_create_params(None, true))
+            .await
+            .unwrap();
+
+        assert!(yaml.contains("dry_run: true"), "{yaml}");
+        assert!(yaml.contains("method: POST"), "{yaml}");
+        assert!(yaml.contains("path: /wiki/api/v2/folders"), "{yaml}");
+        assert!(yaml.contains("spaceId: '98765'"), "{yaml}");
+        assert!(!yaml.contains("parentId"), "{yaml}");
+        assert!(requests_of(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_create_refuses_a_blank_title_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let params = ConfluenceFolderCreateParams {
+            title: " ".to_string(),
+            ..folder_create_params(None, true)
+        };
+
+        let err = folder_create_text(&api, &params).await.unwrap_err();
+
+        assert!(err.to_string().contains("must not be blank"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_get_returns_the_folder_with_its_ancestors() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "current").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_folder_get(Parameters(ConfluenceFolderGetParams {
+                id: "555".to_string(),
+            }))
+            .await
+            .unwrap();
+
+        let yaml = result_text(&result);
+        assert!(yaml.contains("title: Plans"), "{yaml}");
+        assert!(yaml.contains("status: current"), "{yaml}");
+        assert!(
+            yaml.contains("ancestors:\n  - id: \"100\"\n    type: page"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_delete_refuses_without_confirm_before_any_request() {
+        let err = run_confluence_folder_delete(&folder_delete_params(false, false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("pass `confirm: true`"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_delete_trashes_the_folder_and_says_where_its_children_went() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "current").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/folders/555"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .confluence_folder_delete(Parameters(folder_delete_params(true, false)))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result_text(&result),
+            "Moved folder 555 (Plans) to the trash. Its pages and folders moved up to page 100."
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_delete_dry_run_needs_no_confirm_and_deletes_nothing() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "current").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let text = run_confluence_folder_delete(&folder_delete_params(false, true))
+            .await
+            .unwrap();
+
+        assert!(text.contains("dry_run: true"), "{text}");
+        assert!(
+            text.contains(
+                "Folder 555 (Plans) would be moved to the trash. Its pages and folders would \
+                 move up to page 100, not be deleted."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("method: DELETE"), "{text}");
+        assert!(text.contains("path: /wiki/api/v2/folders/555"), "{text}");
+        assert!(requests_of(&server, "DELETE").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confluence_folder_delete_dry_run_of_a_trashed_folder_says_it_would_be_refused() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_folder(&server, "555", "trashed").await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+
+        let err = folder_delete_text(&api, &folder_delete_params(false, true))
+            .await
+            .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Deleting folder 555 would be refused"),
+            "{message}"
+        );
+        assert!(message.contains("already in the trash"), "{message}");
+        assert!(requests_of(&server, "DELETE").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_folder_tools_report_a_failure_as_a_tool_error() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let tools = make_server();
+
+        // Nothing is mounted, so every request gets a 404.
+        let get = tools
+            .confluence_folder_get(Parameters(ConfluenceFolderGetParams {
+                id: "555".to_string(),
+            }))
+            .await;
+        let create = tools
+            .confluence_folder_create(Parameters(folder_create_params(None, false)))
+            .await;
+        let delete = tools
+            .confluence_folder_delete(Parameters(folder_delete_params(true, false)))
+            .await;
+
+        for result in [get, create, delete] {
+            assert!(result.is_err());
+        }
     }
 }

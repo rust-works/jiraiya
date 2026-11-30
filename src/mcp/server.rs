@@ -714,6 +714,9 @@ mod tests {
             "confluence_task_list",
             "confluence_task_get",
             "confluence_task_update",
+            "confluence_folder_create",
+            "confluence_folder_get",
+            "confluence_folder_delete",
         ] {
             assert!(
                 server.tool_router.has_route(name),
