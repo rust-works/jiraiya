@@ -524,6 +524,28 @@ mod tests {
         }
     }
 
+    /// The double-check under the write lock, without relying on timing:
+    /// both lookups are polled in one task, queued behind a held write lock,
+    /// so each misses on its read, and the second finds the first's entry
+    /// once it has the write lock.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lookup_queued_behind_a_fetch_uses_its_result() {
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        let slot: Slot<u32> = RwLock::default();
+        let fetch = || async {
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(7)
+        };
+        let gate = slot.write().await;
+        let (first, second, ()) = tokio::join!(
+            get_or_fetch(&slot, "scope", Duration::from_secs(60), fetch),
+            get_or_fetch(&slot, "scope", Duration::from_secs(60), fetch),
+            async { drop(gate) },
+        );
+        assert_eq!((*first.unwrap(), *second.unwrap()), (7, 7));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn cache_does_not_populate_on_error() {
         let server = MockServer::start().await;
