@@ -184,44 +184,41 @@ async fn add_project_options(
         return Ok(());
     };
     let project = issue_project(client, first).await?;
-    let mut components: Option<Vec<BulkFieldOption>> = None;
-    let mut versions: Option<Vec<BulkFieldOption>> = None;
-    for (id, list) in wanted {
+    let needs = |kind| wanted.iter().any(|(_, list)| *list == kind);
+    let components: Vec<BulkFieldOption> = if needs(ProjectValues::Components) {
+        client
+            .get_project_components(&project)
+            .await?
+            .into_iter()
+            .map(|c| BulkFieldOption {
+                id: c.id,
+                name: c.name,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let versions: Vec<BulkFieldOption> = if needs(ProjectValues::Versions) {
+        client
+            .get_project_versions(&project, None, None)
+            .await?
+            .versions
+            .into_iter()
+            .map(|v| BulkFieldOption {
+                id: v.id,
+                name: v.name,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (id, list) in &wanted {
         let options = match list {
-            ProjectValues::Components => {
-                if components.is_none() {
-                    let listed = client.get_project_components(&project).await?;
-                    components = Some(
-                        listed
-                            .into_iter()
-                            .map(|c| BulkFieldOption {
-                                id: c.id,
-                                name: c.name,
-                            })
-                            .collect(),
-                    );
-                }
-                components.clone()
-            }
-            ProjectValues::Versions => {
-                if versions.is_none() {
-                    let listed = client.get_project_versions(&project, None, None).await?;
-                    versions = Some(
-                        listed
-                            .versions
-                            .into_iter()
-                            .map(|v| BulkFieldOption {
-                                id: v.id,
-                                name: v.name,
-                            })
-                            .collect(),
-                    );
-                }
-                versions.clone()
-            }
+            ProjectValues::Components => &components,
+            ProjectValues::Versions => &versions,
         };
-        if let Some(field) = fields.iter_mut().find(|f| f.id == id) {
-            field.options = options.unwrap_or_default();
+        for field in fields.iter_mut().filter(|f| &f.id == id) {
+            field.options.clone_from(options);
         }
     }
     Ok(())
@@ -249,10 +246,7 @@ async fn issue_project(client: &AtlassianClient, key: &str) -> Result<String> {
         "issue/{}?fields=project",
         path_segment("issue key", key)?
     ));
-    let response = client
-        .get_json(&url)
-        .await
-        .with_context(|| format!("Failed to read the project of {key}"))?;
+    let response = client.get_json(&url).await?;
     let issue: IssueRaw = AtlassianClient::parse_json(
         AtlassianClient::ensure_success(response).await?,
         "Failed to parse JIRA issue response",
@@ -1433,17 +1427,35 @@ mod tests {
             ]
         );
 
-        // A name the project lacks is refused with the project's list.
+        // A name the project lacks is refused with the project's list; with
+        // no version field named, the versions are not read.
         let server = MockServer::start().await;
         mount_bulk_fields(&server).await;
-        mount_project_lists(&server, 1).await;
-        let e = resolve_field_edits(
-            &client(&server),
-            &issues(),
-            &[set("Components", "Docs"), set("Target", "2.0")],
-        )
-        .await
-        .unwrap_err();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/components"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10", "name": "API"},
+                {"id": "11", "name": "UI"},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let e = resolve_field_edits(&client(&server), &issues(), &[set("Components", "Docs")])
+            .await
+            .unwrap_err();
         assert!(
             format!("{e:#}")
                 .contains("\"Docs\" is not one of its options: \"API\" (id: 10), \"UI\" (id: 11)"),
