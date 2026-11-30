@@ -462,7 +462,11 @@ fn print_boards(result: &AgileBoardList) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::{AgileBoard, AgileBoardColumn, JiraIssue, JiraSearchResult};
+    use crate::atlassian::jira_types::{
+        AgileBoard, AgileBoardColumn, AgileBoardConfigLocation, AgileBoardEstimation, JiraIssue,
+        JiraSearchResult,
+    };
+    use crate::test_support::failing_io::assert_every_write_failure_propagates;
 
     fn sample_board(id: u64, name: &str, board_type: &str, project: Option<&str>) -> AgileBoard {
         AgileBoard {
@@ -930,6 +934,136 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "Board 5: Bare\nSub-query:  resolution = EMPTY\n"
         );
+    }
+
+    fn bare_config() -> AgileBoardConfig {
+        AgileBoardConfig {
+            id: 5,
+            name: "Bare".into(),
+            board_type: None,
+            location: None,
+            filter_id: None,
+            sub_query: None,
+            columns: vec![],
+            constraint_type: None,
+            estimation: None,
+            rank_field_id: None,
+        }
+    }
+
+    fn estimation_line(field_id: Option<&str>, field_name: Option<&str>) -> String {
+        let config = AgileBoardConfig {
+            estimation: Some(AgileBoardEstimation {
+                estimation_type: if field_id.is_some() {
+                    "field"
+                } else {
+                    "issueCount"
+                }
+                .into(),
+                field_id: field_id.map(Into::into),
+                field_name: field_name.map(Into::into),
+            }),
+            ..bare_config()
+        };
+        let mut out = Vec::new();
+        write_board_config(&config, &mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn write_board_config_names_the_estimation_field_it_has() {
+        assert_eq!(
+            estimation_line(Some("customfield_1"), Some("Story Points")),
+            "Estimation: field customfield_1 (Story Points)"
+        );
+        assert_eq!(
+            estimation_line(Some("customfield_1"), None),
+            "Estimation: field customfield_1"
+        );
+        assert_eq!(estimation_line(None, None), "Estimation: issueCount");
+    }
+
+    #[test]
+    fn write_board_config_names_the_location_by_key_then_name_then_id() {
+        let location_line = |location: AgileBoardConfigLocation| {
+            let config = AgileBoardConfig {
+                location: Some(location),
+                ..bare_config()
+            };
+            let mut out = Vec::new();
+            write_board_config(&config, &mut out).unwrap();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        let location =
+            |kind: Option<&str>, key: Option<&str>, name: Option<&str>, id: Option<&str>| {
+                AgileBoardConfigLocation {
+                    location_type: kind.map(Into::into),
+                    key: key.map(Into::into),
+                    name: name.map(Into::into),
+                    id: id.map(Into::into),
+                }
+            };
+        assert_eq!(
+            location_line(location(
+                Some("project"),
+                Some("PROJ"),
+                Some("Project"),
+                Some("1")
+            )),
+            "Location:   project PROJ"
+        );
+        assert_eq!(
+            location_line(location(Some("user"), None, Some("Alice"), Some("1"))),
+            "Location:   user Alice"
+        );
+        assert_eq!(
+            location_line(location(None, None, None, Some("10010"))),
+            "Location:   location 10010"
+        );
+        assert_eq!(
+            location_line(location(None, None, None, None)),
+            "Location:   location -"
+        );
+    }
+
+    #[test]
+    fn write_board_config_propagates_every_write_failure() {
+        let config = AgileBoardConfig {
+            board_type: Some("scrum".into()),
+            location: Some(AgileBoardConfigLocation {
+                location_type: Some("project".into()),
+                key: Some("PROJ".into()),
+                name: None,
+                id: None,
+            }),
+            filter_id: Some("10002".into()),
+            sub_query: Some("resolution = EMPTY".into()),
+            columns: vec![AgileBoardColumn {
+                name: "To Do".into(),
+                status_ids: vec!["1".into()],
+                min: Some(1),
+                max: None,
+            }],
+            constraint_type: Some("issueCount".into()),
+            estimation: Some(AgileBoardEstimation {
+                estimation_type: "issueCount".into(),
+                field_id: None,
+                field_name: None,
+            }),
+            rank_field_id: Some(10019),
+            ..bare_config()
+        };
+        assert_every_write_failure_propagates(|out| write_board_config(&config, out));
     }
 
     #[tokio::test]

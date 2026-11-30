@@ -5701,6 +5701,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_board_configuration_reads_a_null_location_id_as_absent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/6/configuration",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 6, "name": "Mine",
+                    "location": {"type": "user", "id": null, "name": "Alice"}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let location = client
+            .get_board_configuration(6)
+            .await
+            .unwrap()
+            .location
+            .unwrap();
+        assert_eq!(location.id, None);
+        assert_eq!(location.name.as_deref(), Some("Alice"));
+    }
+
+    #[tokio::test]
     async fn get_sprint_reads_one_sprint() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -6005,6 +6032,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((results.succeeded, results.failed), (59, 1));
+    }
+
+    #[tokio::test]
+    async fn rank_issues_after_keeps_the_anchor_while_no_issue_is_placed() {
+        let server = wiremock::MockServer::start().await;
+        let entries: Vec<serde_json::Value> = (1..=50)
+            .map(|n| {
+                serde_json::json!({"issueKey": format!("PROJ-{n}"), "status": 503, "errors": ["busy"]})
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207)
+                    .set_body_json(serde_json::json!({"entries": entries})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .rank_issues(&refs, &RankPosition::After("PROJ-500".into()))
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (10, 50));
+        let anchors: Vec<String> = received_bodies(&server)
+            .await
+            .iter()
+            .map(|b| b["rankAfterIssue"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(anchors, ["PROJ-500", "PROJ-500"]);
     }
 
     #[tokio::test]
