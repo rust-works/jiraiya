@@ -1850,23 +1850,26 @@ Error: Reading a Confluence page or blog post is not supported on Confluence Ser
 
 These commands, and their MCP tools, work with a personal access token:
 
-| Area     | Commands                                                       |
-|----------|----------------------------------------------------------------|
-| Labels   | `label list`, `label add`, `label remove`                      |
-| Tree     | `children` (an ID or `--space`, and `--recursive`)             |
-| Spaces   | `space list`, `space get`, `space pages`                       |
-| History  | `history`                                                      |
-| Watchers | `watcher status/add/remove` on a page or a space, for yourself |
-| Other    | `auth status --service confluence`                             |
+| Area        | Commands                                                             |
+|-------------|----------------------------------------------------------------------|
+| Labels      | `label list`, `label add`, `label remove`                            |
+| Tree        | `children` (an ID or `--space`, and `--recursive`)                   |
+| Spaces      | `space list`, `space get`, `space pages`                             |
+| History     | `history`                                                            |
+| Blog posts  | `blog list`, `blog delete`                                           |
+| Deleting    | `delete` (to the trash, or with `--purge`), `comment delete`         |
+| Attachments | `attachment list`, `download`, `upload`, `update`, `delete`          |
+| Watchers    | `watcher status/add/remove` on a page or a space, for yourself       |
+| Other       | `auth status --service confluence`                                   |
 
 Some of them answer differently there, because the v1 API does:
 
-- **Paging.** `space list` and `space pages` return the offset of the next
-  response as `next_cursor`. Pass that number back as the cursor; any other
+- **Paging.** `space list`, `space pages`, `blog list` and `attachment list`
+  return the offset of the next response as `next_cursor`. Pass that number back as the cursor; any other
   cursor is refused.
 - **Users.** Server and Data Center have no account IDs, so the author that
-  `space pages` and `history` report is the user name (or the user key when
-  there is no name).
+  `space pages`, `blog list` and `history` report is the user name (or the
+  user key when there is no name).
 - **Children.** Only pages hold pages there: no folders, whiteboards or
   databases.
 - **`space get`** takes a space key (v1 has no lookup by space ID). It shows
@@ -1877,6 +1880,17 @@ Some of them answer differently there, because the v1 API does:
 - **`history`** sends one request per version, newest first, because v1 has no
   version listing there. `--limit` (20 by default) and `--since` bound it.
   A version deleted from the page's history is skipped.
+- **`blog list`** lists in the server's order, so `--sort` is refused before
+  anything is sent. Its statuses are `current` and `trashed`, and the space
+  it reports is the space's numeric ID.
+- **Deleting.** v1 deletes content of any type by ID, so `delete`,
+  `blog delete`, `attachment delete` and `comment delete` first read the ID
+  and refuse it, with nothing deleted, when it names another type (or, for
+  `comment delete`, a comment of the other `--kind`). `--purge` sends a
+  second request, `DELETE ...?status=trashed`, which purges the item from the
+  trash. `--draft` (discarding a draft) is refused.
+- **Attachments.** One v1 listing serves pages and blog posts alike, and the
+  download link is resolved under the instance URL, context path included.
 
 These are refused until each gets its Server/Data Center form:
 
@@ -1884,8 +1898,7 @@ These are refused until each gets its Server/Data Center form:
   `create`, `publish`, `restore` from the trash, `download`, `compare`, every
   `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
-- **REST API v2, whose v1 form differs**: `delete`, `blog delete`, `blog list`,
-  `comment delete` and every `attachment` command.
+- **Discarding a draft**: `delete --draft` and `blog delete --draft`.
 - **Cloud-only endpoints**: `move`, `copy`, `restore --version`, every
   `folder` and `task` command, `comment resolve/reopen`,
   `restriction get/grant/revoke`, `group search`, `user search`, and
