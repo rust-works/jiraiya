@@ -20,7 +20,7 @@ use crate::atlassian::adf_validated::{
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
     create_planned_jira_issue, plan_create_fields, prepend_lines, resolve_create_custom_fields,
-    resolve_jira_create,
+    resolve_jira_create, summary_field,
 };
 use crate::atlassian::custom_fields::{
     apply_user_field_overrides, convert_textarea_string_values, on_edit_screen,
@@ -715,29 +715,31 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         Ok(())
     };
     // Issue #219: the summary may be a custom field instead, but not as well.
-    let summary_once = |names: Vec<&String>| {
-        let field = names.iter().any(|n| n.eq_ignore_ascii_case("summary"));
-        match (summary.is_some(), field) {
-            (true, true) => anyhow::bail!(
-                "`custom_fields` sets the summary, which `summary` already supplies; supply the \
+    let summary_once = |field: bool| match (summary.is_some(), field) {
+        (true, true) => anyhow::bail!(
+            "`custom_fields` sets the summary, which `summary` already supplies; supply the \
                  summary once"
-            ),
-            (false, false) => anyhow::bail!(
-                "`summary` is required (or a `Summary` entry in `custom_fields`, or a `document` \
+        ),
+        (false, false) => anyhow::bail!(
+            "`summary` is required (or a `Summary` entry in `custom_fields`, or a `document` \
                  whose frontmatter carries `summary:`)"
-            ),
-            _ => Ok(()),
-        }
+        ),
+        _ => Ok(()),
     };
     description_twice(custom_scalars.keys().collect())?;
     if summary.is_some() || custom_scalars.is_empty() {
-        summary_once(custom_scalars.keys().collect())?;
+        summary_once(
+            custom_scalars
+                .keys()
+                .any(|n| n.eq_ignore_ascii_case("summary")),
+        )?;
     }
 
     let resolved =
         resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
     description_twice(resolved.keys().collect())?;
-    summary_once(resolved.keys().collect())?;
+    summary_once(resolved.contains_key("summary"))?;
+    summary_field(&resolved)?;
 
     if params.dry_run {
         return jira_create_dry_run_preview(
@@ -3181,6 +3183,34 @@ mod tests {
 
         let yaml = run_jira_create(&client, &params(false)).await.unwrap();
         assert!(yaml.contains("PROJ-100"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_rejects_an_empty_summary_custom_field() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string", "system": "summary"}}
+            }),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        for empty in [serde_json::json!(""), serde_json::Value::Null] {
+            let params = JiraCreateParams {
+                custom_fields: Some(std::collections::BTreeMap::from([(
+                    "Summary".to_string(),
+                    empty,
+                )])),
+                ..jira_create_params(Some("PROJ"), None, None, None)
+            };
+            let err = run_jira_create(&client, &params).await.unwrap_err();
+            assert!(err.to_string().contains("is empty"), "{err}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     #[tokio::test]

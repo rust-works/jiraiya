@@ -266,12 +266,13 @@ where
             sections: &params.custom_sections,
         },
     };
+    let unchecked_summary = unchecked_summary(params);
     print_create_dry_run(
         &params.project,
         &params.issue_type,
         match &resolved {
             Some(fields) => params.summary_for(fields),
-            None => params.summary.as_deref(),
+            None => Some(&unchecked_summary),
         },
         match &resolved {
             Some(fields) => params.description_adf(fields),
@@ -280,6 +281,24 @@ where
         &params.labels,
         fields,
     )
+}
+
+/// The summary a dry run shows when the site was not read: a `--set-field`
+/// plainly named `summary` replaces the document's.
+fn unchecked_summary(params: &ResolvedJiraCreate) -> String {
+    let field = params
+        .set_fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("summary"));
+    match (field, &params.summary) {
+        (Some((_, serde_norway::Value::String(text))), _) => text.clone(),
+        (Some((_, value)), _) => serde_norway::to_string(value)
+            .unwrap_or_default()
+            .trim_end()
+            .to_string(),
+        (None, Some(summary)) => summary.clone(),
+        (None, None) => "(not checked: no --set-field is plainly the summary)".to_string(),
+    }
 }
 
 /// Resolves the fields that depend on the site, then creates the issue.
@@ -1433,6 +1452,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Summary is required"), "{err}");
+    }
+
+    #[test]
+    fn an_unchecked_dry_run_shows_the_summary_the_create_would_send() {
+        let mut params = sample_params();
+        assert_eq!(unchecked_summary(&params), "Test issue");
+        params
+            .set_fields
+            .insert("summary".to_string(), "Fix it".into());
+        assert_eq!(unchecked_summary(&params), "Fix it");
+        params.set_fields.insert("summary".to_string(), 5.into());
+        assert_eq!(unchecked_summary(&params), "5");
+        params.set_fields.clear();
+        params.set_fields.insert("Team".to_string(), "A".into());
+        params.summary = None;
+        assert!(unchecked_summary(&params).starts_with("(not checked"));
     }
 
     #[tokio::test]
