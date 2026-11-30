@@ -553,7 +553,7 @@ jiraiya jira watcher add PROJ-123 --user ACCOUNT_ID
 jiraiya jira watcher remove PROJ-123 --user ACCOUNT_ID
 
 jiraiya jira worklog list PROJ-123                       # shows worklog IDs
-jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated"
+jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated *login*"
 jiraiya jira worklog add PROJ-123 --time-spent 1d --started "2027-01-04T09:00:00.000+0000"
 jiraiya jira worklog edit PROJ-123 10010 --time-spent 3h
 jiraiya jira worklog delete PROJ-123 10010
@@ -564,7 +564,11 @@ For watchers, `--user` takes an account ID, not a name or email address:
 as such. Adding a user who already watches the issue, or removing one who does
 not, changes nothing and says so.
 
-`worklog edit` changes only the values you give.
+`worklog edit` changes only the values you give. `--comment` takes JFM
+Markdown, as `comment add` does, and `worklog list` shows each comment in the
+same form, so a listed comment can be passed back to `worklog edit --comment`
+unchanged. Escape a character you mean literally (`\*`). On `worklog edit`,
+`--comment ""` clears the comment.
 
 ### Attachments
 

@@ -190,7 +190,9 @@ corresponding CLI subcommand's `--help` names its tool, following
 The one spec shipped today is `jiraiya://specs/jfm`, the
 [JFM specification](specs/jfm.md). Clients should read it before writing
 content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
-`confluence_write` or `confluence_create`.
+`confluence_write` or `confluence_create`. The `comment` of `jira_transition`,
+`jira_worklog_add` and `jira_worklog_update` is JFM too, and
+`jira_worklog_list` returns worklog comments in the same form.
 
 ## Common parameters
 
