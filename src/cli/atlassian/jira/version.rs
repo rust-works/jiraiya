@@ -485,6 +485,12 @@ impl DeleteCommand {
         writer: &mut (dyn std::io::Write + Send),
     ) -> Result<()> {
         path_segment("version ID", &self.version_id)?;
+        // Refuse what the delete would refuse before asking, or on a dry run.
+        client.check_version_delete(
+            self.move_fix_issues_to.as_deref(),
+            self.move_affected_issues_to.as_deref(),
+            &self.move_custom_fields,
+        )?;
         if !self.force || self.dry_run {
             let prompt = format!("Delete version {}? [y/N] ", self.version_id);
             let dry_run_message = format!("Would delete version {}.", self.version_id);
@@ -1858,5 +1864,26 @@ mod tests {
         cmd.execute_with_io(&client, &mut input, &mut output)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_version_dry_run_refuses_what_the_delete_would_refuse() {
+        let (client, _) = create_client_from(mock_credentials("http://127.0.0.1:1")).unwrap();
+        let cmd = DeleteCommand {
+            version_id: "100".to_string(),
+            move_fix_issues_to: Some("1.2".to_string()),
+            move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
+            force: false,
+            dry_run: true,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        let err = cmd
+            .execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("numeric version ID"), "{err}");
+        assert!(output.is_empty());
     }
 }

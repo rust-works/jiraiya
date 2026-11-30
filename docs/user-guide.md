@@ -802,7 +802,8 @@ issues are unresolved. `version release` counts the unresolved issues first:
 when some remain it releases the version and warns on stderr with the count,
 and with `--require-resolved` it refuses and changes nothing. If the count
 cannot be read, `release` warns and goes ahead, and `--require-resolved`
-refuses.
+refuses. The count is read just before the release, so an issue reopened at
+that moment is not caught.
 
 `version delete` clears the version from the issues that hold it, unless you
 name a version to move them to: `--move-fix-issues-to`,

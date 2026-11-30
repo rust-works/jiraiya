@@ -553,9 +553,9 @@ mod builder_tests {
         .unwrap();
         sends!(
             s,
-            pat.delete_project_version(RAW, Some(RAW), Some(RAW), &[]),
+            pat.delete_project_version(RAW, Some("10001"), Some("10002"), &[]),
             format!(
-                "DELETE /rest/api/3/version/{ENC}?moveFixIssuesTo={ENC}&moveAffectedIssuesTo={ENC}"
+                "DELETE /rest/api/3/version/{ENC}?moveFixIssuesTo=10001&moveAffectedIssuesTo=10002"
             )
         );
         sends!(

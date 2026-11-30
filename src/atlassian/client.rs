@@ -587,6 +587,15 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// The checked moves of a version delete (see
+/// [`AtlassianClient::delete_project_version`]).
+struct VersionDeleteMoves {
+    fix: Option<u64>,
+    affected: Option<u64>,
+    /// `(custom field number, target version)` pairs, each field once.
+    custom_fields: Vec<(u64, u64)>,
+}
+
 /// Reads a target version ID that Jira takes as a number (the
 /// `removeAndSwap` body), naming `what` it is the target for when it is not
 /// one.
@@ -8333,6 +8342,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_project_version_refuses_a_field_named_twice_and_a_bad_server_target() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let cloud = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let twice = [
+            ("10010".to_string(), "10001".to_string()),
+            ("customfield_10010".to_string(), "10002".to_string()),
+        ];
+        let err = cloud
+            .delete_project_version("10000", None, None, &twice)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Custom field customfield_10010 is named more than once"
+        );
+        let err = pat_client(&server.uri())
+            .delete_project_version("10000", Some("v1.2"), None, &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("numeric version ID"), "{err}");
+        assert!(cloud.check_version_delete(Some("10001"), None, &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn update_project_version_refuses_an_empty_name() {
+        let client = AtlassianClient::new("http://127.0.0.1:1", "user@test.com", "token").unwrap();
+        let err = client
+            .update_project_version("10000", Some("  "), None, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "A version name cannot be empty");
+    }
+
+    #[tokio::test]
     async fn delete_project_version_on_server_refuses_custom_field_moves() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
@@ -15117,6 +15166,9 @@ impl AtlassianClient {
     ) -> Result<()> {
         validate_iso_date(release_date, "release_date")?;
         validate_iso_date(start_date, "start_date")?;
+        if name.is_some_and(|n| n.trim().is_empty()) {
+            anyhow::bail!("A version name cannot be empty");
+        }
 
         let url = self.version_url(version_id)?;
 
@@ -15289,6 +15341,61 @@ impl AtlassianClient {
         Ok(outcome)
     }
 
+    /// Checks the moves for [`Self::delete_project_version`] without
+    /// sending anything, so a caller can refuse bad input before asking for
+    /// confirmation (or on a dry run): each target must be a numeric version
+    /// ID, each custom field a custom field ID named once, and custom field
+    /// moves need Jira Cloud.
+    pub fn check_version_delete(
+        &self,
+        move_fix_issues_to: Option<&str>,
+        move_affected_issues_to: Option<&str>,
+        move_custom_fields: &[(String, String)],
+    ) -> Result<()> {
+        self.version_delete_moves(
+            move_fix_issues_to,
+            move_affected_issues_to,
+            move_custom_fields,
+        )
+        .map(|_| ())
+    }
+
+    /// The checked moves of a version delete: the fix and affected targets
+    /// and the `(custom field, target)` numbers.
+    fn version_delete_moves(
+        &self,
+        move_fix_issues_to: Option<&str>,
+        move_affected_issues_to: Option<&str>,
+        move_custom_fields: &[(String, String)],
+    ) -> Result<VersionDeleteMoves> {
+        if self.auth_mode == AuthMode::Bearer && !move_custom_fields.is_empty() {
+            anyhow::bail!(
+                "Moving custom field values when deleting a version needs Jira Cloud: the \
+                 Server and Data Center endpoint moves only fix and affected versions. \
+                 Nothing was deleted."
+            );
+        }
+        let fix = move_fix_issues_to
+            .map(|v| numeric_version_id(v, "fix versions"))
+            .transpose()?;
+        let affected = move_affected_issues_to
+            .map(|v| numeric_version_id(v, "affected versions"))
+            .transpose()?;
+        let mut custom_fields: Vec<(u64, u64)> = Vec::new();
+        for (field, to) in move_custom_fields {
+            let id = custom_field_number(field)?;
+            if custom_fields.iter().any(|(seen, _)| *seen == id) {
+                anyhow::bail!("Custom field customfield_{id} is named more than once");
+            }
+            custom_fields.push((id, numeric_version_id(to, field.trim())?));
+        }
+        Ok(VersionDeleteMoves {
+            fix,
+            affected,
+            custom_fields,
+        })
+    }
+
     /// Deletes a project version, optionally moving the issues that
     /// reference it to other versions first.
     ///
@@ -15296,14 +15403,14 @@ impl AtlassianClient {
     /// IDs for issues whose Fix versions or Affects versions hold the
     /// version; `move_custom_fields` pairs a version-picker custom field
     /// (`customfield_<n>` or `<n>`) with a target version ID. References
-    /// without a target are cleared.
+    /// without a target are cleared. The moves are checked as
+    /// [`Self::check_version_delete`] does before anything is sent.
     ///
     /// On Jira Cloud this is `POST /rest/api/3/version/{id}/removeAndSwap`,
     /// which also swaps custom fields; `DELETE /rest/api/3/version/{id}` is
     /// deprecated there. A client authenticated with a personal access token
     /// (Server or Data Center) keeps the `DELETE` form, whose query takes no
-    /// custom fields, so `move_custom_fields` is refused there before
-    /// anything is sent.
+    /// custom fields, so `move_custom_fields` is refused there.
     pub async fn delete_project_version(
         &self,
         version_id: &str,
@@ -15312,31 +15419,28 @@ impl AtlassianClient {
         move_custom_fields: &[(String, String)],
     ) -> Result<()> {
         let mut url = self.version_url(version_id)?;
+        let moves = self.version_delete_moves(
+            move_fix_issues_to,
+            move_affected_issues_to,
+            move_custom_fields,
+        )?;
         let response = match self.auth_mode {
             AuthMode::Basic => {
                 let mut body = serde_json::Map::new();
-                if let Some(v) = move_fix_issues_to {
-                    body.insert(
-                        "moveFixIssuesTo".to_string(),
-                        numeric_version_id(v, "fix versions")?.into(),
-                    );
+                if let Some(v) = moves.fix {
+                    body.insert("moveFixIssuesTo".to_string(), v.into());
                 }
-                if let Some(v) = move_affected_issues_to {
-                    body.insert(
-                        "moveAffectedIssuesTo".to_string(),
-                        numeric_version_id(v, "affected versions")?.into(),
-                    );
+                if let Some(v) = moves.affected {
+                    body.insert("moveAffectedIssuesTo".to_string(), v.into());
                 }
-                if !move_custom_fields.is_empty() {
-                    let replacements = move_custom_fields
+                if !moves.custom_fields.is_empty() {
+                    let replacements = moves
+                        .custom_fields
                         .iter()
-                        .map(|(field, to)| {
-                            Ok(serde_json::json!({
-                                "customFieldId": custom_field_number(field)?,
-                                "moveTo": numeric_version_id(to, field.trim())?,
-                            }))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                        .map(
+                            |(field, to)| serde_json::json!({"customFieldId": field, "moveTo": to}),
+                        )
+                        .collect();
                     body.insert(
                         "customFieldReplacementList".to_string(),
                         serde_json::Value::Array(replacements),
@@ -15347,19 +15451,12 @@ impl AtlassianClient {
                     .await?
             }
             AuthMode::Bearer => {
-                if !move_custom_fields.is_empty() {
-                    anyhow::bail!(
-                        "Moving custom field values when deleting a version needs Jira Cloud: \
-                         the Server and Data Center endpoint moves only fix and affected \
-                         versions. Nothing was deleted."
-                    );
-                }
                 let mut params = Vec::new();
-                if let Some(v) = move_fix_issues_to {
-                    params.push(format!("moveFixIssuesTo={}", query_value(v)));
+                if let Some(v) = moves.fix {
+                    params.push(format!("moveFixIssuesTo={v}"));
                 }
-                if let Some(v) = move_affected_issues_to {
-                    params.push(format!("moveAffectedIssuesTo={}", query_value(v)));
+                if let Some(v) = moves.affected {
+                    params.push(format!("moveAffectedIssuesTo={v}"));
                 }
                 if !params.is_empty() {
                     url.push('?');
