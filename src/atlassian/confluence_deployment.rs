@@ -146,7 +146,7 @@ mod tests {
         TitleOptions, VersionRestore, WatchTarget,
     };
 
-    use ConfluenceContentType::Page;
+    use ConfluenceContentType::{BlogPost, Page};
     use ConfluenceServerDcGap::{AccountIds, CloudOnly, ResponseShape, RichText, V1Form};
 
     fn cloud(server: &MockServer) -> ConfluenceApi {
@@ -567,14 +567,12 @@ mod tests {
         refused!(s, |c| c.body_at_version_of(Page, "12345", 1), RichText);
         refused!(s, |c| c.send_version_restore(&version_restore()), CloudOnly);
         refused!(s, |c| c.get_content_at_version(Page, "12345", 1), RichText);
-        refused!(s, |c| c.plan_removal(Page, "12345", false, false), V1Form);
+        refused!(s, |c| c.plan_removal(Page, "12345", false, true), V1Form);
         refused!(
             s,
-            |c| c.send_removal(Page, "12345", ContentRemoval::Trash),
+            |c| c.send_removal(Page, "12345", ContentRemoval::Discard),
             V1Form
         );
-        refused!(s, |c| c.content_status(Page, "12345"), V1Form);
-        refused!(s, |c| c.delete_page("12345", false), V1Form);
         refused!(s, |c| c.discard_draft("12345"), V1Form);
     }
 
@@ -751,11 +749,6 @@ mod tests {
             |c| c.update_page_comment("c1", CommentKind::Footer, &body, None),
             RichText
         );
-        refused!(
-            s,
-            |c| c.delete_page_comment("c1", CommentKind::Footer),
-            V1Form
-        );
         refused!(s, |c| c.set_inline_comment_resolved("c1", true), CloudOnly);
         refused!(
             s,
@@ -765,30 +758,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attachments_are_refused() {
+    async fn deletes_blog_listings_and_attachments_route_to_v1() {
         let s = MockServer::start().await;
         let file = tempfile::NamedTempFile::new().unwrap();
         let attachment = attachment(&s);
-        refused!(
+        v1!(
             s,
-            |c| c.upload_attachment("12345", file.path(), Some("a.txt"), None, false),
-            V1Form
+            c,
+            c.list_blog_posts_by_key(Some("SPACE"), None, None, None, 10),
+            "GET /rest/api/content?type=blogpost&expand=space,history&limit=10&spaceKey=SPACE"
         );
-        refused!(
+        v1!(
             s,
-            |c| c.update_attachment("12345", "att1", file.path(), Some("a.txt"), None, false),
-            V1Form
+            c,
+            c.content_status(Page, "12345"),
+            "GET /rest/api/content/12345?status=any"
         );
-        refused!(s, |c| c.list_attachments("12345", None, 10), V1Form);
-        refused!(
+        v1!(
             s,
-            |c| c.list_attachments_of(Page, "12345", None, 10),
-            V1Form
+            c,
+            c.plan_removal(Page, "12345", true, false),
+            "GET /rest/api/content/12345?status=any"
         );
-        refused!(s, |c| c.delete_attachment("att1", false), V1Form);
-        refused!(s, |c| c.get_attachment("att1"), V1Form);
-        refused!(s, |c| c.download_attachment_bytes(&attachment), V1Form);
-        refused!(s, |c| c.download_attachment("att1"), V1Form);
+        v1!(
+            s,
+            c,
+            c.delete_page("12345", false),
+            "GET /rest/api/content/12345?status=any"
+        );
+        v1!(
+            s,
+            c,
+            c.send_removal(Page, "12345", ContentRemoval::Purge),
+            "DELETE /rest/api/content/12345?status=trashed"
+        );
+        v1!(
+            s,
+            c,
+            c.removal_subject(BlogPost, "12345"),
+            "GET /rest/api/content/12345?status=any"
+        );
+        v1!(
+            s,
+            c,
+            c.delete_page_comment("c1", CommentKind::Footer),
+            "GET /rest/api/content/c1"
+        );
+        v1!(
+            s,
+            c,
+            c.upload_attachment("12345", file.path(), Some("a.txt"), None, false),
+            "GET /rest/api/content/12345/child/attachment?limit=250&expand=version,container"
+        );
+        v1!(
+            s,
+            c,
+            c.update_attachment("12345", "att1", file.path(), Some("a.txt"), None, false),
+            "GET /rest/api/content/att1?expand=version,container"
+        );
+        v1!(
+            s,
+            c,
+            c.list_attachments("12345", None, 10),
+            "GET /rest/api/content/12345/child/attachment?limit=10&expand=version,container"
+        );
+        v1!(
+            s,
+            c,
+            c.list_attachments_of(BlogPost, "12345", None, 10),
+            "GET /rest/api/content/12345/child/attachment?limit=10&expand=version,container"
+        );
+        v1!(
+            s,
+            c,
+            c.delete_attachment("att1", false),
+            "GET /rest/api/content/att1?status=any"
+        );
+        v1!(
+            s,
+            c,
+            c.get_attachment("att1"),
+            "GET /rest/api/content/att1?expand=version,container"
+        );
+        v1!(
+            s,
+            c,
+            c.download_attachment_bytes(&attachment),
+            "GET /wiki/download/a.txt"
+        );
+        v1!(
+            s,
+            c,
+            c.download_attachment("att1"),
+            "GET /rest/api/content/att1?expand=version,container"
+        );
     }
 
     #[tokio::test]

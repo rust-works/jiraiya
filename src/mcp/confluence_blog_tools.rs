@@ -37,13 +37,15 @@ pub struct ConfluenceBlogListParams {
     /// posts of every space.
     #[serde(default)]
     pub space: Option<String>,
-    /// Filter by status: `current`, `trashed` or `deleted` (comma-separated
-    /// for several). Confluence cannot list drafts.
+    /// Filter by status: `current`, `trashed` or `deleted` (on Server/Data
+    /// Center, `current` or `trashed`), comma-separated for several.
+    /// Confluence cannot list drafts.
     #[serde(default)]
     pub status: Option<String>,
     /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
     /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
-    /// Passed through to the Confluence v2 API verbatim.
+    /// Passed through to the Confluence Cloud API verbatim. Confluence
+    /// Server/Data Center cannot sort, and refuse it.
     #[serde(default)]
     pub sort: Option<String>,
     /// Pagination cursor (use `next_cursor` from a previous call).
@@ -276,12 +278,8 @@ pub async fn list_blog_posts_yaml(
     cursor: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let space_id = match space {
-        Some(space) => Some(api.resolve_space_id(space).await?),
-        None => None,
-    };
     let posts = api
-        .list_blog_posts(space_id.as_deref(), status, sort, cursor, limit)
+        .list_blog_posts_by_key(space, status, sort, cursor, limit)
         .await?;
     to_yaml(&posts)
 }
@@ -646,6 +644,32 @@ mod tests {
     use crate::mcp::warnings_yaml::parse_with_warnings;
 
     const ADF: &str = "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}";
+
+    #[tokio::test]
+    async fn blog_posts_are_listed_by_space_key_under_a_pat() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/content"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "5", "title": "News", "status": "current"}],
+                    "_links": {"next": "/rest/api/content?type=blogpost&start=1"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let yaml = list_blog_posts_yaml(&api, Some("ENG"), None, None, None, 1)
+            .await
+            .unwrap();
+        assert!(yaml.contains("id: \"5\""), "{yaml}");
+        assert!(yaml.contains("next_cursor: \"1\""), "{yaml}");
+        let request = &server.received_requests().await.unwrap()[0];
+        assert_eq!(
+            request.url.query(),
+            Some("type=blogpost&expand=space,history&limit=1&spaceKey=ENG")
+        );
+    }
 
     /// A site with space `ENG` (ID `98765`) and blog post `777` in it, which
     /// accepts every write. Credentials point at it while the guard lives.

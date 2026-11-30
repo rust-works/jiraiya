@@ -941,11 +941,11 @@ pub struct ConfluenceSpaceListParams {
     pub keys: Option<Vec<String>>,
     /// Filter by space type. Common values: `global`, `personal`,
     /// `collaboration`, `knowledge_base`, `onboarding`. Passed through to
-    /// the Confluence v2 API verbatim.
+    /// Confluence verbatim.
     #[serde(default)]
     pub r#type: Option<String>,
     /// Filter by space status. Common values: `current`, `archived`.
-    /// Passed through to the Confluence v2 API verbatim.
+    /// Passed through to Confluence verbatim.
     #[serde(default)]
     pub status: Option<String>,
     /// Pagination cursor (use `next_cursor` from a previous call).
@@ -963,12 +963,15 @@ pub struct ConfluenceSpacePagesParams {
     /// Space key whose pages to enumerate (e.g. `ENG`).
     pub space: String,
     /// Filter by page status: `current`, `archived`, `trashed` or `deleted`.
-    /// Passed through to the Confluence v2 API, which cannot list drafts.
+    /// Passed through to the Confluence Cloud API, which cannot list drafts.
+    /// Confluence Server/Data Center list only current pages, and refuse any
+    /// other status.
     #[serde(default)]
     pub status: Option<String>,
     /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
     /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
-    /// Passed through to the Confluence v2 API verbatim.
+    /// Passed through to the Confluence Cloud API verbatim. Confluence
+    /// Server/Data Center cannot sort, and refuse it.
     #[serde(default)]
     pub sort: Option<String>,
     /// Pagination cursor (use `next_cursor` from a previous call).
@@ -3128,10 +3131,11 @@ impl JiraiyaServer {
     #[tool(
         description = "List version history (metadata only) for a Confluence page, or a \
                        blog post with `blog: true`. \
-                       Returns version number, timestamp, author account ID, edit \
+                       Returns version number, timestamp, author, edit \
                        message, and minor-edit flag for each version, newest-first. \
-                       Resolve those author account IDs to display names with \
-                       `confluence_user_get`. Does NOT fetch version bodies — use \
+                       The author is an account ID on Confluence Cloud (resolve it to \
+                       a display name with `confluence_user_get`) and a user name on \
+                       Server/Data Center. Does NOT fetch version bodies — use \
                        `confluence_read` (`confluence_blog_read` for a blog post) with \
                        `version` for content. `since` filters to versions at or \
                        after a numeric version (\"5\") or ISO 8601 date \
@@ -4926,11 +4930,11 @@ struct DeleteDryRunRequest {
 
 /// Renders `removal` of `content_type` `id` as a dry-run preview in YAML.
 fn delete_dry_run_yaml(
+    api: &ConfluenceApi,
     content_type: ConfluenceContentType,
     id: &str,
     removal: ContentRemoval,
 ) -> Result<String> {
-    let path = content_path(content_type, id)?;
     let preview = DeleteDryRun {
         dry_run: true,
         outcome: format!(
@@ -4938,15 +4942,12 @@ fn delete_dry_run_yaml(
             content_type.capitalized(),
             removal.outcome()
         ),
-        requests: removal
-            .queries()
-            .iter()
-            .map(|query| DeleteDryRunRequest {
+        requests: api
+            .removal_paths(content_type, id, removal)?
+            .into_iter()
+            .map(|path| DeleteDryRunRequest {
                 method: "DELETE",
-                path: match query {
-                    Some(query) => format!("{path}?{query}"),
-                    None => path.clone(),
-                },
+                path,
             })
             .collect(),
     };
@@ -4980,10 +4981,30 @@ pub(super) async fn delete_or_discard(
         );
     }
     let (client, _instance_url) = create_client()?;
-    let api = ConfluenceApi::new(client);
-    // When the ID is the other content type's, the first read's error names
-    // the tool that deletes it.
+    delete_or_discard_with(
+        &ConfluenceApi::new(client),
+        content_type,
+        id,
+        purge,
+        draft,
+        dry_run,
+    )
+    .await
+}
+
+/// [`delete_or_discard`] once `confirm` is checked, through `api`.
+async fn delete_or_discard_with(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    purge: bool,
+    draft: bool,
+    dry_run: bool,
+) -> Result<String> {
     if dry_run {
+        api.ensure_removal_supported(draft)?;
+        // When the ID is the other content type's, the first read's error
+        // names the tool that deletes it.
         let status = api
             .hint_content_type(
                 api.content_status(content_type, id).await,
@@ -4997,7 +5018,7 @@ pub(super) async fn delete_or_discard(
                 let verb = if draft { "Discarding" } else { "Deleting" };
                 format!("{verb} {content_type} {id} would be refused")
             })?;
-        return delete_dry_run_yaml(content_type, id, removal);
+        return delete_dry_run_yaml(api, content_type, id, removal);
     }
     let removal = api
         .hint_content_type(
@@ -5015,7 +5036,7 @@ pub(super) async fn delete_or_discard(
     }
 }
 
-/// `/wiki/api/v2/{pages|blogposts}/{id}`, the path an update or delete of a
+/// `/wiki/api/v2/{pages|blogposts}/{id}`, the path an update of a
 /// page or blog post is sent to.
 fn content_path(content_type: ConfluenceContentType, id: &str) -> Result<String> {
     let what = match content_type {
@@ -13570,6 +13591,46 @@ mod tests {
             draft,
             dry_run: true,
         }
+    }
+
+    #[tokio::test]
+    async fn a_delete_dry_run_under_a_pat_names_the_v1_requests() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/content/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "type": "blogpost", "status": "current"}),
+            ))
+            .mount(&server)
+            .await;
+        let api = ConfluenceApi::new(crate::test_support::pat_client(&server.uri()));
+        let yaml = delete_or_discard_with(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\noutcome: Blog post 777 would be moved to the trash, then purged \
+             (deleted permanently).\nrequests:\n\
+             - method: DELETE\n  path: /rest/api/content/777\n\
+             - method: DELETE\n  path: /rest/api/content/777?status=trashed\n"
+        );
+        let error =
+            delete_or_discard_with(&api, ConfluenceContentType::Page, "777", false, true, true)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.starts_with("Discarding a Confluence draft"),
+            "{error}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

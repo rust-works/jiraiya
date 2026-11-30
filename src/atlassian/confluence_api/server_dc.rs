@@ -19,11 +19,16 @@ use serde::{Deserialize, Deserializer};
 use super::{is_current, is_not_found, page_limit, ConfluenceApi};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{
-    ChildPage, ConfluenceContentType, ConfluenceLabel, ConfluenceSpace, ConfluenceSpaceDetails,
-    ConfluenceSpacePage, PageMetadata, PageSummary, PageSummaryPage, PageVersion, SinceFilter,
-    PAGE_CONTENT_TYPE,
+    BlogPostSummary, BlogPostSummaryPage, ChildPage, ConfluenceContentType, ConfluenceLabel,
+    ConfluenceSpace, ConfluenceSpaceDetails, ConfluenceSpacePage, PageMetadata, PageSummary,
+    PageSummaryPage, PageVersion, SinceFilter, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::request_url::{list_items, path_segment, query_value};
+
+mod attachments;
+mod removal;
+
+pub(super) use removal::v1_queries;
 
 /// The most labels one v1 label listing returns.
 const LABEL_LIMIT: u32 = 200;
@@ -161,6 +166,8 @@ struct V1Content {
     history: Option<V1History>,
     #[serde(default)]
     ancestors: Option<Vec<V1Ref>>,
+    #[serde(default)]
+    space: Option<V1Ref>,
 }
 
 impl V1Content {
@@ -179,11 +186,33 @@ impl V1Content {
     }
 }
 
-impl From<V1Content> for PageSummary {
-    fn from(content: V1Content) -> Self {
-        let (author_id, created_at) = content.history.map_or((None, None), |h| {
+impl V1Content {
+    /// The user name (or key) of the author and the creation date, from the
+    /// `history` expansion.
+    fn created(&mut self) -> (Option<String>, Option<String>) {
+        self.history.take().map_or((None, None), |h| {
             (h.created_by.and_then(V1User::name), h.created_date)
-        });
+        })
+    }
+}
+
+impl From<V1Content> for BlogPostSummary {
+    fn from(mut content: V1Content) -> Self {
+        let (author_id, created_at) = content.created();
+        Self {
+            id: content.id,
+            title: content.title,
+            status: content.status.unwrap_or_default(),
+            space_id: content.space.map(|space| space.id),
+            author_id,
+            created_at,
+        }
+    }
+}
+
+impl From<V1Content> for PageSummary {
+    fn from(mut content: V1Content) -> Self {
+        let (author_id, created_at) = content.created();
         Self {
             id: content.id,
             title: content.title,
@@ -253,6 +282,15 @@ impl From<V1Space> for ConfluenceSpace {
     }
 }
 
+/// How an error names content of v1 type `found`.
+fn type_noun(found: &str) -> &str {
+    if found == ConfluenceContentType::BlogPost.as_str() {
+        ConfluenceContentType::BlogPost.noun()
+    } else {
+        found
+    }
+}
+
 /// `space_key` without surrounding blanks, as Cloud's key lookup reads it.
 fn space_key_of(space_key: &str) -> Result<&str> {
     let space_key = space_key.trim();
@@ -313,9 +351,13 @@ impl ConfluenceApi {
             .with_context(|| format!("Failed to parse the {what} response"))
     }
 
-    /// Fetches v1 content `id` with `query` (which starts with `?`), or
-    /// `None` when Confluence answers 404.
-    async fn v1_content(&self, id: &str, query: &str) -> Result<Option<V1Content>> {
+    /// Fetches v1 content `id` with `query` (empty, or starting with `?`),
+    /// as `T`, or `None` when Confluence answers 404.
+    async fn v1_content<T: serde::de::DeserializeOwned>(
+        &self,
+        id: &str,
+        query: &str,
+    ) -> Result<Option<T>> {
         let url = format!(
             "{}{query}",
             self.client
@@ -481,6 +523,66 @@ impl ConfluenceApi {
         })
     }
 
+    /// [`Self::list_blog_posts_by_key`] on Server and Data Center:
+    /// `GET /rest/api/content?type=blogpost`, in one space with `spaceKey`.
+    /// Each status goes in its own `status` parameter, and `draft` is refused
+    /// as on Cloud. v1 cannot sort the listing, so a sort is refused before
+    /// anything is sent. The cursor is an offset.
+    pub(super) async fn v1_blog_posts(
+        &self,
+        space_key: Option<&str>,
+        status: Option<&str>,
+        sort: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<BlogPostSummaryPage> {
+        if status.is_some_and(|s| {
+            s.split(',')
+                .any(|one| one.trim().eq_ignore_ascii_case("draft"))
+        }) {
+            anyhow::bail!(
+                "Confluence cannot list draft blog posts: the status must be current or trashed"
+            );
+        }
+        if let Some(sort) = sort {
+            anyhow::bail!(
+                "Confluence Server/Data Center cannot sort blog posts, so the sort order {sort:?} \
+                 is not supported there"
+            );
+        }
+        let space_key = space_key.map(space_key_of).transpose()?;
+        let start = cursor_offset(cursor)?.unwrap_or(0);
+        let mut url = self.client.confluence_rest_url(&format!(
+            "content?type=blogpost&expand=space,history&limit={}",
+            page_limit(limit)
+        ));
+        if let Some(key) = space_key {
+            url.push_str("&spaceKey=");
+            url.push_str(&query_value(key));
+        }
+        for status in list_items(status.unwrap_or_default().split(',')) {
+            url.push_str("&status=");
+            url.push_str(&query_value(status));
+        }
+        if start > 0 {
+            url.push_str(&format!("&start={start}"));
+        }
+
+        if limit == 0 {
+            let posts: Vec<V1Content> = self.drain_listing(url, "Confluence blog posts").await?;
+            return Ok(BlogPostSummaryPage {
+                results: posts.into_iter().map(Into::into).collect(),
+                next_cursor: None,
+            });
+        }
+        let listing: V1Listing<V1Content> = self.v1_listing(&url, "Confluence blog posts").await?;
+        let next_cursor = next_cursor(listing.next(), start, listing.results.len());
+        Ok(BlogPostSummaryPage {
+            results: listing.results.into_iter().map(Into::into).collect(),
+            next_cursor,
+        })
+    }
+
     /// [`Self::list_space_pages_by_key`] on Server and Data Center:
     /// `GET /rest/api/space/{key}/content/page`. v1 lists only the current
     /// pages of a space, in its own order, so another status or any sort is
@@ -534,18 +636,14 @@ impl ConfluenceApi {
     /// Reads content `id` with its current version, and checks that it is
     /// `content_type` content: v1 reads any type by ID.
     async fn v1_current(&self, content_type: ConfluenceContentType, id: &str) -> Result<V1Content> {
-        let Some(content) = self.v1_content(id, "?expand=version").await? else {
+        let Some(content) = self.v1_content::<V1Content>(id, "?expand=version").await? else {
             anyhow::bail!("No Confluence {content_type} has ID {id}");
         };
         match content.content_type.as_deref() {
-            Some(found) if found != content_type.as_str() => {
-                let noun = if found == ConfluenceContentType::BlogPost.as_str() {
-                    ConfluenceContentType::BlogPost.noun()
-                } else {
-                    found
-                };
-                anyhow::bail!("Confluence content {id} is a {noun}, not a {content_type}")
-            }
+            Some(found) if found != content_type.as_str() => anyhow::bail!(
+                "Confluence content {id} is a {}, not a {content_type}",
+                type_noun(found)
+            ),
             _ => Ok(content),
         }
     }
@@ -626,7 +724,7 @@ impl ConfluenceApi {
                 version
             } else {
                 let query = format!("?status=historical&version={number}&expand=version");
-                match self.v1_content(id, &query).await? {
+                match self.v1_content::<V1Content>(id, &query).await? {
                     Some(V1Content {
                         version: Some(version),
                         ..
@@ -664,10 +762,10 @@ mod tests {
     use crate::atlassian::confluence_types::ConfluenceContentType::{BlogPost, Page};
 
     /// The context path the mock Server/Data Center site is installed under.
-    const CONTEXT: &str = "/confluence";
+    pub(super) const CONTEXT: &str = "/confluence";
 
     /// A PAT API on `server` under [`CONTEXT`].
-    fn pat(server: &MockServer) -> ConfluenceApi {
+    pub(super) fn pat(server: &MockServer) -> ConfluenceApi {
         ConfluenceApi::new(
             AtlassianClient::with_auth(
                 &format!("{}{CONTEXT}", server.uri()),
@@ -681,7 +779,7 @@ mod tests {
 
     /// Answers `GET {CONTEXT}{route}` (with `start`, when given, and with no
     /// `start` otherwise) with `body`.
-    async fn answer(server: &MockServer, route: &str, start: Option<&str>, body: Value) {
+    pub(super) async fn answer(server: &MockServer, route: &str, start: Option<&str>, body: Value) {
         let mock = Mock::given(method("GET")).and(path(format!("{CONTEXT}{route}")));
         let mock = match start {
             Some(start) => mock.and(query_param("start", start)),
@@ -693,7 +791,7 @@ mod tests {
     }
 
     /// Every request `server` received, as `METHOD /path?query`.
-    async fn sent(server: &MockServer) -> Vec<String> {
+    pub(super) async fn sent(server: &MockServer) -> Vec<String> {
         server
             .received_requests()
             .await
@@ -707,7 +805,7 @@ mod tests {
     }
 
     /// A v1 listing of `results`, linking to `next` when given.
-    fn listing(results: Value, next: Option<&str>) -> Value {
+    pub(super) fn listing(results: Value, next: Option<&str>) -> Value {
         let size = results.as_array().map_or(0, Vec::len);
         let mut links = json!({"base": "https://host.example.com/confluence", "context": CONTEXT});
         if let Some(next) = next {
@@ -1152,6 +1250,146 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("the sort order \"-title\""), "{error}");
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blog_posts_of_a_space_are_read_with_their_space_and_author() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/content",
+            Some("4"),
+            listing(
+                json!([
+                    {
+                        "id": "21", "type": "blogpost", "status": "current", "title": "News",
+                        "space": {"id": 98_305, "key": "SPACE", "name": "Space"},
+                        "history": {
+                            "latest": true,
+                            "createdBy": {"type": "known", "userKey": "k1"},
+                            "createdDate": "2024-01-02T03:04:05.000+10:00"
+                        }
+                    },
+                    {"id": "22", "type": "blogpost", "title": "Old"}
+                ]),
+                Some("/rest/api/content?type=blogpost&limit=2&start=6"),
+            ),
+        )
+        .await;
+        let page = pat(&server)
+            .list_blog_posts_by_key(
+                Some(" SPACE "),
+                Some("current, trashed"),
+                None,
+                Some("4"),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("6"));
+        let post = &page.results[0];
+        assert_eq!(
+            (
+                post.id.as_str(),
+                post.title.as_str(),
+                post.status.as_str(),
+                post.space_id.as_deref(),
+                post.author_id.as_deref(),
+                post.created_at.as_deref()
+            ),
+            (
+                "21",
+                "News",
+                "current",
+                Some("98305"),
+                Some("k1"),
+                Some("2024-01-02T03:04:05.000+10:00")
+            )
+        );
+        let old = &page.results[1];
+        assert_eq!(
+            (
+                old.status.as_str(),
+                old.space_id.as_deref(),
+                old.author_id.as_deref()
+            ),
+            ("", None, None)
+        );
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /confluence/rest/api/content?type=blogpost&expand=space,history&limit=2\
+                 &spaceKey=SPACE&status=current&status=trashed&start=4"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_blog_post_of_the_site_is_listed_with_a_limit_of_zero() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/content",
+            None,
+            listing(
+                json!([{"id": "21", "title": "One"}]),
+                Some("/confluence/rest/api/content?type=blogpost&limit=250&start=1"),
+            ),
+        )
+        .await;
+        answer(
+            &server,
+            "/rest/api/content",
+            Some("1"),
+            listing(json!([{"id": "22", "title": "Two"}]), None),
+        )
+        .await;
+        let page = pat(&server)
+            .list_blog_posts_by_key(None, None, None, None, 0)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.results.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["21", "22"]);
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /confluence/rest/api/content?type=blogpost&expand=space,history&limit=250",
+                "GET /confluence/rest/api/content?type=blogpost&limit=250&start=1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn blog_posts_refuse_drafts_a_sort_a_blank_space_and_a_bad_cursor() {
+        let server = MockServer::start().await;
+        let api = pat(&server);
+        for (space, status, sort, cursor, expected) in [
+            (
+                None,
+                Some("current,Draft"),
+                None,
+                None,
+                "cannot list draft blog posts",
+            ),
+            (
+                None,
+                None,
+                Some("-created-date"),
+                None,
+                "the sort order \"-created-date\"",
+            ),
+            (Some(" "), None, None, None, "Space key must not be empty"),
+            (None, None, None, Some("abc"), "Invalid cursor \"abc\""),
+        ] {
+            let error = api
+                .list_blog_posts_by_key(space, status, sort, cursor, 10)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
         assert!(sent(&server).await.is_empty());
     }
 

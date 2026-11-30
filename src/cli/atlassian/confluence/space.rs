@@ -50,14 +50,14 @@ pub struct ListCommand {
     pub keys: Vec<String>,
 
     /// Filter by space type. Common values: `global`, `personal`,
-    /// `collaboration`, `knowledge_base`, `onboarding`. Passed through to the
-    /// Confluence v2 API verbatim — Atlassian adds template-derived types
-    /// over time, so any string the server accepts is accepted here.
+    /// `collaboration`, `knowledge_base`, `onboarding`. Passed through to
+    /// Confluence verbatim — Atlassian adds template-derived types over time,
+    /// so any string the server accepts is accepted here.
     #[arg(long)]
     pub r#type: Option<String>,
 
     /// Filter by space status. Common values: `current`, `archived`. Passed
-    /// through to the Confluence v2 API verbatim.
+    /// through to Confluence verbatim.
     #[arg(long)]
     pub status: Option<String>,
 
@@ -293,13 +293,16 @@ pub struct PagesCommand {
     pub key: String,
 
     /// Filter by page status: `current`, `archived`, `trashed` or `deleted`.
-    /// Passed through to the Confluence v2 API, which cannot list drafts.
+    /// Passed through to the Confluence Cloud API, which cannot list drafts.
+    /// Confluence Server/Data Center list only current pages, and refuse any
+    /// other status.
     #[arg(long)]
     pub status: Option<String>,
 
     /// Sort order. Common values: `id`, `-id`, `title`, `-title`,
     /// `created-date`, `-created-date`, `modified-date`, `-modified-date`.
-    /// Passed through to the Confluence v2 API verbatim.
+    /// Passed through to the Confluence Cloud API verbatim. Confluence
+    /// Server/Data Center cannot sort, and refuse it.
     // `allow_hyphen_values` keeps clap from misreading descending values like
     // `-created-date` as a short flag.
     #[arg(long, allow_hyphen_values = true)]
