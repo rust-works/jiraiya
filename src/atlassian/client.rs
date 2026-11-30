@@ -1,7 +1,8 @@
 //! Atlassian REST API client with Basic and Bearer authentication.
 //!
-//! Provides HTTP access to JIRA Cloud REST API v3 for reading and
-//! writing issues. Most operations use Cloud APIs; auth probes also support self-hosted APIs.
+//! Provides HTTP access to the JIRA REST API for reading and writing issues:
+//! v3 on Cloud, and v2 on Server and Data Center where the two match (see
+//! [`crate::atlassian::jira_deployment`]).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -24,6 +25,7 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
+use crate::atlassian::jira_deployment::{contains_adf, ServerDcGap};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
     AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
@@ -9197,7 +9199,7 @@ mod tests {
     async fn delete_project_version_on_server_keeps_the_delete_with_query() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::path("/rest/api/2/version/10000"))
             .and(wiremock::matchers::query_param("moveFixIssuesTo", "10001"))
             .and(wiremock::matchers::query_param(
                 "moveAffectedIssuesTo",
@@ -9208,7 +9210,7 @@ mod tests {
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10005"))
+            .and(wiremock::matchers::path("/rest/api/2/version/10005"))
             .and(wiremock::matchers::query_param_is_missing(
                 "moveFixIssuesTo",
             ))
@@ -13789,6 +13791,12 @@ impl AtlassianClient {
         &self.instance_url
     }
 
+    /// How the client authenticates, which also says the deployment: an API
+    /// token is Jira Cloud, a personal access token Server or Data Center.
+    pub(crate) const fn auth_mode(&self) -> AuthMode {
+        self.auth_mode
+    }
+
     /// What the retry loop must capture for the request log: the bodies only
     /// when the log is on and `JIRAIYA_LOG_BODIES` asks for them, since
     /// capturing a response body means reading it before returning it.
@@ -14028,14 +14036,10 @@ impl AtlassianClient {
         response.json().await.context(context)
     }
 
-    /// `{instance}/rest/api/3/issue/{key}`, with the key encoded as one path
-    /// segment.
+    /// `{instance}/rest/api/{3,2}/issue/{key}` (see [`Self::jira_api_url`]),
+    /// with the key encoded as one path segment.
     fn issue_url(&self, key: &str) -> Result<String> {
-        Ok(format!(
-            "{}/rest/api/3/issue/{}",
-            self.instance_url,
-            path_segment("issue key", key)?
-        ))
+        Ok(self.jira_api_url(&format!("issue/{}", path_segment("issue key", key)?)))
     }
 
     /// Fetches a JIRA issue by key with only the standard fields.
@@ -14059,6 +14063,7 @@ impl AtlassianClient {
         key: &str,
         selection: FieldSelection,
     ) -> Result<JiraIssue> {
+        self.require_jira_cloud("Reading a Jira issue", ServerDcGap::RichText)?;
         const STANDARD_FIELDS: &str =
             "summary,description,status,issuetype,assignee,reporter,priority,labels,parent";
 
@@ -14181,6 +14186,7 @@ impl AtlassianClient {
         summary: Option<&str>,
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<()> {
+        self.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
         if description_adf.is_some() && custom_fields.contains_key("description") {
             anyhow::bail!(
                 "the description of {key} was given both as the body and as a field; supply it \
@@ -14286,6 +14292,7 @@ impl AtlassianClient {
         labels: &[String],
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<JiraCreatedIssue> {
+        self.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
         if description_adf.is_some() && custom_fields.contains_key("description") {
             anyhow::bail!(
                 "the description of the new issue was given both as the body and as a field; \
@@ -14439,6 +14446,7 @@ impl AtlassianClient {
         project_key: &str,
         issue_type: &str,
     ) -> Result<Vec<(String, T)>> {
+        self.require_jira_cloud("Reading a Jira create screen", ServerDcGap::ResponseShape)?;
         let issue_type = self.find_create_issue_type(project_key, issue_type).await?;
         let base = format!(
             "{}/rest/api/3/issue/createmeta/{}/issuetypes/{}",
@@ -14505,6 +14513,10 @@ impl AtlassianClient {
     /// which needs the create issues permission: the result is the types the
     /// caller may create.
     pub async fn get_project_issue_types(&self, project_key: &str) -> Result<Vec<JiraIssueType>> {
+        self.require_jira_cloud(
+            "Listing the issue types a Jira project can create",
+            ServerDcGap::ResponseShape,
+        )?;
         let base = format!(
             "{}/rest/api/3/issue/createmeta/{}/issuetypes",
             self.instance_url,
@@ -14537,11 +14549,10 @@ impl AtlassianClient {
     ///
     /// `GET /rest/api/3/project/{projectIdOrKey}?expand=description,lead,issueTypes`.
     pub async fn get_project(&self, project_key: &str) -> Result<JiraProjectDetails> {
-        let url = format!(
-            "{}/rest/api/3/project/{}?expand=description,lead,issueTypes",
-            self.instance_url,
+        let url = self.jira_api_url(&format!(
+            "project/{}?expand=description,lead,issueTypes",
             path_segment("project key", project_key)?
-        );
+        ));
         let response = self.get_json(&url).await?;
         let entry: JiraProjectDetailsEntry = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -14571,11 +14582,10 @@ impl AtlassianClient {
         &self,
         project_key: &str,
     ) -> Result<Vec<JiraIssueTypeStatuses>> {
-        let url = format!(
-            "{}/rest/api/3/project/{}/statuses",
-            self.instance_url,
+        let url = self.jira_api_url(&format!(
+            "project/{}/statuses",
             path_segment("project key", project_key)?
-        );
+        ));
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraProjectStatusesEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -14607,6 +14617,7 @@ impl AtlassianClient {
     /// project ID, so a project is first resolved with
     /// [`get_project`](Self::get_project).
     pub async fn get_priorities(&self, project_key: Option<&str>) -> Result<Vec<JiraPriority>> {
+        self.require_jira_cloud("Listing Jira priorities", ServerDcGap::CloudOnly)?;
         let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
         if let Some(key) = project_key {
             let project = self.get_project(key).await?;
@@ -14629,6 +14640,7 @@ impl AtlassianClient {
     ///
     /// Pages `GET /rest/api/3/resolution/search`.
     pub async fn get_resolutions(&self) -> Result<Vec<JiraResolution>> {
+        self.require_jira_cloud("Listing Jira resolutions", ServerDcGap::CloudOnly)?;
         let base = format!("{}/rest/api/3/resolution/search", self.instance_url);
         Ok(self
             .get_list_values(&base, "Failed to parse JIRA resolutions response")
@@ -14679,6 +14691,7 @@ impl AtlassianClient {
     ///
     /// `limit` caps the total number of comments returned. Pass `0` for unlimited.
     pub async fn get_comments(&self, key: &str, limit: u32) -> Result<Vec<JiraComment>> {
+        self.require_jira_cloud("Reading Jira comments", ServerDcGap::RichText)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_comments = Vec::new();
         let mut start_at: u32 = 0;
@@ -14730,6 +14743,7 @@ impl AtlassianClient {
         key: &str,
         max: u32,
     ) -> Result<Vec<JiraAuthoredComment>> {
+        self.require_jira_cloud("Reading Jira comments", ServerDcGap::RichText)?;
         let url = format!(
             "{}/comment?orderBy=-created&maxResults={max}",
             self.issue_url(key)?
@@ -14763,6 +14777,7 @@ impl AtlassianClient {
         body_adf: &ValidatedAdfDocument,
         visibility: Option<&JiraVisibility>,
     ) -> Result<JiraComment> {
+        self.require_jira_cloud("Adding a Jira comment", ServerDcGap::RichText)?;
         let url = format!("{}/comment", self.issue_url(key)?);
 
         let body = comment_body(body_adf, visibility)?;
@@ -14804,6 +14819,7 @@ impl AtlassianClient {
         body_adf: &ValidatedAdfDocument,
         visibility: Option<&JiraVisibilityChange>,
     ) -> Result<JiraComment> {
+        self.require_jira_cloud("Editing a Jira comment", ServerDcGap::RichText)?;
         let url = self.issue_comment_url(key, comment_id)?;
 
         let body = comment_body(body_adf, visibility)?;
@@ -14838,6 +14854,7 @@ impl AtlassianClient {
     /// marked in `comment_unrendered`, and reported through
     /// [`warnings::report`], so the worklog does not read as having none.
     pub async fn get_worklogs(&self, key: &str, limit: u32) -> Result<JiraWorklogList> {
+        self.require_jira_cloud("Listing Jira worklogs", ServerDcGap::RichText)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let url = format!(
             "{}/worklog?maxResults={}",
@@ -14921,6 +14938,9 @@ impl AtlassianClient {
         comment: Option<&ValidatedAdfDocument>,
         options: &WorklogWriteOptions,
     ) -> Result<JiraWorklog> {
+        if comment.is_some_and(|adf| !adf.content.is_empty()) {
+            self.require_jira_cloud("A Jira worklog comment", ServerDcGap::RichText)?;
+        }
         let url = format!(
             "{}/worklog{}",
             self.issue_url(key)?,
@@ -14991,7 +15011,7 @@ impl AtlassianClient {
     /// The time zone named in the user's Jira profile (`GET /myself`), or
     /// `None` when it names none.
     async fn profile_time_zone_name(&self) -> Result<Option<String>> {
-        let url = format!("{}/rest/api/3/myself", self.instance_url);
+        let url = self.jira_api_url("myself");
         let response = self.get_json(&url).await?;
         let user: JiraProfileTimeZone = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -15046,6 +15066,9 @@ impl AtlassianClient {
         comment: Option<&ValidatedAdfDocument>,
         options: &WorklogWriteOptions,
     ) -> Result<JiraWorklog> {
+        if comment.is_some() {
+            self.require_jira_cloud("A Jira worklog comment", ServerDcGap::RichText)?;
+        }
         let url = format!(
             "{}{}",
             self.worklog_url(key, worklog_id)?,
@@ -15235,6 +15258,12 @@ impl AtlassianClient {
         comment: Option<&ValidatedAdfDocument>,
         comment_visibility: Option<&JiraVisibility>,
     ) -> Result<()> {
+        if comment.is_some() || fields.values().any(contains_adf) {
+            self.require_jira_cloud(
+                "A transition comment or rich-text field",
+                ServerDcGap::RichText,
+            )?;
+        }
         let url = format!("{}/transitions", self.issue_url(key)?);
 
         let mut body = serde_json::json!({
@@ -15268,6 +15297,7 @@ impl AtlassianClient {
         limit: u32,
         fields: &[String],
     ) -> Result<JiraSearchResult> {
+        self.require_jira_cloud("Searching Jira issues by JQL", ServerDcGap::CloudOnly)?;
         let url = format!("{}/rest/api/3/search/jql", self.instance_url);
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let requested = listing_fields(fields);
@@ -15352,6 +15382,7 @@ impl AtlassianClient {
     /// approximate count and refuses unbounded JQL (a query with no
     /// restriction, such as a bare `ORDER BY`).
     pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
+        self.require_jira_cloud("Counting Jira issues by JQL", ServerDcGap::CloudOnly)?;
         let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
         let response = self
             .post_json(&url, &serde_json::json!({ "jql": jql }))
@@ -15485,6 +15516,7 @@ impl AtlassianClient {
         query: &str,
         limit: u32,
     ) -> Result<JiraUserSearchResults> {
+        self.require_jira_cloud("Searching Jira users", ServerDcGap::AccountIds)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_results: Vec<JiraUserSearchResult> = Vec::new();
         let mut start_at: u32 = 0;
@@ -15564,6 +15596,7 @@ impl AtlassianClient {
         account_id: Option<&str>,
         limit: u32,
     ) -> Result<JiraUserSearchResults> {
+        self.require_jira_cloud("Searching assignable Jira users", ServerDcGap::AccountIds)?;
         let (endpoint, scope_param) = match scope {
             AssignableScope::Issue(key) => {
                 let key = key.trim();
@@ -15768,6 +15801,7 @@ impl AtlassianClient {
     /// (bad credentials) is a hard error worth surfacing. Deactivated accounts
     /// come back from Atlassian as a real `200` record with `active: false`.
     pub async fn get_jira_user(&self, account_id: &str) -> Result<JiraUserRecord> {
+        self.require_jira_cloud("Reading a Jira user", ServerDcGap::AccountIds)?;
         let base = format!("{}/rest/api/3/user", self.instance_url);
         let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
             .context("Failed to build JIRA user get URL")?;
@@ -16467,11 +16501,7 @@ impl AtlassianClient {
     /// Center (a personal access token) serve only `/rest/api/2/status`, with
     /// the same shape.
     async fn status_lookup(&self) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
-        let version = match self.auth_mode {
-            AuthMode::Basic => 3,
-            AuthMode::Bearer => 2,
-        };
-        let url = format!("{}/rest/api/{version}/status", self.instance_url);
+        let url = self.jira_api_url("status");
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraStatusEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -16740,11 +16770,10 @@ impl AtlassianClient {
         released: Option<bool>,
         archived: Option<bool>,
     ) -> Result<JiraProjectVersionList> {
-        let url = format!(
-            "{}/rest/api/3/project/{}/versions",
-            self.instance_url,
+        let url = self.jira_api_url(&format!(
+            "project/{}/versions",
             path_segment("project key", project_key)?
-        );
+        ));
 
         let response = self.get_json(&url).await?;
 
@@ -16793,7 +16822,7 @@ impl AtlassianClient {
         validate_iso_date(release_date, "release_date")?;
         validate_iso_date(start_date, "start_date")?;
 
-        let url = format!("{}/rest/api/3/version", self.instance_url);
+        let url = self.jira_api_url("version");
 
         let mut body = serde_json::json!({
             "project": project_key,
@@ -16833,11 +16862,10 @@ impl AtlassianClient {
 
     /// The URL of one project version.
     fn version_url(&self, version_id: &str) -> Result<String> {
-        Ok(format!(
-            "{}/rest/api/3/version/{}",
-            self.instance_url,
+        Ok(self.jira_api_url(&format!(
+            "version/{}",
             path_segment("version ID", version_id)?
-        ))
+        )))
     }
 
     /// Updates an existing project version — the shared backend for
@@ -17169,11 +17197,10 @@ impl AtlassianClient {
     ///
     /// `GET /rest/api/3/project/{key}/components`.
     pub async fn get_project_components(&self, project_key: &str) -> Result<Vec<JiraComponent>> {
-        let url = format!(
-            "{}/rest/api/3/project/{}/components",
-            self.instance_url,
+        let url = self.jira_api_url(&format!(
+            "project/{}/components",
             path_segment("project key", project_key)?
-        );
+        ));
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraComponentEntry> = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -17199,7 +17226,7 @@ impl AtlassianClient {
         name: &str,
         description: Option<&str>,
     ) -> Result<JiraComponent> {
-        let url = format!("{}/rest/api/3/component", self.instance_url);
+        let url = self.jira_api_url("component");
         let mut body = serde_json::json!({ "project": project_key, "name": name });
         if let Some(d) = description {
             body["description"] = serde_json::Value::String(d.to_string());
@@ -17219,11 +17246,10 @@ impl AtlassianClient {
 
     /// The URL of one project component.
     fn component_url(&self, component_id: &str) -> Result<String> {
-        Ok(format!(
-            "{}/rest/api/3/component/{}",
-            self.instance_url,
+        Ok(self.jira_api_url(&format!(
+            "component/{}",
             path_segment("component ID", component_id)?
-        ))
+        )))
     }
 
     /// Updates a JIRA component's name and/or description.
@@ -17445,7 +17471,7 @@ impl AtlassianClient {
 
     /// Lists available issue link types.
     pub async fn get_link_types(&self) -> Result<Vec<JiraLinkType>> {
-        let url = format!("{}/rest/api/3/issueLinkType", self.instance_url);
+        let url = self.jira_api_url("issueLinkType");
         let response = self.get_json(&url).await?;
         let resp: JiraLinkTypesResponse = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -17471,7 +17497,7 @@ impl AtlassianClient {
         inward_key: &str,
         outward_key: &str,
     ) -> Result<()> {
-        let url = format!("{}/rest/api/3/issueLink", self.instance_url);
+        let url = self.jira_api_url("issueLink");
         let body = serde_json::json!({"type": {"name": type_name}, "inwardIssue": {"key": inward_key}, "outwardIssue": {"key": outward_key}});
         let response = self.post_json(&url, &body).await?;
         Self::ensure_success(response).await?;
@@ -17480,11 +17506,7 @@ impl AtlassianClient {
 
     /// Removes an issue link by ID.
     pub async fn remove_issue_link(&self, link_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/issueLink/{}",
-            self.instance_url,
-            path_segment("link ID", link_id)?
-        );
+        let url = self.jira_api_url(&format!("issueLink/{}", path_segment("link ID", link_id)?));
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
@@ -17830,11 +17852,10 @@ impl AtlassianClient {
     ///
     /// `DELETE /rest/api/3/attachment/{id}` — permanent (JIRA has no trash).
     pub async fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/rest/api/3/attachment/{}",
-            self.instance_url,
+        let url = self.jira_api_url(&format!(
+            "attachment/{}",
             path_segment("attachment ID", attachment_id)?
-        );
+        ));
         let response = self.delete(&url).await?;
         Self::ensure_success(response).await?;
         Ok(())
@@ -17842,6 +17863,7 @@ impl AtlassianClient {
 
     /// Gets the changelog for a JIRA issue with auto-pagination.
     pub async fn get_changelog(&self, key: &str, limit: u32) -> Result<Vec<JiraChangelogEntry>> {
+        self.require_jira_cloud("Reading a Jira issue changelog", ServerDcGap::CloudOnly)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_entries = Vec::new();
         let mut start_at: u32 = 0;
@@ -17895,7 +17917,7 @@ impl AtlassianClient {
 
     /// Lists all JIRA field definitions.
     pub async fn get_fields(&self) -> Result<Vec<JiraField>> {
-        let url = format!("{}/rest/api/3/field", self.instance_url);
+        let url = self.jira_api_url("field");
 
         let response = self.get_json(&url).await?;
 
@@ -17935,6 +17957,10 @@ impl AtlassianClient {
 
     /// Every context of a custom field, following `startAt` through all pages.
     async fn field_contexts(&self, field_id: &str) -> Result<Vec<JiraFieldContextEntry>> {
+        self.require_jira_cloud(
+            "Reading a Jira field's contexts and options",
+            ServerDcGap::CloudOnly,
+        )?;
         let url = format!(
             "{}/rest/api/3/field/{}/context",
             self.instance_url,
@@ -17983,6 +18009,10 @@ impl AtlassianClient {
         field_id: &str,
         context_id: Option<&str>,
     ) -> Result<Vec<JiraFieldOption>> {
+        self.require_jira_cloud(
+            "Reading a Jira field's contexts and options",
+            ServerDcGap::CloudOnly,
+        )?;
         let ctx = if let Some(id) = context_id {
             id.to_string()
         } else {
@@ -18023,6 +18053,7 @@ impl AtlassianClient {
 
     /// Lists JIRA projects.
     pub async fn get_projects(&self, limit: u32) -> Result<JiraProjectList> {
+        self.require_jira_cloud("Listing Jira projects", ServerDcGap::CloudOnly)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_projects = Vec::new();
         let mut start_at: u32 = 0;
@@ -18096,6 +18127,7 @@ impl AtlassianClient {
 
     /// Lists watchers on a JIRA issue.
     pub async fn get_watchers(&self, key: &str) -> Result<JiraWatcherList> {
+        self.require_jira_cloud("Listing Jira watchers", ServerDcGap::AccountIds)?;
         let url = format!("{}/watchers", self.issue_url(key)?);
 
         let response = self.get_json(&url).await?;
@@ -18125,6 +18157,7 @@ impl AtlassianClient {
 
     /// Adds a user as a watcher on a JIRA issue.
     pub async fn add_watcher(&self, key: &str, account_id: &str) -> Result<()> {
+        self.require_jira_cloud("Adding a Jira watcher", ServerDcGap::AccountIds)?;
         let url = format!("{}/watchers", self.issue_url(key)?);
 
         let body = serde_json::json!(account_id);
@@ -18138,6 +18171,7 @@ impl AtlassianClient {
 
     /// Removes a user from watchers on a JIRA issue.
     pub async fn remove_watcher(&self, key: &str, account_id: &str) -> Result<()> {
+        self.require_jira_cloud("Removing a Jira watcher", ServerDcGap::AccountIds)?;
         let url = format!(
             "{}/watchers?accountId={}",
             self.issue_url(key)?,
@@ -18324,6 +18358,7 @@ impl AtlassianClient {
     /// `Some(false)` when it answers 404 or 400, `None` when the answer says
     /// neither (for example, no permission to see users).
     async fn jira_account_exists(&self, account_id: &str) -> Result<Option<bool>> {
+        self.require_jira_cloud("Checking a Jira account ID", ServerDcGap::AccountIds)?;
         let base = format!("{}/rest/api/3/user", self.instance_url);
         let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
             .context("Failed to build JIRA user get URL")?;
@@ -18370,6 +18405,7 @@ impl AtlassianClient {
 
     /// Verifies authentication by fetching the current user.
     pub async fn get_myself(&self) -> Result<JiraUser> {
+        self.require_jira_cloud("Reading your Jira account", ServerDcGap::AccountIds)?;
         let url = format!("{}/rest/api/3/myself", self.instance_url);
 
         let response = self
@@ -18649,19 +18685,14 @@ mod pat_tests {
                 .await;
             let client = bearer(&server.uri());
             let failures = [
-                client.get_projects(10).await.unwrap_err(),
-                client.get_issue("PROJ-1").await.unwrap_err(),
+                client.get_fields().await.unwrap_err(),
+                client.get_project("PROJ").await.unwrap_err(),
                 client
-                    .create_issue("PROJ", "Task", "S", None, &[])
+                    .create_component("PROJ", "C", None)
                     .await
                     .unwrap_err(),
                 client
-                    .update_issue_with_custom_fields(
-                        "PROJ-1",
-                        None,
-                        Some("S"),
-                        &std::collections::BTreeMap::new(),
-                    )
+                    .update_component("10000", Some("C"), None)
                     .await
                     .unwrap_err(),
                 client.auth_identity(AuthService::Jira).await.unwrap_err(),
@@ -18687,14 +18718,12 @@ mod pat_tests {
                 .respond_with(
                     ResponseTemplate::new(200)
                         .insert_header("X-Seraph-LoginReason", reason)
-                        .set_body_json(
-                            serde_json::json!({"values": [], "total": 0, "isLast": true}),
-                        ),
+                        .set_body_json(serde_json::json!([])),
                 )
                 .mount(&server)
                 .await;
-            let projects = bearer(&server.uri()).get_projects(10).await.unwrap();
-            assert!(projects.projects.is_empty(), "{reason}");
+            let fields = bearer(&server.uri()).get_fields().await.unwrap();
+            assert!(fields.is_empty(), "{reason}");
         }
     }
 

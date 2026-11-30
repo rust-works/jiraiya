@@ -1388,10 +1388,7 @@ pub(crate) async fn link_remove_yaml(
         // requires the destructive `confirm` guard.
         return dry_run_request_yaml(
             "DELETE",
-            format!(
-                "/rest/api/3/issueLink/{}",
-                path_segment("link ID", link_id)?
-            ),
+            client.jira_api_path(&format!("issueLink/{}", path_segment("link ID", link_id)?)),
             None,
         );
     }
@@ -1482,10 +1479,10 @@ pub(crate) async fn link_remote_create_yaml(
         }
         return dry_run_request_yaml(
             "POST",
-            format!(
-                "/rest/api/3/issue/{}/remotelink",
+            client.jira_api_path(&format!(
+                "issue/{}/remotelink",
                 path_segment("issue key", key)?
-            ),
+            )),
             Some(body),
         );
     }
@@ -1517,11 +1514,11 @@ pub(crate) async fn link_remote_delete_yaml(
     if dry_run {
         return dry_run_request_yaml(
             "DELETE",
-            format!(
-                "/rest/api/3/issue/{}/remotelink/{}",
+            client.jira_api_path(&format!(
+                "issue/{}/remotelink/{}",
                 path_segment("issue key", key)?,
                 path_segment("remote link ID", link_id)?
-            ),
+            )),
             None,
         );
     }
@@ -1559,7 +1556,7 @@ pub(crate) async fn link_create_yaml(
     if dry_run {
         return dry_run_request_yaml(
             "POST",
-            "/rest/api/3/issueLink".to_string(),
+            client.jira_api_path("issueLink"),
             Some(serde_json::json!({
                 "type": { "name": link_type },
                 "inwardIssue": { "key": inward },
@@ -1621,7 +1618,7 @@ pub(crate) async fn link_parent_yaml(
         );
         return dry_run_request_yaml(
             "PUT",
-            format!("/rest/api/3/issue/{}", path_segment("issue key", child)?),
+            client.jira_api_path(&format!("issue/{}", path_segment("issue key", child)?)),
             Some(serde_json::json!({ "fields": { "parent": value } })),
         );
     }
