@@ -19,7 +19,8 @@ use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use jiff::Timestamp;
 
 /// The forms accepted, for error messages.
-const EXPECTED: &str = "an ISO 8601 date or date-time, such as 2026-11-29T09:00:00+10:00, \
+const EXPECTED: &str =
+    "an ISO 8601 / RFC 3339 calendar date or date-time, such as 2026-11-29T09:00:00+10:00, \
                         2026-11-29T09:00:00Z, 2026-11-29T09:00 (in your Jira profile's time \
                         zone), 2026-11-29 (the start of that day there), or Jira's own \
                         2026-11-29T09:00:00.000+1000";
@@ -62,7 +63,11 @@ impl WorklogStarted {
         };
         // Jira (Java) takes offsets up to 18 hours; jiff takes up to 26.
         if offset.seconds().abs() > MAX_OFFSET_SECONDS {
-            return Err(reject());
+            bail!(
+                "the worklog start time {input:?} has the UTC offset {}, beyond the 18 hours \
+                 Jira takes",
+                rfc3339_offset(offset)
+            );
         }
         // An instant beyond the range of time jiff holds.
         let instant = offset.to_timestamp(datetime).map_err(|_| reject())?;
@@ -318,15 +323,31 @@ mod tests {
             "29/11/2026",
             "2026-11-31",
             "2026-11-29T25:00",
-            "2026-11-29T09:00:00+18:01",
-            "2026-11-29T09:00:00-19:00",
             "2026-11-29T09:00:00+26:00",
+            "2026-W48-7",
         ] {
             let err = WorklogStarted::parse(input).unwrap_err().to_string();
             assert_eq!(
                 err,
                 format!("the worklog start time {input:?} is not {EXPECTED}"),
                 "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_offset_beyond_18_hours_is_refused() {
+        for (input, offset) in [
+            ("2026-11-29T09:00:00+18:01", "+18:01"),
+            ("2026-11-29T09:00:00-19:00", "-19:00"),
+        ] {
+            let err = WorklogStarted::parse(input).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "the worklog start time {input:?} has the UTC offset {offset}, beyond the \
+                     18 hours Jira takes"
+                )
             );
         }
     }

@@ -12933,7 +12933,7 @@ mod tests {
                 "29/11/2026",
                 200,
                 serde_json::json!({}),
-                "the worklog start time \"29/11/2026\" is not an ISO 8601 date or date-time",
+                "the worklog start time \"29/11/2026\" is not an ISO 8601 / RFC 3339 calendar date",
             ),
             (
                 "2026-04-05T02:30",
@@ -12946,15 +12946,15 @@ mod tests {
                 "2026-11-29T09:00",
                 200,
                 serde_json::json!({"timeZone": null}),
-                "has no UTC offset, so it is read in your Jira profile's time zone, which \
-                 could not be found; give an offset (e.g. 2026-11-29T09:00:00+10:00): the \
-                 profile names no time zone",
+                "the worklog start time \"2026-11-29T09:00\" has no UTC offset, so it is read \
+                 in your Jira profile's time zone, and your profile names none; give an offset \
+                 (e.g. 2026-11-29T09:00:00+10:00)",
             ),
             (
                 "2026-11-29",
                 200,
                 serde_json::json!({"timeZone": " "}),
-                "the profile names no time zone",
+                "and your profile names none; give an offset",
             ),
             (
                 "2026-11-29",
@@ -12965,9 +12965,9 @@ mod tests {
             ),
             (
                 "2026-11-29",
-                500,
+                401,
                 serde_json::json!({}),
-                "which could not be found; give an offset",
+                "Failed to read your Jira profile's time zone: ",
             ),
         ];
         for (started, status, profile, expected) in cases {
@@ -14828,13 +14828,17 @@ impl AtlassianClient {
         if !started.needs_zone() {
             return started.to_jira(&jiff::tz::TimeZone::UTC, "UTC");
         }
-        let name = self.profile_time_zone_name().await.with_context(|| {
-            format!(
-                "the worklog start time {input:?} has no UTC offset, so it is read in your \
-                 Jira profile's time zone, which could not be found; give an offset (e.g. \
-                 2026-11-29T09:00:00+10:00)"
-            )
-        })?;
+        let name = self
+            .profile_time_zone_name()
+            .await
+            .context("Failed to read your Jira profile's time zone")?
+            .with_context(|| {
+                format!(
+                    "the worklog start time {input:?} has no UTC offset, so it is read in your \
+                     Jira profile's time zone, and your profile names none; give an offset \
+                     (e.g. 2026-11-29T09:00:00+10:00)"
+                )
+            })?;
         let zone = jiff::tz::TimeZone::get(&name).with_context(|| {
             format!(
                 "the worklog start time {input:?} has no UTC offset, and your Jira profile's \
@@ -14845,8 +14849,9 @@ impl AtlassianClient {
         started.to_jira(&zone, &format!("your Jira profile's time zone ({name})"))
     }
 
-    /// The time zone named in the user's Jira profile (`GET /myself`).
-    async fn profile_time_zone_name(&self) -> Result<String> {
+    /// The time zone named in the user's Jira profile (`GET /myself`), or
+    /// `None` when it names none.
+    async fn profile_time_zone_name(&self) -> Result<Option<String>> {
         let url = format!("{}/rest/api/3/myself", self.instance_url);
         let response = self.get_json(&url).await?;
         let user: JiraProfileTimeZone = Self::parse_json(
@@ -14854,10 +14859,10 @@ impl AtlassianClient {
             "Failed to parse the user profile",
         )
         .await?;
-        user.time_zone
+        Ok(user
+            .time_zone
             .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .context("the profile names no time zone")
+            .filter(|name| !name.is_empty()))
     }
 
     /// The URL of one worklog entry on an issue.

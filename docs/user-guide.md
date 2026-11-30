@@ -882,8 +882,8 @@ For watchers, `--user` takes an account ID, not a name or email address:
 as such. Adding a user who already watches the issue, or removing one who does
 not, changes nothing and says so.
 
-`--started` takes an ISO 8601 / RFC 3339 date or date-time, and jiraiya sends
-it in the one form Jira accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm`:
+`--started` takes an ISO 8601 / RFC 3339 calendar date or date-time, and
+jiraiya sends it in the one form Jira accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm`:
 
 | `--started`                                            | Means                                                                    |
 |--------------------------------------------------------|--------------------------------------------------------------------------|
@@ -896,7 +896,8 @@ A start time without an offset reads your profile's time zone from Jira (one
 more request); the machine's own time zone is never used. jiraiya refuses,
 before writing anything, a time without an offset when your profile names no
 time zone, and one your time zone skips or repeats at a daylight-saving change:
-give the offset instead. Fractions of a second beyond milliseconds are dropped.
+give the offset instead. It also refuses an offset beyond the 18 hours Jira
+takes. Fractions of a second beyond milliseconds are dropped.
 `jira_worklog_add` and `jira_worklog_update` take `started` the same way.
 
 `worklog edit` changes only the values you give. `--comment` takes JFM
