@@ -123,6 +123,10 @@ pub struct EditMetaField {
     /// option before the request; see
     /// [`crate::atlassian::custom_fields`].
     pub allowed_values: Vec<String>,
+
+    /// Whether the screen marks the field required, so it cannot be emptied:
+    /// a sub-task's `parent`, for one. `false` when the meta leaves it out.
+    pub required: bool,
 }
 
 /// Schema type information for an editable field.
@@ -1716,6 +1720,8 @@ pub(crate) struct JiraEditMetaField {
     pub(crate) schema: Option<JiraEditMetaSchemaRaw>,
     #[serde(rename = "allowedValues", default)]
     pub(crate) allowed_values: Vec<JiraAllowedValueRaw>,
+    #[serde(default)]
+    pub(crate) required: bool,
 }
 
 impl JiraEditMetaField {

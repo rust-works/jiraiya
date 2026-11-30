@@ -765,6 +765,7 @@ mod tests {
                         ..EditMetaSchema::default()
                     },
                     allowed_values: Vec::new(),
+                    required: false,
                 },
             );
         }
@@ -781,6 +782,7 @@ mod tests {
                 name: name.to_string(),
                 schema,
                 allowed_values: Vec::new(),
+                required: false,
             },
         );
         EditMeta { fields }
@@ -799,6 +801,7 @@ mod tests {
                     ..EditMetaSchema::default()
                 },
                 allowed_values: allowed.iter().map(|v| (*v).to_string()).collect(),
+                required: false,
             },
         );
         EditMeta { fields }
