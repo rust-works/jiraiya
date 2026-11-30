@@ -127,7 +127,9 @@ pub(crate) fn clear_help(item: &str) -> impl FnOnce(Arg) -> Arg {
 pub(crate) enum Caller {
     /// The `jiraiya` CLI.
     Cli,
-    /// A client of the `jiraiya-mcp` server.
+    /// A client of the `jiraiya-mcp` server. Only the MCP tools, built with
+    /// the `mcp` feature, construct it.
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     Mcp,
 }
 
