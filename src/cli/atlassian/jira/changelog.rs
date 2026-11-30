@@ -750,6 +750,20 @@ mod tests {
 
     // ── dispatch ───────────────────────────────────────────────────
 
+    #[tokio::test]
+    async fn execute_refuses_an_empty_key_list_before_any_request() {
+        let cmd = ChangelogCommand {
+            keys: " , ".to_string(),
+            limit: 50,
+            output: OutputFormat::Table,
+        };
+        let err = cmd.execute().await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "No issue keys provided. Pass one or more keys, e.g. PROJ-1,PROJ-2"
+        );
+    }
+
     #[test]
     fn changelog_command_fields() {
         let cmd = ChangelogCommand {
