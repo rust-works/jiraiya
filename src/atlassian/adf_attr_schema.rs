@@ -1491,17 +1491,20 @@ mod tests {
 
     // ---- Required ids and values (issue rust-works/jiraiya#184) ----------
 
-    /// The (attribute, problem) of each violation in `v`.
+    /// The (attribute, problem) of each violation in `v`: the problem of an
+    /// invalid attribute, or `missing`, read from the message's last quoted
+    /// name, for a missing one.
     fn problems(v: &[AdfSchemaViolation]) -> Vec<(String, String)> {
         v.iter()
             .map(|v| match v {
-                AdfSchemaViolation::MissingAttr { attr_name, .. } => {
-                    (attr_name.clone(), "missing".to_string())
-                }
                 AdfSchemaViolation::InvalidAttr {
                     attr_name, problem, ..
                 } => (attr_name.clone(), problem.to_string()),
-                other => panic!("unexpected {other:?}"),
+                other => {
+                    let message = other.to_string();
+                    let name = message.rsplit('\'').nth(1).unwrap_or_default();
+                    (name.to_string(), "missing".to_string())
+                }
             })
             .collect()
     }

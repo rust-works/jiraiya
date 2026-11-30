@@ -26816,8 +26816,10 @@ C
             "# H\n{align=center}\n",
             "Text\n{indent=2}\n",
         ] {
-            crate::atlassian::adf_validated::markdown_to_validated_adf(md)
-                .unwrap_or_else(|e| panic!("{md:?}: {e}"));
+            assert!(
+                crate::atlassian::adf_validated::markdown_to_validated_adf(md).is_ok(),
+                "{md:?}"
+            );
         }
     }
 
@@ -26946,8 +26948,7 @@ C
         let doc: AdfDocument = serde_json::from_value(adf).unwrap();
         crate::atlassian::adf_validated::validate(&doc).unwrap();
         let md = adf_to_markdown(&doc).unwrap();
-        let back = crate::atlassian::adf_validated::markdown_to_validated_adf(&md)
-            .unwrap_or_else(|e| panic!("{md}\n{e}"));
+        let back = crate::atlassian::adf_validated::markdown_to_validated_adf(&md).expect(&md);
         assert!(md.contains("color=#FF0000"), "{md}");
         assert!(md.contains("timestamp=2026-13-45"), "{md}");
         // The colour goes back as Confluence stores it.
