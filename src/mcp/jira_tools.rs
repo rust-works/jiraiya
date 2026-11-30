@@ -28,6 +28,9 @@ use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::error::with_subtask_delete_hint;
+use crate::atlassian::jira_label::{
+    add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
+};
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
@@ -1500,25 +1503,38 @@ pub struct LabelRemoveParams {
     pub confirm: bool,
 }
 
+/// A label tool's answer: `status: ok` and what the tool did.
+#[derive(Serialize)]
+struct LabelReport<T> {
+    /// Always `"ok"`, a stable marker for callers.
+    status: &'static str,
+    /// What changed.
+    #[serde(flatten)]
+    result: T,
+}
+
+/// Adds labels and reports `added` and `already_present`.
 pub(crate) async fn label_add_yaml(
     client: &AtlassianClient,
     key: &str,
     labels: &[String],
 ) -> Result<String> {
-    if labels.is_empty() {
-        return Err(anyhow!("No labels supplied."));
-    }
-    client.modify_issue_labels(key, labels, &[]).await?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    let result = add_issue_labels(client, key, labels).await?;
+    serde_norway::to_string(&LabelReport {
+        status: "ok",
+        result,
+    })
+    .context("Failed to serialize label result as YAML")
 }
 
+/// Removes labels and reports `removed` and `not_present`.
 pub(crate) async fn label_remove_yaml(
     client: &AtlassianClient,
     key: &str,
     labels: &[String],
     confirm: bool,
 ) -> Result<String> {
-    if labels.is_empty() {
+    if requested_labels(labels).is_empty() {
         return Err(anyhow!("No labels supplied."));
     }
     if !confirm {
@@ -1526,8 +1542,13 @@ pub(crate) async fn label_remove_yaml(
             "Refusing to remove labels from {key}: pass `confirm: true` to authorise this destructive operation."
         ));
     }
-    client.modify_issue_labels(key, &[], labels).await?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    let result = plan_label_removal(client, key, labels).await?;
+    remove_planned_labels(client, &result).await?;
+    serde_norway::to_string(&LabelReport {
+        status: "ok",
+        result,
+    })
+    .context("Failed to serialize label result as YAML")
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -2890,8 +2911,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Add one or more labels to a JIRA issue incrementally (leaves the issue's \
                        other labels untouched, unlike `jira_edit` with a full `labels` array). \
-                       JIRA labels cannot contain spaces. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira label add`."
+                       JIRA labels cannot contain spaces. Reads the issue's labels first and \
+                       sends only the new ones; returns YAML `{status: ok, key, added, \
+                       already_present}`. Mirrors `jiraiya jira label add`."
     )]
     pub async fn jira_label_add(
         &self,
@@ -2909,8 +2931,10 @@ impl JiraiyaServer {
     /// Tool: remove labels from an issue incrementally.
     #[tool(
         description = "Remove one or more labels from a JIRA issue incrementally (leaves the \
-                       issue's other labels untouched). Requires `confirm: true`. Returns \
-                       YAML `{status: ok}`. Mirrors `jiraiya jira label remove`."
+                       issue's other labels untouched). Requires `confirm: true`. Reads the \
+                       issue's labels first and removes only those it has; returns YAML \
+                       `{status: ok, key, removed, not_present}`. Mirrors `jiraiya jira label \
+                       remove`."
     )]
     pub async fn jira_label_remove(
         &self,
@@ -5341,40 +5365,97 @@ mod tests {
 
     // ── labels ─────────────────────────────────────────────────────
 
+    /// Mounts issue `PROJ-1` with the labels `old` and `stale`.
+    async fn mount_issue_labels(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("fields", "labels"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"labels": ["old", "stale"]}})),
+            )
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
-    async fn label_add_yaml_sends_update_verb() {
+    async fn label_add_yaml_sends_only_new_labels_and_reports_both() {
         let server = MockServer::start().await;
+        mount_issue_labels(&server).await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
                 "update": {"labels": [{"add": "backend"}]}
             })))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = label_add_yaml(&client, "PROJ-1", &["backend".to_string()])
-            .await
-            .unwrap();
-        assert!(yaml.contains("ok"));
+        let yaml = label_add_yaml(
+            &client,
+            "PROJ-1",
+            &["backend".to_string(), "old".to_string(), String::new()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "status: ok\nkey: PROJ-1\nadded:\n- backend\nalready_present:\n- old\n"
+        );
     }
 
     #[tokio::test]
-    async fn label_remove_yaml_sends_update_verb() {
+    async fn label_remove_yaml_sends_only_present_labels_and_reports_both() {
         let server = MockServer::start().await;
+        mount_issue_labels(&server).await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
                 "update": {"labels": [{"remove": "stale"}]}
             })))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = label_remove_yaml(&client, "PROJ-1", &["stale".to_string()], true)
+        let yaml = label_remove_yaml(
+            &client,
+            "PROJ-1",
+            &["stale".to_string(), "not-there".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "status: ok\nkey: PROJ-1\nremoved:\n- stale\nnot_present:\n- not-there\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn label_remove_yaml_of_absent_labels_sends_no_update() {
+        let server = MockServer::start().await;
+        mount_issue_labels(&server).await;
+        let client = mock_client(&server.uri());
+        let yaml = label_remove_yaml(&client, "PROJ-1", &["not-there".to_string()], true)
             .await
             .unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(
+            yaml,
+            "status: ok\nkey: PROJ-1\nremoved: []\nnot_present:\n- not-there\n"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn label_add_yaml_rejects_a_label_with_spaces() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = label_add_yaml(&client, "PROJ-1", &["two words".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot contain spaces"), "{err}");
     }
 
     #[tokio::test]
@@ -5399,6 +5480,10 @@ mod tests {
     async fn label_remove_yaml_empty_errors() {
         let client = mock_client("http://127.0.0.1:1");
         let err = label_remove_yaml(&client, "PROJ-1", &[], true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No labels"));
+        let err = label_remove_yaml(&client, "PROJ-1", &[" ".to_string()], false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No labels"));
@@ -6371,6 +6456,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
+        mount_issue_labels(&server).await;
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_label_add(Parameters(LabelMutateParams {
@@ -6390,6 +6476,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
+        mount_issue_labels(&server).await;
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_label_remove(Parameters(LabelRemoveParams {

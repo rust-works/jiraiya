@@ -10,6 +10,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_label::{
+    add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -41,7 +44,18 @@ impl LabelCommand {
     }
 }
 
+/// Rejects a `--labels` list that names no label once trimmed.
+fn require_labels(labels: &[String]) -> Result<()> {
+    if requested_labels(labels).is_empty() {
+        anyhow::bail!("No labels supplied: pass --labels a,b,c");
+    }
+    Ok(())
+}
+
 /// Adds labels to a JIRA issue.
+///
+/// Reports the labels added and those already on the issue; only the new
+/// ones are sent.
 #[derive(Parser)]
 pub struct AddCommand {
     /// JIRA issue key (e.g., PROJ-123).
@@ -55,20 +69,29 @@ pub struct AddCommand {
 impl AddCommand {
     /// Adds the labels.
     pub async fn execute(self) -> Result<()> {
-        if self.labels.is_empty() {
-            anyhow::bail!("No labels supplied: pass --labels a,b,c");
-        }
+        require_labels(&self.labels)?;
         let (client, _instance_url) = create_client()?;
-        client
-            .modify_issue_labels(&self.key, &self.labels, &[])
-            .await?;
-        println!("Added label(s) {} to {}.", self.labels.join(", "), self.key);
+        self.execute_with_io(&client, &mut io::stdout()).await
+    }
+
+    /// Inner form taking an explicit client and writer, for unit tests.
+    async fn execute_with_io(
+        self,
+        client: &AtlassianClient,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let added = add_issue_labels(client, &self.key, &self.labels).await?;
+        for line in added.lines() {
+            writeln!(writer, "{line}")?;
+        }
         Ok(())
     }
 }
 
 /// Removes labels from a JIRA issue.
 ///
+/// Reads the issue's labels first, so the prompt, the dry run and the report
+/// name only the labels on the issue, and a line names those that are not.
 /// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RemoveCommand {
@@ -83,7 +106,7 @@ pub struct RemoveCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be removed without making any API calls.
+    /// Prints what would be removed without changing the issue.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -91,9 +114,7 @@ pub struct RemoveCommand {
 impl RemoveCommand {
     /// Removes the labels.
     pub async fn execute(self) -> Result<()> {
-        if self.labels.is_empty() {
-            anyhow::bail!("No labels supplied: pass --labels a,b,c");
-        }
+        require_labels(&self.labels)?;
         let (client, _instance_url) = create_client()?;
         let mut reader = io::BufReader::new(io::stdin());
         let mut writer = io::stdout();
@@ -109,7 +130,15 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("issue key", &self.key)?;
-        let what = format!("label(s) {} from {}", self.labels.join(", "), self.key);
+        let plan = plan_label_removal(client, &self.key, &self.labels).await?;
+        if let Some(line) = plan.not_present_line() {
+            writeln!(writer, "{line}")?;
+        }
+        if plan.removed.is_empty() {
+            writeln!(writer, "{}", plan.removed_line())?;
+            return Ok(());
+        }
+        let what = plan.what();
         let outcome = guard_destructive_with_io(
             &GuardOptions {
                 prompt: &format!("Remove {what}? [y/N] "),
@@ -121,10 +150,8 @@ impl RemoveCommand {
             writer,
         )?;
         if outcome == GuardOutcome::Proceed {
-            client
-                .modify_issue_labels(&self.key, &[], &self.labels)
-                .await?;
-            writeln!(writer, "Removed {what}.")?;
+            remove_planned_labels(client, &plan).await?;
+            writeln!(writer, "{}", plan.removed_line())?;
         }
         Ok(())
     }
@@ -161,61 +188,96 @@ mod tests {
 
     #[tokio::test]
     async fn add_with_no_labels_errors_before_client() {
-        let cmd = AddCommand {
-            key: "PROJ-1".to_string(),
-            labels: vec![],
-        };
-        let err = cmd.execute().await.unwrap_err();
-        assert!(err.to_string().contains("No labels supplied"));
+        for labels in [vec![], vec![String::new(), " ".to_string()]] {
+            let cmd = AddCommand {
+                key: "PROJ-1".to_string(),
+                labels,
+            };
+            let err = cmd.execute().await.unwrap_err();
+            assert!(err.to_string().contains("No labels supplied"));
+        }
     }
 
     #[tokio::test]
     async fn remove_with_no_labels_errors_before_client() {
-        let cmd = RemoveCommand {
-            key: "PROJ-1".to_string(),
-            labels: vec![],
-            force: false,
-            dry_run: false,
-        };
-        let err = cmd.execute().await.unwrap_err();
-        assert!(err.to_string().contains("No labels supplied"));
+        for labels in [vec![], vec![String::new(), String::new()]] {
+            let cmd = RemoveCommand {
+                key: "PROJ-1".to_string(),
+                labels,
+                force: false,
+                dry_run: false,
+            };
+            let err = cmd.execute().await.unwrap_err();
+            assert!(err.to_string().contains("No labels supplied"));
+        }
     }
 
-    // ── execute() end-to-end (drives create_client + the PUT) ──
-
-    fn issue_put_mock() -> wiremock::Mock {
+    /// A site whose issue `PROJ-1` has the labels `a` and `old`, and which
+    /// accepts updates.
+    async fn site() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .and(wiremock::matchers::query_param("fields", "labels"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"labels": ["a", "old"]}})),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .respond_with(wiremock::ResponseTemplate::new(204))
-            .expect(1)
+            .mount(&server)
+            .await;
+        server
     }
+
+    /// The bodies of the updates `server` received.
+    async fn updates(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    // ── execute() end-to-end (drives create_client, the read and the PUT) ──
 
     #[tokio::test]
     async fn add_execute_drives_create_client_and_puts() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
-        let server = wiremock::MockServer::start().await;
-        issue_put_mock().mount(&server).await;
+        let server = site().await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        AddCommand {
-            key: "PROJ-1".to_string(),
-            labels: vec!["backend".to_string(), "reviewed".to_string()],
+        // Routed through the parent so the `Add` dispatch arm is covered too.
+        LabelCommand {
+            command: LabelSubcommands::Add(AddCommand {
+                key: "PROJ-1".to_string(),
+                labels: vec!["backend".to_string(), "reviewed".to_string()],
+            }),
         }
         .execute()
         .await
         .unwrap();
+        assert_eq!(
+            updates(&server).await,
+            [serde_json::json!({"update": {"labels": [{"add": "backend"}, {"add": "reviewed"}]}})]
+        );
     }
 
     #[tokio::test]
     async fn remove_execute_drives_create_client_and_puts() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
-        let server = wiremock::MockServer::start().await;
-        issue_put_mock().mount(&server).await;
+        let server = site().await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         // Routed through the parent so the `Remove` dispatch arm is covered too.
         LabelCommand {
             command: LabelSubcommands::Remove(RemoveCommand {
                 key: "PROJ-1".to_string(),
-                labels: vec!["stale".to_string()],
+                labels: vec!["old".to_string()],
                 force: true,
                 dry_run: false,
             }),
@@ -223,24 +285,73 @@ mod tests {
         .execute()
         .await
         .unwrap();
+        assert_eq!(
+            updates(&server).await,
+            [serde_json::json!({"update": {"labels": [{"remove": "old"}]}})]
+        );
     }
 
-    /// Runs a removal against a site accepting it, with `input` on standard
-    /// input; returns its result, its output and the requests made.
+    /// Runs an addition of `labels`; returns its output and the updates sent.
+    async fn run_add(labels: &[&str]) -> (Result<()>, String, Vec<serde_json::Value>) {
+        let server = site().await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let command = AddCommand {
+            key: "PROJ-1".to_string(),
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+        };
+        let mut writer = Vec::<u8>::new();
+        let result = command.execute_with_io(&client, &mut writer).await;
+        (
+            result,
+            String::from_utf8(writer).unwrap(),
+            updates(&server).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn add_reports_labels_added_and_already_present() {
+        let (result, out, sent) = run_add(&["new", " a", "", "new"]).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Added label(s) new to PROJ-1.\nAlready on PROJ-1: a.\n"
+        );
+        assert_eq!(
+            sent,
+            [serde_json::json!({"update": {"labels": [{"add": "new"}]}})]
+        );
+
+        let (result, out, sent) = run_add(&["a", "old"]).await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Added no labels to PROJ-1.\nAlready on PROJ-1: a, old.\n"
+        );
+        assert!(sent.is_empty());
+
+        let (result, out, sent) = run_add(&["two words"]).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot contain spaces"));
+        assert!(out.is_empty());
+        assert!(sent.is_empty());
+    }
+
+    /// Runs a removal of `labels` against a site whose issue has `a` and
+    /// `old`, with `input` on standard input; returns its result, its output
+    /// and the updates sent.
     async fn run_remove(
+        labels: &[&str],
         force: bool,
         dry_run: bool,
         input: &[u8],
-    ) -> (Result<()>, String, Vec<wiremock::Request>) {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .respond_with(wiremock::ResponseTemplate::new(204))
-            .mount(&server)
-            .await;
+    ) -> (Result<()>, String, Vec<serde_json::Value>) {
+        let server = site().await;
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let command = RemoveCommand {
             key: "PROJ-1".to_string(),
-            labels: vec!["a".to_string(), "b".to_string()],
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
             force,
             dry_run,
         };
@@ -249,41 +360,91 @@ mod tests {
         let result = command
             .execute_with_io(&client, &mut reader, &mut writer)
             .await;
-        let requests = server.received_requests().await.unwrap();
-        (result, String::from_utf8(writer).unwrap(), requests)
+        (
+            result,
+            String::from_utf8(writer).unwrap(),
+            updates(&server).await,
+        )
     }
 
     #[tokio::test]
     async fn remove_asks_before_removing() {
-        let (result, out, requests) = run_remove(false, false, b"n\n").await;
+        let (result, out, sent) = run_remove(&["a", "old"], false, false, b"n\n").await;
         result.unwrap();
-        assert_eq!(out, "Remove label(s) a, b from PROJ-1? [y/N] Cancelled.\n");
-        assert!(requests.is_empty());
+        assert_eq!(
+            out,
+            "Remove label(s) a, old from PROJ-1? [y/N] Cancelled.\n"
+        );
+        assert!(sent.is_empty());
 
-        let (result, out, requests) = run_remove(false, false, b"y\n").await;
+        let (result, out, sent) = run_remove(&["a", "old"], false, false, b"y\n").await;
         result.unwrap();
         assert!(
-            out.ends_with("Removed label(s) a, b from PROJ-1.\n"),
+            out.ends_with("Removed label(s) a, old from PROJ-1.\n"),
             "{out}"
         );
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(
-            body,
-            serde_json::json!({"update": {"labels": [{"remove": "a"}, {"remove": "b"}]}})
+            sent,
+            [serde_json::json!({"update": {"labels": [{"remove": "a"}, {"remove": "old"}]}})]
         );
 
-        let (result, _, requests) = run_remove(false, false, b"").await;
+        let (result, _, sent) = run_remove(&["a"], false, false, b"").await;
         assert!(result.unwrap_err().to_string().contains("Pass --force"));
-        assert!(requests.is_empty());
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_names_labels_not_on_the_issue() {
+        let (result, out, sent) = run_remove(&["a", "nope"], true, false, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Not on PROJ-1: nope.\nRemoved label(s) a from PROJ-1.\n"
+        );
+        assert_eq!(
+            sent,
+            [serde_json::json!({"update": {"labels": [{"remove": "a"}]}})]
+        );
+
+        // Nothing to remove: no prompt and no update, even without --force.
+        let (result, out, sent) = run_remove(&["nope", "A"], false, false, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Not on PROJ-1: nope, A.\nRemoved no labels from PROJ-1.\n"
+        );
+        assert!(sent.is_empty());
     }
 
     #[tokio::test]
     async fn remove_dry_run_only_describes_the_removal() {
         for force in [false, true] {
-            let (result, out, requests) = run_remove(force, true, b"").await;
+            let (result, out, sent) = run_remove(&["a", "nope"], force, true, b"").await;
             result.unwrap();
-            assert_eq!(out, "Would remove label(s) a, b from PROJ-1.\n");
-            assert!(requests.is_empty());
+            assert_eq!(
+                out,
+                "Not on PROJ-1: nope.\nWould remove label(s) a from PROJ-1.\n"
+            );
+            assert!(sent.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn remove_rejects_a_bad_key_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let command = RemoveCommand {
+            key: "PROJ/1".to_string(),
+            labels: vec!["a".to_string()],
+            force: true,
+            dry_run: false,
+        };
+        let mut reader = io::Cursor::new(Vec::new());
+        let mut writer = Vec::<u8>::new();
+        assert!(command
+            .execute_with_io(&client, &mut reader, &mut writer)
+            .await
+            .is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

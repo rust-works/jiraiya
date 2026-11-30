@@ -13613,6 +13613,30 @@ impl AtlassianClient {
         Ok(())
     }
 
+    /// Reads the labels of a JIRA issue, in the order Jira lists them.
+    ///
+    /// `GET /rest/api/3/issue/{key}?fields=labels`.
+    pub async fn get_issue_labels(&self, key: &str) -> Result<Vec<String>> {
+        #[derive(serde::Deserialize, Default)]
+        struct Fields {
+            #[serde(default)]
+            labels: Option<Vec<String>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Issue {
+            #[serde(default)]
+            fields: Fields,
+        }
+        let url = format!("{}?fields=labels", self.issue_url(key)?);
+        let response = self.get_json(&url).await?;
+        let issue: Issue = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse JIRA issue labels",
+        )
+        .await?;
+        Ok(issue.fields.labels.unwrap_or_default())
+    }
+
     /// Resolves a JIRA issue key to its numeric ID.
     pub async fn get_issue_id(&self, key: &str) -> Result<String> {
         let url = format!("{}?fields=", self.issue_url(key)?);

@@ -505,12 +505,21 @@ mod tests {
     }
 
     /// The `Label` arm — also drives `LabelCommand`'s own dispatch and
-    /// `AddCommand::execute` (create_client + the `update`-verb PUT).
+    /// `AddCommand::execute` (create_client, the label read and the
+    /// `update`-verb PUT).
     #[tokio::test]
     async fn jira_command_execute_label_arm() {
         use crate::atlassian::auth::test_util::EnvGuard;
 
         let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": {"labels": []}})),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
             .respond_with(wiremock::ResponseTemplate::new(204))

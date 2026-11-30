@@ -2352,7 +2352,7 @@ Arguments:
 Options:
       --labels <LABELS>  Labels to remove (comma-separated)
       --force            Skips the confirmation prompt
-      --dry-run          Prints what would be removed without making any API calls
+      --dry-run          Prints what would be removed without changing the issue
   -h, --help             Print help
 
 
