@@ -788,6 +788,33 @@ mod tests {
         assert!(deletes(&server).await.is_empty());
     }
 
+    /// A forced discard with a failing writer covers `?` on the report, after
+    /// the draft is discarded.
+    #[tokio::test]
+    async fn a_discard_reports_a_failed_write() {
+        use crate::test_support::failing_io::FailingWriter;
+        let (server, api) = setup_blog_post_in("draft").await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .and(query_param("draft", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let err = discard_blog_post(true, false)
+            .execute_with_io(
+                ConfluenceContentType::BlogPost,
+                &api,
+                "https://example.atlassian.net",
+                &mut input,
+                &mut FailingWriter,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+    }
+
     #[test]
     fn draft_and_purge_conflict() {
         use clap::CommandFactory;
