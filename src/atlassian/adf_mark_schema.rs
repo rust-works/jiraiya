@@ -1596,6 +1596,7 @@ mod tests {
     fn alignment_and_indentation_do_not_combine() {
         for node_type in ["paragraph", "heading"] {
             let v = run_block(block(node_type, vec![align(), indent()]));
+            assert!(disallowed(&v).is_empty());
             assert_eq!(
                 v,
                 vec![AdfSchemaViolation::ForbiddenMarkCombination {
