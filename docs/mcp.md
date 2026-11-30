@@ -224,7 +224,10 @@ no `space`. `confluence_blog_read` takes `version` to read an older version
 of a blog post, as `confluence_read` does for a page. The other comment tools
 take a comment ID and work for a blog post's comments as they are. A blog
 post's `confluence_history` and `confluence_compare` keep their header under
-`page`, with `content_type: blogpost` added.
+`page`, with `content_type: blogpost` added. Given a blog post's `id` without `blog: true`,
+these tools fail with an error that says to pass `blog: true` (one extra
+request, made only after Confluence answers the page request with a 404 or a
+400).
 
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
