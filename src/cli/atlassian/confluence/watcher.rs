@@ -1,4 +1,4 @@
-//! CLI commands for managing Confluence page watchers.
+//! CLI commands for managing watchers on Confluence pages, spaces and labels.
 //!
 //! Confluence's public API exposes per-user watch state (check / add / remove),
 //! not a list of every watcher on a page (that requires admin and is not part
@@ -8,14 +8,15 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::WatchTarget;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
-/// Manages watchers on a Confluence page.
+/// Manages watchers on a Confluence page, space or label.
 #[derive(Parser)]
 pub struct WatcherCommand {
     /// The watcher subcommand to execute.
@@ -26,11 +27,14 @@ pub struct WatcherCommand {
 /// Watcher subcommands.
 #[derive(Subcommand)]
 pub enum WatcherSubcommands {
-    /// Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool).
+    /// Reports whether a user watches a page, space or label (mirrors the
+    /// `confluence_watcher_status` MCP tool).
     Status(WatchArgs),
-    /// Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool).
+    /// Adds a watcher to a page, space or label (mirrors the
+    /// `confluence_watcher_add` MCP tool).
     Add(WatchArgs),
-    /// Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool).
+    /// Removes a watcher from a page, space or label (mirrors the
+    /// `confluence_watcher_remove` MCP tool).
     Remove(RemoveWatcherCommand),
 }
 
@@ -45,11 +49,20 @@ impl WatcherCommand {
     }
 }
 
-/// Shared arguments for the watcher subcommands.
+/// Shared arguments for the watcher subcommands: what is watched, and by whom.
 #[derive(Parser)]
+#[command(group(ArgGroup::new("target").required(true).args(["id", "space", "label"])))]
 pub struct WatchArgs {
-    /// Confluence page (content) ID.
-    pub id: String,
+    /// Confluence page (content) ID. Give this, `--space` or `--label`.
+    pub id: Option<String>,
+
+    /// Key of a space (e.g. `ENG`), instead of a page.
+    #[arg(long)]
+    pub space: Option<String>,
+
+    /// Name of a label, instead of a page.
+    #[arg(long)]
+    pub label: Option<String>,
 
     /// Atlassian `accountId` of the user. Defaults to the authenticated user.
     #[arg(long)]
@@ -57,21 +70,28 @@ pub struct WatchArgs {
 }
 
 impl WatchArgs {
+    /// The page, space or label these arguments name.
+    fn target(&self) -> Result<WatchTarget<'_>> {
+        WatchTarget::from_parts(
+            self.id.as_deref(),
+            self.space.as_deref(),
+            self.label.as_deref(),
+        )
+    }
+
     async fn run_status(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let status = api
-            .is_watching_content(&self.id, self.account_id.as_deref())
-            .await?;
+        let target = self.target()?;
+        let status = api.watch_status(target, self.account_id.as_deref()).await?;
         let who = self.account_id.as_deref().unwrap_or("you");
         println!(
-            "{who} {} watching page {}.",
+            "{who} {} watching {target}.",
             if status.watching {
                 "are/is"
             } else {
                 "are/is NOT"
             },
-            self.id
         );
         Ok(())
     }
@@ -79,20 +99,20 @@ impl WatchArgs {
     async fn run_add(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        api.add_content_watcher(&self.id, self.account_id.as_deref())
-            .await?;
+        let target = self.target()?;
+        api.add_watcher(target, self.account_id.as_deref()).await?;
         let who = self.account_id.as_deref().unwrap_or("you");
-        println!("Added watcher {who} to page {}.", self.id);
+        println!("Added watcher {who} to {target}.");
         Ok(())
     }
 }
 
-/// Removes a watcher from a Confluence page.
+/// Removes a watcher from a Confluence page, space or label.
 ///
 /// Prompts for confirmation unless `--force`.
 #[derive(Parser)]
 pub struct RemoveWatcherCommand {
-    /// The page and the user to stop watching it.
+    /// The page, space or label, and the user to stop watching it.
     #[command(flatten)]
     pub watch: WatchArgs,
 
@@ -122,13 +142,15 @@ impl RemoveWatcherCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let WatchArgs { id, account_id } = &self.watch;
-        path_segment("content ID", id)?;
-        let who = account_id.as_deref().unwrap_or("you");
+        let target = self.watch.target()?;
+        let (_, what, value) = target.endpoint();
+        path_segment(what, value)?;
+        let account_id = self.watch.account_id.as_deref();
+        let who = account_id.unwrap_or("you");
         let outcome = guard_destructive_with_io(
             &GuardOptions {
-                prompt: &format!("Remove watcher {who} from page {id}? [y/N] "),
-                dry_run_message: &format!("Would remove watcher {who} from page {id}."),
+                prompt: &format!("Remove watcher {who} from {target}? [y/N] "),
+                dry_run_message: &format!("Would remove watcher {who} from {target}."),
                 force: self.force,
                 dry_run: self.dry_run,
             },
@@ -136,9 +158,8 @@ impl RemoveWatcherCommand {
             writer,
         )?;
         if outcome == GuardOutcome::Proceed {
-            api.remove_content_watcher(id, account_id.as_deref())
-                .await?;
-            writeln!(writer, "Removed watcher {who} from page {id}.")?;
+            api.remove_watcher(target, account_id).await?;
+            writeln!(writer, "Removed watcher {who} from {target}.")?;
         }
         Ok(())
     }
@@ -149,13 +170,30 @@ impl RemoveWatcherCommand {
 mod tests {
     use super::*;
 
+    /// Arguments naming page 12345, watched by `account_id` (or you).
+    fn page_args(account_id: Option<&str>) -> WatchArgs {
+        WatchArgs {
+            id: Some("12345".to_string()),
+            space: None,
+            label: None,
+            account_id: account_id.map(str::to_string),
+        }
+    }
+
+    /// Arguments naming a space or a label instead of a page.
+    fn other_args(space: Option<&str>, label: Option<&str>) -> WatchArgs {
+        WatchArgs {
+            id: None,
+            space: space.map(str::to_string),
+            label: label.map(str::to_string),
+            account_id: None,
+        }
+    }
+
     #[test]
     fn watcher_command_status_variant() {
         let cmd = WatcherCommand {
-            command: WatcherSubcommands::Status(WatchArgs {
-                id: "12345".to_string(),
-                account_id: None,
-            }),
+            command: WatcherSubcommands::Status(page_args(None)),
         };
         assert!(matches!(cmd.command, WatcherSubcommands::Status(_)));
     }
@@ -163,20 +201,14 @@ mod tests {
     #[test]
     fn watcher_command_add_variant() {
         let cmd = WatcherCommand {
-            command: WatcherSubcommands::Add(WatchArgs {
-                id: "12345".to_string(),
-                account_id: Some("acc-1".to_string()),
-            }),
+            command: WatcherSubcommands::Add(page_args(Some("acc-1"))),
         };
         assert!(matches!(cmd.command, WatcherSubcommands::Add(_)));
     }
 
     fn remove_command(force: bool, dry_run: bool) -> RemoveWatcherCommand {
         RemoveWatcherCommand {
-            watch: WatchArgs {
-                id: "12345".to_string(),
-                account_id: None,
-            },
+            watch: page_args(None),
             force,
             dry_run,
         }
@@ -254,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn remove_rejects_an_invalid_page_id_before_asking() {
         let mut command = remove_command(false, true);
-        command.watch.id = "1/2".to_string();
+        command.watch.id = Some("1/2".to_string());
         let (result, out, requests) = run_remove(command, b"y\n").await;
         assert!(result
             .unwrap_err()
@@ -290,13 +322,7 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        WatchArgs {
-            id: "12345".to_string(),
-            account_id: None,
-        }
-        .run_status()
-        .await
-        .unwrap();
+        page_args(None).run_status().await.unwrap();
     }
 
     #[tokio::test]
@@ -314,13 +340,7 @@ mod tests {
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
-        WatchArgs {
-            id: "12345".to_string(),
-            account_id: Some("acc-1".to_string()),
-        }
-        .run_status()
-        .await
-        .unwrap();
+        page_args(Some("acc-1")).run_status().await.unwrap();
     }
 
     #[tokio::test]
@@ -331,10 +351,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         // Routed through the parent so the `Add` dispatch arm is covered too.
         WatcherCommand {
-            command: WatcherSubcommands::Add(WatchArgs {
-                id: "12345".to_string(),
-                account_id: Some("acc-1".to_string()),
-            }),
+            command: WatcherSubcommands::Add(page_args(Some("acc-1"))),
         }
         .execute()
         .await
@@ -354,5 +371,131 @@ mod tests {
         .execute()
         .await
         .unwrap();
+    }
+
+    // ── Spaces and labels ───────────────────────────────────────────
+
+    #[test]
+    fn watch_args_take_exactly_one_target() {
+        use clap::Parser;
+        let args = WatchArgs::try_parse_from(["status", "--space", "ENG"]).unwrap();
+        assert_eq!(args.target().unwrap(), WatchTarget::Space("ENG"));
+        let args = WatchArgs::try_parse_from(["status", "--label", "release-notes"]).unwrap();
+        assert_eq!(args.target().unwrap(), WatchTarget::Label("release-notes"));
+        let args = WatchArgs::try_parse_from(["status", "12345"]).unwrap();
+        assert_eq!(args.target().unwrap(), WatchTarget::Content("12345"));
+        for argv in [
+            &["status"][..],
+            &["status", "12345", "--space", "ENG"],
+            &["status", "--space", "ENG", "--label", "release-notes"],
+        ] {
+            assert!(WatchArgs::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn watch_args_without_a_target_are_refused() {
+        let err = other_args(None, None).target().unwrap_err().to_string();
+        assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_names_the_space_or_label_it_removes_from() {
+        let command = RemoveWatcherCommand {
+            watch: other_args(Some("ENG"), None),
+            force: false,
+            dry_run: false,
+        };
+        let (result, out, requests) = run_remove(command, b"y\n").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Remove watcher you from space ENG? [y/N] Removed watcher you from space ENG.\n"
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url.path(),
+            "/wiki/rest/api/user/watch/space/ENG"
+        );
+
+        let command = RemoveWatcherCommand {
+            watch: other_args(None, Some("release-notes")),
+            force: false,
+            dry_run: true,
+        };
+        let (result, out, requests) = run_remove(command, b"").await;
+        result.unwrap();
+        assert_eq!(out, "Would remove watcher you from label release-notes.\n");
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_without_a_target_fails_before_asking() {
+        let command = RemoveWatcherCommand {
+            watch: other_args(None, None),
+            force: true,
+            dry_run: false,
+        };
+        let (result, out, requests) = run_remove(command, b"y\n").await;
+        assert!(result.unwrap_err().to_string().contains("exactly one"));
+        assert_eq!(out, "");
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_rejects_an_invalid_space_key_before_asking() {
+        let command = RemoveWatcherCommand {
+            watch: other_args(Some("A/B"), None),
+            force: false,
+            dry_run: false,
+        };
+        let (result, out, requests) = run_remove(command, b"y\n").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid space key"));
+        assert_eq!(out, "");
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_and_add_execute_for_a_space_and_a_label() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/user/watch/space/ENG",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/user/watch/label/release-notes",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        other_args(Some("ENG"), None).run_status().await.unwrap();
+        other_args(None, Some("release-notes"))
+            .run_add()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_and_add_without_a_target_fail() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        assert!(other_args(None, None).run_status().await.is_err());
+        assert!(other_args(None, None).run_add().await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

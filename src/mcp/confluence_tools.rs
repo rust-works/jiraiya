@@ -29,7 +29,7 @@ use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
     ConfluenceContentType, ConfluenceSpacePage, CopiedPage, CrossSpaceMove, MovePosition,
-    NewFolder, PageStatus, PageSummaryPage, SearchExcerpt, PAGE_CONTENT_TYPE,
+    NewFolder, PageStatus, PageSummaryPage, SearchExcerpt, WatchTarget, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -353,25 +353,48 @@ pub struct ConfluenceCopyParams {
 }
 
 /// Parameters for the `confluence_watcher_{status,add}` tools.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceWatchParams {
-    /// Confluence page (content) ID.
-    pub content_id: String,
+    /// Confluence page (content) ID. Give this, `space` or `label`.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Key of a space (e.g. `ENG`), instead of a page.
+    #[serde(default)]
+    pub space: Option<String>,
+    /// Name of a label, instead of a page.
+    #[serde(default)]
+    pub label: Option<String>,
     /// Atlassian `accountId` of the user. Defaults to the authenticated user.
     #[serde(default)]
     pub account_id: Option<String>,
 }
 
+impl ConfluenceWatchParams {
+    /// The page, space or label these parameters name.
+    fn target(&self) -> Result<WatchTarget<'_>> {
+        WatchTarget::from_parts(
+            self.content_id.as_deref(),
+            self.space.as_deref(),
+            self.label.as_deref(),
+        )
+    }
+}
+
 /// Parameters for the `confluence_watcher_remove` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceWatcherRemoveParams {
-    /// Confluence page (content) ID.
-    pub content_id: String,
-    /// Atlassian `accountId` of the user. Defaults to the authenticated user.
-    #[serde(default)]
-    pub account_id: Option<String>,
+    /// The page, space or label, and the user to stop watching it.
+    #[serde(flatten)]
+    pub watch: ConfluenceWatchParams,
     /// Must be set to `true` — destructive guard.
     pub confirm: bool,
+}
+
+/// Parameters for the `confluence_space_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceSpaceGetParams {
+    /// Space key (e.g. `ENG`) or space ID (all digits).
+    pub space: String,
 }
 
 /// Parameters for the `confluence_restriction_get` tool.
@@ -2035,20 +2058,20 @@ pub async fn delete_attachment_result(
     to_yaml(&result)
 }
 
-/// Removes a page watcher and returns YAML `{watching: false}`. Refuses
-/// without an explicit `confirm`.
+/// Removes a watcher from a page, space or label and returns YAML
+/// `{watching: false}`. Refuses without an explicit `confirm`.
 pub async fn remove_watcher_result(
     api: &ConfluenceApi,
-    content_id: &str,
+    target: WatchTarget<'_>,
     account_id: Option<&str>,
     confirm: bool,
 ) -> Result<String> {
     if !confirm {
         anyhow::bail!(
-            "Refusing to remove a watcher from page {content_id}: pass `confirm: true` to authorise this destructive operation."
+            "Refusing to remove a watcher from {target}: pass `confirm: true` to authorise this destructive operation."
         );
     }
-    api.remove_content_watcher(content_id, account_id).await?;
+    api.remove_watcher(target, account_id).await?;
     to_yaml(&serde_json::json!({ "watching": false }))
 }
 
@@ -2519,13 +2542,14 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Tool: report whether a user watches a Confluence page.
+    /// Tool: report whether a user watches a Confluence page, space or label.
     #[tool(
-        description = "Report whether a user watches a Confluence page (`account_id` defaults \
-                       to the authenticated user). Returns YAML `{watching: bool}`. Mirrors \
-                       `jiraiya confluence watcher status`.",
+        description = "Report whether a user watches a Confluence page (`content_id`), space \
+                       (`space`, a key) or label (`label`, a name); give exactly one. \
+                       `account_id` defaults to the authenticated user. Returns YAML \
+                       `{watching: bool}`. Mirrors `jiraiya confluence watcher status`.",
         annotations(
-            title = "Check Confluence page watcher",
+            title = "Check Confluence watcher",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -2540,7 +2564,7 @@ impl JiraiyaServer {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
             let status = api
-                .is_watching_content(&params.content_id, params.account_id.as_deref())
+                .watch_status(params.target()?, params.account_id.as_deref())
                 .await?;
             to_yaml(&status)
         })
@@ -2549,13 +2573,15 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Tool: add a watcher to a Confluence page.
+    /// Tool: add a watcher to a Confluence page, space or label.
     #[tool(
-        description = "Add a watcher to a Confluence page (`account_id` defaults to the \
-                       authenticated user). Returns YAML `{watching: true}`. Mirrors \
+        description = "Add a watcher to a Confluence page (`content_id`), space (`space`, a \
+                       key; notifies of every new or changed page there) or label (`label`, a \
+                       name); give exactly one. `account_id` defaults to the authenticated \
+                       user. Returns YAML `{watching: true}`. Mirrors \
                        `jiraiya confluence watcher add`.",
         annotations(
-            title = "Add Confluence page watcher",
+            title = "Add Confluence watcher",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -2569,7 +2595,7 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            api.add_content_watcher(&params.content_id, params.account_id.as_deref())
+            api.add_watcher(params.target()?, params.account_id.as_deref())
                 .await?;
             to_yaml(&serde_json::json!({ "watching": true }))
         })
@@ -2578,13 +2604,15 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Tool: remove a watcher from a Confluence page.
+    /// Tool: remove a watcher from a Confluence page, space or label.
     #[tool(
-        description = "Remove a watcher from a Confluence page (`account_id` defaults to the \
-                       authenticated user). Requires `confirm: true`. Returns YAML \
-                       `{watching: false}`. Mirrors `jiraiya confluence watcher remove`.",
+        description = "Remove a watcher from a Confluence page (`content_id`), space \
+                       (`space`, a key) or label (`label`, a name); give exactly one. \
+                       `account_id` defaults to the authenticated user. Requires \
+                       `confirm: true`. Returns YAML `{watching: false}`. Mirrors \
+                       `jiraiya confluence watcher remove`.",
         annotations(
-            title = "Remove Confluence page watcher",
+            title = "Remove Confluence watcher",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = true,
@@ -2600,8 +2628,8 @@ impl JiraiyaServer {
             let api = ConfluenceApi::new(client);
             remove_watcher_result(
                 &api,
-                &params.content_id,
-                params.account_id.as_deref(),
+                params.watch.target()?,
+                params.watch.account_id.as_deref(),
                 params.confirm,
             )
             .await
@@ -3597,6 +3625,37 @@ impl JiraiyaServer {
             params.cursor.as_deref(),
             params.limit.unwrap_or(25),
         )
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Reads one Confluence space in detail.
+    #[tool(
+        description = "Read one Confluence space by key (e.g. \"ENG\") or ID (all digits): \
+                       `id`, `key`, `name`, `type`, `status`, `homepageId`, the plain-text \
+                       `description`, `labels`, `createdAt`, `authorId` (an account ID), and \
+                       `operations`, what the current user may do there as \
+                       `{operation, targetType}` pairs (e.g. `create` on `page` or \
+                       `attachment`, `administer` on `space`). Check it before creating \
+                       content in a space. Mirrors `jiraiya confluence space get`.",
+        annotations(
+            title = "Read Confluence space",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_space_get(
+        &self,
+        Parameters(params): Parameters<ConfluenceSpaceGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            to_yaml(&api.get_space(&params.space).await?)
+        })
         .await
         .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
@@ -11157,8 +11216,8 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_watcher_status(Parameters(ConfluenceWatchParams {
-                content_id: "12345".to_string(),
-                account_id: None,
+                content_id: Some("12345".to_string()),
+                ..ConfluenceWatchParams::default()
             }))
             .await
             .unwrap();
@@ -11173,8 +11232,9 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_watcher_add(Parameters(ConfluenceWatchParams {
-                content_id: "12345".to_string(),
+                content_id: Some("12345".to_string()),
                 account_id: Some("acc-1".to_string()),
+                ..ConfluenceWatchParams::default()
             }))
             .await
             .unwrap();
@@ -11189,13 +11249,191 @@ mod tests {
         let _env = EnvGuard::set(&srv.uri());
         let result = make_server()
             .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
-                content_id: "12345".to_string(),
-                account_id: None,
+                watch: ConfluenceWatchParams {
+                    content_id: Some("12345".to_string()),
+                    ..ConfluenceWatchParams::default()
+                },
                 confirm: true,
             }))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// A mock of the watch endpoint `path` for `method`, expected `times`.
+    fn target_watch_mock(method: &str, path: &str, times: u64) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method(method))
+            .and(wiremock::matchers::path(path))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watching": true})),
+            )
+            .expect(times)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_watcher_tools_watch_a_space_and_a_label() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let space = "/wiki/rest/api/user/watch/space/ENG";
+        let label = "/wiki/rest/api/user/watch/label/release-notes";
+        for method in ["GET", "POST", "DELETE"] {
+            target_watch_mock(method, space, 1).mount(&srv).await;
+            target_watch_mock(method, label, 1).mount(&srv).await;
+        }
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+        let targets = [
+            ConfluenceWatchParams {
+                space: Some("ENG".to_string()),
+                ..ConfluenceWatchParams::default()
+            },
+            ConfluenceWatchParams {
+                label: Some("release-notes".to_string()),
+                ..ConfluenceWatchParams::default()
+            },
+        ];
+        for params in targets {
+            let status = server
+                .confluence_watcher_status(Parameters(ConfluenceWatchParams {
+                    space: params.space.clone(),
+                    label: params.label.clone(),
+                    ..ConfluenceWatchParams::default()
+                }))
+                .await
+                .unwrap();
+            assert_eq!(result_text(&status), "---\nwatching: true");
+            let added = server
+                .confluence_watcher_add(Parameters(ConfluenceWatchParams {
+                    space: params.space.clone(),
+                    label: params.label.clone(),
+                    ..ConfluenceWatchParams::default()
+                }))
+                .await
+                .unwrap();
+            assert_eq!(result_text(&added), "---\nwatching: true");
+            let removed = server
+                .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                    watch: params,
+                    confirm: true,
+                }))
+                .await
+                .unwrap();
+            assert_eq!(result_text(&removed), "---\nwatching: false");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_watcher_tools_need_exactly_one_target() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&srv.uri());
+        let server = make_server();
+        let two = || ConfluenceWatchParams {
+            content_id: Some("12345".to_string()),
+            space: Some("ENG".to_string()),
+            ..ConfluenceWatchParams::default()
+        };
+        let errors = [
+            server
+                .confluence_watcher_status(Parameters(ConfluenceWatchParams::default()))
+                .await
+                .unwrap_err(),
+            server
+                .confluence_watcher_add(Parameters(two()))
+                .await
+                .unwrap_err(),
+            server
+                .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
+                    watch: two(),
+                    confirm: true,
+                }))
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(error.message.contains("exactly one"), "{}", error.message);
+        }
+        assert!(srv.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn confluence_watcher_remove_params_take_a_flat_object() {
+        let params: ConfluenceWatcherRemoveParams = serde_json::from_value(serde_json::json!({
+            "space": "ENG", "account_id": "acc-1", "confirm": true
+        }))
+        .unwrap();
+        assert_eq!(params.watch.space.as_deref(), Some("ENG"));
+        assert_eq!(params.watch.account_id.as_deref(), Some("acc-1"));
+        assert!(params.confirm);
+        let schema =
+            serde_json::to_value(schemars::schema_for!(ConfluenceWatcherRemoveParams)).unwrap();
+        for property in ["content_id", "space", "label", "account_id", "confirm"] {
+            assert!(
+                schema["properties"].get(property).is_some(),
+                "{property} missing from {schema}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_space_get_handler_returns_the_space() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
+            .and(wiremock::matchers::query_param(
+                "include-operations",
+                "true",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "123456", "key": "ENG", "name": "Engineering",
+                    "type": "global", "status": "current",
+                    "authorId": "acc-author-1",
+                    "labels": {"results": [], "meta": {"hasMore": false}},
+                    "operations": {
+                        "results": [{"operation": "create", "targetType": "page"}],
+                        "meta": {"hasMore": false}
+                    }
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_space_get(Parameters(ConfluenceSpaceGetParams {
+                space: "123456".to_string(),
+            }))
+            .await
+            .unwrap();
+        let text = result_text(&result);
+        assert!(text.contains("key: ENG"), "{text}");
+        assert!(text.contains("authorId: acc-author-1"), "{text}");
+        assert!(
+            text.contains("operations:\n  - operation: create\n    targetType: page"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_space_get_handler_maps_errors() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let error = make_server()
+            .confluence_space_get(Parameters(ConfluenceSpaceGetParams {
+                space: "123456".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("404"), "{}", error.message);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11561,8 +11799,10 @@ mod tests {
         }
         let error = make_server()
             .confluence_watcher_remove(Parameters(ConfluenceWatcherRemoveParams {
-                content_id: "12345".to_string(),
-                account_id: None,
+                watch: ConfluenceWatchParams {
+                    content_id: Some("12345".to_string()),
+                    ..ConfluenceWatchParams::default()
+                },
                 confirm: false,
             }))
             .await

@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ConfluenceSpacePage, PageSummaryPage};
+use crate::atlassian::confluence_types::{
+    ConfluenceSpaceDetails, ConfluenceSpaceOperation, ConfluenceSpacePage, PageSummaryPage,
+};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -21,6 +23,10 @@ pub struct SpaceCommand {
 pub enum SpaceSubcommands {
     /// Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool).
     List(ListCommand),
+    /// Shows one Confluence space with its description, labels and the
+    /// operations you may perform there (mirrors the `confluence_space_get`
+    /// MCP tool).
+    Get(GetCommand),
     /// Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool).
     Pages(PagesCommand),
 }
@@ -30,6 +36,7 @@ impl SpaceCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             SpaceSubcommands::List(cmd) => cmd.execute().await,
+            SpaceSubcommands::Get(cmd) => cmd.execute().await,
             SpaceSubcommands::Pages(cmd) => cmd.execute().await,
         }
     }
@@ -178,6 +185,97 @@ fn print_spaces(page: &ConfluenceSpacePage) {
         println!();
         println!("Next page: --cursor {cursor}");
     }
+}
+
+/// Shows one Confluence space in detail.
+#[derive(Parser)]
+pub struct GetCommand {
+    /// Space key (e.g. `ENG`) or space ID (all digits).
+    pub space: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl GetCommand {
+    /// Executes the get command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut out = std::io::stdout();
+        run_get(&api, &self.space, &self.output, &mut out).await
+    }
+}
+
+/// Fetches one space and writes it in the requested output format.
+async fn run_get(
+    api: &ConfluenceApi,
+    space: &str,
+    output: &OutputFormat,
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    let details = api.get_space(space).await?;
+    if output_as(&details, output)? {
+        return Ok(());
+    }
+    write_space_details(&details, out)
+}
+
+/// Writes a space as labelled lines, with its operations grouped by what
+/// they act on.
+fn write_space_details(d: &ConfluenceSpaceDetails, out: &mut dyn std::io::Write) -> Result<()> {
+    let s = &d.space;
+    let labels: Vec<&str> = d.labels.iter().map(|l| l.name.as_str()).collect();
+    let rows = [
+        ("ID", s.id.as_str()),
+        ("Key", s.key.as_str()),
+        ("Name", s.name.as_str()),
+        ("Type", s.type_.as_str()),
+        ("Status", s.status.as_str()),
+        ("Homepage", s.homepage_id.as_deref().unwrap_or("-")),
+        ("Created", d.created_at.as_deref().unwrap_or("-")),
+        ("Author", d.author_id.as_deref().unwrap_or("-")),
+    ];
+    for (name, value) in rows {
+        writeln!(out, "{:<13}{value}", format!("{name}:"))?;
+    }
+    let labels = if labels.is_empty() {
+        "-".to_string()
+    } else {
+        labels.join(", ")
+    };
+    writeln!(out, "{:<13}{labels}", "Labels:")?;
+    writeln!(
+        out,
+        "{:<13}{}",
+        "Description:",
+        d.description.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "Permitted operations:")?;
+    let groups = group_operations(&d.operations);
+    if groups.is_empty() {
+        writeln!(out, "  -")?;
+    }
+    let width = groups.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+    for (target, operations) in groups {
+        writeln!(out, "  {target:<width$}  {}", operations.join(", "))?;
+    }
+    Ok(())
+}
+
+/// Groups operations by target type, keeping the order Confluence gave both
+/// the targets and the operations in.
+fn group_operations(operations: &[ConfluenceSpaceOperation]) -> Vec<(&str, Vec<&str>)> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for op in operations {
+        let target = op.target_type.as_str();
+        match groups.iter_mut().find(|(t, _)| *t == target) {
+            Some((_, ops)) => ops.push(&op.operation),
+            None => groups.push((target, vec![&op.operation])),
+        }
+    }
+    groups
 }
 
 /// Enumerates pages within a Confluence space.
@@ -818,5 +916,187 @@ mod tests {
         let result = cmd.execute().await;
         clear_atlassian_env();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    // ── GetCommand ──────────────────────────────────────────────────
+
+    use crate::atlassian::confluence_types::ConfluenceLabel;
+
+    fn operation(operation: &str, target_type: &str) -> ConfluenceSpaceOperation {
+        ConfluenceSpaceOperation {
+            operation: operation.to_string(),
+            target_type: target_type.to_string(),
+        }
+    }
+
+    fn sample_details() -> ConfluenceSpaceDetails {
+        ConfluenceSpaceDetails {
+            space: sample_space("123456", "ENG", false),
+            description: Some("Team space".to_string()),
+            created_at: Some("2026-01-02T03:04:05.000Z".to_string()),
+            author_id: Some("acc-author-1".to_string()),
+            labels: vec![
+                ConfluenceLabel {
+                    id: "9".to_string(),
+                    name: "team".to_string(),
+                    prefix: "global".to_string(),
+                },
+                ConfluenceLabel {
+                    id: "10".to_string(),
+                    name: "docs".to_string(),
+                    prefix: "global".to_string(),
+                },
+            ],
+            operations: vec![
+                operation("read", "space"),
+                operation("create", "page"),
+                operation("administer", "space"),
+                operation("create", "attachment"),
+            ],
+        }
+    }
+
+    fn written(details: &ConfluenceSpaceDetails) -> String {
+        let mut out = Vec::new();
+        write_space_details(details, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn write_space_details_groups_operations_by_target() {
+        assert_eq!(
+            written(&sample_details()),
+            "ID:          123456\n\
+             Key:         ENG\n\
+             Name:        ENG space\n\
+             Type:        global\n\
+             Status:      current\n\
+             Homepage:    123456-home\n\
+             Created:     2026-01-02T03:04:05.000Z\n\
+             Author:      acc-author-1\n\
+             Labels:      team, docs\n\
+             Description: Team space\n\
+             Permitted operations:\n  \
+             space       read, administer\n  \
+             page        create\n  \
+             attachment  create\n"
+        );
+    }
+
+    #[test]
+    fn write_space_details_marks_what_is_missing() {
+        let mut details = sample_details();
+        details.space.homepage_id = None;
+        details.description = None;
+        details.created_at = None;
+        details.author_id = None;
+        details.labels.clear();
+        details.operations.clear();
+        let out = written(&details);
+        for line in [
+            "Homepage:    -\n",
+            "Created:     -\n",
+            "Author:      -\n",
+            "Labels:      -\n",
+            "Description: -\n",
+            "Permitted operations:\n  -\n",
+        ] {
+            assert!(out.contains(line), "{line:?} not in {out}");
+        }
+    }
+
+    /// Mounts a space read of space 123456 answering with one operation.
+    async fn mount_space(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/123456"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "123456", "key": "ENG", "name": "Engineering",
+                    "type": "global", "status": "current",
+                    "labels": {"results": [], "meta": {"hasMore": false}},
+                    "operations": {
+                        "results": [{"operation": "create", "targetType": "page"}],
+                        "meta": {"hasMore": false}
+                    }
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_get_writes_a_table_or_a_structured_format() {
+        let server = wiremock::MockServer::start().await;
+        mount_space(&server).await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let mut out = Vec::new();
+        run_get(&api, "123456", &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Key:         ENG\n"), "{out}");
+        assert!(out.contains("  page  create\n"), "{out}");
+
+        // Structured formats go to standard output, not `out`.
+        for format in [
+            OutputFormat::Json,
+            OutputFormat::Yaml,
+            OutputFormat::Yamls,
+            OutputFormat::Jsonl,
+        ] {
+            let mut out = Vec::new();
+            run_get(&api, "123456", &format, &mut out).await.unwrap();
+            assert!(out.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn run_get_propagates_api_error() {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let mut out = Vec::new();
+        let err = run_get(&api, "123456", &OutputFormat::Table, &mut out)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_command_execute_runs_through_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = wiremock::MockServer::start().await;
+        mount_space(&server).await;
+
+        set_atlassian_env(&server.uri());
+        let cmd = SpaceCommand {
+            command: SpaceSubcommands::Get(GetCommand {
+                space: "123456".to_string(),
+                output: OutputFormat::Table,
+            }),
+        };
+        let result = cmd.execute().await;
+        clear_atlassian_env();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn get_command_execute_propagates_create_client_error() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let cmd = GetCommand {
+            space: "ENG".to_string(),
+            output: OutputFormat::Yaml,
+        };
+        assert!(cmd.execute().await.is_err());
     }
 }
