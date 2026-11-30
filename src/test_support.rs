@@ -115,8 +115,8 @@ pub(crate) async fn mount_space_title_holders(
 }
 
 /// Mocks the reads a blog post's title check makes: the site's time zone is
-/// `UTC`, the profile names none, and the blog posts of space `space_id` that
-/// hold the title are `holders` (each with its `_links.webui`).
+/// `UTC`, and the blog posts of space `space_id` that hold the title are
+/// `holders` (each with its `_links.webui`).
 pub(crate) async fn mount_blog_title_lookup(
     server: &wiremock::MockServer,
     space_id: &str,

@@ -27,7 +27,6 @@ use crate::atlassian::confluence_task::{
 use crate::atlassian::confluence_types::{
     check_page_title,
     parse_version_date,
-    AtlassianUserTimeZone,
     BlogPostSummary,
     BlogPostSummaryPage,
     ChildPage,
@@ -1124,20 +1123,13 @@ impl ConfluenceApi {
 
     /// The date a blog post published at `now` would carry, or why it cannot
     /// be told (see [`blog_date::publication_date`]). Confluence dates it in
-    /// the site's time zone; the user's zone, when their profile names one,
-    /// must give the same date, and one not known here leaves it untold.
+    /// the site's time zone, whatever the user's own zone.
     async fn new_blog_post_date(&self, now: jiff::Timestamp) -> Result<jiff::civil::Date, String> {
         let site = self
             .site_time_zone()
             .await
             .map_err(|err| format!("the site's time zone could not be read ({err:#})"))?;
-        let mut zones = vec![("the site's time zone", site)];
-        zones.extend(
-            self.user_time_zone()
-                .await?
-                .map(|zone| ("your time zone", zone)),
-        );
-        blog_date::publication_date(now, &zones)
+        blog_date::publication_date(now, "the site's time zone", &site)
     }
 
     /// The site's default time zone, from its system information.
@@ -1162,43 +1154,6 @@ impl ConfluenceApi {
             .context("Confluence named no default time zone")?;
         jiff::tz::TimeZone::get(name.trim())
             .with_context(|| format!("the time zone {name:?} is not known here"))
-    }
-
-    /// The user's time zone, when their profile names one, read from the
-    /// platform's user profile. A profile that names none, or cannot be
-    /// read, gives `None`. A zone not known here is an error saying so:
-    /// Confluence may date a post in the user's zone, so a date found without
-    /// it may be wrong.
-    async fn user_time_zone(&self) -> Result<Option<jiff::tz::TimeZone>, String> {
-        let url = format!("{}/rest/api/3/myself", self.client.instance_url());
-        let read = async {
-            let response = self.client.get_json(&url).await?;
-            let user: AtlassianUserTimeZone = AtlassianClient::parse_json(
-                AtlassianClient::ensure_success(response).await?,
-                "Failed to parse the user profile",
-            )
-            .await?;
-            user.time_zone
-                .filter(|name| !name.trim().is_empty())
-                .context("The user profile names no time zone")
-        };
-        let name = match read.await {
-            Ok(name) => name,
-            Err(err) => {
-                debug!(error = %err, "The user's time zone is not known");
-                return Ok(None);
-            }
-        };
-        match jiff::tz::TimeZone::get(name.trim()) {
-            Ok(zone) => Ok(Some(zone)),
-            Err(err) => {
-                debug!(error = %err, name, "The user's time zone is not known here");
-                Err(format!(
-                    "your profile's time zone {name:?} is not known here, so the date Confluence \
-                     gives the post is not known"
-                ))
-            }
-        }
     }
 
     /// The current blog post of space `space_id`, other than `except`,
@@ -8420,7 +8375,6 @@ mod tests {
             [
                 "GET /wiki/api/v2/spaces?limit=1&keys=ENG",
                 "GET /wiki/rest/api/settings/systemInfo",
-                "GET /rest/api/3/myself",
                 "GET /wiki/api/v2/spaces/98765/blogposts?title=Taken&status=current&limit=250",
             ]
         );
@@ -8461,49 +8415,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_new_content_dates_a_blog_post_in_the_sites_and_the_users_zones() {
+    async fn check_new_content_dates_a_blog_post_in_the_sites_zone() {
         let (server, api) = mock_api().await;
         crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
-        crate::test_support::mount_blog_title_lookup(
-            &server,
-            "98765",
-            serde_json::json!([crate::test_support::dated_blog_post(
-                "555",
-                "T",
-                "2026/11/25"
-            )]),
-        )
-        .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/settings/systemInfo",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"timeZone": "Australia/Sydney"})),
+                    .set_body_json(serde_json::json!({"defaultTimeZone": "Australia/Sydney"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/spaces/98765/blogposts",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        crate::test_support::dated_blog_post("555", "T", "2026/11/25"),
+                        crate::test_support::dated_blog_post("556", "T", "2026/11/26"),
+                    ]
+                })),
             )
             .mount(&server)
             .await;
 
-        // 03:00 UTC is 14:00 in Sydney: the same date in both zones.
+        // 03:00 UTC is 14:00 in Sydney: the same date in UTC.
         {
             let _now = blog_date::fix_now("2026-11-25T03:00:00Z".parse().unwrap());
             let error = check_new_blog_post(&api, "T").await.unwrap_err();
-            assert!(error.to_string().contains("on 2026-11-25"), "{error}");
+            assert!(error.to_string().contains("blog post 555"), "{error}");
         }
-        // 20:00 UTC is the next morning in Sydney: the date is not known.
-        let _now = blog_date::fix_now("2026-11-25T20:00:00Z".parse().unwrap());
+        // 20:00 UTC is the next morning in Sydney: the site's date, not UTC's.
+        {
+            let _now = blog_date::fix_now("2026-11-25T20:00:00Z".parse().unwrap());
+            let error = check_new_blog_post(&api, "T").await.unwrap_err();
+            assert!(error.to_string().contains("blog post 556"), "{error}");
+        }
+        // 13:02 UTC is just after midnight in Sydney: the date is not known.
+        let _now = blog_date::fix_now("2026-11-25T13:02:00Z".parse().unwrap());
         let unchecked = check_new_blog_post(&api, "T")
             .await
             .unwrap()
             .unchecked
             .unwrap();
-        assert!(
-            unchecked.starts_with(
-                "the title was not checked against the blog posts of space ENG: it is 2026-11-25 \
-                 in UTC but 2026-11-26 in Australia/Sydney"
-            ),
-            "{unchecked}"
+        assert_eq!(
+            unchecked,
+            "the title was not checked against the blog posts of space ENG: it is within 5 \
+             minutes of midnight in Australia/Sydney, so the date Confluence gives the post is \
+             not known. Confluence refuses a title another blog post of the same date holds"
         );
-        assert!(unchecked.ends_with("another blog post of the same date holds"));
+        assert!(
+            !requested(&server)
+                .await
+                .iter()
+                .any(|r| r.contains("/rest/api/3/myself")),
+            "the user's profile was read"
+        );
     }
 
     #[tokio::test]
@@ -8548,73 +8519,6 @@ mod tests {
                 "the blog posts were looked up"
             );
         }
-    }
-
-    /// A server whose space ENG holds blog post 555, titled "T" and published
-    /// on 2026-11-30, and whose profile read answers `status` with `profile`.
-    async fn server_with_profile(
-        status: u16,
-        profile: serde_json::Value,
-    ) -> (wiremock::MockServer, ConfluenceApi) {
-        let (server, api) = mock_api().await;
-        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
-        crate::test_support::mount_blog_title_lookup(
-            &server,
-            "98765",
-            serde_json::json!([crate::test_support::dated_blog_post(
-                "555",
-                "T",
-                "2026/11/30"
-            )]),
-        )
-        .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/myself"))
-            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(profile))
-            .mount(&server)
-            .await;
-        (server, api)
-    }
-
-    #[tokio::test]
-    async fn check_new_content_dates_a_blog_post_in_the_sites_zone_without_the_users() {
-        let _now = noon();
-        for (status, profile) in [
-            (200, serde_json::json!({})),
-            (200, serde_json::json!({"timeZone": null})),
-            (200, serde_json::json!({"timeZone": " "})),
-            (404, serde_json::json!({})),
-        ] {
-            let (_server, api) = server_with_profile(status, profile).await;
-            let error = check_new_blog_post(&api, "T").await.unwrap_err();
-            assert!(error.to_string().contains("blog post 555"), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn check_new_content_does_not_check_a_title_in_a_user_zone_it_does_not_know() {
-        let _now = noon();
-        let (server, api) =
-            server_with_profile(200, serde_json::json!({"timeZone": "Mars/Olympus"})).await;
-        let unchecked = check_new_blog_post(&api, "T")
-            .await
-            .unwrap()
-            .unchecked
-            .unwrap();
-        assert_eq!(
-            unchecked,
-            "the title was not checked against the blog posts of space ENG: your profile's \
-             time zone \"Mars/Olympus\" is not known here, so the date Confluence gives the \
-             post is not known. Confluence refuses a title another blog post of the same date \
-             holds"
-        );
-        assert!(
-            !requested(&server)
-                .await
-                .iter()
-                .any(|r| r.contains("blogposts")),
-            "the blog posts were looked up"
-        );
     }
 
     #[tokio::test]
