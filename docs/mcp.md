@@ -444,6 +444,29 @@ repeats a change that was submitted.
 group (they do not exist, or the caller cannot transition them), and
 `jira_move` refuses a subtask type without a `parent`.
 
+### Warnings
+
+When a tool call loses part of what it was given, it says so in its result.
+What a JFM conversion drops (an image's title, the address of an image inside a
+link, and the others listed under
+[conversion warnings](specs/jfm.md#conversion-warnings)), and what Confluence
+will change in a create's or comment's links (a link's title, an `href` it
+stores as `#`; see [Links](specs/jfm.md#links)), come back as one more text
+content block after the tool's own output, which is left as it is:
+
+```yaml
+warnings:
+- "An image has no title in ADF, so \"img title\" is dropped from the image https://example.com/a.png"
+```
+
+Each warning is a double-quoted string. A result without warnings has no such
+block. When the call fails, the same `warnings:` list ends the error message.
+Dry runs report them too.
+
+Some tools also start their text with `warning:` lines of their own: a create
+whose frontmatter an argument overrides, a write that leaves part of a
+document out, and a dry run that could not read the site.
+
 ### Response size cap
 
 Every tool except `jira_read`, `confluence_read` and `atlassian_convert` caps

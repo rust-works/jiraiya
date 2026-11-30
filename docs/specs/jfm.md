@@ -505,7 +505,7 @@ ADF v1.
 > mention is not, and a hard break inside bold text carries no mark.
 > Confluence drops these marks when it saves the page and Jira refuses the
 > whole document, so nothing that would be stored is lost; a link left off
-> such a node is logged as a warning. A node read as
+> such a node gives a [warning](#conversion-warnings). A node read as
 > `:adf-unsupported[]` keeps its own marks unchanged; one that carries a mark
 > it does not take fails validation (`'strong' mark is not permitted on
 > 'mention'`).
@@ -563,6 +563,29 @@ references as written, and replaces an `href` it cannot keep (such as `tel:`
 or `javascript:` links, or a bare path with a space) with `#`; Jira stores any
 `href` as written.
 
+A page write, a create and a comment on Confluence warn, naming the link's text,
+when an `href` is one Confluence replaces with `#`, and still send it as
+written, so a page as Confluence stored it writes back. These are, as observed
+on Confluence Cloud:
+
+- an empty `href`, or one holding a line break, a tab or another control
+  character, or `<`, `>`, `|` or a backtick;
+- a scheme other than `http`, `https`, `mailto`, `ftp`, `ftps`, `file`, `news`,
+  `nntp`, `irc`, `smb`, `ssh`, `git`, `svn`, `feed`, `itms`, `skype`, `notes`,
+  `facetime`, `urn` and `mvn` (so `tel:`, `javascript:`, `data:`, `sftp:` and
+  `ws:` among others), or nothing after the scheme (`mailto:`);
+- an `http`, `https`, `ftp` or `ftps` URL without `//` and a host, or whose
+  host is an IP address in brackets (`http://[::1]/`) or starts with `-`, `_`
+  or `.`;
+- an absolute URL with a backslash;
+- a relative path, query or fragment with whitespace (`a b`, `#a b`) or a
+  parenthesis (`a(b)`). An absolute URL may hold either, and a relative one
+  `%20`, `%28` and `%29`.
+
+A bare `#` becomes the page's own address, and is not reported. An `href` with
+a control character other than a line break or a tab makes Confluence refuse
+the whole page.
+
 A link cannot hold another link. As in CommonMark, the inner one is the link and
 the outer brackets and destination are text: `[a [b](https://example.com/in) c](https://example.com/out)`
 is the text `[a `, `b` linked to `https://example.com/in`, and
@@ -588,8 +611,8 @@ their own use, are not carried.
 
 Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
 text with one of these is written as JSON, including a title written as
-`[text](url "title")`. Confluence discards a link's title, and a page write
-whose document has one warns that it will not be stored.
+`[text](url "title")`. Confluence discards a link's title, and a page write,
+create or comment whose body has one warns that it will not be stored.
 
 ### Unsupported Node Handling
 
@@ -977,6 +1000,22 @@ table (a line starting `|` with a separator row such as `|---|` under it), or th
 opening line of `:::panel`, `:::expand`, `:::nested-expand`, `:::layout`,
 `:::decisions`, `:::table` or `:::extension`. A line indented two spaces after a
 hard break is still the paragraph's text.
+
+### Conversion warnings
+
+What the conversion drops is reported as a warning, which does not stop the
+conversion:
+
+- an image's title (`![alt](url "title")`), which ADF has no place for;
+- the address of an image inside a link, which keeps only its alt text;
+- a link on an inline node that cannot carry one, such as a mention;
+- a `:::tr` row with no cells, which Confluence refuses.
+
+The CLI prints each on stderr as a `warning: …` line, and the MCP tools return
+them with their result (see [Warnings](../mcp.md#warnings)), so that a caller
+that cannot see the server's stderr still learns what was lost. This includes
+dry runs and `atlassian_convert`. The warnings of a Confluence write about link
+titles and `href`s (see [Links](#links)) are given the same way.
 
 An image, or a linked image, is a block when its line holds nothing but it and
 its `{attrs}`. A line with other text beside the image is a paragraph, in which the
