@@ -1015,7 +1015,9 @@ mod tests {
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/3/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/sprint/3/issue",
+            ))
             .and(wiremock::matchers::query_param(
                 "fields",
                 "summary,status,issuetype,assignee,priority,labels,duedate",
@@ -1052,7 +1054,9 @@ mod tests {
     async fn run_sprint_issues_success() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/sprint/10/issue",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "issues": [],

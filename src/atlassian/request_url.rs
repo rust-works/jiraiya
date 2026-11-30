@@ -540,10 +540,28 @@ mod builder_tests {
         );
         sends!(
             s,
-            c.delete_project_version(RAW, Some(RAW), Some(RAW)),
+            c.delete_project_version(RAW, None, None, &[]),
+            format!("POST /rest/api/3/version/{ENC}/removeAndSwap")
+        );
+        // A personal access token (Server or Data Center) keeps the query form.
+        let pat = AtlassianClient::with_auth(
+            &s.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        sends!(
+            s,
+            pat.delete_project_version(RAW, Some(RAW), Some(RAW), &[]),
             format!(
                 "DELETE /rest/api/3/version/{ENC}?moveFixIssuesTo={ENC}&moveAffectedIssuesTo={ENC}"
             )
+        );
+        sends!(
+            s,
+            c.get_version_unresolved_count(RAW),
+            format!("GET /rest/api/3/version/{ENC}/unresolvedIssueCount")
         );
         sends!(
             s,
@@ -607,7 +625,10 @@ mod builder_tests {
                 bad,
                 c.update_project_version(bad, Some("n"), None, None, None, None, None)
             );
-            rejects!(s, bad, c.delete_project_version(bad, None, None));
+            rejects!(s, bad, c.delete_project_version(bad, None, None, &[]));
+            rejects!(s, bad, c.get_project_version_details(bad));
+            rejects!(s, bad, c.get_version_unresolved_count(bad));
+            rejects!(s, bad, c.release_project_version(bad, None, false));
             rejects!(s, bad, c.get_project_components(bad));
             rejects!(s, bad, c.update_component(bad, Some("n"), None));
             rejects!(s, bad, c.delete_component(bad, None));

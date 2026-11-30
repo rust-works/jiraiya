@@ -1,14 +1,17 @@
 //! CLI commands for JIRA project versions (release versions).
 
+use std::io::Write;
+
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::JiraProjectVersionList;
+use crate::atlassian::jira_types::{JiraProjectVersionList, JiraVersionDetails};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
 
 /// Manages JIRA project versions (release versions).
 #[derive(Parser)]
@@ -23,12 +26,24 @@ pub struct VersionCommand {
 pub enum VersionSubcommands {
     /// Lists versions for a project (mirrors the `jira_version_list` MCP tool).
     List(ListCommand),
+    /// Shows a version and how many issues it holds (mirrors the
+    /// `jira_version_get` MCP tool).
+    Show(ShowCommand),
     /// Creates a new project version (mirrors the `jira_version_create` MCP tool).
     Create(CreateCommand),
+    /// Changes a version's name, description or dates (mirrors the
+    /// `jira_version_edit` MCP tool).
+    Edit(EditCommand),
     /// Marks a version as released (mirrors the `jira_version_release` MCP tool).
     Release(ReleaseCommand),
+    /// Marks a released version as unreleased (mirrors the
+    /// `jira_version_unrelease` MCP tool).
+    Unrelease(UnreleaseCommand),
     /// Archives a version (mirrors the `jira_version_archive` MCP tool).
     Archive(ArchiveCommand),
+    /// Restores an archived version (mirrors the `jira_version_unarchive` MCP
+    /// tool).
+    Unarchive(UnarchiveCommand),
     /// Renames a version (mirrors the `jira_version_rename` MCP tool).
     Rename(RenameCommand),
     /// Deletes a version (mirrors the `jira_version_delete` MCP tool).
@@ -40,9 +55,13 @@ impl VersionCommand {
     pub async fn execute(self) -> Result<()> {
         match self.command {
             VersionSubcommands::List(cmd) => cmd.execute().await,
+            VersionSubcommands::Show(cmd) => cmd.execute().await,
             VersionSubcommands::Create(cmd) => cmd.execute().await,
+            VersionSubcommands::Edit(cmd) => cmd.execute().await,
             VersionSubcommands::Release(cmd) => cmd.execute().await,
+            VersionSubcommands::Unrelease(cmd) => cmd.execute().await,
             VersionSubcommands::Archive(cmd) => cmd.execute().await,
+            VersionSubcommands::Unarchive(cmd) => cmd.execute().await,
             VersionSubcommands::Rename(cmd) => cmd.execute().await,
             VersionSubcommands::Delete(cmd) => cmd.execute().await,
         }
@@ -55,9 +74,13 @@ impl VersionCommand {
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         match self.command {
             VersionSubcommands::List(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::Show(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Create(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::Edit(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Release(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::Unrelease(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Archive(cmd) => cmd.execute_with(client).await,
+            VersionSubcommands::Unarchive(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Rename(cmd) => cmd.execute_with(client).await,
             VersionSubcommands::Delete(cmd) => cmd.execute_with(client).await,
         }
@@ -110,6 +133,37 @@ impl ListCommand {
             tri_state(self.released, self.unreleased),
             tri_state(self.archived, self.unarchived),
             &self.output,
+        )
+        .await
+    }
+}
+
+/// Shows one version with its issue counts: fixed in, affected, held in
+/// version custom fields, and unresolved.
+#[derive(Parser)]
+pub struct ShowCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl ShowCommand {
+    /// Fetches and displays the version.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        run_show_version(
+            &client,
+            &self.version_id,
+            &self.output,
+            &mut std::io::stdout(),
         )
         .await
     }
@@ -171,7 +225,64 @@ impl CreateCommand {
     }
 }
 
+/// Changes a version's name, description, start date or release date,
+/// leaving the rest as they are.
+#[derive(Parser)]
+#[command(group(
+    ArgGroup::new("changes")
+        .required(true)
+        .multiple(true)
+        .args(["name", "description", "start_date", "release_date"])
+))]
+pub struct EditCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+
+    /// New version name.
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// New description.
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// New start date (ISO 8601, "YYYY-MM-DD").
+    #[arg(long)]
+    pub start_date: Option<String>,
+
+    /// New release date (ISO 8601, "YYYY-MM-DD").
+    #[arg(long)]
+    pub release_date: Option<String>,
+}
+
+impl EditCommand {
+    /// Edits the version.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        client
+            .update_project_version(
+                &self.version_id,
+                self.name.as_deref(),
+                self.description.as_deref(),
+                None,
+                self.release_date.as_deref(),
+                None,
+                self.start_date.as_deref(),
+            )
+            .await?;
+        println!("Updated version {}.", self.version_id);
+        Ok(())
+    }
+}
+
 /// Marks a project version as released.
+///
+/// Counts the version's unresolved issues first, and warns when any remain.
 #[derive(Parser)]
 pub struct ReleaseCommand {
     /// Version ID (from `version list`).
@@ -180,6 +291,11 @@ pub struct ReleaseCommand {
     /// Release date (ISO 8601, "YYYY-MM-DD"). Defaults to leaving it unset.
     #[arg(long)]
     pub release_date: Option<String>,
+
+    /// Refuse to release, changing nothing, while any of the version's issues
+    /// are unresolved (or when they cannot be counted).
+    #[arg(long)]
+    pub require_resolved: bool,
 }
 
 impl ReleaseCommand {
@@ -191,18 +307,38 @@ impl ReleaseCommand {
     /// Runs against an injected client result (issue #950 DI seam).
     async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
         let (client, _instance_url) = client?;
+        run_release_version(
+            &client,
+            &self.version_id,
+            self.release_date.as_deref(),
+            self.require_resolved,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .await
+    }
+}
+
+/// Marks a released project version as unreleased.
+#[derive(Parser)]
+pub struct UnreleaseCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+}
+
+impl UnreleaseCommand {
+    /// Unreleases the version.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
         client
-            .update_project_version(
-                &self.version_id,
-                None,
-                None,
-                Some(true),
-                self.release_date.as_deref(),
-                None,
-                None,
-            )
+            .update_project_version(&self.version_id, None, None, Some(false), None, None, None)
             .await?;
-        println!("Released version {}.", self.version_id);
+        println!("Unreleased version {}.", self.version_id);
         Ok(())
     }
 }
@@ -227,6 +363,30 @@ impl ArchiveCommand {
             .update_project_version(&self.version_id, None, None, None, None, Some(true), None)
             .await?;
         println!("Archived version {}.", self.version_id);
+        Ok(())
+    }
+}
+
+/// Restores an archived project version.
+#[derive(Parser)]
+pub struct UnarchiveCommand {
+    /// Version ID (from `version list`).
+    pub version_id: String,
+}
+
+impl UnarchiveCommand {
+    /// Unarchives the version.
+    pub async fn execute(self) -> Result<()> {
+        self.execute_with(create_client()).await
+    }
+
+    /// Runs against an injected client result (issue #950 DI seam).
+    async fn execute_with(self, client: Result<(AtlassianClient, String)>) -> Result<()> {
+        let (client, _instance_url) = client?;
+        client
+            .update_project_version(&self.version_id, None, None, None, None, Some(false), None)
+            .await?;
+        println!("Unarchived version {}.", self.version_id);
         Ok(())
     }
 }
@@ -285,6 +445,12 @@ pub struct DeleteCommand {
     /// before deleting.
     #[arg(long)]
     pub move_affected_issues_to: Option<String>,
+
+    /// Reassign a version-picker custom field that holds the version, as
+    /// `FIELD=VERSION` (`customfield_10010=10001`). Repeat for more fields.
+    /// Jira Cloud only.
+    #[arg(long = "move-custom-field", value_name = "FIELD=VERSION", value_parser = parse_field_move)]
+    pub move_custom_fields: Vec<(String, String)>,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -345,11 +511,25 @@ impl DeleteCommand {
                 &self.version_id,
                 self.move_fix_issues_to.as_deref(),
                 self.move_affected_issues_to.as_deref(),
+                &self.move_custom_fields,
             )
             .await?;
         writeln!(writer, "Deleted version {}.", self.version_id)?;
 
         Ok(())
+    }
+}
+
+/// Parses a `--move-custom-field` value, `FIELD=VERSION`, into its two
+/// trimmed halves. The client checks that both are IDs.
+fn parse_field_move(value: &str) -> std::result::Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((field, version)) if !field.trim().is_empty() && !version.trim().is_empty() => {
+            Ok((field.trim().to_string(), version.trim().to_string()))
+        }
+        _ => Err(format!(
+            "expected FIELD=VERSION, such as customfield_10010=10001; got {value:?}"
+        )),
     }
 }
 
@@ -381,6 +561,40 @@ async fn run_list_versions(
     Ok(())
 }
 
+/// Fetches one version with its issue counts and writes it to `out`.
+async fn run_show_version(
+    client: &AtlassianClient,
+    version_id: &str,
+    output: &OutputFormat,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let details = client.get_project_version_details(version_id).await?;
+    if write_output(&details, output, out)? {
+        return Ok(());
+    }
+    write_version_details(&details, out)
+}
+
+/// Releases a version, writing the confirmation to `out` and any warning
+/// about unresolved issues to `err`.
+async fn run_release_version(
+    client: &AtlassianClient,
+    version_id: &str,
+    release_date: Option<&str>,
+    require_resolved: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> Result<()> {
+    let outcome = client
+        .release_project_version(version_id, release_date, require_resolved)
+        .await?;
+    writeln!(out, "Released version {version_id}.")?;
+    if let Some(warning) = outcome.warning {
+        writeln!(err, "Warning: {warning}")?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_create_version(
     client: &AtlassianClient,
@@ -404,6 +618,46 @@ async fn run_create_version(
         )
         .await?;
     println!("Created version {} (id: {}).", version.name, version.id);
+    Ok(())
+}
+
+/// Writes one version and its issue counts as labelled lines.
+fn write_version_details(details: &JiraVersionDetails, out: &mut dyn Write) -> Result<()> {
+    let counts = &details.issue_counts;
+    writeln!(out, "Version {}: {}", details.id, details.name)?;
+    if let Some(description) = details.description.as_deref().filter(|d| !d.is_empty()) {
+        writeln!(out, "Description: {description}")?;
+    }
+    writeln!(out, "Released:    {}", yes_no(details.released))?;
+    writeln!(out, "Archived:    {}", yes_no(details.archived))?;
+    if let Some(overdue) = details.overdue {
+        writeln!(out, "Overdue:     {}", yes_no(overdue))?;
+    }
+    writeln!(
+        out,
+        "Start:       {}",
+        format_date(details.start_date.as_deref())
+    )?;
+    writeln!(
+        out,
+        "Release:     {}",
+        format_date(details.release_date.as_deref())
+    )?;
+    writeln!(
+        out,
+        "Issues:      {} ({} unresolved)",
+        counts.issues, counts.unresolved
+    )?;
+    writeln!(out, "Fixed in:    {}", counts.fixed)?;
+    writeln!(out, "Affected:    {}", counts.affected)?;
+    writeln!(out, "In custom fields: {}", counts.in_custom_fields)?;
+    for field in &counts.custom_fields {
+        writeln!(
+            out,
+            "  {} ({}): {}",
+            field.field_name, field.field_id, field.issues
+        )?;
+    }
     Ok(())
 }
 
@@ -617,6 +871,7 @@ mod tests {
             command: VersionSubcommands::Release(ReleaseCommand {
                 version_id: "100".to_string(),
                 release_date: None,
+                require_resolved: false,
             }),
         };
         assert!(matches!(cmd.command, VersionSubcommands::Release(_)));
@@ -651,6 +906,7 @@ mod tests {
                 version_id: "100".to_string(),
                 move_fix_issues_to: None,
                 move_affected_issues_to: None,
+                move_custom_fields: Vec::new(),
                 force: false,
                 dry_run: false,
             }),
@@ -952,6 +1208,7 @@ mod tests {
             command: VersionSubcommands::Release(ReleaseCommand {
                 version_id: "100".to_string(),
                 release_date: Some("2026-04-16".to_string()),
+                require_resolved: false,
             }),
         };
         let client = create_client_from(mock_credentials(&server.uri()));
@@ -1006,6 +1263,7 @@ mod tests {
             command: VersionSubcommands::Release(ReleaseCommand {
                 version_id: "10000".to_string(),
                 release_date: Some("2026-06-01".to_string()),
+                require_resolved: false,
             }),
         }
         .execute()
@@ -1051,8 +1309,10 @@ mod tests {
     async fn version_command_execute_delete_drives_create_client() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -1063,6 +1323,7 @@ mod tests {
                 version_id: "10000".to_string(),
                 move_fix_issues_to: None,
                 move_affected_issues_to: None,
+                move_custom_fields: Vec::new(),
                 force: true,
                 dry_run: false,
             }),
@@ -1077,8 +1338,10 @@ mod tests {
     #[tokio::test]
     async fn delete_version_force_calls_delete() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/100"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/100/removeAndSwap",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -1089,6 +1352,7 @@ mod tests {
             version_id: "100".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
             force: true,
             dry_run: false,
         };
@@ -1109,6 +1373,7 @@ mod tests {
             version_id: "100".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
             force: false,
             dry_run: true,
         };
@@ -1141,8 +1406,10 @@ mod tests {
     #[tokio::test]
     async fn version_command_execute_with_delete_dispatches() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -1151,6 +1418,7 @@ mod tests {
                 version_id: "10000".to_string(),
                 move_fix_issues_to: None,
                 move_affected_issues_to: None,
+                move_custom_fields: Vec::new(),
                 force: true,
                 dry_run: false,
             }),
@@ -1163,8 +1431,10 @@ mod tests {
     #[tokio::test]
     async fn delete_version_prompt_yes_calls_delete() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
@@ -1175,6 +1445,7 @@ mod tests {
             version_id: "10000".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
             force: false,
             dry_run: false,
         };
@@ -1198,6 +1469,7 @@ mod tests {
             version_id: "10000".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
             force: false,
             dry_run: true,
         };
@@ -1217,6 +1489,7 @@ mod tests {
             version_id: "100".to_string(),
             move_fix_issues_to: None,
             move_affected_issues_to: None,
+            move_custom_fields: Vec::new(),
             force: false,
             dry_run: false,
         };
@@ -1228,5 +1501,362 @@ mod tests {
         assert!(!String::from_utf8(output)
             .unwrap()
             .contains("Deleted version"));
+    }
+
+    // ── show / edit / unrelease / unarchive (#163) ─────────────────
+
+    async fn mount_version_details(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "10000", "name": "1.0", "description": "First",
+                    "released": false, "archived": false, "overdue": false,
+                    "startDate": "2027-01-01"
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/relatedIssueCounts",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuesFixedCount": 4, "issuesAffectedCount": 1,
+                    "issueCountWithCustomFieldsShowingVersion": 2,
+                    "customFieldUsage": [{
+                        "customFieldId": 10010, "fieldName": "Target release",
+                        "issueCountWithVersionInCustomField": 2
+                    }]
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/unresolvedIssueCount",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"issuesCount": 4, "issuesUnresolvedCount": 1}),
+                ),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_show_version_writes_the_counts_as_labelled_lines() {
+        let server = wiremock::MockServer::start().await;
+        mount_version_details(&server).await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_show_version(&client, "10000", &OutputFormat::Table, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Version 10000: 1.0\n\
+             Description: First\n\
+             Released:    no\n\
+             Archived:    no\n\
+             Overdue:     no\n\
+             Start:       2027-01-01\n\
+             Release:     -\n\
+             Issues:      4 (1 unresolved)\n\
+             Fixed in:    4\n\
+             Affected:    1\n\
+             In custom fields: 2\n\
+             \x20 Target release (customfield_10010): 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_show_version_writes_json() {
+        let server = wiremock::MockServer::start().await;
+        mount_version_details(&server).await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_show_version(&client, "10000", &OutputFormat::Json, &mut out)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["issue_counts"]["unresolved"], 1);
+        assert_eq!(
+            json["issue_counts"]["custom_fields"][0]["field_id"],
+            "customfield_10010"
+        );
+    }
+
+    #[test]
+    fn write_version_details_leaves_out_what_jira_did_not_send() {
+        let details = JiraVersionDetails {
+            id: "1".to_string(),
+            name: "1.0".to_string(),
+            description: Some(String::new()),
+            project_id: None,
+            released: true,
+            archived: true,
+            overdue: None,
+            release_date: Some("2027-02-01".to_string()),
+            start_date: None,
+            issue_counts: crate::atlassian::jira_types::JiraVersionIssueCounts::default(),
+        };
+        let mut out = Vec::new();
+        write_version_details(&details, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Version 1: 1.0\n\
+             Released:    yes\n\
+             Archived:    yes\n\
+             Start:       -\n\
+             Release:     2027-02-01\n\
+             Issues:      0 (0 unresolved)\n\
+             Fixed in:    0\n\
+             Affected:    0\n\
+             In custom fields: 0\n"
+        );
+    }
+
+    fn unresolved_mock(unresolved: u64) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/unresolvedIssueCount",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"issuesCount": 3, "issuesUnresolvedCount": unresolved}),
+            ))
+    }
+
+    #[tokio::test]
+    async fn run_release_version_warns_on_stderr_about_unresolved_issues() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_mock(2).mount(&server).await;
+        version_put_mock().expect(1).mount(&server).await;
+        let client = mock_client(&server.uri());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_release_version(&client, "10000", None, false, &mut out, &mut err)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Released version 10000.\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Warning: Version 10000 still has 2 unresolved issues.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_release_version_with_everything_resolved_is_quiet() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_mock(0).mount(&server).await;
+        version_put_mock().expect(1).mount(&server).await;
+        let client = mock_client(&server.uri());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_release_version(&client, "10000", None, true, &mut out, &mut err)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Released version 10000.\n");
+        assert!(err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_requiring_resolution_refuses_without_updating() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_mock(2).mount(&server).await;
+        version_put_mock().expect(0).mount(&server).await;
+        let cmd = VersionCommand {
+            command: VersionSubcommands::Release(ReleaseCommand {
+                version_id: "10000".to_string(),
+                release_date: None,
+                require_resolved: true,
+            }),
+        };
+        let client = create_client_from(mock_credentials(&server.uri()));
+        let err = cmd.execute_with(client).await.unwrap_err();
+        assert!(
+            err.to_string().contains("2 of its 3 issues are unresolved"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_field_move_splits_field_and_version() {
+        assert_eq!(
+            parse_field_move(" customfield_10010 = 10001 ").unwrap(),
+            ("customfield_10010".to_string(), "10001".to_string())
+        );
+        for bad in ["customfield_10010", "=10001", "customfield_10010="] {
+            let err = parse_field_move(bad).unwrap_err();
+            assert!(err.contains("expected FIELD=VERSION"), "{err}");
+        }
+    }
+
+    #[test]
+    fn version_cli_parses_the_new_flags() {
+        let cmd = VersionCommand::try_parse_from([
+            "version",
+            "delete",
+            "10000",
+            "--move-custom-field",
+            "customfield_10010=10001",
+            "--move-custom-field",
+            "10011=10002",
+        ])
+        .unwrap();
+        let VersionSubcommands::Delete(delete) = cmd.command else {
+            panic!("expected delete");
+        };
+        assert_eq!(
+            delete.move_custom_fields,
+            [
+                ("customfield_10010".to_string(), "10001".to_string()),
+                ("10011".to_string(), "10002".to_string())
+            ]
+        );
+        assert!(VersionCommand::try_parse_from([
+            "version",
+            "delete",
+            "1",
+            "--move-custom-field",
+            "x"
+        ])
+        .is_err());
+        // `edit` needs something to change.
+        assert!(VersionCommand::try_parse_from(["version", "edit", "10000"]).is_err());
+        assert!(VersionCommand::try_parse_from([
+            "version",
+            "edit",
+            "10000",
+            "--start-date",
+            "2027-01-01"
+        ])
+        .is_ok());
+        let cmd = VersionCommand::try_parse_from(["version", "release", "1", "--require-resolved"])
+            .unwrap();
+        assert!(matches!(
+            cmd.command,
+            VersionSubcommands::Release(ReleaseCommand {
+                require_resolved: true,
+                ..
+            })
+        ));
+    }
+
+    fn put_with_body(body: serde_json::Value) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "1.0"})),
+            )
+            .expect(1)
+    }
+
+    #[tokio::test]
+    async fn version_command_edit_unrelease_unarchive_show_send_their_requests() {
+        let server = wiremock::MockServer::start().await;
+        put_with_body(serde_json::json!({
+            "name": "1.1", "description": "Patch",
+            "startDate": "2027-01-01", "releaseDate": "2027-01-31"
+        }))
+        .mount(&server)
+        .await;
+        put_with_body(serde_json::json!({"released": false}))
+            .mount(&server)
+            .await;
+        put_with_body(serde_json::json!({"archived": false}))
+            .mount(&server)
+            .await;
+        mount_version_details(&server).await;
+
+        for command in [
+            VersionSubcommands::Edit(EditCommand {
+                version_id: "10000".to_string(),
+                name: Some("1.1".to_string()),
+                description: Some("Patch".to_string()),
+                start_date: Some("2027-01-01".to_string()),
+                release_date: Some("2027-01-31".to_string()),
+            }),
+            VersionSubcommands::Unrelease(UnreleaseCommand {
+                version_id: "10000".to_string(),
+            }),
+            VersionSubcommands::Unarchive(UnarchiveCommand {
+                version_id: "10000".to_string(),
+            }),
+            VersionSubcommands::Show(ShowCommand {
+                version_id: "10000".to_string(),
+                output: OutputFormat::Yaml,
+            }),
+        ] {
+            let client = create_client_from(mock_credentials(&server.uri()));
+            VersionCommand { command }
+                .execute_with(client)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn version_command_execute_new_commands_drive_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        version_put_mock().mount(&server).await;
+        mount_version_details(&server).await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        for command in [
+            VersionSubcommands::Edit(EditCommand {
+                version_id: "10000".to_string(),
+                name: None,
+                description: Some("d".to_string()),
+                start_date: None,
+                release_date: None,
+            }),
+            VersionSubcommands::Unrelease(UnreleaseCommand {
+                version_id: "10000".to_string(),
+            }),
+            VersionSubcommands::Unarchive(UnarchiveCommand {
+                version_id: "10000".to_string(),
+            }),
+            VersionSubcommands::Show(ShowCommand {
+                version_id: "10000".to_string(),
+                output: OutputFormat::Json,
+            }),
+        ] {
+            VersionCommand { command }.execute().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_version_forwards_custom_field_moves() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "moveFixIssuesTo": 10001,
+                "customFieldReplacementList": [{"customFieldId": 10010, "moveTo": 10002}]
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (client, _) = create_client_from(mock_credentials(&server.uri())).unwrap();
+        let cmd = DeleteCommand {
+            version_id: "10000".to_string(),
+            move_fix_issues_to: Some("10001".to_string()),
+            move_affected_issues_to: None,
+            move_custom_fields: vec![("customfield_10010".to_string(), "10002".to_string())],
+            force: true,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(&client, &mut input, &mut output)
+            .await
+            .unwrap();
     }
 }

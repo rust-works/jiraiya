@@ -48,9 +48,11 @@ use crate::atlassian::jira_types::{
     JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution,
     JiraSearchResponse, JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry,
     JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
-    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVisibility,
-    JiraVisibilityChange, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
-    JiraWorklogResponse, RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
+    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
+    JiraVersionDetails, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse,
+    JiraVersionRelease, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
+    JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse,
+    RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -583,6 +585,34 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     jiff::civil::Date::strptime("%Y-%m-%d", d)
         .with_context(|| format!("{field} must be YYYY-MM-DD, got {d:?}"))?;
     Ok(())
+}
+
+/// Reads a target version ID that Jira takes as a number (the
+/// `removeAndSwap` body), naming `what` it is the target for when it is not
+/// one.
+fn numeric_version_id(value: &str, what: &str) -> Result<u64> {
+    value.trim().parse::<u64>().map_err(|_| {
+        anyhow::anyhow!(
+            "The version to move {what} to must be a numeric version ID, such as 10001; got \
+             {value:?}"
+        )
+    })
+}
+
+/// Reads a custom field as the number `removeAndSwap` takes, from
+/// `customfield_<n>` or `<n>`.
+fn custom_field_number(field: &str) -> Result<u64> {
+    let trimmed = field.trim();
+    trimmed
+        .strip_prefix("customfield_")
+        .unwrap_or(trimmed)
+        .parse::<u64>()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "A custom field to move must be a custom field ID, such as customfield_10010 or \
+                 10010; got {field:?}"
+            )
+        })
 }
 
 /// Whether a watcher list shows every watcher. Jira lists only the watchers
@@ -4616,7 +4646,7 @@ mod tests {
         for listing in ["board", "sprint"] {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
                 .and(wiremock::matchers::path(format!(
-                    "/rest/agile/1.0/{listing}/1/issue"
+                    "/rest/software/1.0/{listing}/1/issue"
                 )))
                 .and(wiremock::matchers::query_param(
                     "fields",
@@ -4695,7 +4725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agile_issue_listings_send_fields_and_page_by_start_at() {
+    async fn agile_issue_listings_on_server_send_fields_and_page_by_start_at() {
         let server = wiremock::MockServer::start().await;
         for listing in ["board", "sprint"] {
             let issue_path = format!("/rest/agile/1.0/{listing}/4/issue");
@@ -4737,7 +4767,7 @@ mod tests {
             }
         }
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let client = pat_client(&server.uri());
         let fields = ["parent".to_string()];
         for result in [
             client
@@ -5726,7 +5756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn board_and_sprint_issues_say_when_the_limit_cuts_them() {
+    async fn board_and_sprint_issues_on_server_say_when_the_limit_cuts_them() {
         let server = wiremock::MockServer::start().await;
         for container in ["board", "sprint"] {
             wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -5757,7 +5787,7 @@ mod tests {
                 .await;
         }
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let client = pat_client(&server.uri());
         for result in [
             client.get_board_issues(4, None, 1, &[]).await.unwrap(),
             client.get_sprint_issues(4, None, 1, &[]).await.unwrap(),
@@ -5859,7 +5889,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/board/1/issue"))
+            .and(wiremock::matchers::path("/rest/software/1.0/board/1/issue"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "issues": [{
@@ -5894,7 +5924,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/board/999/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/board/999/issue",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .expect(1)
             .mount(&server)
@@ -6318,7 +6350,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/sprint/10/issue",
+            ))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "issues": [{
@@ -6353,7 +6387,9 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/999/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/sprint/999/issue",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .expect(1)
             .mount(&server)
@@ -7000,6 +7036,181 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.get_board_backlog(999, None, 50).await.unwrap_err();
         assert!(err.to_string().contains("404"));
+    }
+
+    #[tokio::test]
+    async fn software_issue_listings_on_cloud_send_fields_and_page_by_token() {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let server = wiremock::MockServer::start().await;
+        for listing in ["board", "sprint"] {
+            let issue_path = format!("/rest/software/1.0/{listing}/4/issue");
+            wiremock::Mock::given(method("GET"))
+                .and(path(issue_path.clone()))
+                .and(query_param_is_missing("nextPageToken"))
+                .and(query_param_is_missing("startAt"))
+                .and(query_param("maxResults", "5"))
+                .and(query_param(
+                    "fields",
+                    "summary,status,issuetype,assignee,priority,labels,parent",
+                ))
+                .and(query_param("expand", "names"))
+                .and(query_param("jql", "status = Open"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{
+                            "key": "A-1",
+                            "fields": {"summary": "One", "parent": {"key": "A-0"}}
+                        }],
+                        "names": {"parent": "Parent"},
+                        "nextPageToken": "page-2",
+                        "isLast": false
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(method("GET"))
+                .and(path(issue_path))
+                .and(query_param("nextPageToken", "page-2"))
+                .and(query_param("maxResults", "4"))
+                .and(query_param("expand", "names"))
+                .and(query_param("jql", "status = Open"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{"key": "A-2", "fields": {"summary": "Two"}}],
+                        "names": {"parent": "Parent"},
+                        "isLast": true
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let fields = ["parent".to_string()];
+        for result in [
+            client
+                .get_board_issues(4, Some("status = Open"), 5, &fields)
+                .await
+                .unwrap(),
+            client
+                .get_sprint_issues(4, Some("status = Open"), 5, &fields)
+                .await
+                .unwrap(),
+        ] {
+            let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+            assert_eq!(keys, ["A-1", "A-2"]);
+            assert_eq!(result.total, 2);
+            assert!(!result.has_more);
+            let parent = &result.issues[0].custom_fields[0];
+            assert_eq!(
+                (parent.id.as_str(), parent.name.as_str()),
+                ("parent", "Parent")
+            );
+            assert_eq!(parent.value["key"], "A-0");
+        }
+    }
+
+    #[tokio::test]
+    async fn board_and_sprint_issues_on_cloud_say_when_the_limit_cuts_them() {
+        let server = wiremock::MockServer::start().await;
+        for container in ["board", "sprint"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/rest/software/1.0/{container}/4/issue"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{"key": "P-1", "fields": {"summary": "A"}}],
+                        "nextPageToken": "more", "isLast": false
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            // No token and no `isLast`: the last page.
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/rest/software/1.0/{container}/5/issue"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issues": [{"key": "P-1", "fields": {"summary": "A"}}]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        for result in [
+            client.get_board_issues(4, None, 1, &[]).await.unwrap(),
+            client.get_sprint_issues(4, None, 1, &[]).await.unwrap(),
+        ] {
+            assert!(result.has_more);
+            // The software API reports no count.
+            assert_eq!(result.total, 1);
+            assert_eq!(
+                result.truncation_note().unwrap(),
+                "Showing the first 1 issues; more match. Raise --limit, or pass 0 for all, \
+                 to see more."
+            );
+        }
+        for result in [
+            client.get_board_issues(5, None, 0, &[]).await.unwrap(),
+            client.get_sprint_issues(5, None, 0, &[]).await.unwrap(),
+        ] {
+            assert!(!result.has_more);
+            assert_eq!(result.total, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn agile_issue_listings_name_the_listing_when_a_page_is_not_json() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+
+        let cloud = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = cloud.get_board_issues(1, None, 10, &[]).await.unwrap_err();
+        assert_eq!(err.to_string(), "Failed to parse board issues response");
+        let err = pat_client(&server.uri())
+            .get_sprint_issues(1, None, 10, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Failed to parse sprint issues response");
+    }
+
+    #[tokio::test]
+    async fn agile_issue_listings_name_the_listing_when_the_url_cannot_be_built() {
+        let client = pat_client("not a url");
+        let err = client.get_board_backlog(1, None, 10).await.unwrap_err();
+        assert_eq!(err.to_string(), "Failed to build board backlog URL");
+    }
+
+    #[tokio::test]
+    async fn agile_issue_listings_on_server_stop_at_an_empty_page() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/3/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"issues": [], "isLast": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat_client(&server.uri())
+            .get_sprint_issues(3, None, 0, &[])
+            .await
+            .unwrap();
+        assert!(result.issues.is_empty());
+        assert!(!result.has_more);
     }
 
     #[tokio::test]
@@ -7994,24 +8205,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_project_version_success() {
+    async fn delete_project_version_on_cloud_posts_remove_and_swap() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({})))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .expect(1)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        assert!(client
-            .delete_project_version("10000", None, None)
+        client
+            .delete_project_version("10000", None, None, &[])
             .await
-            .is_ok());
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn delete_project_version_with_move_targets_sets_query() {
+    async fn delete_project_version_on_cloud_sends_every_move_as_a_number() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/removeAndSwap",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "moveFixIssuesTo": 10001,
+                "moveAffectedIssuesTo": 10002,
+                "customFieldReplacementList": [
+                    {"customFieldId": 10010, "moveTo": 10003},
+                    {"customFieldId": 10011, "moveTo": 10004}
+                ]
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let moves = [
+            ("customfield_10010".to_string(), "10003".to_string()),
+            ("10011".to_string(), " 10004 ".to_string()),
+        ];
+        client
+            .delete_project_version("10000", Some("10001"), Some("10002"), &moves)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_project_version_on_cloud_refuses_a_target_that_is_not_an_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        type Case<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            Vec<(String, String)>,
+            &'a str,
+        );
+        let cases: [Case; 4] = [
+            (Some("1.0"), None, vec![], "move fix versions to"),
+            (None, Some("next"), vec![], "move affected versions to"),
+            (
+                None,
+                None,
+                vec![("customfield_10010".into(), "v2".into())],
+                "move customfield_10010 to",
+            ),
+            (
+                None,
+                None,
+                vec![("Sprint".into(), "10001".into())],
+                "customfield_10010 or 10010; got \"Sprint\"",
+            ),
+        ];
+        for (fix, affected, moves, expected) in cases {
+            let message = client
+                .delete_project_version("10000", fix, affected, &moves)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_project_version_on_server_keeps_the_delete_with_query() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path("/rest/api/3/version/10000"))
@@ -8024,29 +8311,322 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10005"))
+            .and(wiremock::matchers::query_param_is_missing(
+                "moveFixIssuesTo",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        assert!(client
-            .delete_project_version("10000", Some("10001"), Some("10002"))
+        let client = pat_client(&server.uri());
+        client
+            .delete_project_version("10000", Some("10001"), Some("10002"), &[])
             .await
-            .is_ok());
+            .unwrap();
+        client
+            .delete_project_version("10005", None, None, &[])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_project_version_on_server_refuses_custom_field_moves() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let message = pat_client(&server.uri())
+            .delete_project_version(
+                "10000",
+                None,
+                None,
+                &[("customfield_10010".into(), "10001".into())],
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("needs Jira Cloud"), "{message}");
+        assert!(message.contains("Nothing was deleted"), "{message}");
     }
 
     #[tokio::test]
     async fn delete_project_version_api_error() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path("/rest/api/3/version/9999"))
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/9999/removeAndSwap",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client
-            .delete_project_version("9999", None, None)
+            .delete_project_version("9999", None, None, &[])
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    fn version_counts_mocks(version_id: &str) -> Vec<wiremock::Mock> {
+        let base = format!("/rest/api/3/version/{version_id}");
+        vec![
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(base.clone()))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": version_id, "name": "1.0", "description": "First",
+                        "projectId": 10001, "released": false, "archived": false,
+                        "overdue": true, "releaseDate": "2027-01-31",
+                        "startDate": "2027-01-01"
+                    }),
+                ))
+                .expect(1),
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "{base}/relatedIssueCounts"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "issuesFixedCount": 7,
+                        "issuesAffectedCount": 2,
+                        "issueCountWithCustomFieldsShowingVersion": 1,
+                        "customFieldUsage": [{
+                            "customFieldId": 10010,
+                            "fieldName": "Target release",
+                            "issueCountWithVersionInCustomField": 1
+                        }]
+                    }),
+                ))
+                .expect(1),
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "{base}/unresolvedIssueCount"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"issuesCount": 7, "issuesUnresolvedCount": 3}),
+                ))
+                .expect(1),
+        ]
+    }
+
+    #[tokio::test]
+    async fn get_project_version_details_merges_the_version_and_its_counts() {
+        let server = wiremock::MockServer::start().await;
+        for mock in version_counts_mocks("10000") {
+            mock.mount(&server).await;
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let details = client.get_project_version_details("10000").await.unwrap();
+        assert_eq!(details.name, "1.0");
+        assert_eq!(details.project_id, Some(10001));
+        assert_eq!(details.overdue, Some(true));
+        assert_eq!(details.release_date.as_deref(), Some("2027-01-31"));
+        assert_eq!(
+            details.issue_counts,
+            JiraVersionIssueCounts {
+                fixed: 7,
+                affected: 2,
+                in_custom_fields: 1,
+                custom_fields: vec![JiraVersionCustomFieldCount {
+                    field_id: "customfield_10010".to_string(),
+                    field_name: "Target release".to_string(),
+                    issues: 1,
+                }],
+                issues: 7,
+                unresolved: 3,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn get_project_version_details_reports_a_missing_version() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No version"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .get_project_version_details("9999")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        assert!(client.get_project_version_details("../x").await.is_err());
+    }
+
+    fn unresolved_count_mock(unresolved: u64) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/version/10000/unresolvedIssueCount",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"issuesCount": 4, "issuesUnresolvedCount": unresolved}),
+            ))
+    }
+
+    fn release_put_mock(times: u64) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/version/10000"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"released": true, "releaseDate": "2027-02-01"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"id": "10000", "name": "1.0", "released": true}),
+                ),
+            )
+            .expect(times)
+    }
+
+    #[tokio::test]
+    async fn release_project_version_warns_about_unresolved_issues() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_count_mock(3).mount(&server).await;
+        release_put_mock(1).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", Some("2027-02-01"), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.unresolved_issues, Some(3));
+        assert_eq!(
+            outcome.warning.as_deref(),
+            Some("Version 10000 still has 3 unresolved issues.")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_project_version_names_one_unresolved_issue() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_count_mock(1).mount(&server).await;
+        release_put_mock(1).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", Some("2027-02-01"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.warning.as_deref(),
+            Some("Version 10000 still has 1 unresolved issue.")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_project_version_with_every_issue_resolved_has_no_warning() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_count_mock(0).mount(&server).await;
+        release_put_mock(1).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", Some("2027-02-01"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            JiraVersionRelease {
+                unresolved_issues: Some(0),
+                warning: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn release_project_version_requiring_resolution_refuses_and_changes_nothing() {
+        let server = wiremock::MockServer::start().await;
+        unresolved_count_mock(3).mount(&server).await;
+        release_put_mock(0).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let message = client
+            .release_project_version("10000", Some("2027-02-01"), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("Refusing to release version 10000: 3 of its 4 issues are unresolved"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_project_version_releases_with_a_warning_when_it_cannot_count() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("down"))
+            .mount(&server)
+            .await;
+        release_put_mock(1).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let outcome = client
+            .release_project_version("10000", Some("2027-02-01"), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.unresolved_issues, None);
+        let warning = outcome.warning.unwrap();
+        assert!(
+            warning.starts_with("Could not count the unresolved issues of version 10000: "),
+            "{warning}"
+        );
+        assert!(warning.contains("500"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn release_project_version_requiring_resolution_refuses_when_it_cannot_count() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("down"))
+            .mount(&server)
+            .await;
+        release_put_mock(0).mount(&server).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let message = format!(
+            "{:#}",
+            client
+                .release_project_version("10000", Some("2027-02-01"), true)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            message.starts_with(
+                "Could not count the unresolved issues of version 10000, so it was not released"
+            ),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_project_version_checks_its_input_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let bad_date = client
+            .release_project_version("10000", Some("1 Feb"), false)
+            .await
+            .unwrap_err();
+        assert!(bad_date.to_string().contains("YYYY-MM-DD"), "{bad_date}");
+        assert!(client
+            .release_project_version("../10000", None, false)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -13768,7 +14348,8 @@ impl AtlassianClient {
     /// Lists issues on an agile board with auto-pagination.
     ///
     /// `fields` are field IDs requested on top of the standard listing
-    /// fields, as for [`Self::search_issues`].
+    /// fields, as for [`Self::search_issues`]. See
+    /// `list_agile_issues` for the endpoint each deployment uses.
     pub async fn get_board_issues(
         &self,
         board_id: u64,
@@ -13776,44 +14357,51 @@ impl AtlassianClient {
         limit: u32,
         fields: &[String],
     ) -> Result<JiraSearchResult> {
-        let base = format!(
-            "{}/rest/agile/1.0/board/{}/issue",
-            self.instance_url, board_id
-        );
         self.list_agile_issues(
-            &base,
+            &format!("board/{board_id}/issue"),
             jql,
             limit,
             fields,
-            "Failed to build board issues URL",
-            "Failed to parse board issues response",
+            "board issues",
         )
         .await
     }
 
-    /// Pages through an agile issue listing
-    /// (`GET /rest/agile/1.0/{board,sprint}/{id}/issue`) by `startAt`.
+    /// Pages through a Jira Software issue listing (a board's or sprint's
+    /// issues, or a board's backlog) up to `limit` (`0` for all).
+    ///
+    /// Jira Cloud marks the agile 1.0 listings deprecated in favour of the
+    /// Jira Software API (`/rest/software/1.0/{path}`), which pages by
+    /// `nextPageToken` and reports no `total`. Server and Data Center have
+    /// only the agile 1.0 listings (`/rest/agile/1.0/{path}`, paged by
+    /// `startAt`), so a client authenticated with a personal access token
+    /// uses those, the same rule as [`Self::auth_identity`].
     ///
     /// Naming the fields keeps `description` out of the response unless it
-    /// is asked for: this API renders it as wiki markup, not ADF. Jira Cloud
-    /// marks these listings deprecated in favour of `/rest/software/1.0`,
-    /// which Server and Data Center do not have.
+    /// is asked for: both APIs render it as wiki markup, not ADF. `total` is
+    /// the count the agile API reports, or the number returned when the
+    /// software API reports none; `has_more` says the limit cut the listing.
     async fn list_agile_issues(
         &self,
-        base: &str,
+        path: &str,
         jql: Option<&str>,
         limit: u32,
         fields: &[String],
-        url_context: &'static str,
-        parse_context: &'static str,
+        what: &str,
     ) -> Result<JiraSearchResult> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let requested = listing_fields(fields).join(",");
         let mut all_issues = Vec::new();
         let mut start_at: u32 = 0;
+        let mut page_token: Option<String> = None;
         // Set when the limit is reached before the last page.
         let mut has_more = false;
+        // The count the agile API reports; the software API sends none.
         let mut total: u32 = 0;
+        let base = match self.auth_mode {
+            AuthMode::Basic => format!("{}/rest/software/1.0/{path}", self.instance_url),
+            AuthMode::Bearer => format!("{}/rest/agile/1.0/{path}", self.instance_url),
+        };
 
         loop {
             let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
@@ -13824,41 +14412,64 @@ impl AtlassianClient {
             let page_size = remaining.min(PAGE_SIZE).to_string();
             let start = start_at.to_string();
 
-            let mut params: Vec<(&str, &str)> = vec![
-                ("maxResults", &page_size),
-                ("startAt", &start),
-                ("fields", &requested),
-            ];
+            let mut params: Vec<(&str, &str)> =
+                vec![("maxResults", &page_size), ("fields", &requested)];
+            match self.auth_mode {
+                AuthMode::Basic => {
+                    if let Some(token) = &page_token {
+                        params.push(("nextPageToken", token));
+                    }
+                }
+                AuthMode::Bearer => params.push(("startAt", &start)),
+            }
             if !fields.is_empty() {
                 params.push(("expand", "names"));
             }
             if let Some(jql_str) = jql {
                 params.push(("jql", jql_str));
             }
-            let url = reqwest::Url::parse_with_params(base, &params).context(url_context)?;
+            let url = reqwest::Url::parse_with_params(&base, &params)
+                .with_context(|| format!("Failed to build {what} URL"))?;
 
-            let response = self.get_json(url.as_str()).await?;
+            let response = Self::ensure_success(self.get_json(url.as_str()).await?).await?;
+            let parse_context = || format!("Failed to parse {what} response");
 
-            let page: AgileIssueListResponse =
-                Self::parse_json(Self::ensure_success(response).await?, parse_context).await?;
+            let (issues, names, done) = match self.auth_mode {
+                AuthMode::Basic => {
+                    let page: SoftwareIssuePage =
+                        response.json().await.with_context(parse_context)?;
+                    page_token = page.next_page_token;
+                    (
+                        page.issues,
+                        page.names,
+                        page.is_last || page_token.is_none(),
+                    )
+                }
+                AuthMode::Bearer => {
+                    let page: AgileIssueListResponse =
+                        response.json().await.with_context(parse_context)?;
+                    start_at += page.issues.len() as u32;
+                    total = total.max(page.total);
+                    // The agile listings report `total` but not always `isLast`.
+                    let done = page.is_last || (page.total > 0 && start_at >= page.total);
+                    (page.issues, page.names, done)
+                }
+            };
 
-            let AgileIssueListResponse {
-                issues,
-                names,
-                total: page_total,
-                is_last,
-            } = page;
-            let page_count = issues.len() as u32;
+            let page_count = issues.len();
+            // A page can be longer than asked for; never return more than the limit.
+            let take = (effective_limit as usize).saturating_sub(all_issues.len());
+            if page_count > take {
+                has_more = true;
+            }
             all_issues.extend(
                 issues
                     .into_iter()
+                    .take(take)
                     .map(|issue| listed_issue(issue, &names, fields)),
             );
-            start_at += page_count;
-            total = total.max(page_total);
 
-            // The agile listings report `total` but not always `isLast`.
-            if is_last || page_count == 0 || start_at >= page_total {
+            if has_more || done || page_count == 0 {
                 break;
             }
         }
@@ -13942,7 +14553,8 @@ impl AtlassianClient {
     /// Lists issues in an agile sprint with auto-pagination.
     ///
     /// `fields` are field IDs requested on top of the standard listing
-    /// fields, as for [`Self::search_issues`].
+    /// fields, as for [`Self::search_issues`]. See
+    /// `list_agile_issues` for the endpoint each deployment uses.
     pub async fn get_sprint_issues(
         &self,
         sprint_id: u64,
@@ -13950,17 +14562,12 @@ impl AtlassianClient {
         limit: u32,
         fields: &[String],
     ) -> Result<JiraSearchResult> {
-        let base = format!(
-            "{}/rest/agile/1.0/sprint/{}/issue",
-            self.instance_url, sprint_id
-        );
         self.list_agile_issues(
-            &base,
+            &format!("sprint/{sprint_id}/issue"),
             jql,
             limit,
             fields,
-            "Failed to build sprint issues URL",
-            "Failed to parse sprint issues response",
+            "sprint issues",
         )
         .await
     }
@@ -14141,112 +14748,21 @@ impl AtlassianClient {
     /// (`/rest/software/1.0/board/{id}/backlog`, paged by token), where the
     /// agile 1.0 endpoint is deprecated. Server and Data Center have only the
     /// agile 1.0 endpoint (paged by offset), so a client authenticated with a
-    /// personal access token uses that one.
+    /// personal access token uses that one (see `list_agile_issues`).
     pub async fn get_board_backlog(
         &self,
         board_id: u64,
         jql: Option<&str>,
         limit: u32,
     ) -> Result<JiraSearchResult> {
-        let effective_limit = if limit == 0 { u32::MAX } else { limit };
-        let mut all_issues = Vec::new();
-        let mut start_at: u32 = 0;
-        let mut page_token: Option<String> = None;
-        // Set when the limit is reached before the last page.
-        let mut has_more = false;
-        // The count the agile API reports; the software API sends none.
-        let mut total: u32 = 0;
-        let base = match self.auth_mode {
-            AuthMode::Basic => format!(
-                "{}/rest/software/1.0/board/{}/backlog",
-                self.instance_url, board_id
-            ),
-            AuthMode::Bearer => format!(
-                "{}/rest/agile/1.0/board/{}/backlog",
-                self.instance_url, board_id
-            ),
-        };
-
-        loop {
-            let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
-            if remaining == 0 {
-                has_more = true;
-                break;
-            }
-            let page_size = remaining.min(PAGE_SIZE);
-
-            // Naming the fields keeps `description` out of the response: the
-            // agile and software APIs render it as wiki markup, not ADF.
-            let mut params: Vec<(&str, String)> = vec![
-                ("maxResults", page_size.to_string()),
-                ("fields", LISTED_ISSUE_FIELDS.join(",")),
-            ];
-            match self.auth_mode {
-                AuthMode::Basic => {
-                    if let Some(token) = &page_token {
-                        params.push(("nextPageToken", token.clone()));
-                    }
-                }
-                AuthMode::Bearer => params.push(("startAt", start_at.to_string())),
-            }
-            if let Some(jql_str) = jql {
-                params.push(("jql", jql_str.to_string()));
-            }
-            let url = reqwest::Url::parse_with_params(
-                &base,
-                params.iter().map(|(k, v)| (*k, v.as_str())),
-            )
-            .context("Failed to build board backlog URL")?;
-
-            let response = Self::ensure_success(self.get_json(url.as_str()).await?).await?;
-
-            let (issues, names, done) = match self.auth_mode {
-                AuthMode::Basic => {
-                    let page: SoftwareBacklogPage =
-                        Self::parse_json(response, "Failed to parse board backlog response")
-                            .await?;
-                    page_token = page.next_page_token;
-                    (
-                        page.issues,
-                        page.names,
-                        page.is_last || page_token.is_none(),
-                    )
-                }
-                AuthMode::Bearer => {
-                    let page: AgileIssueListResponse =
-                        Self::parse_json(response, "Failed to parse board backlog response")
-                            .await?;
-                    let count = page.issues.len() as u32;
-                    start_at += count;
-                    total = total.max(page.total);
-                    let done = page.is_last || (page.total > 0 && start_at >= page.total);
-                    (page.issues, page.names, done)
-                }
-            };
-
-            let page_count = issues.len();
-            // A page can be shorter than asked for; never return more than the limit.
-            let take = (effective_limit as usize).saturating_sub(all_issues.len());
-            if page_count > take {
-                has_more = true;
-            }
-            all_issues.extend(
-                issues
-                    .into_iter()
-                    .take(take)
-                    .map(|issue| listed_issue(issue, &names, &[])),
-            );
-
-            if has_more || done || page_count == 0 {
-                break;
-            }
-        }
-
-        Ok(JiraSearchResult {
-            total: total.max(all_issues.len() as u32),
-            issues: all_issues,
-            has_more,
-        })
+        self.list_agile_issues(
+            &format!("board/{board_id}/backlog"),
+            jql,
+            limit,
+            &[],
+            "board backlog",
+        )
+        .await
     }
 
     /// Fetches a board's configuration: columns, filter, estimation and rank
@@ -14642,32 +15158,216 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Deletes a project version.
+    /// Fetches one project version with its issue counts: the version
+    /// (`GET /rest/api/3/version/{id}`), the issues that reference it
+    /// (`.../relatedIssueCounts`) and how many are unresolved
+    /// (`.../unresolvedIssueCount`), read concurrently.
+    pub async fn get_project_version_details(
+        &self,
+        version_id: &str,
+    ) -> Result<JiraVersionDetails> {
+        let url = self.version_url(version_id)?;
+        let related_url = format!("{url}/relatedIssueCounts");
+        let (version, related, unresolved) = tokio::try_join!(
+            async {
+                let response = self.get_json(&url).await?;
+                Self::parse_json::<JiraProjectVersionEntry>(
+                    Self::ensure_success(response).await?,
+                    "Failed to parse version response",
+                )
+                .await
+            },
+            async {
+                let response = self.get_json(&related_url).await?;
+                Self::parse_json::<JiraVersionRelatedCountsResponse>(
+                    Self::ensure_success(response).await?,
+                    "Failed to parse version related issue counts",
+                )
+                .await
+            },
+            self.get_version_unresolved_count(version_id),
+        )?;
+
+        Ok(JiraVersionDetails {
+            id: version.id,
+            name: version.name,
+            description: version.description,
+            project_id: version.project_id,
+            released: version.released,
+            archived: version.archived,
+            overdue: version.overdue,
+            release_date: version.release_date,
+            start_date: version.start_date,
+            issue_counts: JiraVersionIssueCounts {
+                fixed: related.fixed,
+                affected: related.affected,
+                in_custom_fields: related.in_custom_fields,
+                custom_fields: related
+                    .custom_field_usage
+                    .into_iter()
+                    .map(|usage| JiraVersionCustomFieldCount {
+                        field_id: format!("customfield_{}", usage.custom_field_id),
+                        field_name: usage.field_name,
+                        issues: usage.issues,
+                    })
+                    .collect(),
+                issues: unresolved.issues,
+                unresolved: unresolved.unresolved,
+            },
+        })
+    }
+
+    /// Counts a version's issues and its unresolved issues
+    /// (`GET /rest/api/3/version/{id}/unresolvedIssueCount`).
+    pub async fn get_version_unresolved_count(
+        &self,
+        version_id: &str,
+    ) -> Result<JiraVersionUnresolvedCount> {
+        let url = format!("{}/unresolvedIssueCount", self.version_url(version_id)?);
+        let response = self.get_json(&url).await?;
+        Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse version unresolved issue count",
+        )
+        .await
+    }
+
+    /// Marks a version released (optionally on `release_date`), after
+    /// counting its unresolved issues.
     ///
-    /// Issues `DELETE /rest/api/3/version/{id}`. Issues that reference the
-    /// version can be reassigned first via `moveFixIssuesTo` /
-    /// `moveAffectedIssuesTo` (each a target version id); omit both to delete
-    /// and simply drop the references.
+    /// With `require_resolved`, a version that still has unresolved issues,
+    /// or whose issues cannot be counted, is refused and nothing is changed.
+    /// Without it the version is released either way, and the outcome
+    /// carries a warning naming the count, or saying it could not be read.
+    pub async fn release_project_version(
+        &self,
+        version_id: &str,
+        release_date: Option<&str>,
+        require_resolved: bool,
+    ) -> Result<JiraVersionRelease> {
+        validate_iso_date(release_date, "release_date")?;
+        path_segment("version ID", version_id)?;
+        let outcome = match self.get_version_unresolved_count(version_id).await {
+            Ok(count) if count.unresolved > 0 => {
+                if require_resolved {
+                    anyhow::bail!(
+                        "Refusing to release version {version_id}: {} of its {} issues are \
+                         unresolved. Resolve them or move them to another version first, or \
+                         release without requiring resolved issues.",
+                        count.unresolved,
+                        count.issues
+                    );
+                }
+                JiraVersionRelease {
+                    unresolved_issues: Some(count.unresolved),
+                    warning: Some(format!(
+                        "Version {version_id} still has {} unresolved issue{}.",
+                        count.unresolved,
+                        if count.unresolved == 1 { "" } else { "s" }
+                    )),
+                }
+            }
+            Ok(_) => JiraVersionRelease {
+                unresolved_issues: Some(0),
+                warning: None,
+            },
+            Err(err) if require_resolved => {
+                return Err(err.context(format!(
+                    "Could not count the unresolved issues of version {version_id}, so it was \
+                     not released"
+                )));
+            }
+            Err(err) => JiraVersionRelease {
+                unresolved_issues: None,
+                warning: Some(format!(
+                    "Could not count the unresolved issues of version {version_id}: {err:#}"
+                )),
+            },
+        };
+        self.update_project_version(version_id, None, None, Some(true), release_date, None, None)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Deletes a project version, optionally moving the issues that
+    /// reference it to other versions first.
+    ///
+    /// `move_fix_issues_to` and `move_affected_issues_to` are target version
+    /// IDs for issues whose Fix versions or Affects versions hold the
+    /// version; `move_custom_fields` pairs a version-picker custom field
+    /// (`customfield_<n>` or `<n>`) with a target version ID. References
+    /// without a target are cleared.
+    ///
+    /// On Jira Cloud this is `POST /rest/api/3/version/{id}/removeAndSwap`,
+    /// which also swaps custom fields; `DELETE /rest/api/3/version/{id}` is
+    /// deprecated there. A client authenticated with a personal access token
+    /// (Server or Data Center) keeps the `DELETE` form, whose query takes no
+    /// custom fields, so `move_custom_fields` is refused there before
+    /// anything is sent.
     pub async fn delete_project_version(
         &self,
         version_id: &str,
         move_fix_issues_to: Option<&str>,
         move_affected_issues_to: Option<&str>,
+        move_custom_fields: &[(String, String)],
     ) -> Result<()> {
         let mut url = self.version_url(version_id)?;
-        let mut params = Vec::new();
-        if let Some(v) = move_fix_issues_to {
-            params.push(format!("moveFixIssuesTo={}", query_value(v)));
-        }
-        if let Some(v) = move_affected_issues_to {
-            params.push(format!("moveAffectedIssuesTo={}", query_value(v)));
-        }
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
-        }
-
-        let response = self.delete(&url).await?;
+        let response = match self.auth_mode {
+            AuthMode::Basic => {
+                let mut body = serde_json::Map::new();
+                if let Some(v) = move_fix_issues_to {
+                    body.insert(
+                        "moveFixIssuesTo".to_string(),
+                        numeric_version_id(v, "fix versions")?.into(),
+                    );
+                }
+                if let Some(v) = move_affected_issues_to {
+                    body.insert(
+                        "moveAffectedIssuesTo".to_string(),
+                        numeric_version_id(v, "affected versions")?.into(),
+                    );
+                }
+                if !move_custom_fields.is_empty() {
+                    let replacements = move_custom_fields
+                        .iter()
+                        .map(|(field, to)| {
+                            Ok(serde_json::json!({
+                                "customFieldId": custom_field_number(field)?,
+                                "moveTo": numeric_version_id(to, field.trim())?,
+                            }))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    body.insert(
+                        "customFieldReplacementList".to_string(),
+                        serde_json::Value::Array(replacements),
+                    );
+                }
+                url.push_str("/removeAndSwap");
+                self.post_json(&url, &serde_json::Value::Object(body))
+                    .await?
+            }
+            AuthMode::Bearer => {
+                if !move_custom_fields.is_empty() {
+                    anyhow::bail!(
+                        "Moving custom field values when deleting a version needs Jira Cloud: \
+                         the Server and Data Center endpoint moves only fix and affected \
+                         versions. Nothing was deleted."
+                    );
+                }
+                let mut params = Vec::new();
+                if let Some(v) = move_fix_issues_to {
+                    params.push(format!("moveFixIssuesTo={}", query_value(v)));
+                }
+                if let Some(v) = move_affected_issues_to {
+                    params.push(format!("moveAffectedIssuesTo={}", query_value(v)));
+                }
+                if !params.is_empty() {
+                    url.push('?');
+                    url.push_str(&params.join("&"));
+                }
+                self.delete(&url).await?
+            }
+        };
 
         Self::ensure_success(response).await?;
 

@@ -28,7 +28,7 @@ use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileIssueResults, AgileSprint, AgileSprintList, CreateMeta,
     JiraDevStatus, JiraDevStatusSummary, JiraIssueCount, JiraProjectDetails, JiraProjectList,
     JiraProjectVersionList, JiraSearchResult, JiraUserGetResults, JiraUserSearchResults,
-    JiraWatcherList, JiraWorklogList,
+    JiraVersionDetails, JiraWatcherList, JiraWorklogList,
 };
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -143,6 +143,12 @@ impl JsonlSerialize for CreateMeta {
 impl JsonlSerialize for JiraProjectVersionList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.versions.iter(), out)
+    }
+}
+
+impl JsonlSerialize for JiraVersionDetails {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

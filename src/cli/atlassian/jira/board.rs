@@ -731,7 +731,7 @@ mod tests {
             .mount(&server)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/issue"))
+            .and(wiremock::matchers::path("/rest/software/1.0/board/3/issue"))
             .and(wiremock::matchers::query_param(
                 "fields",
                 "summary,status,issuetype,assignee,priority,labels,duedate",
@@ -768,7 +768,7 @@ mod tests {
     async fn run_board_issues_success() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/board/1/issue"))
+            .and(wiremock::matchers::path("/rest/software/1.0/board/1/issue"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "issues": [],
@@ -1128,7 +1128,9 @@ mod tests {
     async fn run_board_issues_api_error() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/board/999/issue"))
+            .and(wiremock::matchers::path(
+                "/rest/software/1.0/board/999/issue",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
             .mount(&server)
             .await;

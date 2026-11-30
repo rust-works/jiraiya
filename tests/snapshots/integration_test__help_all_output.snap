@@ -3195,13 +3195,17 @@ Manages JIRA project versions (release versions)
 Usage: version <COMMAND>
 
 Commands:
-  list     Lists versions for a project (mirrors the `jira_version_list` MCP tool)
-  create   Creates a new project version (mirrors the `jira_version_create` MCP tool)
-  release  Marks a version as released (mirrors the `jira_version_release` MCP tool)
-  archive  Archives a version (mirrors the `jira_version_archive` MCP tool)
-  rename   Renames a version (mirrors the `jira_version_rename` MCP tool)
-  delete   Deletes a version (mirrors the `jira_version_delete` MCP tool)
-  help     Print this message or the help of the given subcommand(s)
+  list       Lists versions for a project (mirrors the `jira_version_list` MCP tool)
+  show       Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
+  create     Creates a new project version (mirrors the `jira_version_create` MCP tool)
+  edit       Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+  release    Marks a version as released (mirrors the `jira_version_release` MCP tool)
+  unrelease  Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
+  archive    Archives a version (mirrors the `jira_version_archive` MCP tool)
+  unarchive  Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
+  rename     Renames a version (mirrors the `jira_version_rename` MCP tool)
+  delete     Deletes a version (mirrors the `jira_version_delete` MCP tool)
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -3257,12 +3261,33 @@ Options:
           Reassign the `fixVersion` of affected issues to this version id before deleting (otherwise the references are simply dropped)
       --move-affected-issues-to <MOVE_AFFECTED_ISSUES_TO>
           Reassign the `affectedVersion` of affected issues to this version id before deleting
+      --move-custom-field <FIELD=VERSION>
+          Reassign a version-picker custom field that holds the version, as `FIELD=VERSION` (`customfield_10010=10001`). Repeat for more fields. Jira Cloud only
       --force
           Skips the confirmation prompt
       --dry-run
           Prints what would be deleted without making any API calls
   -h, --help
           Print help
+
+
+================================================================================
+
+jiraiya jira version edit - Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+
+Changes a version's name, description or dates (mirrors the `jira_version_edit` MCP tool)
+
+Usage: edit <--name <NAME>|--description <DESCRIPTION>|--start-date <START_DATE>|--release-date <RELEASE_DATE>> <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+      --name <NAME>                  New version name
+      --description <DESCRIPTION>    New description
+      --start-date <START_DATE>      New start date (ISO 8601, "YYYY-MM-DD")
+      --release-date <RELEASE_DATE>  New release date (ISO 8601, "YYYY-MM-DD")
+  -h, --help                         Print help
 
 
 ================================================================================
@@ -3296,6 +3321,7 @@ Arguments:
 
 Options:
       --release-date <RELEASE_DATE>  Release date (ISO 8601, "YYYY-MM-DD"). Defaults to leaving it unset
+      --require-resolved             Refuse to release, changing nothing, while any of the version's issues are unresolved (or when they cannot be counted)
   -h, --help                         Print help
 
 
@@ -3314,6 +3340,52 @@ Arguments:
 Options:
       --description <DESCRIPTION>  New description (optional)
   -h, --help                       Print help
+
+
+================================================================================
+
+jiraiya jira version show - Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
+
+Shows a version and how many issues it holds (mirrors the `jira_version_get` MCP tool)
+
+Usage: show [OPTIONS] <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira version unarchive - Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
+
+Restores an archived version (mirrors the `jira_version_unarchive` MCP tool)
+
+Usage: unarchive <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira version unrelease - Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
+
+Marks a released version as unreleased (mirrors the `jira_version_unrelease` MCP tool)
+
+Usage: unrelease <VERSION_ID>
+
+Arguments:
+  <VERSION_ID>  Version ID (from `version list`)
+
+Options:
+  -h, --help  Print help
 
 
 ================================================================================

@@ -134,7 +134,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                             |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 
-### Jira: everything else (76 tools)
+### Jira: everything else (80 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -152,7 +152,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                      |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                        |
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update, which return the worklog; `clear_visibility` on update)                                     |
-| Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                                              |
+| Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_delete`  |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).       |
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create`, `jira_filter_update`, `jira_filter_delete`, `jira_filter_favourite` (saved filters; `favourite: false` removes)                                                                          |
@@ -165,6 +165,18 @@ cannot find is an error. That call goes to Jira each time; calls without a proje
 are served from the cached board list ([ADR-0024](adrs/adr-0024.md)). `board_type`
 takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such as
 `scrum,kanban`; any other type is an error, as it is from Jira.
+
+`jira_board_issues`, `jira_sprint_issues` and `jira_board_backlog` read the Jira
+Software API on Jira Cloud, which reports no count: there `total` is the number
+returned and `has_more` says the limit cut the listing. With a Server or Data
+Center personal access token they read the agile 1.0 listings, whose `total` is
+Jira's count.
+
+`jira_version_release` counts the version's unresolved issues first and
+replies `{status: ok, unresolved_issues, warning}`; `require_resolved: true`
+refuses the release while any remain. `jira_version_delete` takes
+`move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
+custom fields as well as fix and affected versions; that needs Jira Cloud.
 
 ### Confluence (54 tools)
 
@@ -222,8 +234,9 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   restriction locks others out of the page), and every tool that can write a
   local file, since `overwrite` replaces one. Creates, adds, uploads, and
   changes of where something sits or what state it is in (rank, sprint and
-  board moves, page moves, publishing a draft, releasing or archiving a
-  version, completing a task, resolving a comment) are not destructive.
+  board moves, page moves, publishing a draft, releasing, unreleasing,
+  archiving or unarchiving a version, completing a task, resolving a comment)
+  are not destructive.
 - `idempotentHint` is `true` when repeating the call with the same arguments
   changes nothing more: deletes, removes, adds of a label or watcher, and
   sets of a value. Creates, comments, uploads, transitions and downloads are
