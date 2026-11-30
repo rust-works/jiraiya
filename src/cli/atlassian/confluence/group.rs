@@ -74,6 +74,15 @@ impl GroupSearchCommand {
     }
 }
 
+/// The width of a column holding `values` under `header`, in characters.
+fn column_width<'a>(values: impl Iterator<Item = &'a str>, header: &str) -> usize {
+    values
+        .map(|v| v.chars().count())
+        .chain([header.len()])
+        .max()
+        .unwrap_or(0)
+}
+
 /// Writes group search results as a NAME / ID table.
 fn write_group_table(
     result: &ConfluenceGroupSearchResults,
@@ -83,22 +92,18 @@ fn write_group_table(
         writeln!(out, "No groups found.")?;
         return Ok(());
     }
-    let name_width = result
-        .groups
-        .iter()
-        .map(|g| g.name.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(4);
+    let name_width = column_width(result.groups.iter().map(|g| g.name.as_str()), "NAME");
+    let id_width = column_width(result.groups.iter().map(|g| g.id.as_str()), "ID");
     writeln!(out, "{:<name_width$}  ID", "NAME")?;
-    writeln!(out, "{}  {}", "-".repeat(name_width), "-".repeat(2))?;
+    writeln!(out, "{}  {}", "-".repeat(name_width), "-".repeat(id_width))?;
     for group in &result.groups {
         writeln!(out, "{:<name_width$}  {}", group.name, group.id)?;
     }
     if result.has_more {
+        let noun = if result.total == 1 { "group" } else { "groups" };
         writeln!(
             out,
-            "\nShowing the first {} groups; more match (raise --limit, or 0 for all).",
+            "\nShowing the first {} {noun}; more match (raise --limit, or 0 for all).",
             result.total
         )?;
     }
@@ -155,7 +160,7 @@ mod tests {
         assert_eq!(
             out,
             "NAME        ID\n\
-             ----------  --\n\
+             ----------  ---\n\
              jira-users  g-1\n\
              devs        g-2\n"
         );
@@ -168,10 +173,10 @@ mod tests {
         assert_eq!(
             out,
             "NAME        ID\n\
-             ----------  --\n\
+             ----------  ---\n\
              jira-users  g-1\n\
              \n\
-             Showing the first 1 groups; more match (raise --limit, or 0 for all).\n"
+             Showing the first 1 group; more match (raise --limit, or 0 for all).\n"
         );
         assert_eq!(queries, ["query=&limit=2"]);
     }
