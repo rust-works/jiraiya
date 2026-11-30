@@ -1362,10 +1362,10 @@ mod tests {
             },
         )
         .await;
-        let Err(RetryError::Build(error)) = result else {
-            panic!("expected a build error, got {result:?}");
-        };
-        assert_eq!(format!("{error:#}"), UNREADABLE);
+        assert!(
+            matches!(&result, Err(RetryError::Build(error)) if format!("{error:#}") == UNREADABLE),
+            "{result:?}"
+        );
         assert_eq!(
             seen.into_inner().unwrap(),
             [(None, Some(UNREADABLE.to_string()))]
