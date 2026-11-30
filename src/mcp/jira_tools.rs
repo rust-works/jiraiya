@@ -1372,30 +1372,59 @@ pub(crate) async fn link_create_yaml(
 /// Parameters for the `jira_link_parent` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct LinkParentParams {
-    /// Parent issue key (e.g. the epic).
-    pub parent: String,
+    /// Parent issue key (e.g. the epic). Required unless `remove` is true.
+    #[serde(default)]
+    pub parent: Option<String>,
     /// Child issue key to place under the parent.
     pub child: String,
+    /// When true, remove the child's parent instead of setting one (taking a
+    /// story out of its epic); `parent` must then be omitted. A sub-task's
+    /// parent cannot be removed. Defaults to `false`.
+    #[serde(default)]
+    pub remove: bool,
     /// When true, validate and return the would-be request (method, path,
-    /// body) without setting the parent. Defaults to `false`.
+    /// body) without changing the parent. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
 
+/// Sets the parent of `child`, or removes it when `remove` is true. Exactly
+/// one of `parent` and `remove` must be given.
 pub(crate) async fn link_parent_yaml(
     client: &AtlassianClient,
-    parent: &str,
+    parent: Option<&str>,
     child: &str,
+    remove: bool,
     dry_run: bool,
 ) -> Result<String> {
+    let parent = match (parent, remove) {
+        (Some(_), true) => {
+            return Err(anyhow!(
+                "Give `parent` to set the parent, or `remove: true` to remove it, not both."
+            ))
+        }
+        (None, false) => {
+            return Err(anyhow!(
+                "Give `parent` to set the parent, or `remove: true` to remove it."
+            ))
+        }
+        (parent, _) => parent,
+    };
     if dry_run {
+        let value = parent.map_or(
+            serde_json::Value::Null,
+            |key| serde_json::json!({ "key": key }),
+        );
         return dry_run_request_yaml(
             "PUT",
             format!("/rest/api/3/issue/{}", path_segment("issue key", child)?),
-            Some(serde_json::json!({ "fields": { "parent": { "key": parent } } })),
+            Some(serde_json::json!({ "fields": { "parent": value } })),
         );
     }
-    client.set_issue_parent(child, parent).await?;
+    match parent {
+        Some(parent) => client.set_issue_parent(child, parent).await?,
+        None => client.remove_issue_parent(child).await?,
+    }
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
 
@@ -3053,13 +3082,15 @@ impl JiraiyaServer {
 
     /// Tool: set an issue's parent (hierarchy link).
     #[tool(
-        description = "Set a JIRA issue's parent — the system `parent` field for \
+        description = "Set or remove a JIRA issue's parent — the system `parent` field for \
                        Epic → Story / Story → Sub-task hierarchy, distinct from the \
                        relationship links created by `jira_link_create`. `parent` is \
                        the parent issue key (e.g. the epic); `child` is the issue placed \
-                       under it. Returns YAML `{status: ok}`. Set `dry_run: true` to preview \
-                       the request that would be sent (method, path, body) without setting the \
-                       parent. Mirrors `jiraiya jira link parent`."
+                       under it. Set `remove: true` instead of `parent` to remove the \
+                       child's parent (a story out of its epic; a sub-task's parent cannot \
+                       be removed). Returns YAML `{status: ok}`. Set `dry_run: true` to \
+                       preview the request that would be sent (method, path, body) without \
+                       changing the parent. Mirrors `jiraiya jira link parent`."
     )]
     pub async fn jira_link_parent(
         &self,
@@ -3067,7 +3098,14 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            link_parent_yaml(&client, &params.parent, &params.child, params.dry_run).await
+            link_parent_yaml(
+                &client,
+                params.parent.as_deref(),
+                &params.child,
+                params.remove,
+                params.dry_run,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -5758,10 +5796,59 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = link_parent_yaml(&client, "EPIC-1", "PROJ-2", false)
+        let yaml = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", false, false)
             .await
             .unwrap();
         assert!(yaml.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn link_parent_yaml_removes_the_parent() {
+        // Issue #215.
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-2"))
+            .and(body_json(serde_json::json!({"fields": {"parent": null}})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = link_parent_yaml(&client, None, "PROJ-2", true, false)
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\n");
+    }
+
+    #[test]
+    fn link_parent_params_take_remove_in_place_of_parent() {
+        let params: LinkParentParams =
+            serde_json::from_value(serde_json::json!({"child": "PROJ-2", "remove": true})).unwrap();
+        assert_eq!(params.parent, None);
+        assert!(params.remove);
+        let params: LinkParentParams =
+            serde_json::from_value(serde_json::json!({"parent": "EPIC-1", "child": "PROJ-2"}))
+                .unwrap();
+        assert_eq!(params.parent.as_deref(), Some("EPIC-1"));
+        assert!(!params.remove);
+    }
+
+    #[tokio::test]
+    async fn link_parent_yaml_needs_a_parent_or_remove_but_not_both() {
+        let client = mock_client("http://127.0.0.1:1");
+        for dry_run in [false, true] {
+            let both = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", true, dry_run)
+                .await
+                .unwrap_err();
+            assert!(both.to_string().contains("not both"), "{both}");
+            let neither = link_parent_yaml(&client, None, "PROJ-2", false, dry_run)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                neither.to_string(),
+                "Give `parent` to set the parent, or `remove: true` to remove it."
+            );
+        }
     }
 
     #[tokio::test]
@@ -5773,7 +5860,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = link_parent_yaml(&client, "EPIC-1", "PROJ-2", false)
+        let err = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", false, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -5814,7 +5901,7 @@ mod tests {
     #[tokio::test]
     async fn link_parent_yaml_dry_run_previews_without_api() {
         let client = mock_client("http://127.0.0.1:1");
-        let yaml = link_parent_yaml(&client, "EPIC-1", "PROJ-2", true)
+        let yaml = link_parent_yaml(&client, Some("EPIC-1"), "PROJ-2", false, true)
             .await
             .unwrap();
         assert!(yaml.contains("dry_run: true"));
@@ -5822,6 +5909,24 @@ mod tests {
         // The child issue (`PROJ-2`) is the one PUT-updated with the parent field.
         assert!(yaml.contains("path: /rest/api/3/issue/PROJ-2"));
         assert!(yaml.contains("EPIC-1"));
+    }
+
+    #[tokio::test]
+    async fn link_parent_yaml_dry_run_previews_a_removal() {
+        let client = mock_client("http://127.0.0.1:1");
+        let yaml = link_parent_yaml(&client, None, "PROJ-2", true, true)
+            .await
+            .unwrap();
+        let preview: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({
+                "dry_run": true,
+                "method": "PUT",
+                "path": "/rest/api/3/issue/PROJ-2",
+                "body": {"fields": {"parent": null}}
+            })
+        );
     }
 
     // ── worklogs ───────────────────────────────────────────────────
