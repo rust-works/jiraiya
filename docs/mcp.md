@@ -134,7 +134,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                             |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 
-### Jira: everything else (80 tools)
+### Jira: everything else (83 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -151,6 +151,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | History     | `jira_changelog` (one issue per call)                                                                                                                                                                                                                 |
 | Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                      |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                                        |
+| Votes       | `jira_vote_list` (count, `has_voted`, the voters you may see), `jira_vote_add`, `jira_vote_remove` (your own vote; report whether it changed)                                                                                                         |
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update, which return the worklog; `clear_visibility` on update)                                     |
 | Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_delete`  |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
@@ -238,7 +239,7 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
   archiving or unarchiving a version, completing a task, resolving a comment)
   are not destructive.
 - `idempotentHint` is `true` when repeating the call with the same arguments
-  changes nothing more: deletes, removes, adds of a label or watcher, and
+  changes nothing more: deletes, removes, adds of a label, watcher or vote, and
   sets of a value. Creates, comments, uploads, transitions and downloads are
   not idempotent, and neither are Confluence writes and comment edits, which
   add a version each time.
@@ -505,8 +506,8 @@ caller passes `confirm: true`:
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
   `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
   `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
-  `jira_label_remove`, `jira_link_remove`, `jira_link_remote_delete`,
-  `jira_worklog_delete`
+  `jira_vote_remove`, `jira_label_remove`, `jira_link_remove`,
+  `jira_link_remote_delete`, `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
   `confluence_comment_delete`, `confluence_attachment_delete`,
   `confluence_label_remove`, `confluence_watcher_remove`,

@@ -71,6 +71,7 @@ These commands ask for confirmation:
 | `jira link remote delete`  |                                 |
 | `jira label remove`        |                                 |
 | `jira watcher remove`      |                                 |
+| `jira vote remove`         |                                 |
 | `jira attachment delete`   |                                 |
 | `jira move`                |                                 |
 | `jira bulk transition`     |                                 |
@@ -887,6 +888,22 @@ not show the restriction asked for or still shows one asked to be removed. The
 MCP `jira_worklog_add` and `jira_worklog_update` tools check the same way, and
 return the worklog as Jira returned it (`id`, `time_spent`, `visibility`, ...)
 next to `status: ok`.
+
+### Votes
+
+```bash
+jiraiya jira vote list PROJ-123      # the count, whether you have voted, and the voters
+jiraiya jira vote add PROJ-123
+jiraiya jira vote remove PROJ-123
+```
+
+A vote is always your own, so these commands take no user. Voting again, or
+withdrawing a vote you have not cast, changes nothing and says so. Jira lists
+voters only to users allowed to see them; when it shows fewer than the count,
+`vote list` says so. Jira refuses to change a vote on a resolved issue, and
+every vote when voting is turned off for the site (the "Allow users to vote on
+issues" option); Jira Server and Data Center also refuse a vote on an issue
+you reported. The error names these causes and keeps Jira's own message.
 
 ### Attachments
 
