@@ -619,14 +619,19 @@ needs Jira's global bulk change permission.
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
   restored. Sub-tasks of the selected issues go with them, as in Jira's own
-  bulk delete, and are not counted. Its dry run returns `issue_count` and an
-  `outcome` sentence naming up to ten of the issues the selection matched,
-  beside the request:
+  bulk delete (the REST reference does not say so, and no real delete has been
+  run to confirm it). The tool finds them with a `parent in (…) AND issuetype
+  in subTaskIssueTypes()` search: one the caller cannot browse is not counted,
+  and one the selection names itself is counted once. Its dry run returns an
+  `outcome` sentence naming up to ten of the selected issues and of their
+  sub-tasks, `issue_count` (the selected issues and their sub-tasks together)
+  and `subtask_count`, beside the request:
 
   ```yaml
   dry_run: true
-  outcome: '3 issues (and any sub-tasks under them) would be deleted permanently: PROJ-1, PROJ-2, PROJ-3.'
-  issue_count: 3
+  outcome: 3 issues (PROJ-1, PROJ-2, PROJ-3) and their 2 sub-tasks (PROJ-4, PROJ-5) would be deleted permanently.
+  issue_count: 5
+  subtask_count: 2
   method: POST
   path: /rest/api/3/bulk/issues/delete
   body:
@@ -639,8 +644,10 @@ needs Jira's global bulk change permission.
 
   A `jql` selection runs again on the confirmed call, so that call also needs
   `expected_issue_count`, the dry run's `issue_count`, and deletes nothing when
-  the query now matches a different number of issues. With `keys` it is
-  optional and checked when given.
+  the issues and their sub-tasks now come to a different number. With `keys`
+  it is optional and checked when given, against the same total, so a count of
+  the keys alone is refused when they have sub-tasks. The confirmed call's
+  `issue_count` is that total too.
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
   watch on each issue. They send no email and need no `confirm`; their dry
   runs return `issue_count` and `outcome` too. Jira's task
