@@ -609,9 +609,10 @@ jiraiya jira bulk create batch.yaml
   Jira offers no bulk transition for, naming them.
 - `jira bulk delete` deletes the issues permanently: they cannot be restored.
   Sub-tasks of the selected issues go with them: Jira deletes a parent that has
-  sub-tasks without refusing it, and the sub-tasks do not count toward the
-  1,000-issue limit, which counts only the issues selected (a live delete of
-  two parents and two sub-tasks reported a task of 2 issues). It asks first,
+  sub-tasks without refusing it. Jira's task counts only the selected issues (a
+  live delete of two parents and two sub-tasks reported 2), so the 1,000-issue
+  limit is applied to the selection alone; a selection whose sub-tasks take it
+  past 1,000 has not been tried. It asks first,
   saying how many issues the keys or the query selected and how many
   sub-tasks they have, naming up to ten of each
   (`Permanently delete the 3 issues the JQL query matches (PROJ-1, PROJ-2,
