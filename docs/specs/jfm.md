@@ -1830,10 +1830,14 @@ reference.
 
 ## Error Types
 
-| Error                 | Cause                                                                                             |
-|-----------------------|---------------------------------------------------------------------------------------------------|
-| `CredentialsNotFound` | Credentials missing or incomplete                                                                 |
-| `CredentialsRejected` | JIRA reported a failed login (`X-Seraph-LoginReason`); Confluence answers with `ApiRequestFailed` |
-| `ApiRequestFailed`    | HTTP error from API (includes status + body)                                                      |
-| `InvalidDocument`     | JFM parse error (bad YAML, missing delimiters)                                                    |
-| `ConversionError`     | ADF conversion failure                                                                            |
+| Error                 | Cause                                                                                                |
+|-----------------------|------------------------------------------------------------------------------------------------------|
+| `CredentialsNotFound` | Credentials missing or incomplete                                                                    |
+| `CredentialsRejected` | The site reported a failed login in `X-Seraph-LoginReason` (JIRA, Confluence Server and Data Center) |
+| `ApiRequestFailed`    | HTTP error from API (includes status + body); Confluence Cloud rejects credentials this way          |
+| `InvalidDocument`     | JFM parse error (bad YAML, missing delimiters)                                                       |
+| `ConversionError`     | ADF conversion failure                                                                               |
+
+A configuration that cannot be used, such as both an API token and a PAT or
+an unknown profile, fails with a message naming the problem rather than one
+of these types.
