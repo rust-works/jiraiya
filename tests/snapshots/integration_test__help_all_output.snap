@@ -850,7 +850,7 @@ Arguments:
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
-      --group <GROUP>            Group name. Mutually exclusive with `--account-id`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID. Mutually exclusive with `--account-id`
   -h, --help                     Print help (see more with '--help')
 
 
@@ -868,9 +868,9 @@ Arguments:
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
-      --group <GROUP>            Group name. Mutually exclusive with `--account-id`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID. Mutually exclusive with `--account-id`
       --force                    Skips the confirmation prompt
-      --dry-run                  Prints what would be revoked without making any API calls
+      --dry-run                  Prints what would be revoked without revoking it. Reads the site to look up a group; for a user no API calls are made
   -h, --help                     Print help (see more with '--help')
 
 

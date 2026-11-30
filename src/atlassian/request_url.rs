@@ -564,6 +564,56 @@ mod builder_tests {
         );
     }
 
+    /// The group ID a lookup returns goes into the restriction path encoded,
+    /// and one that cannot be a path segment is refused before the write.
+    #[tokio::test]
+    async fn confluence_group_restrictions_encode_the_group_id() {
+        let s = MockServer::start().await;
+        let api = ConfluenceApi::new(client(&s));
+        for (group_id, expected) in [
+            (
+                RAW,
+                Some(format!(
+                    "/wiki/rest/api/content/{ENC}/restriction/byOperation/read/byGroupId/{ENC}"
+                )),
+            ),
+            ("..", None),
+            ("1/2", None),
+        ] {
+            s.reset().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "results": [{ "id": group_id, "name": "devs" }]
+                    }),
+                ))
+                .mount(&s)
+                .await;
+            for revoke in [false, true] {
+                let result = if revoke {
+                    api.revoke_content_restriction(RAW, "read", None, Some("devs"))
+                        .await
+                } else {
+                    api.grant_content_restriction(RAW, "read", None, Some("devs"))
+                        .await
+                };
+                let requests = s.received_requests().await.unwrap();
+                let writes: Vec<String> = requests
+                    .iter()
+                    .filter(|r| r.method.as_str() != "GET")
+                    .map(|r| r.url.path().to_string())
+                    .collect();
+                if let Some(path) = &expected {
+                    assert_eq!(writes.last(), Some(path), "{group_id:?}");
+                } else {
+                    let error = format!("{:#}", result.unwrap_err());
+                    assert!(error.contains("Invalid group ID"), "{group_id:?}: {error}");
+                    assert!(writes.is_empty(), "{group_id:?}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn confluence_page_builders_encode_the_page_id() {
         let s = MockServer::start().await;
@@ -656,20 +706,22 @@ mod builder_tests {
             api.grant_content_restriction(RAW, "read", Some(RAW), None),
             format!("PUT {content}/restriction/byOperation/read/user?accountId={ENC}")
         );
+        // A group is looked up before the restriction is changed.
         sends!(
             s,
             api.grant_content_restriction(RAW, "update", None, Some(RAW)),
-            format!("PUT {content}/restriction/byOperation/update/group/{ENC}")
+            format!("GET /wiki/rest/api/group/picker?query={ENC}&limit=200")
         );
         sends!(
             s,
             api.revoke_content_restriction(RAW, "read", Some(RAW), None),
             format!("DELETE {content}/restriction/byOperation/read/user?accountId={ENC}")
         );
+        // A group is looked up before the restriction is changed.
         sends!(
             s,
             api.revoke_content_restriction(RAW, "update", None, Some(RAW)),
-            format!("DELETE {content}/restriction/byOperation/update/group/{ENC}")
+            format!("GET /wiki/rest/api/group/picker?query={ENC}&limit=200")
         );
         sends!(
             s,
@@ -752,22 +804,12 @@ mod builder_tests {
             rejects!(
                 s,
                 bad,
-                api.grant_content_restriction("1", "read", None, Some(bad))
-            );
-            rejects!(
-                s,
-                bad,
                 api.revoke_content_restriction(bad, "read", Some("a"), None)
             );
             rejects!(
                 s,
                 bad,
                 api.revoke_content_restriction("1", bad, Some("a"), None)
-            );
-            rejects!(
-                s,
-                bad,
-                api.revoke_content_restriction("1", "read", None, Some(bad))
             );
             rejects!(s, bad, api.add_labels(bad, &["x".to_string()]));
             rejects!(s, bad, api.remove_label(bad, "x"));

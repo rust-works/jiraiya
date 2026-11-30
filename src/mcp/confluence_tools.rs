@@ -21,7 +21,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi};
+use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi, RestrictionSubject};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
@@ -330,7 +330,8 @@ pub struct ConfluenceRestrictionSubjectParams {
     /// `group` must be set.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Group name. Exactly one of `account_id` / `group` must be set.
+    /// Group ID or name; a name is looked up to find the group's ID.
+    /// Exactly one of `account_id` / `group` must be set.
     #[serde(default)]
     pub group: Option<String>,
 }
@@ -346,7 +347,8 @@ pub struct ConfluenceRestrictionRevokeParams {
     /// `group` must be set.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Group name. Exactly one of `account_id` / `group` must be set.
+    /// Group ID or name; a name is looked up to find the group's ID.
+    /// Exactly one of `account_id` / `group` must be set.
     #[serde(default)]
     pub group: Option<String>,
     /// Must be set to `true` — destructive guard.
@@ -1817,8 +1819,34 @@ pub async fn remove_watcher_result(
     to_yaml(&serde_json::json!({ "watching": false }))
 }
 
+/// The YAML a restriction grant or revocation returns: `{status: ok}`, with
+/// `group: {id, name}` when a group was looked up.
+fn restriction_result(subject: &RestrictionSubject) -> Result<String> {
+    let mut result = serde_json::json!({ "status": "ok" });
+    if let Some(group) = subject.group() {
+        result["group"] = serde_json::json!({ "id": group.id, "name": group.name });
+    }
+    to_yaml(&result)
+}
+
+/// Grants a user or group a page restriction and returns YAML `{status: ok}`
+/// (with the group it resolved, for a group).
+pub async fn grant_restriction_result(
+    api: &ConfluenceApi,
+    content_id: &str,
+    operation: &str,
+    account_id: Option<&str>,
+    group: Option<&str>,
+) -> Result<String> {
+    let subject = api
+        .grant_content_restriction(content_id, operation, account_id, group)
+        .await?;
+    restriction_result(&subject)
+}
+
 /// Revokes a user's or group's page restriction and returns YAML
-/// `{status: ok}`. Refuses without an explicit `confirm`.
+/// `{status: ok}` (with the group it resolved, for a group). Refuses without
+/// an explicit `confirm`.
 pub async fn revoke_restriction_result(
     api: &ConfluenceApi,
     content_id: &str,
@@ -1832,9 +1860,10 @@ pub async fn revoke_restriction_result(
             "Refusing to revoke a restriction on page {content_id}: pass `confirm: true` to authorise this destructive operation."
         );
     }
-    api.revoke_content_restriction(content_id, operation, account_id, group)
+    let subject = api
+        .revoke_content_restriction(content_id, operation, account_id, group)
         .await?;
-    to_yaml(&serde_json::json!({ "status": "ok" }))
+    restriction_result(&subject)
 }
 
 // ── Tool handlers ────────────────────────────────────────────────────
@@ -2191,7 +2220,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Show the read/update restrictions on a Confluence page. Returns the raw \
                        restriction JSON as YAML (the model is deeply nested — user/group arrays \
-                       per operation). Mirrors `jiraiya confluence restriction get`."
+                       per operation; each group has its `id` and `name`). Mirrors \
+                       `jiraiya confluence restriction get`."
     )]
     pub async fn confluence_restriction_get(
         &self,
@@ -2212,7 +2242,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Grant a user or group a read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
-                       `account_id` or `group`. Returns YAML `{status: ok}`. Mirrors \
+                       `account_id` or `group`. `group` is a group ID or name; a name is \
+                       looked up, and must match exactly one group. Returns YAML \
+                       `{status: ok}`, plus \
+                       `group: {id, name}` for a group. Mirrors \
                        `jiraiya confluence restriction grant`."
     )]
     pub async fn confluence_restriction_grant(
@@ -2222,14 +2255,14 @@ impl JiraiyaServer {
         let yaml = (async {
             let (client, _url) = create_client()?;
             let api = ConfluenceApi::new(client);
-            api.grant_content_restriction(
+            grant_restriction_result(
+                &api,
                 &params.content_id,
                 &params.operation,
                 params.account_id.as_deref(),
                 params.group.as_deref(),
             )
-            .await?;
-            to_yaml(&serde_json::json!({ "status": "ok" }))
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -2240,8 +2273,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Revoke a user's or group's read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
-                       `account_id` or `group`. Revoking can widen who sees or edits the \
-                       page: requires `confirm: true`. Returns YAML `{status: ok}`. Mirrors \
+                       `account_id` or `group`. `group` is a group ID or name; a name is \
+                       looked up, and must match exactly one group. Revoking can widen who \
+                       sees or edits the page: requires `confirm: true`. Returns YAML \
+                       `{status: ok}`, plus `group: {id, name}` for a group. Mirrors \
                        `jiraiya confluence restriction revoke`."
     )]
     pub async fn confluence_restriction_revoke(
@@ -8650,15 +8685,67 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
+    /// The text a tool returned.
+    fn text_content(result: &CallToolResult) -> String {
+        result.content[0].as_text().unwrap().text.clone()
+    }
+
+    /// Answers a group search for `devs` with that one group.
+    async fn mount_devs_group(srv: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .and(wiremock::matchers::query_param("query", "devs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "g-1", "name": "devs", "type": "group"}]
+                })),
+            )
+            .expect(1)
+            .mount(srv)
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_restriction_grant_handler_resolves_a_group_name() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_devs_group(&srv).await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/restriction/byOperation/update/byGroupId/g-1",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_restriction_grant(Parameters(ConfluenceRestrictionSubjectParams {
+                content_id: "12345".to_string(),
+                operation: "update".to_string(),
+                account_id: None,
+                group: Some("devs".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(
+            text_content(&result),
+            "---\ngroup:\n  id: g-1\n  name: devs\nstatus: ok"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_restriction_revoke_handler_success() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
+        mount_devs_group(&srv).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/read/group/devs",
+                "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/g-1",
             ))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
             .mount(&srv)
             .await;
         let _env = EnvGuard::set(&srv.uri());
@@ -8673,6 +8760,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(
+            text_content(&result),
+            "---\ngroup:\n  id: g-1\n  name: devs\nstatus: ok"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

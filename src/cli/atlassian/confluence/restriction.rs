@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, ResolvedRestriction};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -90,7 +90,8 @@ pub struct SubjectCommand {
     #[arg(long, conflicts_with = "group")]
     pub account_id: Option<String>,
 
-    /// Group name. Mutually exclusive with `--account-id`.
+    /// Group ID or name; a name is looked up to find its ID. Mutually
+    /// exclusive with `--account-id`.
     #[arg(long, conflicts_with = "account_id")]
     pub group: Option<String>,
 }
@@ -108,7 +109,8 @@ pub struct RevokeCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be revoked without making any API calls.
+    /// Prints what would be revoked without revoking it. Reads the site to
+    /// look up a group; for a user no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -132,17 +134,13 @@ impl RevokeCommand {
     ) -> Result<()> {
         let subject = &self.subject;
         let op = subject.operation.as_str();
-        // Rejects an ID or subject the revocation would, before asking.
-        api.check_restriction_subject(
-            &subject.id,
-            op,
-            subject.account_id.as_deref(),
-            subject.group.as_deref(),
-        )?;
+        // Rejects an ID or subject the revocation would, and looks a group up,
+        // before asking.
+        let restriction = subject.resolve(api).await?;
         let what = format!(
             "{op} restriction on page {} from {}",
             subject.id,
-            subject.subject()
+            restriction.subject.label()
         );
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -155,13 +153,7 @@ impl RevokeCommand {
             writer,
         )?;
         if outcome == GuardOutcome::Proceed {
-            api.revoke_content_restriction(
-                &subject.id,
-                op,
-                subject.account_id.as_deref(),
-                subject.group.as_deref(),
-            )
-            .await?;
+            api.revoke_restriction(&restriction).await?;
             writeln!(writer, "Revoked {what}.")?;
         }
         Ok(())
@@ -173,28 +165,37 @@ impl SubjectCommand {
     async fn grant(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let op = self.operation.as_str();
-        api.grant_content_restriction(
-            &self.id,
-            op,
-            self.account_id.as_deref(),
-            self.group.as_deref(),
-        )
-        .await?;
-        println!(
-            "Granted {op} restriction on page {} to {}.",
+        self.grant_with_io(&api, &mut io::stdout()).await
+    }
+
+    /// Inner form of [`Self::grant`] taking explicit API and output handles,
+    /// for unit tests.
+    async fn grant_with_io(
+        self,
+        api: &ConfluenceApi,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let restriction = self.resolve(api).await?;
+        api.grant_restriction(&restriction).await?;
+        writeln!(
+            writer,
+            "Granted {} restriction on page {} to {}.",
+            self.operation.as_str(),
             self.id,
-            self.subject()
-        );
+            restriction.subject.label()
+        )?;
         Ok(())
     }
 
-    fn subject(&self) -> String {
-        match (&self.account_id, &self.group) {
-            (Some(a), _) => format!("user {a}"),
-            (_, Some(g)) => format!("group {g}"),
-            _ => "(none)".to_string(),
-        }
+    /// Checks the page ID, operation and subject, and looks a group up.
+    async fn resolve(&self, api: &ConfluenceApi) -> Result<ResolvedRestriction> {
+        api.resolve_restriction(
+            &self.id,
+            self.operation.as_str(),
+            self.account_id.as_deref(),
+            self.group.as_deref(),
+        )
+        .await
     }
 }
 
@@ -202,6 +203,44 @@ impl SubjectCommand {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The ID of the `devs` group the mock site knows.
+    const DEVS_ID: &str = "5f0c2e1a-3b4d-4c6e-8f9a-0b1c2d3e4f5a";
+
+    /// Answers a group search for `devs` with that one group, and any other
+    /// group search with none.
+    async fn mount_devs_group(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .with_priority(10)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .and(wiremock::matchers::query_param("query", "devs"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": DEVS_ID, "name": "devs", "type": "group"}]
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Each request as `METHOD path?query`.
+    fn described(requests: &[wiremock::Request]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            })
+            .collect()
+    }
 
     #[test]
     fn restriction_command_get_variant() {
@@ -230,38 +269,6 @@ mod tests {
     fn operation_as_str_maps() {
         assert_eq!(RestrictionOperation::Read.as_str(), "read");
         assert_eq!(RestrictionOperation::Update.as_str(), "update");
-    }
-
-    #[test]
-    fn subject_labels() {
-        let user = SubjectCommand {
-            id: "1".to_string(),
-            operation: RestrictionOperation::Read,
-            account_id: Some("acc".to_string()),
-            group: None,
-        };
-        assert_eq!(user.subject(), "user acc");
-        let group = SubjectCommand {
-            id: "1".to_string(),
-            operation: RestrictionOperation::Read,
-            account_id: None,
-            group: Some("devs".to_string()),
-        };
-        assert_eq!(group.subject(), "group devs");
-    }
-
-    /// Neither `--account-id` nor `--group` — clap's `conflicts_with` pairing
-    /// makes this unreachable from the CLI, but `subject()` still has to render
-    /// something for the message.
-    #[test]
-    fn subject_label_without_account_or_group() {
-        let neither = SubjectCommand {
-            id: "1".to_string(),
-            operation: RestrictionOperation::Update,
-            account_id: None,
-            group: None,
-        };
-        assert_eq!(neither.subject(), "(none)");
     }
 
     // ── execute() end-to-end (drives create_client + the API call) ──
@@ -298,6 +305,7 @@ mod tests {
                 "/wiki/rest/api/content/12345/restriction/byOperation/update/user",
             ))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
@@ -316,14 +324,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoke_execute_deletes_group_restriction() {
+    async fn grant_looks_the_group_up_and_puts_it_by_id() {
+        let server = wiremock::MockServer::start().await;
+        mount_devs_group(&server).await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let mut out = Vec::<u8>::new();
+        SubjectCommand {
+            id: "12345".to_string(),
+            operation: RestrictionOperation::Update,
+            account_id: None,
+            group: Some("devs".to_string()),
+        }
+        .grant_with_io(&api, &mut out)
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("Granted update restriction on page 12345 to group devs ({DEVS_ID}).\n")
+        );
+        assert_eq!(
+            described(&server.received_requests().await.unwrap()),
+            [
+                "GET /wiki/rest/api/group/picker?query=devs&limit=200".to_string(),
+                format!(
+                    "PUT /wiki/rest/api/content/12345/restriction/byOperation/update/byGroupId/{DEVS_ID}"
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_of_an_unknown_group_sends_no_write() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let mut out = Vec::<u8>::new();
+        let err = SubjectCommand {
+            id: "12345".to_string(),
+            operation: RestrictionOperation::Read,
+            account_id: None,
+            group: Some("nobody".to_string()),
+        }
+        .grant_with_io(&api, &mut out)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("No Confluence group"), "{err}");
+        assert!(out.is_empty());
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn revoke_execute_deletes_group_restriction_by_id() {
         use crate::test_support::atlassian_env::AtlassianEnvGuard;
         let server = wiremock::MockServer::start().await;
+        mount_devs_group(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
-            .and(wiremock::matchers::path(
-                "/wiki/rest/api/content/12345/restriction/byOperation/read/group/devs",
-            ))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{DEVS_ID}"
+            )))
             .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
@@ -349,13 +426,15 @@ mod tests {
         }
     }
 
-    /// Runs `command` against a site accepting the revocation, with `input` on
-    /// standard input; returns its result, its output and the requests made.
+    /// Runs `command` against a site that knows the `devs` group and accepts
+    /// the revocation, with `input` on standard input; returns its result, its
+    /// output and the requests that changed something.
     async fn run_revoke(
         command: RevokeCommand,
         input: &[u8],
     ) -> (Result<()>, String, Vec<wiremock::Request>) {
         let server = wiremock::MockServer::start().await;
+        mount_devs_group(&server).await;
         wiremock::Mock::given(wiremock::matchers::method("DELETE"))
             .respond_with(wiremock::ResponseTemplate::new(204))
             .mount(&server)
@@ -369,45 +448,84 @@ mod tests {
         let result = command
             .execute_with_io(&api, &mut reader, &mut writer)
             .await;
-        let requests = server.received_requests().await.unwrap();
-        (result, String::from_utf8(writer).unwrap(), requests)
+        let writes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .collect();
+        (result, String::from_utf8(writer).unwrap(), writes)
     }
 
     #[tokio::test]
     async fn revoke_asks_before_revoking() {
-        let (result, out, requests) = run_revoke(revoke_command(false, false), b"n\n").await;
+        let (result, out, writes) = run_revoke(revoke_command(false, false), b"n\n").await;
         result.unwrap();
         assert_eq!(
             out,
-            "Revoke read restriction on page 12345 from group devs? [y/N] Cancelled.\n"
+            format!(
+                "Revoke read restriction on page 12345 from group devs ({DEVS_ID})? [y/N] Cancelled.\n"
+            )
         );
-        assert!(requests.is_empty());
+        assert!(writes.is_empty());
 
-        let (result, out, requests) = run_revoke(revoke_command(false, false), b"y\n").await;
+        let (result, out, writes) = run_revoke(revoke_command(false, false), b"y\n").await;
         result.unwrap();
         assert!(
-            out.ends_with("Revoked read restriction on page 12345 from group devs.\n"),
+            out.ends_with(&format!(
+                "Revoked read restriction on page 12345 from group devs ({DEVS_ID}).\n"
+            )),
             "{out}"
         );
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method.as_str(), "DELETE");
+        assert_eq!(
+            described(&writes),
+            [format!(
+            "DELETE /wiki/rest/api/content/12345/restriction/byOperation/read/byGroupId/{DEVS_ID}"
+        )]
+        );
 
-        let (result, _, requests) = run_revoke(revoke_command(false, false), b"").await;
+        let (result, _, writes) = run_revoke(revoke_command(false, false), b"").await;
         assert!(result.unwrap_err().to_string().contains("Pass --force"));
-        assert!(requests.is_empty());
+        assert!(writes.is_empty());
     }
 
     #[tokio::test]
     async fn revoke_dry_run_only_describes_the_revocation() {
         for force in [false, true] {
-            let (result, out, requests) = run_revoke(revoke_command(force, true), b"").await;
+            let (result, out, writes) = run_revoke(revoke_command(force, true), b"").await;
             result.unwrap();
             assert_eq!(
                 out,
-                "Would revoke read restriction on page 12345 from group devs.\n"
+                format!(
+                    "Would revoke read restriction on page 12345 from group devs ({DEVS_ID}).\n"
+                )
             );
-            assert!(requests.is_empty());
+            assert!(writes.is_empty());
         }
+    }
+
+    /// A user's revocation is described without reading the site at all.
+    #[tokio::test]
+    async fn revoke_dry_run_for_a_user_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let mut command = revoke_command(false, true);
+        command.subject.group = None;
+        command.subject.account_id = Some("acc-1".to_string());
+        let mut writer = Vec::<u8>::new();
+        command
+            .execute_with_io(&api, &mut io::Cursor::new(Vec::new()), &mut writer)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(writer).unwrap(),
+            "Would revoke read restriction on page 12345 from user acc-1.\n"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -416,15 +534,18 @@ mod tests {
         no_subject.subject.group = None;
         let mut bad_id = revoke_command(false, true);
         bad_id.subject.id = "1/2".to_string();
+        let mut unknown_group = revoke_command(false, true);
+        unknown_group.subject.group = Some("nobody".to_string());
         for (command, wanted) in [
             (no_subject, "Specify a user"),
             (bad_id, "Invalid content ID"),
+            (unknown_group, "No Confluence group has the name \"nobody\""),
         ] {
-            let (result, out, requests) = run_revoke(command, b"").await;
+            let (result, out, writes) = run_revoke(command, b"").await;
             let err = result.unwrap_err().to_string();
             assert!(err.contains(wanted), "{err}");
             assert_eq!(out, "");
-            assert!(requests.is_empty());
+            assert!(writes.is_empty());
         }
     }
 }

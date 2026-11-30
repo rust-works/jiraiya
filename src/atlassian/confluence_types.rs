@@ -100,6 +100,37 @@ pub struct ConfluenceUserGetResults {
     pub users: Vec<ConfluenceUserRecord>,
 }
 
+/// A Confluence group, as `GET /wiki/rest/api/group/picker` and
+/// `GET /wiki/rest/api/group/by-id` report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfluenceGroup {
+    /// Group ID, which content restrictions address the group by.
+    pub id: String,
+    /// Group name.
+    pub name: String,
+}
+
+/// The groups `GET /wiki/rest/api/group/picker` matched.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfluenceGroupSearchResults {
+    /// Matching groups, in the order Confluence returned them.
+    pub groups: Vec<ConfluenceGroup>,
+    /// The number of groups returned.
+    pub total: u32,
+    /// Whether more groups match than were returned: the limit cut the
+    /// results short.
+    pub has_more: bool,
+}
+
+/// One response of `GET /wiki/rest/api/group/picker`.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceGroupPickerResponse {
+    #[serde(default)]
+    pub(crate) results: Vec<ConfluenceGroup>,
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceSearchLinks>,
+}
+
 #[derive(Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct ConfluenceContentSearchResponse {
