@@ -1818,7 +1818,10 @@ impl JiraiyaServer {
                        `clear_visibility: true` removes it; without either the current one is \
                        kept. JIRA enforces stricter permissions on edit than on add (often \
                        only the original author can edit) — when JIRA refuses, its error message \
-                       is surfaced verbatim. Returns the updated comment metadata as YAML.",
+                       is surfaced verbatim. Returns the updated comment metadata as YAML; \
+                       fails, naming the comment, when Jira's answer does not show the \
+                       restriction change asked for (none, a different group or role, or one \
+                       asked to be removed still there), although the edit was saved.",
         annotations(
             title = "Edit Jira comment",
             read_only_hint = false,
