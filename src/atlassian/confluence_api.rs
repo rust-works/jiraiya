@@ -5865,21 +5865,27 @@ fn percent_decode(s: &str) -> String {
 /// `to`" regardless of what `to` itself is.
 ///
 /// `versions` must be ordered newest-first (the natural shape returned by
-/// `list_page_versions`).
-pub fn resolve_version(raw: &str, versions: &[PageVersion], relative_to: u32) -> Result<u32> {
+/// `list_page_versions`). `content_type` is what the errors call the history's
+/// content: a page or a blog post.
+pub fn resolve_version(
+    raw: &str,
+    versions: &[PageVersion],
+    relative_to: u32,
+    content_type: ConfluenceContentType,
+) -> Result<u32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("version reference must not be empty");
     }
     if versions.is_empty() {
-        anyhow::bail!("page has no versions");
+        anyhow::bail!("{} has no versions", content_type.capitalized());
     }
 
     if trimmed.eq_ignore_ascii_case("latest") {
         return Ok(versions[0].number);
     }
     if trimmed.eq_ignore_ascii_case("previous") {
-        return offset_from(relative_to, 1, versions);
+        return offset_from(relative_to, 1, versions, content_type);
     }
     if let Some(rest) = trimmed
         .strip_prefix("v-")
@@ -5891,14 +5897,14 @@ pub fn resolve_version(raw: &str, versions: &[PageVersion], relative_to: u32) ->
         if offset == 0 {
             anyhow::bail!("Relative version offset must be > 0; got \"{trimmed}\"");
         }
-        return offset_from(relative_to, offset, versions);
+        return offset_from(relative_to, offset, versions, content_type);
     }
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
         let n: u32 = trimmed
             .parse()
             .with_context(|| format!("Invalid version number \"{trimmed}\""))?;
         if !versions.iter().any(|v| v.number == n) {
-            anyhow::bail!("Version {n} not found in page history");
+            anyhow::bail!("Version {n} not found in {content_type} history");
         }
         return Ok(n);
     }
@@ -5921,7 +5927,12 @@ pub fn resolve_version(raw: &str, versions: &[PageVersion], relative_to: u32) ->
     )
 }
 
-fn offset_from(anchor: u32, offset: u32, versions: &[PageVersion]) -> Result<u32> {
+fn offset_from(
+    anchor: u32,
+    offset: u32,
+    versions: &[PageVersion],
+    content_type: ConfluenceContentType,
+) -> Result<u32> {
     if anchor <= offset {
         anyhow::bail!(
             "Cannot resolve v-{offset} relative to version {anchor}: out of range \
@@ -5932,7 +5943,7 @@ fn offset_from(anchor: u32, offset: u32, versions: &[PageVersion]) -> Result<u32
     let target = anchor - offset;
     if !versions.iter().any(|v| v.number == target) {
         anyhow::bail!(
-            "Version {target} not found in page history \
+            "Version {target} not found in {content_type} history \
              (resolved from anchor {anchor} - {offset})"
         );
     }
@@ -15107,6 +15118,8 @@ mod tests {
 
     // ── resolve_version ───────────────────────────────────────────
 
+    const PAGE: ConfluenceContentType = ConfluenceContentType::Page;
+
     fn version_at(number: u32, created: &str) -> PageVersion {
         PageVersion {
             number,
@@ -15131,57 +15144,65 @@ mod tests {
     #[test]
     fn resolve_version_latest() {
         let v = fixture_versions();
-        assert_eq!(resolve_version("latest", &v, 5).unwrap(), 5);
-        assert_eq!(resolve_version("LATEST", &v, 5).unwrap(), 5);
+        assert_eq!(resolve_version("latest", &v, 5, PAGE).unwrap(), 5);
+        assert_eq!(resolve_version("LATEST", &v, 5, PAGE).unwrap(), 5);
     }
 
     #[test]
     fn resolve_version_previous_relative_to_anchor() {
         let v = fixture_versions();
         // `previous` is relative to `relative_to`, not to head.
-        assert_eq!(resolve_version("previous", &v, 5).unwrap(), 4);
-        assert_eq!(resolve_version("previous", &v, 3).unwrap(), 2);
+        assert_eq!(resolve_version("previous", &v, 5, PAGE).unwrap(), 4);
+        assert_eq!(resolve_version("previous", &v, 3, PAGE).unwrap(), 2);
     }
 
     #[test]
     fn resolve_version_previous_at_first_version_errors() {
         let v = fixture_versions();
-        let err = resolve_version("previous", &v, 1).unwrap_err();
+        let err = resolve_version("previous", &v, 1, PAGE).unwrap_err();
         assert!(err.to_string().contains("out of range"));
     }
 
     #[test]
     fn resolve_version_v_minus_offset() {
         let v = fixture_versions();
-        assert_eq!(resolve_version("v-2", &v, 5).unwrap(), 3);
-        assert_eq!(resolve_version("V-1", &v, 5).unwrap(), 4);
+        assert_eq!(resolve_version("v-2", &v, 5, PAGE).unwrap(), 3);
+        assert_eq!(resolve_version("V-1", &v, 5, PAGE).unwrap(), 4);
     }
 
     #[test]
     fn resolve_version_v_minus_zero_rejected() {
         let v = fixture_versions();
-        let err = resolve_version("v-0", &v, 5).unwrap_err();
+        let err = resolve_version("v-0", &v, 5, PAGE).unwrap_err();
         assert!(err.to_string().contains("> 0"));
     }
 
     #[test]
     fn resolve_version_v_minus_too_deep() {
         let v = fixture_versions();
-        let err = resolve_version("v-10", &v, 5).unwrap_err();
+        let err = resolve_version("v-10", &v, 5, PAGE).unwrap_err();
         assert!(err.to_string().contains("out of range"));
     }
 
     #[test]
     fn resolve_version_numeric_in_range() {
         let v = fixture_versions();
-        assert_eq!(resolve_version("3", &v, 5).unwrap(), 3);
+        assert_eq!(resolve_version("3", &v, 5, PAGE).unwrap(), 3);
     }
 
     #[test]
-    fn resolve_version_numeric_not_present() {
+    fn resolve_version_numeric_not_present_names_the_content_type() {
         let v = fixture_versions();
-        let err = resolve_version("99", &v, 5).unwrap_err();
-        assert!(err.to_string().contains("not found"));
+        for (content_type, history) in [
+            (PAGE, "page history"),
+            (ConfluenceContentType::BlogPost, "blog post history"),
+        ] {
+            let err = resolve_version("99", &v, 5, content_type).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Version 99 not found in {history}")
+            );
+        }
     }
 
     #[test]
@@ -15189,10 +15210,16 @@ mod tests {
         let v = fixture_versions();
         // 2026-05-08T11:00:00Z is after v4 (10:00) but before v5 (next day),
         // so the latest version at-or-before is v4.
-        assert_eq!(resolve_version("2026-05-08T11:00:00Z", &v, 5).unwrap(), 4);
-        assert_eq!(resolve_version("2026-05-09T10:00:00Z", &v, 5).unwrap(), 5);
+        assert_eq!(
+            resolve_version("2026-05-08T11:00:00Z", &v, 5, PAGE).unwrap(),
+            4
+        );
+        assert_eq!(
+            resolve_version("2026-05-09T10:00:00Z", &v, 5, PAGE).unwrap(),
+            5
+        );
         // A date alone is its midnight, before that day's version.
-        assert_eq!(resolve_version("2026-05-06", &v, 5).unwrap(), 1);
+        assert_eq!(resolve_version("2026-05-06", &v, 5, PAGE).unwrap(), 1);
     }
 
     #[test]
@@ -15211,39 +15238,44 @@ mod tests {
             ("2026-05-08T10:00:00.500Z", 2),
         ] {
             assert_eq!(
-                resolve_version(reference, &v, 2).unwrap(),
+                resolve_version(reference, &v, 2, PAGE).unwrap(),
                 expected,
                 "{reference}"
             );
         }
-        let err = resolve_version("2026-05-99", &v, 2).unwrap_err();
+        let err = resolve_version("2026-05-99", &v, 2, PAGE).unwrap_err();
         assert!(err.to_string().contains("ISO 8601"), "{err}");
     }
 
     #[test]
     fn resolve_version_iso_no_match_errors() {
         let v = fixture_versions();
-        let err = resolve_version("2020-01-01", &v, 5).unwrap_err();
+        let err = resolve_version("2020-01-01", &v, 5, PAGE).unwrap_err();
         assert!(err.to_string().contains("at or before"));
     }
 
     #[test]
-    fn resolve_version_empty_versions_errors() {
-        let err = resolve_version("latest", &[], 0).unwrap_err();
-        assert!(err.to_string().contains("no versions"));
+    fn resolve_version_empty_versions_names_the_content_type() {
+        for (content_type, expected) in [
+            (PAGE, "Page has no versions"),
+            (ConfluenceContentType::BlogPost, "Blog post has no versions"),
+        ] {
+            let err = resolve_version("latest", &[], 0, content_type).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
     }
 
     #[test]
     fn resolve_version_empty_string_rejected() {
         let v = fixture_versions();
-        let err = resolve_version("   ", &v, 5).unwrap_err();
+        let err = resolve_version("   ", &v, 5, PAGE).unwrap_err();
         assert!(err.to_string().contains("empty"));
     }
 
     #[test]
     fn resolve_version_unparseable() {
         let v = fixture_versions();
-        let err = resolve_version("garbage", &v, 5).unwrap_err();
+        let err = resolve_version("garbage", &v, 5, PAGE).unwrap_err();
         assert!(err.to_string().contains("Could not parse"));
     }
 
@@ -15252,7 +15284,7 @@ mod tests {
         // Exercises the `with_context` error path when v-N's suffix fails
         // to parse as a u32.
         let v = fixture_versions();
-        let err = resolve_version("v-abc", &v, 5).unwrap_err();
+        let err = resolve_version("v-abc", &v, 5, PAGE).unwrap_err();
         assert!(
             err.to_string().contains("Invalid relative version offset"),
             "got: {err}"
@@ -15269,8 +15301,16 @@ mod tests {
             version_at(4, "2026-05-08T10:00:00Z"),
             // v3 and v2 are absent (e.g., the cap dropped them).
         ];
-        let err = resolve_version("v-2", &versions, 4).unwrap_err();
-        assert!(err.to_string().contains("not found"), "got: {err}");
+        for (content_type, history) in [
+            (PAGE, "page history"),
+            (ConfluenceContentType::BlogPost, "blog post history"),
+        ] {
+            let err = resolve_version("v-2", &versions, 4, content_type).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Version 2 not found in {history} (resolved from anchor 4 - 2)")
+            );
+        }
     }
 
     #[tokio::test]
