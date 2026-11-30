@@ -461,6 +461,34 @@ impl std::fmt::Display for JiraReportedVisibility {
     }
 }
 
+impl JiraReportedVisibility {
+    /// Whether this restriction, as Jira reports it, can be the one
+    /// `requested`: false only when it names a different type, group or role.
+    ///
+    /// Names compare without regard to case, as Jira matches them. A part
+    /// Jira leaves out is not held against it: a group asked for by name
+    /// matches one reported by ID alone, and one asked for by ID matches one
+    /// reported by name alone, since neither can be compared. A role's
+    /// `identifier` is its name.
+    pub fn may_be(&self, requested: &JiraVisibility) -> bool {
+        let same = |reported: Option<&str>, asked: &str| {
+            reported.is_none_or(|reported| reported.eq_ignore_ascii_case(asked))
+        };
+        if !self.ty.is_empty() && !self.ty.eq_ignore_ascii_case(&requested.ty.to_string()) {
+            return false;
+        }
+        match (&requested.target, requested.ty) {
+            (JiraVisibilityTarget::Name(name), JiraVisibilityType::Role) => {
+                same(self.value.as_deref(), name) && same(self.identifier.as_deref(), name)
+            }
+            (JiraVisibilityTarget::Name(name), JiraVisibilityType::Group) => {
+                same(self.value.as_deref(), name)
+            }
+            (JiraVisibilityTarget::Id(id), _) => same(self.identifier.as_deref(), id),
+        }
+    }
+}
+
 /// Visibility restriction kind sent in the `visibility` object of a comment
 /// or worklog write.
 ///
@@ -3044,6 +3072,49 @@ mod worklog_option_tests {
         let untyped: JiraReportedVisibility =
             serde_json::from_value(serde_json::json!({"identifier": "0000"})).unwrap();
         assert_eq!(untyped.ty, "");
+    }
+
+    #[test]
+    fn a_reported_visibility_may_be_the_one_requested() {
+        let reported = |json: serde_json::Value| -> JiraReportedVisibility {
+            serde_json::from_value(json).unwrap()
+        };
+        let role = |name: &str| JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name(name.to_string()),
+        };
+        let group = |target| JiraVisibility {
+            ty: JiraVisibilityType::Group,
+            target,
+        };
+        let admins = reported(serde_json::json!({
+            "type": "role", "value": "Administrators", "identifier": "Administrators"
+        }));
+        assert!(admins.may_be(&role("Administrators")));
+        assert!(admins.may_be(&role("administrators")));
+        assert!(!admins.may_be(&role("Developers")));
+        assert!(!admins.may_be(&group(JiraVisibilityTarget::Name(
+            "Administrators".to_string()
+        ))));
+        // A role reported by its identifier alone is still compared.
+        assert!(
+            !reported(serde_json::json!({"type": "role", "identifier": "Developers"}))
+                .may_be(&role("Administrators"))
+        );
+
+        let team = reported(serde_json::json!({
+            "type": "group", "value": "team", "identifier": "0000"
+        }));
+        assert!(team.may_be(&group(JiraVisibilityTarget::Name("Team".to_string()))));
+        assert!(team.may_be(&group(JiraVisibilityTarget::Id("0000".to_string()))));
+        assert!(!team.may_be(&group(JiraVisibilityTarget::Name("other".to_string()))));
+        assert!(!team.may_be(&group(JiraVisibilityTarget::Id("1111".to_string()))));
+        // What Jira leaves out cannot be compared, so is not held against it.
+        let by_id = reported(serde_json::json!({"type": "group", "identifier": "0000"}));
+        assert!(by_id.may_be(&group(JiraVisibilityTarget::Name("team".to_string()))));
+        let by_name = reported(serde_json::json!({"type": "group", "value": "team"}));
+        assert!(by_name.may_be(&group(JiraVisibilityTarget::Id("0000".to_string()))));
+        assert!(reported(serde_json::json!({})).may_be(&role("Administrators")));
     }
 
     #[test]

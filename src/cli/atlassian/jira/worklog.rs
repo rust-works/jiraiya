@@ -296,6 +296,14 @@ fn check_worklog_visibility(
              issue can see it. Restrict it with `jira worklog edit` or remove it with \
              `jira worklog delete`"
         ),
+        (Some(JiraVisibilityChange::Restrict(requested)), Some(applied))
+            if !applied.may_be(requested) =>
+        {
+            anyhow::bail!(
+                "Jira {done} but restricted it to {applied}, not {requested}. Restrict it with \
+                 `jira worklog edit` or remove it with `jira worklog delete`"
+            )
+        }
         (Some(JiraVisibilityChange::Remove), Some(kept)) => {
             anyhow::bail!("Jira {done} but kept its restriction to {kept}, so only they can see it")
         }
@@ -2171,6 +2179,20 @@ mod tests {
         // The change applied.
         check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&restrict)).unwrap();
         check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&remove)).unwrap();
+        // A different restriction from the one asked for.
+        let developers = JiraVisibilityChange::Restrict(JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Developers".to_string()),
+        });
+        let err = check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&developers))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Jira updated worklog 10010 on PROJ-1 but restricted it to role Administrators, not \
+             role Developers. Restrict it with `jira worklog edit` or remove it with \
+             `jira worklog delete`"
+        );
         // The change ignored.
         let err = check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&restrict))
             .unwrap_err()
