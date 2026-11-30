@@ -1092,7 +1092,9 @@ jiraiya confluence comment reopen 555
 
 - `list` shows each comment's ID, kind and resolution status. `edit`, `delete`,
   `replies` and `reply` need the `--kind`.
-- `add`, `add-inline` and `reply` print the new comment's ID.
+- `add`, `add-inline` and `reply` print the new comment's ID. If Confluence's
+  response does not name it, the comment was still made: the command succeeds
+  and says so, so do not retry it.
 - `replies` lists the replies of a footer comment at every depth, each followed
   by its own replies, and names the comment each reply answers. Listing a
   reply's own replies costs a request per reply, so the walk stops at

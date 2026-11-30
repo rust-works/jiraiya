@@ -2609,7 +2609,9 @@ impl ConfluenceApi {
     /// neither is used: the parent is the comment named for a footer reply and
     /// that comment's own parent, if it has one, for an inline reply. A reply
     /// leaves a resolved inline thread resolved; the returned [`CommentReply`]
-    /// carries the target's resolution status so the caller can say so.
+    /// carries the target's resolution status so the caller can say so. Its
+    /// ID is `None` when Confluence's response does not name the new comment:
+    /// the reply was posted, so that must not read as a failure to retry.
     pub async fn add_comment_reply(
         &self,
         parent_id: &str,
@@ -2679,7 +2681,7 @@ impl ConfluenceApi {
             debug!(status, body = %body, "Confluence add_comment_reply non-success");
             return Err(confluence_write_error(status, body, body_adf));
         }
-        let id = created_comment_id(response).await?;
+        let id = created_comment_id_if_named(response).await;
 
         let attached_to = match kind {
             CommentKind::Footer => None,
@@ -4725,7 +4727,7 @@ mod tests {
             assert_eq!(
                 reply,
                 CommentReply {
-                    id: "900".to_string(),
+                    id: Some("900".to_string()),
                     kind,
                     requested_parent_id: "555".to_string(),
                     parent_id: "555".to_string(),
@@ -4746,6 +4748,42 @@ mod tests {
             let keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
             assert_eq!(keys, ["body", "parentCommentId"], "{kind}: {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn add_comment_reply_succeeds_when_the_response_names_no_id() {
+        let server = wiremock::MockServer::start().await;
+        mount_reply_parent(
+            &server,
+            CommentKind::Inline,
+            "555",
+            serde_json::json!({"id": "555", "resolutionStatus": "open", "version": {"number": 1}}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // The reply was posted, so a missing ID is no failure to retry.
+        let reply = mock_confluence_api(&server)
+            .add_comment_reply("555", CommentKind::Inline, &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            CommentReply {
+                id: None,
+                kind: CommentKind::Inline,
+                requested_parent_id: "555".to_string(),
+                parent_id: "555".to_string(),
+                thread_resolution_status: Some("open".to_string()),
+                thread_status_unknown: false,
+            }
+        );
+        assert_eq!(posted_body(&server).await["parentCommentId"], "555");
     }
 
     #[tokio::test]
@@ -4935,7 +4973,7 @@ mod tests {
             .add_comment_reply("r1", CommentKind::Inline, &ValidatedAdfDocument::empty())
             .await
             .unwrap();
-        assert_eq!(reply.id, "n1");
+        assert_eq!(reply.id.as_deref(), Some("n1"));
         assert_eq!(reply.parent_id, "c1");
         assert_eq!(reply.thread_resolution_status, None);
         assert!(reply.thread_status_unknown);

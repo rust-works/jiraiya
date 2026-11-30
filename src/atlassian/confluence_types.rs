@@ -891,8 +891,9 @@ pub(crate) struct ConfluenceCreatedComment {
 /// A reply added to a Confluence comment thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentReply {
-    /// The new comment's ID.
-    pub id: String,
+    /// The new comment's ID, `None` when Confluence's response did not name
+    /// it, although the reply was posted.
+    pub id: Option<String>,
     /// Whether the thread is footer or inline.
     pub kind: CommentKind,
     /// The comment the reply was sent to.
