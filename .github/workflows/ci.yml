@@ -82,7 +82,7 @@ jobs:
   # - `Changelog`: its own workflow, with no path filter; always runs.
   # Clippy, Rustfmt and Docs are not required but skip per step like Test, so
   # they can be made required without changing the job. MCP Release Build,
-  # Security Audit and Dependency Policy skip as a whole. Secret Scanning
+  # Windows Test, Security Audit and Dependency Policy skip as a whole. Secret Scanning
   # always runs: Markdown is where a pasted token would land.
   test:
     name: Test
@@ -153,10 +153,26 @@ jobs:
       run: cargo test --lib --features mcp cli::atlassian::auth::hidden_input -- --show-output
     # Linux clippy never compiles the Windows-only modules, and the console
     # module holds the crate's only `unsafe` (ADR-0091), which
-    # `undocumented_unsafe_blocks` must see. Test code is left out: helpers
-    # used only by Unix-only tests are dead code here.
-    - name: Clippy (lib and binaries)
-      run: cargo clippy --all-features --lib --bins -- -D warnings
+    # `undocumented_unsafe_blocks` must see. Test code is included, so a
+    # helper that only Unix-only tests use must share their `cfg`
+    # (rust-works/jiraiya#331).
+    - name: Clippy (all targets)
+      run: cargo clippy --all-features --all-targets -- -D warnings
+
+  # The full test suite on Windows (rust-works/jiraiya#331). It is a separate
+  # job, not a step of `Windows Build`, so the required job stays as fast as
+  # it was; this one runs alongside it and is not a required check.
+  windows-test:
+    name: Windows Test
+    needs: gate
+    if: needs.gate.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+    - name: Run tests
+      run: cargo test --all-features
 
   fmt:
     name: Rustfmt
