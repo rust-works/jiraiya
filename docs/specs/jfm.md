@@ -346,8 +346,10 @@ frontmatter, and `--space`, `--title` and `--parent` (the `space_key`, `title`
 and `parent_id` parameters) override them or supply them when the document
 leaves them out. The space and the title must come from one or the other; a
 create that has neither names the missing value. The document may also be a
-body with no frontmatter at all. A frontmatter block must say
-`type: confluence`. `instance`, `page_id` and `version` are not sent.
+body with no frontmatter at all, but not ADF JSON, which takes `--format adf`.
+Input that opens with a `---` line is read as frontmatter, which must say
+`type: confluence`; start a body with `***` for a horizontal rule. `instance`,
+`page_id` and `version` are not sent.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

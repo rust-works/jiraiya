@@ -282,8 +282,8 @@ Arguments:
 
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`
-      --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`
+      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
+      --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --dry-run          Shows what would be sent without creating. Reads the space to check that it exists
   -h, --help             Print help (see more with '--help')
 
@@ -716,8 +716,8 @@ Arguments:
 
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`
-      --title <TITLE>    Page title. Overrides frontmatter; required when the input has no `title`
+      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
+      --title <TITLE>    Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
       --parent <PARENT>  Parent page ID for nesting under an existing page
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent
   -h, --help             Print help (see more with '--help')

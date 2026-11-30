@@ -347,12 +347,12 @@ pub struct CreateBlogCommand {
     pub format: ContentFormat,
 
     /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
-    /// has no `space_key`.
+    /// has no `space_key`, as with `--format adf`.
     #[arg(long)]
     pub space: Option<String>,
 
     /// Blog post title. Overrides frontmatter; required when the input has no
-    /// `title`.
+    /// `title`, as with `--format adf`.
     #[arg(long)]
     pub title: Option<String>,
 

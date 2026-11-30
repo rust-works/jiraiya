@@ -714,7 +714,10 @@ pub fn resolve_confluence_create(
 ) -> Result<ResolvedConfluenceCreate> {
     let (fm_yaml, body) = split_frontmatter(document)?;
     let fm = match fm_yaml {
-        None => ConfluenceFrontmatter::default(),
+        None => {
+            reject_adf_json(&body)?;
+            ConfluenceFrontmatter::default()
+        }
         Some(yaml) => {
             let value: serde_norway::Value =
                 serde_norway::from_str(yaml).context("Failed to parse JFM frontmatter YAML")?;
@@ -813,6 +816,20 @@ pub fn resolve_confluence_create(
         adf,
         shadowed,
     })
+}
+
+/// Refuses an ADF document given where markdown is expected, which would
+/// otherwise become a page of JSON text.
+fn reject_adf_json(body: &str) -> Result<()> {
+    let is_adf = serde_json::from_str::<serde_json::Value>(body.trim())
+        .is_ok_and(|value| value.get("type").and_then(serde_json::Value::as_str) == Some("doc"));
+    if is_adf {
+        anyhow::bail!(
+            "The input is an ADF document, not markdown: pass `--format adf` (over MCP, give it \
+             as `content` with `format: adf`)"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1057,6 +1074,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("Space key is required"), "{err}");
+    }
+
+    #[test]
+    fn confluence_refuses_adf_json_given_as_markdown() {
+        let adf = r#"{"version":1,"type":"doc","content":[]}"#;
+        let err = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            adf,
+            Some("ENG"),
+            Some("T"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--format adf"), "{err}");
+        // Other JSON is markdown text like any other.
+        for body in [r#"{"type":"note"}"#, "[1, 2]", "{not json"] {
+            resolve_confluence_create(
+                ConfluenceContentType::Page,
+                body,
+                Some("ENG"),
+                Some("T"),
+                None,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

@@ -84,10 +84,11 @@ pub struct ConfluenceBlogReadParams {
 /// Parameters for the `confluence_blog_create` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceBlogCreateParams {
-    /// Full JFM document (YAML frontmatter + markdown body), e.g. the output
-    /// of `confluence_blog_read` with the frontmatter edited. `space_key` and
-    /// `title` are taken from the frontmatter and the body becomes the blog
-    /// post's body. A page's document (one with a `page_id` and no
+    /// JFM document (YAML frontmatter + markdown body), e.g. the output of
+    /// `confluence_blog_read` with the frontmatter edited. `space_key` and
+    /// `title` are taken from the frontmatter, or from the parameters below
+    /// when it does not say (the frontmatter may be left out altogether), and
+    /// the body becomes the blog post's body. A page's document (one with a `page_id` and no
     /// `content_type: blogpost`) is refused, and so is one with a `parent_id`:
     /// a blog post has no parent page. Passing `content` together with `document` is an error.
     /// See resource `jiraiya://specs/jfm`.

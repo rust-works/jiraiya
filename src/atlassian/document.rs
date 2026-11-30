@@ -162,7 +162,7 @@ pub struct ConfluenceFrontmatter {
     pub content_type: ConfluenceContentType,
 
     /// Atlassian instance base URL. Empty when the document does not say.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_text")]
     pub instance: String,
 
     /// Confluence page ID, or the blog post ID of a blog post's document.
@@ -171,11 +171,11 @@ pub struct ConfluenceFrontmatter {
     pub page_id: String,
 
     /// Page title. Empty when the document does not say.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_text")]
     pub title: String,
 
     /// Space key (e.g., "ENG"). Empty when the document does not say.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_text")]
     pub space_key: String,
 
     /// Page status ("current" or "draft").
@@ -197,6 +197,11 @@ pub struct ConfluenceFrontmatter {
         deserialize_with = "deserialize_optional_id"
     )]
     pub parent_id: Option<String>,
+}
+
+/// Deserializes a string that a blank value (a YAML null) leaves empty.
+fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Reads a Confluence ID written as a string or a non-negative integer. A null
@@ -246,7 +251,7 @@ fn deserialize_optional_id<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Reads a version number written as an integer or a numeric string. A null
-/// reads as `None`.
+/// or an empty string reads as `None`.
 struct VersionVisitor;
 
 impl serde::de::Visitor<'_> for VersionVisitor {
@@ -269,6 +274,9 @@ impl serde::de::Visitor<'_> for VersionVisitor {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
         value
             .trim()
             .parse::<u32>()
@@ -2022,6 +2030,19 @@ mod tests {
         assert_eq!(fm.page_id, "");
         assert_eq!(fm.parent_id, None);
         assert_eq!(fm.version, None);
+        assert_eq!(
+            confluence_frontmatter("version: ''\n").unwrap().version,
+            None
+        );
+    }
+
+    #[test]
+    fn a_blank_instance_title_or_space_key_is_empty() {
+        let fm = confluence_frontmatter("instance:\ntitle:\nspace_key: ~\n").unwrap();
+        assert_eq!(fm.instance, "");
+        assert_eq!(fm.title, "");
+        assert_eq!(fm.space_key, "");
+        assert!(confluence_frontmatter("title: [a]\n").is_err());
     }
 
     #[test]
