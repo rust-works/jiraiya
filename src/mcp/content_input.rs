@@ -137,47 +137,14 @@ mod tests {
         );
     }
 
-    /// Points `HOME` at a fresh directory for the life of the guard, holding
-    /// the crate-wide lock every `HOME`-mutating test shares.
     #[cfg(unix)]
-    struct HomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        previous: Option<std::ffi::OsString>,
-        home: tempfile::TempDir,
-    }
-
-    #[cfg(unix)]
-    impl HomeGuard {
-        fn new() -> Self {
-            let lock = crate::test_support::HOME_ENV_MUTEX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = std::env::var_os("HOME");
-            let home = tempfile::tempdir().unwrap();
-            std::env::set_var("HOME", home.path());
-            Self {
-                _lock: lock,
-                previous,
-                home,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(previous) => std::env::set_var("HOME", previous),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
+    use crate::test_support::HomeGuard;
 
     #[cfg(unix)]
     #[test]
     fn a_tilde_path_reads_from_the_home_directory() {
         let guard = HomeGuard::new();
-        std::fs::write(guard.home.path().join("p.md"), "from home").unwrap();
+        std::fs::write(guard.path().join("p.md"), "from home").unwrap();
 
         let got = resolve_content_input(None, Some("~/p.md"), "content").unwrap();
 
@@ -191,7 +158,7 @@ mod tests {
 
         let err = require_content_input(None, Some("~/missing.md"), "content").unwrap_err();
 
-        let expected = guard.home.path().join("missing.md");
+        let expected = guard.path().join("missing.md");
         assert_eq!(
             err.to_string(),
             format!("Failed to read `content_path` file {}", expected.display())

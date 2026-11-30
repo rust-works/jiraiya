@@ -237,6 +237,50 @@ pub(crate) async fn mount_project_priorities(
 /// under their own independent mutex) in issue #1465.
 pub(crate) static HOME_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Points `HOME` at a fresh, empty directory for the life of the guard,
+/// holding [`HOME_ENV_MUTEX`] and restoring the previous `HOME` on drop.
+///
+/// For tests of a path parameter that expands `~`. Unix only: on Windows the
+/// home directory does not come from `HOME`.
+#[cfg(unix)]
+pub(crate) struct HomeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+    home: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl HomeGuard {
+    pub(crate) fn new() -> Self {
+        let lock = HOME_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::env::var_os("HOME");
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        Self {
+            _lock: lock,
+            previous,
+            home,
+        }
+    }
+
+    /// The directory `HOME` points at.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.home.path()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
 /// Thread-scoped log buffer backing [`capture_at`].
 #[derive(Clone, Default)]
 struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
