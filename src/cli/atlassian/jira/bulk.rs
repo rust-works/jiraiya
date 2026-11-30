@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    delete_request_body, derive_edit_actions, describe_keys, edit_request_body,
+    delete_request_body, derive_edit_actions, describe_delete, describe_keys, edit_request_body,
     ensure_every_issue_grouped, issue_count, parse_bulk_create_input, plan_bulk_transition,
     resolve_issue_selection, run_bulk_create, transition_request_body, wait_for_bulk_task,
     watch_request_body, BulkEditableField, BulkOperation, BulkTaskProgress, BulkTransitionGroup,
@@ -632,8 +632,9 @@ fn write_fields(fields: &[BulkEditableField], writer: &mut (dyn Write + Send)) -
 
 /// Deletes many issues at once. The issues cannot be restored.
 ///
-/// The prompt says how many issues the keys or `--jql` selected and names
-/// them; `--dry-run` shows them and the request without deleting anything.
+/// The prompt says how many issues the keys or `--jql` selected and how many
+/// sub-tasks go with them, naming up to ten of each; `--dry-run` shows them and
+/// the request without deleting anything.
 #[derive(Parser)]
 pub struct DeleteCommand {
     /// The issues to delete.
@@ -672,12 +673,20 @@ impl DeleteCommand {
         } else {
             issue_count(keys.len())
         };
+        // Only the prompt and the dry run show the summary, so a forced delete
+        // does not look the sub-tasks up.
+        let summary = if self.write.force && !self.write.dry_run {
+            format!("permanently delete {selected} ({})", describe_keys(&keys))
+        } else {
+            let subtasks = client.bulk_delete_subtasks(&keys).await?;
+            format!(
+                "permanently delete {}",
+                describe_delete(&selected, &keys, &subtasks)
+            )
+        };
         let submission = Submission {
             operation: BulkOperation::Delete,
-            summary: format!(
-                "permanently delete {selected} ({}) and any sub-tasks under them",
-                describe_keys(&keys)
-            ),
+            summary,
             body: delete_request_body(&keys, !self.write.no_notify),
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -1856,10 +1865,13 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// Answers the JQL search with three issues.
+    /// Answers the selection's JQL search with three issues.
     async fn mount_jql(server: &MockServer) {
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"jql": "project = P"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
                     {"key": "P-1", "fields": {"summary": "a"}},
@@ -1868,6 +1880,44 @@ pub(crate) mod tests {
                 ],
             })))
             .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Answers the sub-task search for `parents` with `subtasks`, once.
+    async fn mount_subtasks(server: &MockServer, parents: &[&str], subtasks: &[&str]) {
+        let listed = parents
+            .iter()
+            .map(|k| format!("\"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let issues: Vec<serde_json::Value> = subtasks
+            .iter()
+            .map(|k| serde_json::json!({"id": "1", "key": k, "fields": {"summary": "s"}}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": format!(
+                    "parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key"
+                ),
+                "maxResults": 100,
+                "fields": ["summary"],
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// A search that must never be sent.
+    async fn refuse_searches(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
             .mount(server)
             .await;
     }
@@ -1898,6 +1948,7 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        refuse_searches(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs {
             no_notify: true,
@@ -1912,8 +1963,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn delete_prompt_counts_and_names_the_issues_and_cancels() {
+    async fn delete_prompt_counts_and_names_the_issues_and_their_subtasks_and_cancels() {
         let server = MockServer::start().await;
+        mount_subtasks(&server, &["P-1", "Q-1"], &["P-2", "P-3", "Q-2"]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
@@ -1921,13 +1973,35 @@ pub(crate) mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Permanently delete 2 issues (P-1, Q-1) and any sub-tasks under them? [y/N] Cancelled.\n"
+            "Permanently delete 2 issues (P-1, Q-1) and their 3 sub-tasks (P-2, P-3, Q-2)? \
+             [y/N] Cancelled.\n"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_stops_before_the_prompt_when_the_subtask_search_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs::default());
+        let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
+        assert!(
+            format!("{:#}", result.unwrap_err()).contains("sub-tasks"),
+            "{out}"
+        );
+        assert!(out.is_empty(), "{out}");
     }
 
     #[tokio::test]
     async fn delete_without_an_answer_fails_and_sends_nothing() {
         let server = MockServer::start().await;
+        mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
@@ -1953,13 +2027,14 @@ pub(crate) mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mount_subtasks(&server, &["P-1", "Q-1"], &[]).await;
         let client = mock_client(&server.uri());
         let cmd = delete_cmd(BulkWriteArgs::default());
         let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
         result.unwrap();
         assert!(
             out.starts_with(
-                "Permanently delete 2 issues (P-1, Q-1) and any sub-tasks under them? [y/N] \
+                "Permanently delete 2 issues (P-1, Q-1), which have no sub-tasks? [y/N] \
                  Submitted bulk delete"
             ),
             "{out}"
@@ -1970,6 +2045,8 @@ pub(crate) mod tests {
     async fn delete_dry_run_shows_how_many_issues_the_query_matched() {
         let server = MockServer::start().await;
         mount_jql(&server).await;
+        // P-3 is a sub-task of P-1 and selected itself, so it is not counted again.
+        mount_subtasks(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-4"]).await;
         refuse_writes(&server).await;
         let client = mock_client(&server.uri());
         let cmd = DeleteCommand {
@@ -1986,8 +2063,8 @@ pub(crate) mod tests {
         result.unwrap();
         assert!(
             out.starts_with(
-                "Would permanently delete the 3 issues the JQL query matches (P-1, P-2, P-3) and any \
-                 sub-tasks under them.\n\n\
+                "Would permanently delete the 3 issues the JQL query matches (P-1, P-2, P-3) and \
+                 their 1 sub-task (P-4).\n\n\
                  POST /rest/api/3/bulk/issues/delete\n"
             ),
             "{out}"

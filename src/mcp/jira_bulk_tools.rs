@@ -31,10 +31,11 @@ use super::error::tool_error;
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    check_move_parent, delete_request_body, derive_edit_actions, describe_keys, edit_request_body,
-    ensure_every_issue_grouped, issue_count, move_request_body, plan_bulk_transition,
-    resolve_issue_selection, resolve_issue_type, transition_request_body, wait_for_bulk_task,
-    watch_request_body, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
+    check_move_parent, delete_request_body, derive_edit_actions, describe_delete, describe_keys,
+    edit_request_body, ensure_every_issue_grouped, issue_count, move_request_body,
+    plan_bulk_transition, resolve_issue_selection, resolve_issue_type, subtask_count,
+    transition_request_body, wait_for_bulk_task, watch_request_body, BulkOperation,
+    BulkTaskProgress, WAIT_INTERVAL,
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
@@ -72,7 +73,8 @@ fn require_confirm(what: &str, confirm: bool, dry_run: bool) -> Result<()> {
 struct SubmittedReport {
     /// `move`, `transition`, `edit`, `delete`, `watch` or `unwatch`.
     operation: &'static str,
-    /// How many issues the request named.
+    /// How many issues the request named; for a delete, the selected issues
+    /// and the sub-tasks that go with them.
     issue_count: usize,
     /// The task ID, for `jira_bulk_status`.
     task_id: String,
@@ -298,13 +300,15 @@ pub struct BulkDeleteParams {
     /// Wait for the task to finish and include its result.
     #[serde(default)]
     pub wait: bool,
-    /// The `issue_count` the dry run returned. The call refuses to delete
-    /// when the selection now matches a different number of issues. Required
-    /// with `jql` (which runs again on this call), optional with `keys`.
+    /// The `issue_count` the dry run returned: the selected issues and their
+    /// sub-tasks. The call refuses to delete when they now come to a different
+    /// number. Required with `jql` (which runs again on this call), optional
+    /// with `keys`.
     #[serde(default)]
     pub expected_issue_count: Option<usize>,
-    /// Return how many issues the selection matched and the request that
-    /// would be sent, instead of deleting them.
+    /// Return how many issues the selection matched, how many sub-tasks go
+    /// with them, and the request that would be sent, instead of deleting
+    /// them.
     #[serde(default)]
     pub dry_run: bool,
     /// Must be `true` to delete the issues, permanently (not needed for
@@ -489,10 +493,15 @@ pub(crate) async fn bulk_edit_yaml(
 struct BulkSelectionDryRun {
     /// Always `true`.
     dry_run: bool,
-    /// What the call would do, naming up to ten of the issues.
+    /// What the call would do, naming up to ten of the issues (and of the
+    /// sub-tasks a delete removes with them).
     outcome: String,
-    /// How many issues the selection matched.
+    /// How many issues the call would change: for a delete, the selected
+    /// issues and their sub-tasks.
     issue_count: usize,
+    /// How many of those are sub-tasks of the selected issues (delete only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtask_count: Option<usize>,
     /// `POST`.
     method: &'static str,
     /// The API path.
@@ -501,22 +510,19 @@ struct BulkSelectionDryRun {
     body: serde_json::Value,
 }
 
-/// Renders a [`BulkSelectionDryRun`]; `outcome` is what would happen to the
-/// issues, e.g. `would be watched`.
+/// Renders a [`BulkSelectionDryRun`].
 fn selection_dry_run_yaml(
     operation: BulkOperation,
-    keys: &[String],
-    outcome: &str,
+    outcome: String,
+    issue_count: usize,
+    subtask_count: Option<usize>,
     body: serde_json::Value,
 ) -> Result<String> {
     let preview = BulkSelectionDryRun {
         dry_run: true,
-        outcome: format!(
-            "{} {outcome}: {}.",
-            issue_count(keys.len()),
-            describe_keys(keys)
-        ),
-        issue_count: keys.len(),
+        outcome,
+        issue_count,
+        subtask_count,
         method: "POST",
         path: operation.path(),
         body,
@@ -531,12 +537,16 @@ pub(crate) async fn bulk_delete_yaml(
 ) -> Result<String> {
     check_delete_params(params)?;
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+    let subtasks = client.bulk_delete_subtasks(&keys).await?;
+    let total = keys.len() + subtasks.len();
     if let Some(expected) = params.expected_issue_count {
-        if expected != keys.len() {
+        if expected != total {
             bail!(
-                "Refusing to delete: the selection now matches {}, not the {expected} expected, \
-                 so nothing was deleted. Run the dry run again to see what it matches.",
-                issue_count(keys.len())
+                "Refusing to delete: the selection now matches {} with {}, {total} in all, not \
+                 the {expected} expected, so nothing was deleted. Run the dry run again to see \
+                 what it matches.",
+                issue_count(keys.len()),
+                subtask_count(subtasks.len())
             );
         }
     }
@@ -544,12 +554,16 @@ pub(crate) async fn bulk_delete_yaml(
     if params.dry_run {
         return selection_dry_run_yaml(
             BulkOperation::Delete,
-            &keys,
-            "(and any sub-tasks under them) would be deleted permanently",
+            format!(
+                "{} would be deleted permanently.",
+                describe_delete(&issue_count(keys.len()), &keys, &subtasks)
+            ),
+            total,
+            Some(subtasks.len()),
             body,
         );
     }
-    submit_yaml(client, BulkOperation::Delete, body, keys.len(), false, wait).await
+    submit_yaml(client, BulkOperation::Delete, body, total, false, wait).await
 }
 
 /// Refuses a bulk delete without `confirm: true`, unless it is a dry run, and
@@ -593,7 +607,17 @@ pub(crate) async fn bulk_watch_yaml(
         } else {
             "would be watched"
         };
-        return selection_dry_run_yaml(operation, &keys, outcome, body);
+        return selection_dry_run_yaml(
+            operation,
+            format!(
+                "{} {outcome}: {}.",
+                issue_count(keys.len()),
+                describe_keys(&keys)
+            ),
+            keys.len(),
+            None,
+            body,
+        );
     }
     submit_yaml(client, operation, body, keys.len(), false, wait).await
 }
@@ -793,13 +817,14 @@ impl JiraiyaServer {
     /// Tool: delete many issues at once, permanently.
     #[tool(
         description = "Delete many JIRA issues at once, permanently (Jira bulk delete); they \
-                       and any sub-tasks under them cannot be restored. Select issues with \
-                       `keys` or `jql` (1 to 1,000). Requires `confirm: true`; first call with \
+                       and their sub-tasks cannot be restored. Select issues with `keys` or \
+                       `jql` (1 to 1,000). Requires `confirm: true`; first call with \
                        `dry_run: true`, which returns YAML {dry_run, outcome, issue_count, \
-                       method, path, body}: how many issues the selection matched, naming up to \
-                       ten, and the request. With `jql`, the confirmed call also needs \
-                       `expected_issue_count` (the dry run's `issue_count`) and refuses when the \
-                       query now matches a different number. Returns YAML \
+                       subtask_count, method, path, body}: `outcome` names up to ten of the \
+                       selected issues and of their sub-tasks, and `issue_count` counts both. \
+                       With `jql`, the confirmed call also needs `expected_issue_count` (the \
+                       dry run's `issue_count`) and refuses when the issues and their \
+                       sub-tasks now come to a different number. Returns YAML \
                        {operation, issue_count, task_id}, plus `progress` and any `failure` \
                        when `wait: true` (it waits up to 60 s). `send_notification` defaults to \
                        true. Mirrors `jiraiya jira bulk delete`.",
@@ -1434,6 +1459,34 @@ mod tests {
             .await;
     }
 
+    /// Answers the sub-task search for `parents` with `subtasks`, once.
+    async fn mount_subtasks(server: &MockServer, parents: &[&str], subtasks: &[&str]) {
+        let listed = parents
+            .iter()
+            .map(|k| format!("\"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let issues: Vec<serde_json::Value> = subtasks
+            .iter()
+            .map(|k| serde_json::json!({"id": "1", "key": k, "fields": {"summary": "s"}}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": format!(
+                    "parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key"
+                ),
+                "maxResults": 100,
+                "fields": ["summary"],
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn delete_refuses_without_confirm_before_any_request() {
         let client = mock_client("http://127.0.0.1:1");
@@ -1447,10 +1500,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_dry_run_counts_the_issues_the_query_matched() {
+    async fn delete_dry_run_counts_the_issues_the_query_matched_and_their_subtasks() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"jql": "project = P"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
                     {"key": "P-1", "fields": {"summary": "a"}},
@@ -1461,6 +1517,8 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        // P-3 is a sub-task the query selected itself, so it is counted once.
+        mount_subtasks(&server, &["P-1", "P-2", "P-3"], &["P-3", "P-9"]).await;
         refuse_deletes(&server).await;
         let client = mock_client(&server.uri());
         let mut params = delete_params(false, true);
@@ -1471,8 +1529,9 @@ mod tests {
         assert_eq!(
             yaml,
             "dry_run: true\n\
-             outcome: '3 issues (and any sub-tasks under them) would be deleted permanently: P-1, P-2, P-3.'\n\
-             issue_count: 3\n\
+             outcome: 3 issues (P-1, P-2, P-3) and their 1 sub-task (P-9) would be deleted permanently.\n\
+             issue_count: 4\n\
+             subtask_count: 1\n\
              method: POST\n\
              path: /rest/api/3/bulk/issues/delete\n\
              body:\n  \
@@ -1547,7 +1606,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("now matches 5 issues, not the 3 expected"),
+            err.contains("now matches 5 issues with 0 sub-tasks, 5 in all, not the 3 expected"),
             "{err}"
         );
         // A key list is checked too when a count is given.
@@ -1584,6 +1643,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_expected_count_includes_the_subtasks() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut params = delete_params(true, false);
+        // Two keys, but a sub-task goes with them: a count of the keys alone
+        // deletes nothing.
+        params.expected_issue_count = Some(2);
+        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        let err = bulk_delete_yaml(&client, &params, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("now matches 2 issues with 1 sub-task, 3 in all, not the 2 expected"),
+            "{err}"
+        );
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_subtasks(&server, &["P-1", "P-2"], &["P-3"]).await;
+        params.expected_issue_count = Some(3);
+        let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
+        assert_eq!(yaml, "operation: delete\nissue_count: 3\ntask_id: '77'\n");
+    }
+
+    #[tokio::test]
+    async fn delete_sends_nothing_when_the_subtask_search_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_deletes(&server).await;
+        let client = mock_client(&server.uri());
+        let err = bulk_delete_yaml(&client, &delete_params(true, false), None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("sub-tasks"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn delete_submits_the_keys_and_waits() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1598,6 +1718,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mount_subtasks(&server, &["P-1", "P-2"], &[]).await;
         mount_queue(&server, false).await;
         let client = mock_client(&server.uri());
         let mut params = delete_params(true, false);
@@ -1778,6 +1899,7 @@ mod tests {
             )
             .mount(&mock)
             .await;
+        mount_subtasks(&mock, &["P-1", "P-2"], &[]).await;
         let _env = AtlassianEnvGuard::new(&mock.uri(), "u@t.com", "tok");
         let server = JiraiyaServer::new();
         let fields = || BulkFieldsParams {
