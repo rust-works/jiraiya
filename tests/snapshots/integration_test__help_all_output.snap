@@ -1464,6 +1464,7 @@ Commands:
   changelog   Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, which reads one issue per call)
   attachment  Lists, uploads, downloads and deletes JIRA issue attachments
   watcher     Manages watchers on a JIRA issue
+  vote        Reads, adds and withdraws your vote on a JIRA issue
   worklog     Manages worklogs (time tracking) on a JIRA issue
   user        JIRA user operations (search by name or email)
   version     Manages JIRA project versions (release versions)
@@ -3387,6 +3388,72 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira vote - Reads, adds and withdraws your vote on a JIRA issue
+
+Reads, adds and withdraws your vote on a JIRA issue
+
+Usage: vote <COMMAND>
+
+Commands:
+  list    Shows an issue's vote count, whether you have voted, and the voters you may see (mirrors the `jira_vote_list` MCP tool)
+  add     Adds your vote to an issue (mirrors the `jira_vote_add` MCP tool)
+  remove  Withdraws your vote from an issue (mirrors the `jira_vote_remove` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira vote add - Adds your vote to an issue (mirrors the `jira_vote_add` MCP tool)
+
+Adds your vote to an issue (mirrors the `jira_vote_add` MCP tool)
+
+Usage: add <KEY>
+
+Arguments:
+  <KEY>  Issue key (e.g., "PROJ-123")
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira vote list - Shows an issue's vote count, whether you have voted, and the voters you may see (mirrors the `jira_vote_list` MCP tool)
+
+Shows an issue's vote count, whether you have voted, and the voters you may see (mirrors the `jira_vote_list` MCP tool)
+
+Usage: list [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  Issue key (e.g., "PROJ-123")
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira vote remove - Withdraws your vote from an issue (mirrors the `jira_vote_remove` MCP tool)
+
+Withdraws your vote from an issue (mirrors the `jira_vote_remove` MCP tool)
+
+Usage: remove [OPTIONS] <KEY>
+
+Arguments:
+  <KEY>  Issue key (e.g., "PROJ-123")
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be withdrawn without making any API calls
+  -h, --help     Print help
 
 
 ================================================================================

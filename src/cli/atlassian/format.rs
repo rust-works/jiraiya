@@ -28,7 +28,7 @@ use crate::atlassian::jira_types::{
     AgileBoardConfig, AgileBoardList, AgileIssueResults, AgileSprint, AgileSprintList, CreateMeta,
     JiraDevStatus, JiraDevStatusSummary, JiraIssueCount, JiraProjectDetails, JiraProjectList,
     JiraProjectVersionList, JiraSearchResult, JiraUserGetResults, JiraUserSearchResults,
-    JiraVersionDetails, JiraWatcherList, JiraWorklogList,
+    JiraVersionDetails, JiraVotes, JiraWatcherList, JiraWorklogList,
 };
 
 /// Output/input format for Atlassian content (read/write/create commands).
@@ -155,6 +155,14 @@ impl JsonlSerialize for JiraVersionDetails {
 impl JsonlSerialize for JiraWatcherList {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.watchers.iter(), out)
+    }
+}
+
+/// One line: the count and `has_voted` belong with the voters, so the votes
+/// are not split into one line per voter.
+impl JsonlSerialize for JiraVotes {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 
@@ -556,6 +564,19 @@ mod tests {
         };
         let out = jsonl_string(&list);
         assert_eq!(out.lines().count(), 2);
+    }
+
+    #[test]
+    fn jira_votes_jsonl_is_one_line() {
+        let votes = JiraVotes {
+            votes: 3,
+            has_voted: true,
+            voters: vec![sample_user("alice"), sample_user("bob")],
+        };
+        let out = jsonl_string(&votes);
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("\"votes\":3"), "{out}");
+        assert!(out.contains("\"has_voted\":true"), "{out}");
     }
 
     #[test]

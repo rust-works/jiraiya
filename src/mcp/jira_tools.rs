@@ -1227,8 +1227,9 @@ pub(crate) async fn watcher_add_yaml(
     watcher_change_yaml(changed)
 }
 
-/// The YAML answer of a watcher add or remove: `changed: false` when the
-/// account already was (add) or was not (remove) watching, so nothing was sent.
+/// The YAML answer of a watcher or vote add or remove: `changed: false` when
+/// the account already was (add) or was not (remove) watching or voting, so
+/// nothing was sent.
 fn watcher_change_yaml(changed: bool) -> Result<String> {
     #[derive(Serialize)]
     struct WatcherStatus {
@@ -1254,6 +1255,54 @@ pub(crate) async fn watcher_remove_yaml(
         ));
     }
     let changed = client.remove_watcher_if_present(key, account_id).await?;
+    watcher_change_yaml(changed)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Vote tools
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Parameters for the `jira_vote_list` and `jira_vote_add` tools.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VoteParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+}
+
+/// Parameters for the `jira_vote_remove` tool.
+///
+/// `confirm` must be `true` for the withdrawal to proceed. This is the
+/// MCP-side guard for a destructive operation; the assistant must
+/// explicitly opt in.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VoteRemoveParams {
+    /// JIRA issue key (e.g., `PROJ-123`).
+    pub key: String,
+    /// Must be set to `true` — destructive guard.
+    pub confirm: bool,
+}
+
+pub(crate) async fn vote_list_yaml(client: &AtlassianClient, key: &str) -> Result<String> {
+    let votes = client.get_votes(key).await?;
+    serde_norway::to_string(&votes).context("Failed to serialize votes as YAML")
+}
+
+pub(crate) async fn vote_add_yaml(client: &AtlassianClient, key: &str) -> Result<String> {
+    let changed = client.add_vote_if_absent(key).await?;
+    watcher_change_yaml(changed)
+}
+
+pub(crate) async fn vote_remove_yaml(
+    client: &AtlassianClient,
+    key: &str,
+    confirm: bool,
+) -> Result<String> {
+    if !confirm {
+        return Err(anyhow!(
+            "Refusing to withdraw your vote from {key}: pass `confirm: true` to authorise this destructive operation."
+        ));
+    }
+    let changed = client.remove_vote_if_present(key).await?;
     watcher_change_yaml(changed)
 }
 
@@ -3281,6 +3330,90 @@ impl JiraiyaServer {
                 params.confirm,
             )
             .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    // ── votes ──────────────────────────────────────────────────────
+
+    /// Tool: read the votes on an issue.
+    #[tool(
+        description = "Read the votes on a JIRA issue. Returns YAML with `votes` (the count), \
+                       `has_voted` (whether you have voted) and `voters`, which Jira lists \
+                       only to users allowed to see them, so it may be shorter than `votes`. \
+                       Mirrors `jiraiya jira vote list`.",
+        annotations(
+            title = "List Jira votes",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_vote_list(
+        &self,
+        Parameters(params): Parameters<VoteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            vote_list_yaml(&client, &params.key).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: add your vote to an issue.
+    #[tool(
+        description = "Add your vote to a JIRA issue. Returns YAML `{status: ok, changed}`; \
+                       `changed: false` means you had already voted. Jira refuses a vote on \
+                       a resolved issue, and every vote when voting is turned off for the \
+                       site. Mirrors `jiraiya jira vote add`.",
+        annotations(
+            title = "Add Jira vote",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_vote_add(
+        &self,
+        Parameters(params): Parameters<VoteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            vote_add_yaml(&client, &params.key).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: withdraw your vote from an issue.
+    #[tool(
+        description = "Withdraw your vote from a JIRA issue. Destructive operation: callers \
+                       must explicitly pass `confirm: true` for the withdrawal to proceed; \
+                       otherwise the tool refuses with an error. Returns YAML `{status: ok, \
+                       changed}`; `changed: false` means you had not voted. Mirrors \
+                       `jiraiya jira vote remove`.",
+        annotations(
+            title = "Remove Jira vote",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_vote_remove(
+        &self,
+        Parameters(params): Parameters<VoteRemoveParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            vote_remove_yaml(&client, &params.key, params.confirm).await
         })
         .await
         .map_err(tool_error)?;
@@ -6272,6 +6405,184 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── votes ──────────────────────────────────────────────────────
+
+    const VOTES_PATH: &str = "/rest/api/3/issue/PROJ-1/votes";
+
+    /// Answers `GET .../PROJ-1/votes` with `votes` and `hasVoted`.
+    async fn mount_votes(server: &MockServer, votes: u32, has_voted: bool) {
+        Mock::given(method("GET"))
+            .and(path(VOTES_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "votes": votes,
+                "hasVoted": has_voted,
+                "voters": [{"accountId": "abc", "displayName": "Alice"}]
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Answers `verb` on the votes endpoint with 204, `expected` times.
+    async fn mount_vote_write(server: &MockServer, verb: &str, expected: u64) {
+        Mock::given(method(verb))
+            .and(path(VOTES_PATH))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(expected)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn vote_list_yaml_returns_yaml() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 2, true).await;
+        let yaml = vote_list_yaml(&mock_client(&server.uri()), "PROJ-1")
+            .await
+            .unwrap();
+        assert!(yaml.contains("votes: 2"), "{yaml}");
+        assert!(yaml.contains("has_voted: true"), "{yaml}");
+        assert!(yaml.contains("accountId: abc"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn vote_list_yaml_propagates_api_errors() {
+        let server = MockServer::start().await;
+        let err = vote_list_yaml(&mock_client(&server.uri()), "PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("404"));
+    }
+
+    #[tokio::test]
+    async fn vote_add_yaml_votes_and_reports_a_change() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 0, false).await;
+        mount_vote_write(&server, "POST", 1).await;
+        let yaml = vote_add_yaml(&mock_client(&server.uri()), "PROJ-1")
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: true\n");
+    }
+
+    #[tokio::test]
+    async fn vote_add_yaml_already_voted_reports_no_change() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        mount_vote_write(&server, "POST", 0).await;
+        let yaml = vote_add_yaml(&mock_client(&server.uri()), "PROJ-1")
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: false\n");
+    }
+
+    #[tokio::test]
+    async fn vote_add_yaml_propagates_api_errors() {
+        let server = MockServer::start().await;
+        let err = vote_add_yaml(&mock_client(&server.uri()), "PROJ-1")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Jira could not read the votes on PROJ-1"));
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_requires_confirm_true() {
+        let server = MockServer::start().await;
+        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("confirm: true"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_with_confirm_withdraws() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        mount_vote_write(&server, "DELETE", 1).await;
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: true\n");
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_without_a_vote_reports_no_change() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        mount_vote_write(&server, "DELETE", 0).await;
+        let yaml = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: false\n");
+    }
+
+    #[tokio::test]
+    async fn vote_remove_yaml_propagates_api_errors() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, true).await;
+        Mock::given(method("DELETE"))
+            .and(path(VOTES_PATH))
+            .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
+            .mount(&server)
+            .await;
+        let err = vote_remove_yaml(&mock_client(&server.uri()), "PROJ-1", true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"));
+    }
+
+    /// The three vote tools, driven through `create_client()`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_vote_handlers_call_the_votes_api() {
+        let server = MockServer::start().await;
+        mount_votes(&server, 1, false).await;
+        mount_vote_write(&server, "POST", 1).await;
+        mount_vote_write(&server, "DELETE", 0).await;
+        let (_g, _home) = handler_env(&server);
+        let srv = JiraiyaServer::new();
+        let key = || "PROJ-1".to_string();
+        for result in [
+            srv.jira_vote_list(Parameters(VoteParams { key: key() }))
+                .await,
+            srv.jira_vote_add(Parameters(VoteParams { key: key() }))
+                .await,
+            srv.jira_vote_remove(Parameters(VoteRemoveParams {
+                key: key(),
+                confirm: true,
+            }))
+            .await,
+        ] {
+            assert!(!result.unwrap().is_error.unwrap_or(false));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_vote_handlers_report_errors() {
+        let server = MockServer::start().await;
+        let (_g, _home) = handler_env(&server);
+        let srv = JiraiyaServer::new();
+        let key = || "PROJ-1".to_string();
+        for err in [
+            srv.jira_vote_list(Parameters(VoteParams { key: key() }))
+                .await,
+            srv.jira_vote_add(Parameters(VoteParams { key: key() }))
+                .await,
+            srv.jira_vote_remove(Parameters(VoteRemoveParams {
+                key: key(),
+                confirm: false,
+            }))
+            .await,
+        ]
+        .map(Result::unwrap_err)
+        {
+            assert!(
+                err.message.contains("votes on PROJ-1") || err.message.contains("confirm: true"),
+                "{}",
+                err.message
+            );
+        }
     }
 
     // ── links ──────────────────────────────────────────────────────
