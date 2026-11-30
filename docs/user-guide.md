@@ -437,12 +437,14 @@ jiraiya jira bulk create batch.yaml
   each a name (any case) or ID. With any mapping Jira no longer sends the
   statuses the destination lacks to its initial status, so each of them must be
   mapped; one left out is refused before the request, naming the issues in it.
+  The check covers the issues named, not subtasks that move with them.
 - `jira move --field NAME=VALUE` gives a value for a field the destination
   requires, named (any case) or by ID as its create screen lists it. Issues
   that have a value keep it. VALUE is JFM for a rich-text field, `a,b` or
-  `[a, b]` for a list field, and otherwise sent as written (Jira takes IDs for
-  versions and components). With any field Jira no longer infers required
-  values, so give one for each field the destination requires.
+  `[a, b]` for a list field, and otherwise sent as written, without resolving
+  names (Jira takes IDs for versions and components). With any field Jira no
+  longer infers required values, so give one for each required field that some
+  issue leaves empty.
 - `jira bulk transition` offers only transitions that need no field input;
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
@@ -451,11 +453,13 @@ jiraiya jira bulk create batch.yaml
   - `--set-field NAME=VALUE` sets a field. VALUE is text read by the field's
     type, as for `jira write --set-field`: list fields (labels, components,
     versions, multi-selects, users, groups) take `a,b` or `[a, b]` and replace
-    what the issues have; priorities, issue types, select options, components
-    and versions are named (any case) or given by ID; rich-text fields take
-    JFM; numbers, dates (`2026-12-31`), URLs, estimates (`2h`) and account IDs
-    are taken as written. An empty VALUE clears a list, number, date or user
-    field.
+    what the issues have; priorities, issue types and select options are named
+    (any case) or given by ID, and components and versions are given by ID (or
+    named, when `jira bulk fields -o yaml` lists them as `options`); rich-text
+    fields take JFM; numbers, dates (`2026-12-31`), URLs, estimates (`2h`) and
+    account IDs are taken as written. An empty VALUE (or `[]`) clears a labels,
+    components, versions, multi-select, number, date or user field, but not the
+    reporter.
   - `--add-field NAME=VALUE` and `--remove-field NAME=VALUE` add values to, or
     remove them from, a labels, components or versions field. Each field can
     be named once per command.

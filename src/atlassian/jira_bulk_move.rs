@@ -15,7 +15,7 @@
 //! the destination requires. It is resolved against the destination's create
 //! screen, and sent with `retain: true`: issues that have a value keep it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -42,13 +42,18 @@ pub struct IssueStatus {
 
 /// `POST /rest/api/3/search/jql` with `fields: [status]`, as sent.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StatusSearchRaw {
     #[serde(default)]
     issues: Vec<StatusIssueRaw>,
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct StatusIssueRaw {
+    #[serde(default)]
+    id: String,
     key: String,
     #[serde(default)]
     fields: StatusFieldsRaw,
@@ -68,45 +73,79 @@ struct StatusRaw {
 }
 
 impl AtlassianClient {
-    /// Reads the status each of `keys` is in, with one JQL search per 100
-    /// keys.
+    /// Reads the status each of `keys` (keys or IDs) is in, with one JQL
+    /// search per 100 keys, following its pages.
+    ///
+    /// # Errors
+    ///
+    /// When a request fails, or an issue comes back without a status or not
+    /// at all, since a status left out would escape the mapping checks.
     pub async fn issue_statuses(&self, keys: &[String]) -> Result<Vec<IssueStatus>> {
         let url = format!("{}/rest/api/3/search/jql", self.instance_url());
         let mut statuses = Vec::with_capacity(keys.len());
+        let mut found: HashSet<String> = HashSet::new();
+        let mut unread: Vec<String> = Vec::new();
         for chunk in keys.chunks(STATUS_LOOKUP_CHUNK) {
             let listed = chunk
                 .iter()
                 .map(|k| jql_literal(k))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let body = serde_json::json!({
-                "jql": format!("key in ({listed})"),
-                "maxResults": STATUS_LOOKUP_CHUNK,
-                "fields": ["status"],
-            });
-            let response = self
-                .post_json(&url, &body)
-                .await
-                .context("Failed to read the issues' statuses")?;
-            let page: StatusSearchRaw = Self::parse_json(
-                Self::ensure_success(response).await?,
-                "Failed to parse JIRA search response",
-            )
-            .await?;
-            statuses.extend(page.issues.into_iter().filter_map(|issue| {
-                let status = issue.fields.status?;
-                Some(IssueStatus {
-                    key: issue.key,
-                    status_id: status.id,
-                    status_name: status.name,
-                })
-            }));
+            let mut token: Option<String> = None;
+            for _ in 0..STATUS_LOOKUP_CHUNK {
+                let mut body = serde_json::json!({
+                    "jql": format!("key in ({listed})"),
+                    "maxResults": STATUS_LOOKUP_CHUNK,
+                    "fields": ["status"],
+                });
+                if let Some(token) = &token {
+                    body["nextPageToken"] = serde_json::Value::String(token.clone());
+                }
+                let response = self
+                    .post_json(&url, &body)
+                    .await
+                    .context("Failed to read the issues' statuses")?;
+                let page: StatusSearchRaw = Self::parse_json(
+                    Self::ensure_success(response).await?,
+                    "Failed to parse JIRA search response",
+                )
+                .await?;
+                let count = page.issues.len();
+                for issue in page.issues {
+                    found.insert(issue.key.to_ascii_uppercase());
+                    found.insert(issue.id);
+                    match issue.fields.status {
+                        Some(status) => statuses.push(IssueStatus {
+                            key: issue.key,
+                            status_id: status.id,
+                            status_name: status.name,
+                        }),
+                        None => unread.push(issue.key),
+                    }
+                }
+                token = page.next_page_token.filter(|_| count > 0);
+                if token.is_none() {
+                    break;
+                }
+            }
+        }
+        unread.extend(
+            keys.iter()
+                .filter(|k| !found.contains(&k.to_ascii_uppercase()))
+                .cloned(),
+        );
+        if !unread.is_empty() {
+            bail!(
+                "Cannot read the status of {}: they do not exist or you cannot see them",
+                describe_keys(&unread)
+            );
         }
         Ok(statuses)
     }
 }
 
-/// Splits `FROM=TO` arguments (`--status-map`) into pairs.
+/// Splits `FROM=TO` arguments (`--status-map`) into pairs, at the first
+/// `=`.
 ///
 /// # Errors
 ///
@@ -116,12 +155,25 @@ pub fn parse_status_map_args(args: &[String]) -> Result<Vec<(String, String)>> {
         .map(|arg| {
             let (from, to) = arg
                 .split_once('=')
-                .map(|(f, t)| (f.trim(), t.trim()))
-                .filter(|(f, t)| !f.is_empty() && !t.is_empty())
                 .with_context(|| format!("expected --status-map \"FROM=TO\", got '{arg}'"))?;
-            Ok((from.to_string(), to.to_string()))
+            status_pair(from, to)
         })
         .collect()
+}
+
+/// A status mapping, trimmed.
+///
+/// # Errors
+///
+/// When either side is empty.
+pub fn status_pair(from: &str, to: &str) -> Result<(String, String)> {
+    let (from, to) = (from.trim(), to.trim());
+    if from.is_empty() || to.is_empty() {
+        bail!(
+            "A status mapping needs a status on both sides (FROM=TO), got \"{from}\" to \"{to}\""
+        );
+    }
+    Ok((from.to_string(), to.to_string()))
 }
 
 /// Resolves the mappings of a move of `keys` to `project` as `issue_type`.
@@ -316,7 +368,7 @@ pub fn plan_field_mappings(
         if planned.contains_key(id) {
             bail!("Field \"{}\" ({id}) is named more than once", field.name);
         }
-        if value.is_null() {
+        if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             bail!("Give a value for field \"{}\" ({id})", field.name);
         }
         let entry = if is_rich_text(field) {
@@ -386,7 +438,7 @@ fn find_screen_field<'a>(name: &str, screen: &'a [CreateMetaField]) -> Result<&'
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_client(base_url: &str) -> AtlassianClient {
@@ -520,6 +572,10 @@ mod tests {
             let e = parse_status_map_args(&[bad.to_string()]).unwrap_err();
             assert!(e.to_string().contains("FROM=TO"), "{bad}: {e}");
         }
+        assert_eq!(
+            status_pair(" a ", "b").unwrap(),
+            ("a".to_string(), "b".to_string())
+        );
     }
 
     fn screen_field(id: &str, name: &str, kind: &str, custom: Option<&str>) -> CreateMetaField {
@@ -606,6 +662,8 @@ mod tests {
             e.to_string().contains("Give a value for field \"Team\""),
             "{e}"
         );
+        let e = plan_field_mappings(&[text("Team", "  ")], &screen()).unwrap_err();
+        assert!(e.to_string().contains("Give a value for field"), "{e}");
         let mut twins = screen();
         twins.push(screen_field("customfield_3", "team", "string", None));
         twins.push(screen_field("customfield_4", "TEAM", "string", None));
@@ -620,32 +678,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_statuses_read_100_keys_a_request() {
+    async fn issue_statuses_read_100_keys_a_request_and_follow_pages() {
         let server = MockServer::start().await;
+        let page = |keys: std::ops::RangeInclusive<u32>, token: Option<&str>| {
+            let issues: Vec<_> = keys
+                .map(|n| {
+                    serde_json::json!({"id": format!("{}", 10_000 + n), "key": format!("P-{n}"),
+                    "fields": {"status": {"id": "1", "name": "Review"}}})
+                })
+                .collect();
+            serde_json::json!({"issues": issues, "nextPageToken": token})
+        };
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [
-                    {"key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
-                    {"key": "P-2", "fields": {}},
-                ],
-            })))
-            .expect(2)
+            .and(body_partial_json(
+                serde_json::json!({"nextPageToken": "t2"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(51..=100, None)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_partial_json(
+                serde_json::json!({"jql": "key in (\"10101\")"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(101..=101, None)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(1..=50, Some("t2"))))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let keys: Vec<String> = (1..=101).map(|n| format!("P-{n}")).collect();
+        // The 101st issue is named by ID.
+        let mut keys: Vec<String> = (1..=100).map(|n| format!("p-{n}")).collect();
+        keys.push("10101".to_string());
         let statuses = client.issue_statuses(&keys).await.unwrap();
-        assert_eq!(statuses.len(), 2);
-        assert_eq!(statuses[0].status_name, "Review");
+        assert_eq!(statuses.len(), 101);
+        assert_eq!(statuses[100].key, "P-101");
         let requests = server.received_requests().await.unwrap();
         let first: serde_json::Value = requests[0].body_json().unwrap();
         assert!(first["jql"]
             .as_str()
             .unwrap()
-            .ends_with("\"P-99\", \"P-100\")"));
-        let second: serde_json::Value = requests[1].body_json().unwrap();
-        assert_eq!(second["jql"], "key in (\"P-101\")");
+            .ends_with("\"p-99\", \"p-100\")"));
+        assert_eq!(first["fields"], serde_json::json!(["status"]));
+    }
+
+    #[tokio::test]
+    async fn issue_statuses_refuse_issues_they_cannot_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"id": "1", "key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
+                    {"id": "2", "key": "P-2", "fields": {}},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let keys = ["P-1", "P-2", "P-3"].map(String::from);
+        let e = client.issue_statuses(&keys).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Cannot read the status of P-2, P-3: they do not exist"),
+            "{e}"
+        );
     }
 
     #[tokio::test]

@@ -391,10 +391,12 @@ operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
   go to its initial status, and subtasks follow their parent. `status_map`
   (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
   destination workflow's, by name or ID; with any mapping, every status the
-  destination lacks must be mapped. `fields` (`{"Fix versions": "10009"}`) gives
-  values for the fields the destination requires, by name or ID on its create
-  screen: JFM for rich text, comma-separated values for a list field, otherwise
-  as written. Issues that have a value keep it.
+  destination lacks must be mapped (the check covers the issues named, not
+  subtasks that move with them). `fields` (`{"Fix versions": "10009"}`) gives
+  values for the fields the destination requires, keyed by name or ID on its
+  create screen: JFM for rich text, comma-separated values for a list field,
+  otherwise sent as written (IDs for versions and components). Issues that have
+  a value keep it, and only required fields some issue leaves empty need one.
 - **`jira_bulk_transition`** resolves `transition` (a name, any case, or ID) in
   each workflow the issues use and transitions them. Only transitions that need
   no field input are offered; `jira_bulk_transition_list` shows them, grouped by
@@ -404,9 +406,11 @@ operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
   text value read by the field's type, for example
   `{"set_fields": {"Priority": "High", "Due date": "2026-12-31"}, "add_fields": {"Labels": "triaged"}}`.
   `set_fields` replaces a list field's values (`a,b` or `[a, b]`), and an
-  empty value clears a list, number, date or user field; `add_fields` and
+  empty value (or `[]`) clears a labels, components, versions, multi-select,
+  number, date or user field (not the reporter); `add_fields` and
   `remove_fields` work on labels, components and versions. Priorities, issue
-  types, select options, components and versions are named or given by ID, and
+  types and select options are named or given by ID; components and versions
+  are given by ID, or named when `jira_bulk_fields` lists them as `options`;
   rich-text fields take JFM. The names are resolved against
   `jira_bulk_fields`, which lists the fields, their IDs and the `options` they
   offer. Instead of the maps, `edits` takes the API's `editedFieldsInput`

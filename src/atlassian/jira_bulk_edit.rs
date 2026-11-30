@@ -457,16 +457,18 @@ fn multi_value_slot(
     value: Option<&serde_norway::Value>,
     field: &BulkEditableField,
 ) -> Result<Slot> {
-    let (option, values) = match (op, value) {
-        (FieldEditOp::Set, None) => ("REMOVE_ALL", Vec::new()),
-        (FieldEditOp::Set, Some(v)) => ("REPLACE", list_elements(v, &field.name)?),
-        (FieldEditOp::Add, Some(v)) => ("ADD", list_elements(v, &field.name)?),
-        (FieldEditOp::Remove, Some(v)) => ("REMOVE", list_elements(v, &field.name)?),
-        (FieldEditOp::Add | FieldEditOp::Remove, None) => bail!("name the values"),
+    let values = match value {
+        Some(v) => list_elements(v, &field.name)?,
+        None => Vec::new(),
     };
-    if values.is_empty() && option != "REMOVE_ALL" {
-        bail!("name the values");
-    }
+    // Setting no values (an empty value, or `[]`) removes them all.
+    let option = match (op, values.is_empty()) {
+        (FieldEditOp::Set, true) => "REMOVE_ALL",
+        (FieldEditOp::Set, false) => "REPLACE",
+        (FieldEditOp::Add, false) => "ADD",
+        (FieldEditOp::Remove, false) => "REMOVE",
+        (FieldEditOp::Add | FieldEditOp::Remove, true) => bail!("name the values"),
+    };
     let id = field.id.as_str();
     let slot = match kind {
         Kind::Labels => Slot::List(
@@ -512,10 +514,16 @@ fn multi_value_slot(
 }
 
 /// The entry that clears a field: the value left out, for the number and
-/// user fields whose value the API makes optional, and an empty date (Jira
-/// answers a date left out with HTTP 500).
+/// user fields whose value the API makes optional; an empty date (Jira
+/// answers a date left out with HTTP 500); no options for a multi-select. The
+/// reporter cannot be cleared.
 fn clear_slot(kind: Kind, id: &str) -> Result<Slot> {
     let slot = match kind {
+        Kind::User if id == "reporter" => bail!("the reporter cannot be cleared; give a value"),
+        Kind::MultiSelect => Slot::List(
+            "multipleSelectFields",
+            serde_json::json!({"fieldId": id, "options": []}),
+        ),
         Kind::Number => Slot::List("clearableNumberFields", serde_json::json!({"fieldId": id})),
         Kind::Date => Slot::List(
             "datePickerFields",
@@ -773,7 +781,13 @@ mod tests {
     #[test]
     fn multi_value_edits_need_values() {
         assert!(err(&[op("Labels", "", FieldEditOp::Add)]).contains("name the values"));
-        assert!(err(&[set("Labels", " , ")]).contains("name the values"));
+        assert!(err(&[op("Labels", " , ", FieldEditOp::Add)]).contains("name the values"));
+        // An empty list clears, as an empty value does.
+        let (input, _) = build(&[set("Labels", "[]")]).unwrap();
+        assert_eq!(
+            input["labelsFields"][0]["bulkEditMultiSelectFieldOption"],
+            "REMOVE_ALL"
+        );
         assert!(err(&[op("Labels", "", FieldEditOp::Remove)])
             .starts_with("Cannot remove from field \"Labels\" (labels) in a bulk edit"));
         let mapping = FieldEdit {
@@ -970,6 +984,7 @@ mod tests {
             set("Due date", ""),
             set("Assignee", ""),
             set("Reviewers", ""),
+            set("Flagged", ""),
         ])
         .unwrap();
         assert_eq!(
@@ -979,9 +994,16 @@ mod tests {
                 "datePickerFields": [{"fieldId": "duedate", "date": {"formattedDate": ""}}],
                 "singleSelectClearableUserPickerFields": [{"fieldId": "assignee"}],
                 "multipleSelectClearableUserPickerFields": [{"fieldId": "customfield_11"}],
+                "multipleSelectFields": [{"fieldId": "customfield_4", "options": []}],
             })
         );
         assert!(err(&[set("Code name", "")]).contains("cannot be cleared"));
+        let fields = [field("reporter", "Reporter", "reporter")];
+        let e = build_field_edits(&[set("Reporter", "")], &fields).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("the reporter cannot be cleared"),
+            "{e:#}"
+        );
     }
 
     #[test]
