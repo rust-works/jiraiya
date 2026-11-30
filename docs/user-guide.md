@@ -524,13 +524,18 @@ jiraiya jira bulk create batch.yaml
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
 - `jira bulk delete` deletes the issues permanently: they cannot be restored.
-  It asks first, saying how many issues the keys or the query selected and
-  naming up to ten (`Permanently delete the 3 issues the JQL query matches
-  (PROJ-1, PROJ-2, PROJ-3)? [y/N]`); `--force` skips the question, and
+  Sub-tasks of the selected issues go with them, as in Jira's own bulk delete,
+  and are not counted. It asks first, saying how many issues the keys or the
+  query selected and naming up to ten (`Permanently delete the 3 issues the
+  JQL query matches (PROJ-1, PROJ-2, PROJ-3) and any sub-tasks under them?
+  [y/N]`). The issues it asks about are the ones it deletes: the query is not
+  run again after the question. `--force` skips the question, and
   `--dry-run` shows the same count and the request without deleting anything.
   `--no-notify` sends no bulk change email.
 - `jira bulk watch` and `jira bulk unwatch` add or remove your own watch on
   each issue. They send no email and do not ask; `--dry-run` shows the request.
+  With `--wait` a clean result reads `(2 issues, none failed, none listed as
+  processed)`, since Jira lists no processed issues for these tasks.
 - `jira bulk edit` names fields by name (any case) or ID, as `jira bulk fields`
   lists them for the issues:
   - `--set-field NAME=VALUE` sets a field. VALUE is text read by the field's
