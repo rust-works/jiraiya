@@ -425,15 +425,16 @@ pub struct JiraComment {
     /// The group or project role the comment is restricted to. Absent when
     /// the comment is visible to everyone who can see the issue.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<JiraCommentVisibility>,
+    pub visibility: Option<JiraReportedVisibility>,
 }
 
-/// A comment's visibility restriction as Jira reports it, in the `visibility`
-/// object of a comment read or write response.
+/// A comment's or worklog's visibility restriction as Jira reports it, in the
+/// `visibility` object of a read or write response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JiraCommentVisibility {
-    /// `"group"` or `"role"`.
-    #[serde(rename = "type")]
+pub struct JiraReportedVisibility {
+    /// `"group"` or `"role"`. Jira's schema does not require it, so an item
+    /// without one reads as an empty type rather than failing the whole read.
+    #[serde(rename = "type", default)]
     pub ty: String,
     /// Group name or project role name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,7 +444,7 @@ pub struct JiraCommentVisibility {
     pub identifier: Option<String>,
 }
 
-impl std::fmt::Display for JiraCommentVisibility {
+impl std::fmt::Display for JiraReportedVisibility {
     /// Renders as `<type> <name>`, falling back to the identifier when Jira
     /// gives no name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -456,12 +457,12 @@ impl std::fmt::Display for JiraCommentVisibility {
     }
 }
 
-/// Visibility restriction kind sent in the body of
-/// `POST /rest/api/3/issue/{key}/comment` (and the edit endpoint).
+/// Visibility restriction kind sent in the `visibility` object of a comment
+/// or worklog write.
 ///
-/// Note: this is a write-path type — it is *sent* to JIRA when scoping a
-/// comment, not parsed from comment-read responses.
-#[derive(Debug, Clone, Copy, Serialize)]
+/// Note: this is a write-path type — it is *sent* to JIRA when scoping an
+/// item, not parsed from read responses (see [`JiraReportedVisibility`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JiraVisibilityType {
     /// Restrict to members of a JIRA group.
@@ -493,11 +494,12 @@ pub enum JiraVisibilityTarget {
     Id(String),
 }
 
-/// Visibility restriction applied when posting or editing a JIRA comment.
+/// Visibility restriction applied when posting or editing a JIRA comment or
+/// worklog.
 ///
-/// Serialised as the `visibility` object on the request body of
-/// `POST /rest/api/3/issue/{key}/comment` (and the edit endpoint).
-#[derive(Debug, Clone)]
+/// Serialised as the `visibility` object on the request body of the comment
+/// and worklog add and edit endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JiraVisibility {
     /// Whether the restriction targets a group or a project role.
     pub ty: JiraVisibilityType,
@@ -506,13 +508,18 @@ pub struct JiraVisibility {
 }
 
 impl JiraVisibility {
-    /// A restriction, refusing what Jira would reject with a less clear
-    /// message: a blank name or ID, and a project role given by ID (Jira reads
-    /// a role's `identifier` as its name, so a role ID matches no role).
-    pub fn new(ty: JiraVisibilityType, target: JiraVisibilityTarget) -> anyhow::Result<Self> {
+    /// A restriction on `item` (`"comment"`, `"worklog"`, named in errors),
+    /// refusing what Jira would reject with a less clear message: a blank name
+    /// or ID, and a project role given by ID (Jira reads a role's `identifier`
+    /// as its name, so a role ID matches no role).
+    pub fn new(
+        item: &str,
+        ty: JiraVisibilityType,
+        target: JiraVisibilityTarget,
+    ) -> anyhow::Result<Self> {
         let (JiraVisibilityTarget::Name(text) | JiraVisibilityTarget::Id(text)) = &target;
         if text.trim().is_empty() {
-            anyhow::bail!("the {ty} to restrict the comment to is blank");
+            anyhow::bail!("the {ty} to restrict the {item} to is blank");
         }
         if matches!(
             (ty, &target),
@@ -524,6 +531,27 @@ impl JiraVisibility {
             );
         }
         Ok(Self { ty, target })
+    }
+
+    /// A restriction on `item` from a name (`value`) or a group ID
+    /// (`identifier`), as the CLI flags and the MCP `visibility` object give
+    /// them. Refuses neither and both, then whatever [`Self::new`] refuses.
+    pub fn from_parts(
+        item: &str,
+        ty: JiraVisibilityType,
+        value: Option<String>,
+        identifier: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let target = match (value, identifier) {
+            (Some(name), None) => JiraVisibilityTarget::Name(name),
+            (None, Some(id)) => JiraVisibilityTarget::Id(id),
+            _ => anyhow::bail!(
+                "a {item} restricted to a {ty} needs exactly one of a name \
+                 (`--visibility-value`, MCP `visibility.value`) or a group ID \
+                 (`--visibility-id`, MCP `visibility.identifier`)"
+            ),
+        };
+        Self::new(item, ty, target)
     }
 }
 
@@ -547,6 +575,29 @@ impl Serialize for JiraVisibility {
             JiraVisibilityTarget::Id(id) => s.serialize_field("identifier", id)?,
         }
         s.end()
+    }
+}
+
+/// A change to the restriction of an existing comment or worklog.
+///
+/// Jira keeps an item's restriction when an edit's body has no `visibility`
+/// key, so "keep" is the absence of a change (`Option::None`). Removing one
+/// takes `"visibility": null`, which this serialises as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JiraVisibilityChange {
+    /// Restrict the item to a group or project role.
+    Restrict(JiraVisibility),
+    /// Remove the item's restriction, so everyone who can see the issue can
+    /// see it.
+    Remove,
+}
+
+impl Serialize for JiraVisibilityChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Restrict(visibility) => visibility.serialize(serializer),
+            Self::Remove => serializer.serialize_none(),
+        }
     }
 }
 
@@ -1338,7 +1389,7 @@ pub struct JiraWorklog {
     /// The group or project role the worklog is restricted to. Absent when
     /// the worklog is visible to everyone who can see the issue.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<JiraWorklogVisibility>,
+    pub visibility: Option<JiraReportedVisibility>,
 }
 
 /// Paginated wrapper around [`JiraWorklog`] entries from
@@ -1349,77 +1400,6 @@ pub struct JiraWorklogList {
     pub worklogs: Vec<JiraWorklog>,
     /// Total number of worklogs.
     pub total: u32,
-}
-
-/// A worklog's visibility restriction: the `visibility` object sent when a
-/// worklog is added or edited, and read back when worklogs are listed.
-///
-/// Jira takes a name as `value` and an ID as `identifier`, and refuses a body
-/// that has both. For a group, `identifier` is the group ID; for a project
-/// role it is the role name, so a role is only ever given by name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JiraWorklogVisibility {
-    /// `"group"` or `"role"`. Jira's schema does not require it, so a listed
-    /// worklog without one reads as an empty type rather than failing the
-    /// whole listing.
-    #[serde(rename = "type", default)]
-    pub ty: String,
-    /// Group name or project role name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    /// Group ID (for a role, Jira reports its name here).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identifier: Option<String>,
-}
-
-impl JiraWorklogVisibility {
-    /// A restriction to send, given exactly one of a name (`value`) or a group
-    /// ID (`identifier`). Refuses what Jira would reject with a less clear
-    /// message: neither or both, a blank one, and a project role given by ID.
-    pub fn new(
-        ty: JiraVisibilityType,
-        value: Option<String>,
-        identifier: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let kind = match ty {
-            JiraVisibilityType::Group => "group",
-            JiraVisibilityType::Role => "role",
-        };
-        let ((Some(target), None) | (None, Some(target))) = (&value, &identifier) else {
-            anyhow::bail!(
-                "a worklog restricted to a {kind} needs exactly one of a name \
-                 (`--visibility-value`, MCP `visibility.value`) or a group ID \
-                 (`--visibility-id`, MCP `visibility.identifier`)"
-            );
-        };
-        if target.trim().is_empty() {
-            anyhow::bail!("the {kind} to restrict the worklog to is blank");
-        }
-        if matches!(ty, JiraVisibilityType::Role) && identifier.is_some() {
-            anyhow::bail!(
-                "a project role is given by name (`--visibility-value`, MCP \
-                 `visibility.value`), not by ID; only a group can be given by ID"
-            );
-        }
-        Ok(Self {
-            ty: kind.to_string(),
-            value,
-            identifier,
-        })
-    }
-}
-
-impl std::fmt::Display for JiraWorklogVisibility {
-    /// Renders as `<type> <name>`, falling back to the identifier when there
-    /// is no name.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let target = self
-            .value
-            .as_deref()
-            .or(self.identifier.as_deref())
-            .unwrap_or("?");
-        write!(f, "{} {target}", self.ty)
-    }
 }
 
 /// Which worklog write a [`WorklogWriteOptions`] goes with. The three Jira
@@ -1579,9 +1559,10 @@ pub struct WorklogWriteOptions {
     /// Whether Jira emails the issue's watchers (its default). `false` sends
     /// `notifyUsers=false`.
     pub notify_users: bool,
-    /// Who may see the worklog; unchanged (or, on an add, unrestricted) when
+    /// Who may see the worklog: a new restriction, or (on an edit) the removal
+    /// of the current one. Unchanged (or, on an add, unrestricted) when
     /// `None`.
-    pub visibility: Option<JiraWorklogVisibility>,
+    pub visibility: Option<JiraVisibilityChange>,
 }
 
 impl Default for WorklogWriteOptions {
@@ -1604,13 +1585,20 @@ impl WorklogWriteOptions {
 
     /// The query parameters for `write`, in the order they are sent:
     /// `notifyUsers`, then the estimate adjustment. Empty when every option
-    /// is Jira's default. Refuses a visibility on a delete, which has no body.
+    /// is Jira's default. Refuses a visibility on a delete, which has no body,
+    /// and the removal of a restriction on an add, which has none to remove.
     pub(crate) fn query_pairs(
         &self,
         write: WorklogWrite,
     ) -> anyhow::Result<Vec<(&'static str, String)>> {
-        if write == WorklogWrite::Delete && self.visibility.is_some() {
-            anyhow::bail!("a worklog's visibility cannot be set when deleting it");
+        match (write, &self.visibility) {
+            (WorklogWrite::Delete, Some(_)) => {
+                anyhow::bail!("a worklog's visibility cannot be set when deleting it")
+            }
+            (WorklogWrite::Add, Some(JiraVisibilityChange::Remove)) => {
+                anyhow::bail!("a new worklog has no restriction to remove")
+            }
+            _ => {}
         }
         let mut pairs = Vec::new();
         if !self.notify_users {
@@ -1963,7 +1951,7 @@ pub(crate) struct JiraCommentEntry {
     #[serde(default)]
     pub(crate) updated: Option<String>,
     #[serde(default)]
-    pub(crate) visibility: Option<JiraCommentVisibility>,
+    pub(crate) visibility: Option<JiraReportedVisibility>,
 }
 
 #[derive(Deserialize)]
@@ -1991,7 +1979,7 @@ pub(crate) struct JiraWorklogEntry {
     pub(crate) started: Option<String>,
     pub(crate) comment: Option<serde_json::Value>,
     #[serde(default)]
-    pub(crate) visibility: Option<JiraWorklogVisibility>,
+    pub(crate) visibility: Option<JiraReportedVisibility>,
 }
 
 // ── JIRA user search API response struct ──────────────────────────
@@ -2909,19 +2897,43 @@ mod worklog_option_tests {
 
     #[test]
     fn a_visibility_is_refused_on_a_delete() {
-        let options = WorklogWriteOptions {
-            visibility: Some(role("Developers")),
+        let mut options = WorklogWriteOptions {
+            visibility: Some(restrict(role("Developers"))),
             ..WorklogWriteOptions::default()
         };
         assert!(query(&options, WorklogWrite::Add).is_empty());
         let msg = err(options.query_pairs(WorklogWrite::Delete));
         assert!(msg.contains("cannot be set when deleting"), "{msg}");
+        options.visibility = Some(JiraVisibilityChange::Remove);
+        let msg = err(options.query_pairs(WorklogWrite::Delete));
+        assert!(msg.contains("cannot be set when deleting"), "{msg}");
     }
 
-    // ── JiraWorklogVisibility ──────────────────────────────────────
+    #[test]
+    fn a_removal_is_refused_on_an_add_only() {
+        let options = WorklogWriteOptions {
+            visibility: Some(JiraVisibilityChange::Remove),
+            ..WorklogWriteOptions::default()
+        };
+        assert!(query(&options, WorklogWrite::Update).is_empty());
+        let msg = err(options.query_pairs(WorklogWrite::Add));
+        assert_eq!(msg, "a new worklog has no restriction to remove");
+    }
 
-    fn role(name: &str) -> JiraWorklogVisibility {
-        JiraWorklogVisibility::new(JiraVisibilityType::Role, Some(name.to_string()), None).unwrap()
+    // ── JiraVisibility ─────────────────────────────────────────────
+
+    fn role(name: &str) -> JiraVisibility {
+        JiraVisibility::from_parts(
+            "worklog",
+            JiraVisibilityType::Role,
+            Some(name.to_string()),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn restrict(visibility: JiraVisibility) -> JiraVisibilityChange {
+        JiraVisibilityChange::Restrict(visibility)
     }
 
     #[test]
@@ -2930,53 +2942,74 @@ mod worklog_option_tests {
             serde_json::to_value(role("Developers")).unwrap(),
             serde_json::json!({"type": "role", "value": "Developers"})
         );
+        let group = JiraVisibilityType::Group;
         let by_name =
-            JiraWorklogVisibility::new(JiraVisibilityType::Group, Some("team".to_string()), None)
-                .unwrap();
+            JiraVisibility::from_parts("comment", group, Some("team".to_string()), None).unwrap();
         assert_eq!(
-            serde_json::to_value(by_name).unwrap(),
+            serde_json::to_value(&by_name).unwrap(),
             serde_json::json!({"type": "group", "value": "team"})
         );
-        let by_id = JiraWorklogVisibility::new(
-            JiraVisibilityType::Group,
-            None,
-            Some("0000-group-id".to_string()),
-        )
-        .unwrap();
+        assert_eq!(by_name.to_string(), "group team");
+        let by_id =
+            JiraVisibility::from_parts("comment", group, None, Some("0000-group-id".to_string()))
+                .unwrap();
         assert_eq!(
-            serde_json::to_value(by_id).unwrap(),
+            serde_json::to_value(&by_id).unwrap(),
             serde_json::json!({"type": "group", "identifier": "0000-group-id"})
+        );
+        assert_eq!(by_id.to_string(), "group ID 0000-group-id");
+    }
+
+    #[test]
+    fn a_change_is_sent_as_the_restriction_or_null() {
+        assert_eq!(
+            serde_json::to_value(restrict(role("Developers"))).unwrap(),
+            serde_json::json!({"type": "role", "value": "Developers"})
+        );
+        assert_eq!(
+            serde_json::to_value(JiraVisibilityChange::Remove).unwrap(),
+            serde_json::Value::Null
         );
     }
 
     #[test]
-    fn a_visibility_needs_exactly_one_target() {
+    fn a_visibility_needs_exactly_one_target_and_names_the_item() {
         let ty = JiraVisibilityType::Group;
-        let neither = err(JiraWorklogVisibility::new(ty, None, None));
-        assert!(neither.contains("needs exactly one of a name"), "{neither}");
-        let both = err(JiraWorklogVisibility::new(
+        let neither = err(JiraVisibility::from_parts("worklog", ty, None, None));
+        assert!(
+            neither.starts_with("a worklog restricted to a group needs exactly one of a name"),
+            "{neither}"
+        );
+        let both = err(JiraVisibility::from_parts(
+            "comment",
             ty,
             Some("team".to_string()),
             Some("0000".to_string()),
         ));
-        assert!(both.contains("needs exactly one of a name"), "{both}");
+        assert!(
+            both.starts_with("a comment restricted to a group needs exactly one of a name"),
+            "{both}"
+        );
     }
 
     #[test]
     fn a_blank_target_and_a_role_by_id_are_refused() {
-        let blank = err(JiraWorklogVisibility::new(
+        let blank = err(JiraVisibility::from_parts(
+            "worklog",
             JiraVisibilityType::Role,
             Some(" ".to_string()),
             None,
         ));
         assert_eq!(blank, "the role to restrict the worklog to is blank");
-        let blank_id = err(JiraWorklogVisibility::new(
+        let blank_id = err(JiraVisibility::from_parts(
+            "comment",
             JiraVisibilityType::Group,
             None,
             Some(String::new()),
         ));
-        assert_eq!(blank_id, "the group to restrict the worklog to is blank");
-        let role_id = err(JiraWorklogVisibility::new(
+        assert_eq!(blank_id, "the group to restrict the comment to is blank");
+        let role_id = err(JiraVisibility::from_parts(
+            "worklog",
             JiraVisibilityType::Role,
             None,
             Some("10002".to_string()),
@@ -2988,21 +3021,21 @@ mod worklog_option_tests {
     }
 
     #[test]
-    fn a_read_visibility_displays_its_name_or_identifier() {
-        let read: JiraWorklogVisibility = serde_json::from_value(serde_json::json!({
+    fn a_reported_visibility_displays_its_name_or_identifier() {
+        let read: JiraReportedVisibility = serde_json::from_value(serde_json::json!({
             "type": "role", "value": "Administrators", "identifier": "Administrators"
         }))
         .unwrap();
         assert_eq!(read.to_string(), "role Administrators");
-        let by_id: JiraWorklogVisibility =
+        let by_id: JiraReportedVisibility =
             serde_json::from_value(serde_json::json!({"type": "group", "identifier": "0000"}))
                 .unwrap();
         assert_eq!(by_id.to_string(), "group 0000");
-        let unnamed: JiraWorklogVisibility =
+        let unnamed: JiraReportedVisibility =
             serde_json::from_value(serde_json::json!({"type": "group"})).unwrap();
         assert_eq!(unnamed.to_string(), "group ?");
         // Jira's schema does not require `type`.
-        let untyped: JiraWorklogVisibility =
+        let untyped: JiraReportedVisibility =
             serde_json::from_value(serde_json::json!({"identifier": "0000"})).unwrap();
         assert_eq!(untyped.ty, "");
     }
@@ -3018,6 +3051,7 @@ mod worklog_option_tests {
         assert!(!with(Some(WorklogEstimate::Leave), None).changes_something_alone());
         assert!(!with(Some(WorklogEstimate::Auto), None).changes_something_alone());
         assert!(with(Some(WorklogEstimate::New("1d".to_string())), None).changes_something_alone());
-        assert!(with(None, Some(role("Developers"))).changes_something_alone());
+        assert!(with(None, Some(restrict(role("Developers")))).changes_something_alone());
+        assert!(with(None, Some(JiraVisibilityChange::Remove)).changes_something_alone());
     }
 }

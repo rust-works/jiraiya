@@ -858,14 +858,8 @@ mod tests {
     fn nested_parameter_objects_deny_unknown_fields() {
         use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
         use crate::mcp::jira_core_tools::JiraVisibilityParam;
-        use crate::mcp::jira_tools::WorklogVisibilityParam;
 
         let err = serde_json::from_value::<JiraVisibilityParam>(
-            serde_json::json!({"type": "group", "vaule": "staff"}),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("unknown field `vaule`"), "{err}");
-        let err = serde_json::from_value::<WorklogVisibilityParam>(
             serde_json::json!({"type": "group", "vaule": "staff"}),
         )
         .unwrap_err();

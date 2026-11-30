@@ -34,11 +34,11 @@ use crate::atlassian::jira_label::{
 };
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::jira_types::{
-    JiraVisibilityType, JiraWorklogVisibility, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
-    WorklogWriteOptions,
+    JiraVisibilityChange, WorklogEstimate, WorklogEstimateMode, WorklogWrite, WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
+use crate::mcp::jira_core_tools::{visibility_change, JiraVisibilityParam};
 use crate::utils::download::{ensure_nothing_overwritten, save_download, unwritten_destination};
 use crate::utils::path::attachment_destinations;
 
@@ -1444,7 +1444,7 @@ pub struct WorklogAddParams {
     /// Restricts the worklog to a group or project role; unrestricted when
     /// omitted.
     #[serde(default)]
-    pub visibility: Option<WorklogVisibilityParam>,
+    pub visibility: Option<JiraVisibilityParam>,
 }
 
 impl WorklogAddParams {
@@ -1461,8 +1461,9 @@ impl WorklogAddParams {
             visibility: self
                 .visibility
                 .as_ref()
-                .map(WorklogVisibilityParam::to_visibility)
-                .transpose()?,
+                .map(|v| v.to_visibility("worklog"))
+                .transpose()?
+                .map(JiraVisibilityChange::Restrict),
         })
     }
 }
@@ -1520,46 +1521,6 @@ impl From<WorklogUpdateAdjustEstimate> for WorklogEstimateMode {
     }
 }
 
-/// Whether a worklog restriction targets a group or a project role.
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum WorklogVisibilityKind {
-    /// A Jira group.
-    Group,
-    /// A project role.
-    Role,
-}
-
-/// A worklog's visibility restriction.
-///
-/// `{type, value}` takes a group or role name, `{type: group, identifier}` a
-/// group ID. Exactly one of `value` and `identifier`; a role is given by name
-/// only.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorklogVisibilityParam {
-    /// Restriction kind: `group` or `role`.
-    #[serde(rename = "type")]
-    pub ty: WorklogVisibilityKind,
-    /// Group or project role name.
-    #[serde(default)]
-    pub value: Option<String>,
-    /// Group ID, instead of a name (Atlassian prefers IDs for groups).
-    #[serde(default)]
-    pub identifier: Option<String>,
-}
-
-impl WorklogVisibilityParam {
-    /// The restriction to send, validated.
-    fn to_visibility(&self) -> Result<JiraWorklogVisibility> {
-        let ty = match self.ty {
-            WorklogVisibilityKind::Group => JiraVisibilityType::Group,
-            WorklogVisibilityKind::Role => JiraVisibilityType::Role,
-        };
-        JiraWorklogVisibility::new(ty, self.value.clone(), self.identifier.clone())
-    }
-}
-
 pub(crate) async fn worklog_list_yaml(
     client: &AtlassianClient,
     key: &str,
@@ -1599,7 +1560,11 @@ pub struct WorklogUpdateParams {
     pub notify_users: bool,
     /// The restriction to set; omit to keep the worklog's current one.
     #[serde(default)]
-    pub visibility: Option<WorklogVisibilityParam>,
+    pub visibility: Option<JiraVisibilityParam>,
+    /// `true` removes the worklog's restriction, so everyone who can see the
+    /// issue can see it. Not with `visibility`.
+    #[serde(default)]
+    pub clear_visibility: bool,
 }
 
 impl WorklogUpdateParams {
@@ -1613,11 +1578,11 @@ impl WorklogUpdateParams {
                 None,
             )?,
             notify_users: self.notify_users,
-            visibility: self
-                .visibility
-                .as_ref()
-                .map(WorklogVisibilityParam::to_visibility)
-                .transpose()?,
+            visibility: visibility_change(
+                "worklog",
+                self.visibility.as_ref(),
+                self.clear_visibility,
+            )?,
         })
     }
 }
@@ -1697,7 +1662,7 @@ pub(crate) async fn worklog_update_yaml(
     {
         return Err(anyhow!(
             "Nothing to update: supply at least one of `time_spent`, `started`, `comment`, \
-             `visibility`, or `adjust_estimate: new`."
+             `visibility`, `clear_visibility: true`, or `adjust_estimate: new`."
         ));
     }
     let comment = comment.map(body_to_validated_adf).transpose()?;
@@ -3139,7 +3104,8 @@ impl JiraiyaServer {
                        e.g. `1h 30m`), `started` (ISO 8601), `comment` (JFM markdown, the form \
                        `jira_worklog_list` returns; an empty string clears it), `visibility` \
                        ({type: role|group, value: NAME} or {type: group, identifier: \
-                       GROUP_ID}), or `adjust_estimate: new` with `new_estimate`; omitted \
+                       GROUP_ID}), `clear_visibility: true` (removes the restriction), or \
+                       `adjust_estimate: new` with `new_estimate`; omitted \
                        fields keep their current value. `adjust_estimate` (`auto` by default, \
                        `leave`, or `new`) sets how the remaining estimate changes, and \
                        `notify_users: false` skips the watcher email. Returns YAML `{status: \
@@ -3499,6 +3465,8 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_types::{JiraVisibility, JiraVisibilityTarget, JiraVisibilityType};
+    use crate::mcp::jira_core_tools::JiraVisibilityKind;
     use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -6163,6 +6131,10 @@ mod tests {
 
     // ── worklog estimate, notification and visibility ─────────────
 
+    fn restrict(ty: JiraVisibilityType, target: JiraVisibilityTarget) -> JiraVisibilityChange {
+        JiraVisibilityChange::Restrict(JiraVisibility { ty, target })
+    }
+
     #[test]
     fn worklog_params_take_the_new_options_with_jira_defaults() {
         let add: WorklogAddParams = serde_json::from_value(serde_json::json!({
@@ -6185,11 +6157,10 @@ mod tests {
             WorklogWriteOptions {
                 estimate: Some(WorklogEstimate::Manual("30m".to_string())),
                 notify_users: false,
-                visibility: Some(JiraWorklogVisibility {
-                    ty: "role".to_string(),
-                    value: Some("Developers".to_string()),
-                    identifier: None,
-                }),
+                visibility: Some(restrict(
+                    JiraVisibilityType::Role,
+                    JiraVisibilityTarget::Name("Developers".to_string()),
+                )),
             }
         );
 
@@ -6206,11 +6177,10 @@ mod tests {
             WorklogWriteOptions {
                 estimate: Some(WorklogEstimate::New("3h".to_string())),
                 notify_users: true,
-                visibility: Some(JiraWorklogVisibility {
-                    ty: "group".to_string(),
-                    value: None,
-                    identifier: Some("0000-group-id".to_string()),
-                }),
+                visibility: Some(restrict(
+                    JiraVisibilityType::Group,
+                    JiraVisibilityTarget::Id("0000-group-id".to_string()),
+                )),
             }
         );
         // An update has no `manual` mode in its schema.
@@ -6305,11 +6275,10 @@ mod tests {
         let options = WorklogWriteOptions {
             estimate: Some(WorklogEstimate::Leave),
             notify_users: true,
-            visibility: Some(JiraWorklogVisibility {
-                ty: "role".to_string(),
-                value: Some("Developers".to_string()),
-                identifier: None,
-            }),
+            visibility: Some(restrict(
+                JiraVisibilityType::Role,
+                JiraVisibilityTarget::Name("Developers".to_string()),
+            )),
         };
         let yaml = worklog_update_yaml(
             &mock_client(&server.uri()),
@@ -6323,6 +6292,46 @@ mod tests {
         .await
         .unwrap();
         assert!(yaml.contains("ok"));
+    }
+
+    /// `clear_visibility: true` is something to update on its own, and goes
+    /// out as `"visibility": null`; it is refused alongside `visibility`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_worklog_update_handler_clears_visibility() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(body_json(serde_json::json!({"visibility": null})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let params = |visibility: Option<serde_json::Value>| {
+            let mut json = serde_json::json!({
+                "key": "PROJ-1", "worklog_id": "100", "clear_visibility": true
+            });
+            if let Some(visibility) = visibility {
+                json["visibility"] = visibility;
+            }
+            serde_json::from_value::<WorklogUpdateParams>(json).unwrap()
+        };
+        let both = JiraiyaServer::new()
+            .jira_worklog_update(Parameters(params(Some(
+                serde_json::json!({"type": "role", "value": "Developers"}),
+            ))))
+            .await;
+        let err = both.unwrap_err();
+        assert!(
+            err.message.contains("`clear_visibility: true`"),
+            "{}",
+            err.message
+        );
+        let r = JiraiyaServer::new()
+            .jira_worklog_update(Parameters(params(None)))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
     }
 
     #[tokio::test]
@@ -6382,8 +6391,8 @@ mod tests {
                 new_estimate: Some("2d 4h".to_string()),
                 reduce_by: None,
                 notify_users: false,
-                visibility: Some(WorklogVisibilityParam {
-                    ty: WorklogVisibilityKind::Group,
+                visibility: Some(JiraVisibilityParam {
+                    ty: JiraVisibilityKind::Group,
                     value: Some("team".to_string()),
                     identifier: None,
                 }),
@@ -6421,6 +6430,7 @@ mod tests {
                 new_estimate: Some("3h".to_string()),
                 notify_users: true,
                 visibility: None,
+                clear_visibility: false,
             }))
             .await;
         let delete = JiraiyaServer::new()
@@ -7403,6 +7413,7 @@ mod tests {
                 new_estimate: None,
                 notify_users: true,
                 visibility: None,
+                clear_visibility: false,
             }))
             .await
             .unwrap();

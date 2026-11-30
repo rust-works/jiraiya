@@ -49,8 +49,8 @@ use crate::atlassian::jira_types::{
     JiraSearchResponse, JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry,
     JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
     JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVisibility,
-    JiraWatcherList, JiraWorklog, JiraWorklogList, JiraWorklogResponse, RankPosition,
-    SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
+    JiraVisibilityChange, JiraWatcherList, JiraWorklog, JiraWorklogList, JiraWorklogResponse,
+    RankPosition, SoftwareBacklogPage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -618,10 +618,11 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
 }
 
 /// The request body for adding or editing a comment: the ADF `body`, and a
-/// `visibility` object when the comment is restricted.
+/// `visibility` key when the restriction is set (an object) or removed
+/// (`null`). Without the key, Jira keeps an edited comment's restriction.
 fn comment_body(
     body_adf: &ValidatedAdfDocument,
-    visibility: Option<&JiraVisibility>,
+    visibility: Option<&impl serde::Serialize>,
 ) -> Result<serde_json::Value> {
     let mut body = serde_json::json!({ "body": body_adf });
     if let Some(v) = visibility {
@@ -761,7 +762,7 @@ fn strip_search_highlights(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::atlassian::jira_types::{
-        DevStatusAuthor, JiraCommentVisibility, JiraVisibilityTarget, JiraVisibilityType,
+        DevStatusAuthor, JiraReportedVisibility, JiraVisibilityTarget, JiraVisibilityType,
     };
 
     #[test]
@@ -3599,17 +3600,57 @@ mod tests {
             target: JiraVisibilityTarget::Name("jira-developers".to_string()),
         };
         let updated = client
-            .update_comment("PROJ-1", "100", &adf, Some(&visibility))
+            .update_comment(
+                "PROJ-1",
+                "100",
+                &adf,
+                Some(&JiraVisibilityChange::Restrict(visibility)),
+            )
             .await
             .unwrap();
         assert_eq!(
             updated.visibility,
-            Some(JiraCommentVisibility {
+            Some(JiraReportedVisibility {
                 ty: "group".to_string(),
                 value: Some("jira-developers".to_string()),
                 identifier: Some("0000-group-id".to_string()),
             })
         );
+    }
+
+    /// Removing a comment's restriction sends `"visibility": null`, which
+    /// Jira reads as "no restriction" (leaving the key out keeps the current
+    /// one).
+    #[tokio::test]
+    async fn update_comment_sends_null_to_remove_the_restriction() {
+        let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
+
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": serde_json::to_value(&adf).unwrap(),
+                "visibility": null
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "created": "2026-04-01T10:00:00.000+0000",
+                    "body": null
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let updated = client
+            .update_comment("PROJ-1", "100", &adf, Some(&JiraVisibilityChange::Remove))
+            .await
+            .unwrap();
+        assert_eq!(updated.visibility, None);
     }
 
     #[tokio::test]
@@ -11091,13 +11132,11 @@ mod tests {
         requests[0].url.query().map(String::from)
     }
 
-    fn worklog_role(name: &str) -> crate::atlassian::jira_types::JiraWorklogVisibility {
-        crate::atlassian::jira_types::JiraWorklogVisibility::new(
-            JiraVisibilityType::Role,
-            Some(name.to_string()),
-            None,
-        )
-        .unwrap()
+    fn worklog_role(name: &str) -> JiraVisibilityChange {
+        JiraVisibilityChange::Restrict(JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name(name.to_string()),
+        })
     }
 
     /// An add sends the options as percent-encoded query parameters and the
@@ -11137,7 +11176,7 @@ mod tests {
     /// `identifier`.
     #[tokio::test]
     async fn add_worklog_sends_a_manual_reduction_and_a_group_id() {
-        use crate::atlassian::jira_types::{JiraWorklogVisibility, WorklogEstimate};
+        use crate::atlassian::jira_types::WorklogEstimate;
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
@@ -11153,14 +11192,10 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let options = WorklogWriteOptions {
             estimate: Some(WorklogEstimate::Manual("30m".to_string())),
-            visibility: Some(
-                JiraWorklogVisibility::new(
-                    JiraVisibilityType::Group,
-                    None,
-                    Some("0000-group-id".to_string()),
-                )
-                .unwrap(),
-            ),
+            visibility: Some(JiraVisibilityChange::Restrict(JiraVisibility {
+                ty: JiraVisibilityType::Group,
+                target: JiraVisibilityTarget::Id("0000-group-id".to_string()),
+            })),
             ..WorklogWriteOptions::default()
         };
         client
@@ -11233,6 +11268,56 @@ mod tests {
             only_query(&server).await.as_deref(),
             Some("notifyUsers=false&adjustEstimate=leave")
         );
+    }
+
+    /// Removing a worklog's restriction sends `"visibility": null`, alone or
+    /// with the fields given.
+    #[tokio::test]
+    async fn update_worklog_sends_null_to_remove_the_restriction() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"visibility": null}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            visibility: Some(JiraVisibilityChange::Remove),
+            ..WorklogWriteOptions::default()
+        };
+        client
+            .update_worklog("PROJ-1", "10010", None, None, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(only_query(&server).await, None);
+    }
+
+    /// A new worklog has no restriction to remove: refused before any
+    /// request.
+    #[tokio::test]
+    async fn add_worklog_refuses_a_removal_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = WorklogWriteOptions {
+            visibility: Some(JiraVisibilityChange::Remove),
+            ..WorklogWriteOptions::default()
+        };
+        let err = client
+            .add_worklog("PROJ-1", "1h", None, None, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a new worklog has no restriction to remove"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// An update has no manual amount: refused before any request.
@@ -12406,15 +12491,17 @@ impl AtlassianClient {
     /// Updates an existing comment on a JIRA issue.
     ///
     /// Issues a `PUT /rest/api/3/issue/{key}/comment/{id}` with the new ADF
-    /// body and an optional visibility restriction. Returns the updated
-    /// comment as parsed from the JIRA response so callers can surface the
-    /// `updated` timestamp and any author/body changes JIRA applied.
+    /// body and an optional change to its restriction (a new one, or
+    /// `"visibility": null` to remove it; the current one is kept when
+    /// `None`). Returns the updated comment as parsed from the JIRA response
+    /// so callers can surface the `updated` timestamp and any author/body
+    /// changes JIRA applied.
     pub async fn update_comment(
         &self,
         key: &str,
         comment_id: &str,
         body_adf: &ValidatedAdfDocument,
-        visibility: Option<&JiraVisibility>,
+        visibility: Option<&JiraVisibilityChange>,
     ) -> Result<JiraComment> {
         let url = self.issue_comment_url(key, comment_id)?;
 
@@ -12581,8 +12668,9 @@ impl AtlassianClient {
     /// that are `Some`; omitted fields keep their current value. The comment is
     /// sent as an ADF document, mirroring [`Self::add_worklog`]; an empty
     /// document clears it. `options` adds the estimate adjustment and
-    /// notification as query parameters and a visibility restriction to the
-    /// body (the current one is kept when it has none).
+    /// notification as query parameters and a change to the visibility
+    /// restriction to the body: a new one, or `"visibility": null` to remove
+    /// it (the current one is kept when there is no change).
     pub async fn update_worklog(
         &self,
         key: &str,
