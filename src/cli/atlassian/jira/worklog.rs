@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
@@ -12,10 +12,11 @@ use crate::atlassian::jira_types::{
     WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::format::{output_as, OutputFormat};
+use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::comment::CliVisibilityType;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
 
 /// Manages worklogs (time tracking) on a JIRA issue.
 #[derive(Parser)]
@@ -69,13 +70,53 @@ impl ListCommand {
     /// Fetches and displays worklogs.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        let result = client.get_worklogs(&self.key, self.limit).await?;
-        if output_as(&result, &self.output)? {
-            return Ok(());
-        }
-        print_worklogs(&result);
-        Ok(())
+        run_list_worklogs(
+            &client,
+            &self.key,
+            self.limit,
+            &self.output,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .await
     }
+}
+
+/// Fetches worklogs and writes them to `out` in `output` format, with a
+/// warning on `err` for each comment that could not be rendered.
+async fn run_list_worklogs(
+    client: &AtlassianClient,
+    key: &str,
+    limit: u32,
+    output: &OutputFormat,
+    out: &mut (dyn std::io::Write + Send),
+    err: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    let result = client.get_worklogs(key, limit).await?;
+    for warning in unrendered_comment_warnings(&result) {
+        writeln!(err, "warning: {warning}").context("Failed to write warning")?;
+    }
+    if !write_output(&result, output, out)? {
+        write!(out, "{}", render_worklogs(&result)).context("Failed to write worklogs")?;
+    }
+    Ok(())
+}
+
+/// One warning for each worklog whose comment could not be rendered as JFM,
+/// so it is not taken for a worklog without a comment.
+fn unrendered_comment_warnings(result: &JiraWorklogList) -> Vec<String> {
+    result
+        .worklogs
+        .iter()
+        .filter_map(|worklog| {
+            let reason = worklog.comment_unrendered.as_deref()?;
+            Some(format!(
+                "worklog {} has a comment that `worklog list` cannot show ({reason}); \
+                 `worklog edit --comment` would replace it",
+                worklog.id
+            ))
+        })
+        .collect()
 }
 
 /// How logging or deleting work changes the issue's remaining estimate.
@@ -492,10 +533,9 @@ const COMMENT_WIDTH: usize = 60;
 /// Header of the worklog table's restriction column.
 const VISIBLE_TO: &str = "VISIBLE TO";
 
-/// Prints worklogs as a formatted table.
-fn print_worklogs(result: &JiraWorklogList) {
-    print!("{}", render_worklogs(result));
-}
+/// Placeholder in the worklog table for a comment that could not be rendered
+/// as JFM, as `comment list` shows such a comment.
+const UNRENDERED_COMMENT: &str = "[ADF content]";
 
 /// Renders worklogs as a table led by the worklog ID, which `worklog edit` and
 /// `worklog delete` take.
@@ -564,10 +604,11 @@ fn render_worklogs(result: &JiraWorklogList) -> String {
         let visibility = visibility_width
             .map(|width| format!("{:<width$}  ", restriction.as_deref().unwrap_or("-")))
             .unwrap_or_default();
-        let comment = worklog
-            .comment
-            .as_deref()
-            .map_or_else(|| "-".to_string(), one_line);
+        let comment = match (&worklog.comment, &worklog.comment_unrendered) {
+            (Some(comment), _) => one_line(comment),
+            (None, Some(_)) => UNRENDERED_COMMENT.to_string(),
+            (None, None) => "-".to_string(),
+        };
         let comment = comment.as_str();
         // Truncate long comments for table display.
         let comment_display = if comment.chars().count() > COMMENT_WIDTH {
@@ -634,6 +675,7 @@ mod tests {
             time_spent_seconds: seconds,
             started: started.to_string(),
             comment: comment.map(String::from),
+            comment_unrendered: None,
             visibility: None,
         }
     }
@@ -660,19 +702,19 @@ mod tests {
         assert_eq!(format_date(""), "");
     }
 
-    // ── print_worklogs ─────────────────────────────────────────────
+    // ── render_worklogs ────────────────────────────────────────────
 
     #[test]
-    fn print_worklogs_empty() {
+    fn render_worklogs_empty() {
         let result = JiraWorklogList {
             worklogs: vec![],
             total: 0,
         };
-        print_worklogs(&result);
+        assert_eq!(render_worklogs(&result), "No worklogs.\n");
     }
 
     #[test]
-    fn print_worklogs_with_data() {
+    fn render_worklogs_with_data() {
         let result = JiraWorklogList {
             worklogs: vec![
                 sample_worklog(
@@ -694,11 +736,11 @@ mod tests {
             ],
             total: 2,
         };
-        print_worklogs(&result);
+        assert!(render_worklogs(&result).contains("Debugging login"));
     }
 
     #[test]
-    fn print_worklogs_with_pagination() {
+    fn render_worklogs_with_pagination() {
         let result = JiraWorklogList {
             worklogs: vec![sample_worklog(
                 "1",
@@ -710,11 +752,11 @@ mod tests {
             )],
             total: 50,
         };
-        print_worklogs(&result);
+        assert!(render_worklogs(&result).ends_with("\nShowing 1 of 50 worklogs.\n"));
     }
 
     #[test]
-    fn print_worklogs_long_comment_truncated() {
+    fn render_worklogs_long_comment_truncated() {
         let long_comment = "a".repeat(100);
         let result = JiraWorklogList {
             worklogs: vec![sample_worklog(
@@ -727,7 +769,7 @@ mod tests {
             )],
             total: 1,
         };
-        print_worklogs(&result);
+        assert!(render_worklogs(&result).contains(&format!("{}...", "a".repeat(COMMENT_WIDTH - 3))));
     }
 
     #[test]
@@ -784,6 +826,175 @@ mod tests {
             total: 1,
         };
         assert!(render_worklogs(&result).ends_with("First  part second - item\n"));
+    }
+
+    // ── unrendered comments ────────────────────────────────────────
+
+    /// Why a worklog's comment could not be rendered, as the client reports it.
+    const UNRENDERED_REASON: &str =
+        "the comment is not empty but could not be rendered as JFM: missing field `type`";
+
+    /// Two worklogs: one whose comment could not be rendered, one without a
+    /// comment.
+    fn worklogs_with_an_unrendered_comment() -> JiraWorklogList {
+        let mut unrendered = sample_worklog("10001", "Alice", "2h", 7200, "2026-04-16", None);
+        unrendered.comment_unrendered = Some(UNRENDERED_REASON.to_string());
+        JiraWorklogList {
+            worklogs: vec![
+                unrendered,
+                sample_worklog("7", "Bob", "1d", 28800, "2026-04-15", None),
+            ],
+            total: 2,
+        }
+    }
+
+    /// A comment that could not be rendered shows a placeholder, not the `-`
+    /// of a worklog without a comment.
+    #[test]
+    fn rendered_worklogs_show_a_placeholder_for_an_unrendered_comment() {
+        assert_eq!(
+            render_worklogs(&worklogs_with_an_unrendered_comment()),
+            "ID     AUTHOR  SPENT  STARTED     COMMENT\n\
+             -----  ------  -----  ----------  -------\n\
+             10001  Alice   2h     2026-04-16  [ADF content]\n\
+             7      Bob     1d     2026-04-15  -\n"
+        );
+    }
+
+    #[test]
+    fn unrendered_comments_are_warned_about_by_worklog_id() {
+        assert_eq!(
+            unrendered_comment_warnings(&worklogs_with_an_unrendered_comment()),
+            vec![format!(
+                "worklog 10001 has a comment that `worklog list` cannot show \
+                 ({UNRENDERED_REASON}); `worklog edit --comment` would replace it"
+            )]
+        );
+    }
+
+    // ── run_list_worklogs ──────────────────────────────────────────
+
+    /// Mounts a worklog list whose first comment is not valid ADF (a node
+    /// without `type`) and whose second is.
+    async fn mount_worklogs_with_an_unrenderable_comment(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::query_param("maxResults", "50"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 2,
+                    "worklogs": [
+                        {
+                            "id": "10001",
+                            "author": {"displayName": "Alice"},
+                            "timeSpent": "2h",
+                            "timeSpentSeconds": 7200,
+                            "started": "2026-04-16T09:00:00.000+0000",
+                            "comment": {
+                                "version": 1,
+                                "type": "doc",
+                                "content": [{"content": [{"type": "text", "text": "lost"}]}]
+                            }
+                        },
+                        {
+                            "id": "7",
+                            "author": {"displayName": "Bob"},
+                            "timeSpent": "1d",
+                            "timeSpentSeconds": 28800,
+                            "started": "2026-04-15T10:00:00.000+0000",
+                            "comment": jfm_comment_adf()
+                        }
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Runs `worklog list` against `server` in `output` format, returning
+    /// what it wrote to stdout and stderr.
+    async fn list_worklogs(
+        server: &wiremock::MockServer,
+        output: OutputFormat,
+    ) -> (String, String) {
+        let client = mock_client(&server.uri());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_list_worklogs(&client, "PROJ-1", 50, &output, &mut out, &mut err)
+            .await
+            .unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// The table shows the placeholder and stderr names the worklog.
+    #[tokio::test]
+    async fn run_list_worklogs_table_marks_an_unrenderable_comment() {
+        let server = wiremock::MockServer::start().await;
+        mount_worklogs_with_an_unrenderable_comment(&server).await;
+        let (out, err) = list_worklogs(&server, OutputFormat::Table).await;
+        assert!(
+            out.contains("10001  Alice   2h     2026-04-16  [ADF content]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "7      Bob     1d     2026-04-15  {JFM_COMMENT}\n"
+            )),
+            "{out}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.starts_with(
+                "warning: worklog 10001 has a comment that `worklog list` cannot show \
+                 (the comment is not empty but could not be rendered as JFM: missing field `type`"
+            ),
+            "{err}"
+        );
+    }
+
+    /// JSON output carries the marker instead of `comment`, and still warns.
+    #[tokio::test]
+    async fn run_list_worklogs_json_carries_the_unrendered_marker() {
+        let server = wiremock::MockServer::start().await;
+        mount_worklogs_with_an_unrenderable_comment(&server).await;
+        let (out, err) = list_worklogs(&server, OutputFormat::Json).await;
+        let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let unrendered = &listed["worklogs"][0];
+        assert!(unrendered.get("comment").is_none(), "{out}");
+        assert!(unrendered["comment_unrendered"]
+            .as_str()
+            .unwrap()
+            .starts_with("the comment is not empty but could not be rendered as JFM: "));
+        assert_eq!(listed["worklogs"][1]["comment"], JFM_COMMENT);
+        assert!(listed["worklogs"][1].get("comment_unrendered").is_none());
+        assert!(err.starts_with("warning: worklog 10001 "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_list_worklogs_propagates_api_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let error = run_list_worklogs(
+            &client,
+            "PROJ-1",
+            50,
+            &OutputFormat::Table,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("500"), "{error}");
+        assert!(out.is_empty() && err.is_empty());
     }
 
     // ── comment conversion ─────────────────────────────────────────

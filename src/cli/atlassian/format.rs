@@ -382,6 +382,7 @@ mod tests {
             time_spent_seconds: 3600,
             started: "2025-01-01T00:00:00Z".to_string(),
             comment: None,
+            comment_unrendered: None,
             visibility: None,
         }
     }
