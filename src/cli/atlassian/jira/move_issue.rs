@@ -45,21 +45,27 @@ pub struct MoveCommand {
 
     /// Moves the issues in status FROM to the destination's status TO, each a
     /// name (any case) or ID: `--status-map "In Review=In Progress"`. Can be
-    /// used multiple times. FROM is a status the issues are in, TO one of the
+    /// used multiple times. FROM is a status the issues are in and the
+    /// destination workflow lacks (Jira keeps a status it has), TO one of the
     /// destination workflow's. With it Jira stops sending statuses the
     /// destination lacks to its initial status, so each such status must be
-    /// mapped.
+    /// mapped. Subtasks that move with the issues are not mapped: one in a
+    /// status the destination lacks goes to its initial status.
     #[arg(long = "status-map", value_name = "FROM=TO")]
     pub status_map: Vec<String>,
 
     /// Gives a value for a field the destination requires, by name (any
-    /// case) or ID on its create screen: `--field "Fix versions=10009"`. Can
+    /// case) or ID on its create screen: `--field "Fix versions=1.0"`. Can
     /// be used multiple times. Issues that have a value keep it. VALUE is
     /// text: JFM for a rich-text field; for a list field, comma-separated
-    /// values or `[a, b]`; otherwise sent as written, without resolving
-    /// names (Jira takes IDs for versions and components). With it Jira
-    /// stops inferring required field values, so give one for each required
-    /// field some issue leaves empty.
+    /// values or `[a, b]`. Select options, versions, components and other
+    /// values the screen lists are named (any case) or given by ID, and sent
+    /// as IDs; other values as written. A field the destination does not
+    /// require is refused, since Jira ignores it. With it Jira stops
+    /// inferring required field values, so give one for each required field
+    /// some issue leaves empty. Subtasks that move with the issues keep their
+    /// own values: Jira refuses the move if one leaves a required field
+    /// empty.
     #[arg(long = "field", value_name = "NAME=VALUE")]
     pub fields: Vec<String>,
 
@@ -241,12 +247,19 @@ pub(crate) mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/issue/createmeta/DEST/issuetypes/10115"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "startAt": 0, "maxResults": 100, "total": 2,
+                "startAt": 0, "maxResults": 100, "total": 4,
                 "fields": [
                     {"fieldId": "fixVersions", "name": "Fix versions", "required": true,
-                     "schema": {"type": "array", "items": "version", "system": "fixVersions"}},
-                    {"fieldId": "description", "name": "Description", "required": false,
+                     "schema": {"type": "array", "items": "version", "system": "fixVersions"},
+                     "allowedValues": [{"id": "10009", "name": "1.0"}, {"id": "10010", "name": "2.0"}]},
+                    {"fieldId": "description", "name": "Description", "required": true,
                      "schema": {"type": "string", "system": "description"}},
+                    {"fieldId": "customfield_10100", "name": "Team", "required": true,
+                     "schema": {"type": "option",
+                                "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select"},
+                     "allowedValues": [{"id": "10200", "value": "Red"}, {"id": "10201", "value": "Blue"}]},
+                    {"fieldId": "labels", "name": "Labels", "required": false,
+                     "schema": {"type": "array", "items": "string", "system": "labels"}},
                 ],
             })))
             .mount(server)
@@ -272,6 +285,7 @@ pub(crate) mod tests {
                     "targetMandatoryFields": [{"fields": {
                         "fixVersions": {"retain": true, "type": "raw",
                                         "value": ["10009", "10010"]},
+                        "customfield_10100": {"retain": true, "type": "raw", "value": ["10201"]},
                     }}],
                 }},
             })))
@@ -284,10 +298,41 @@ pub(crate) mod tests {
         let client = mock_client(&server.uri());
         let mut cmd = move_cmd(forced());
         cmd.status_map = vec!["review=In Progress".to_string()];
-        cmd.fields = vec!["fix versions=10009, 10010".to_string()];
+        // Versions and options are named, or given by ID, and sent as IDs.
+        cmd.fields = vec![
+            "fix versions=1.0, 10010".to_string(),
+            "team=blue".to_string(),
+        ];
         let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
         result.unwrap();
         assert!(out.contains("Submitted bulk move task 77."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn move_refuses_values_jira_would_reject_or_ignore() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_mapping_reads(&server).await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.fields = vec!["Team=Purple".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("\"Purple\" is not one of its options: \"Red\" (id: 10200)"),
+            "{err}"
+        );
+        let mut cmd = move_cmd(forced());
+        cmd.fields = vec!["Labels=a".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is not required in the destination"), "{err}");
+        // P-2 is in Done, which the destination has.
+        let mut cmd = move_cmd(forced());
+        cmd.status_map = vec!["Review=Done".to_string(), "Done=In Progress".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("has status \"Done\" too"), "{err}");
     }
 
     #[tokio::test]

@@ -437,9 +437,9 @@ pub struct EditCommand {
     /// Can be used multiple times. VALUE is text, read by the field's type:
     /// list fields (labels, components, versions, multi-selects, users) take
     /// comma-separated values (`Labels=a,b`) or a list (`Labels=[a, b]`) and
-    /// replace what the issues have; priorities, issue types and select
-    /// options are named or given by ID, components and versions by ID (or
-    /// by name when `jira bulk fields -o yaml` lists them); rich-text fields
+    /// replace what the issues have; priorities, issue types, select
+    /// options, components and versions are named or given by ID
+    /// (components and versions from the issues' project); rich-text fields
     /// take JFM markdown; user fields (the assignee, the reporter, user
     /// pickers) take account IDs, never display names. An empty VALUE (or
     /// `[]`) clears a labels,
@@ -1484,6 +1484,74 @@ pub(crate) mod tests {
                 ..forced()
             },
         );
+        let (result, out) =
+            run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("Submitted bulk edit task 77."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_by_field_name_names_components_and_versions_from_the_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "components", "name": "Components", "type": "components"},
+                    {"id": "customfield_5", "name": "Target",
+                     "type": "com.atlassian.jira.plugin.system.customfieldtypes:version"},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .and(query_param("fields", "project"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/components"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10002", "name": "API"}, {"id": "10003", "name": "UI"},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "10004", "name": "v1"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {
+                    "multiselectComponents": {"fieldId": "components",
+                        "bulkEditMultiSelectFieldOption": "REPLACE",
+                        "components": [{"componentId": 10003}, {"componentId": 10002}]},
+                    "singleVersionPickerFields": [
+                        {"fieldId": "customfield_5", "version": {"versionId": "10004"}}],
+                },
+                "selectedActions": ["components", "customfield_5"],
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = set_field_cmd(&["Components=ui, 10002", "Target=v1"], &[], forced());
         let (result, out) =
             run_out(async |r, w| cmd.run_with_io(&client, None, FAST, r, w).await).await;
         result.unwrap();

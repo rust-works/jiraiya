@@ -9,11 +9,17 @@
 //! and `TO` against the destination project's statuses for the destination
 //! issue type. Once a mapping is given Jira stops inferring statuses, so every
 //! status the destination lacks must be mapped; one left out is refused before
-//! the request.
+//! the request. Jira keeps an issue in a status the destination has and
+//! ignores a mapping of it, so such a mapping is refused too. Subtasks that
+//! move with their parent take neither: Jira sends one in a status the
+//! destination lacks to its initial status, whatever the mapping.
 //!
 //! A field mapping (`--field NAME=VALUE`, `fields`) gives a value for a field
 //! the destination requires. It is resolved against the destination's create
-//! screen, and sent with `retain: true`: issues that have a value keep it.
+//! screen, its value named among the field's allowed values and sent as their
+//! IDs (a move refuses an option or version given by name), and sent with
+//! `retain: true`: issues that have a value keep it. Jira ignores a value for
+//! a field the destination does not require, so one is refused.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -22,7 +28,8 @@ use serde::Deserialize;
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::{list_elements, rich_text_scalar_to_api_value};
-use crate::atlassian::jira_bulk::{describe_keys, MoveMappings, ProjectIssueType};
+use crate::atlassian::jira_bulk::{describe_keys, BulkFieldOption, MoveMappings, ProjectIssueType};
+use crate::atlassian::jira_bulk_edit::pick_option;
 use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
 use crate::atlassian::query_literal::jql_literal;
@@ -269,8 +276,9 @@ fn list_statuses(choices: &[StatusChoice<'_>]) -> String {
 /// # Errors
 ///
 /// When a `FROM` is not a status any issue is in, a `TO` is not in the
-/// destination workflow, a status is mapped twice, or a status the issues are
-/// in and the destination lacks is left unmapped.
+/// destination workflow, a status is mapped twice, a status the destination
+/// has is mapped to another one (Jira would ignore it), or a status the
+/// issues are in and the destination lacks is left unmapped.
 pub fn plan_status_mappings(
     pairs: &[(String, String)],
     current: &[IssueStatus],
@@ -313,6 +321,15 @@ pub fn plan_status_mappings(
         if !mapped.insert(from_id) {
             bail!("Status \"{from}\" is mapped more than once");
         }
+        // Jira keeps an issue in a status the destination workflow has and
+        // ignores a mapping of it (seen live).
+        if from_id != to_id && targets.iter().any(|t| t.id == from_id) {
+            bail!(
+                "The {issue_type} workflow of project {project} has status \"{from}\" too, so \
+                 Jira keeps the issues in it and ignores a mapping to \"{to}\"; transition them \
+                 after the move"
+            );
+        }
         planned
             .entry(to_id.to_string())
             .or_default()
@@ -352,13 +369,15 @@ fn is_rich_text(field: &CreateMetaField) -> bool {
 ///
 /// A rich-text field's value is JFM, sent as `type: adf`; any other value is
 /// sent as `type: raw` with a list of strings (a list field's value split as
-/// `--set-field` splits it, any other one string), as written.
+/// `--set-field` splits it, any other one string), each the ID of the allowed
+/// value it names when the field lists allowed values, otherwise as written.
 ///
 /// # Errors
 ///
 /// When a name matches no field on the screen, or more than one; a field is
-/// named twice; a value is empty; or a value does not read as its field's
-/// type.
+/// not required there (Jira ignores its value) or is named twice; a value is
+/// empty, does not read as its field's type, or names none of its allowed
+/// values.
 pub fn plan_field_mappings(
     fields: &[(String, serde_norway::Value)],
     screen: &[CreateMetaField],
@@ -369,6 +388,13 @@ pub fn plan_field_mappings(
         let id = field.field_id.as_str();
         if planned.contains_key(id) {
             bail!("Field \"{}\" ({id}) is named more than once", field.name);
+        }
+        if !field.required {
+            bail!(
+                "Field \"{}\" ({id}) is not required in the destination, and a move sets only \
+                 required fields (Jira ignores the value); set it after the move with a bulk edit",
+                field.name
+            );
         }
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             bail!("Give a value for field \"{}\" ({id})", field.name);
@@ -388,11 +414,49 @@ pub fn plan_field_mappings(
                     &field.name,
                 )?
             };
+            let values = values
+                .iter()
+                .map(|v| allowed_value_id(field, v))
+                .collect::<Result<Vec<_>>>()?;
             serde_json::json!({"retain": true, "type": "raw", "value": values})
         };
         planned.insert(id.to_string(), entry);
     }
     Ok(planned)
+}
+
+/// The ID of the value `value` names among the field's allowed values (a
+/// select option, version, component, priority, ...), matched by ID, exact
+/// name, or name in any case: a move takes IDs, and refuses an option or
+/// version given by name (seen live). A field that lists no allowed values,
+/// or a cascading select, gets `value` as written.
+///
+/// # Errors
+///
+/// When no allowed value matches, or more than one has the name.
+fn allowed_value_id(field: &CreateMetaField, value: &str) -> Result<String> {
+    let value = value.trim();
+    if field.allowed_values.iter().any(|v| !v.children.is_empty()) {
+        return Ok(value.to_string());
+    }
+    let options: Vec<BulkFieldOption> = field
+        .allowed_values
+        .iter()
+        .filter_map(|v| {
+            let id = v.id.clone()?;
+            let name = v.value.clone().unwrap_or_else(|| id.clone());
+            Some(BulkFieldOption { id, name })
+        })
+        .collect();
+    if options.is_empty() {
+        return Ok(value.to_string());
+    }
+    pick_option(value, &options).with_context(|| {
+        format!(
+            "Cannot give field \"{}\" ({}) the value \"{value}\"",
+            field.name, field.field_id
+        )
+    })
 }
 
 /// Finds the create screen field `name` names: by ID, exact name, or name in
@@ -440,6 +504,7 @@ fn find_screen_field<'a>(name: &str, screen: &'a [CreateMetaField]) -> Result<&'
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_types::CreateMetaAllowedValue;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -491,10 +556,22 @@ mod tests {
             planned,
             BTreeMap::from([("3".to_string(), vec!["1".to_string(), "2".to_string()])])
         );
-        // A status the destination has needs no mapping, but may have one.
-        let planned = plan(&[("Review", "4"), ("Blocked", "4"), ("Done", "In Progress")]).unwrap();
-        assert_eq!(planned["4"], ["1", "2"]);
-        assert_eq!(planned["3"], ["4"]);
+        // A status the destination has needs no mapping, but may map to
+        // itself.
+        let planned = plan(&[("Review", "4"), ("Blocked", "4"), ("Done", "done")]).unwrap();
+        assert_eq!(planned["4"], ["1", "2", "4"]);
+    }
+
+    #[test]
+    fn a_status_the_destination_has_cannot_go_elsewhere() {
+        let e = plan(&[("Review", "4"), ("Blocked", "4"), ("Done", "In Progress")])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "The Story workflow of project DEST has status \"Done\" too, so Jira keeps the \
+             issues in it and ignores a mapping to \"In Progress\"; transition them after the move"
+        );
     }
 
     #[test]
@@ -639,6 +716,121 @@ mod tests {
         assert_eq!(
             planned["customfield_2"],
             serde_json::json!({"retain": true, "type": "raw", "value": ["Red, Blue"]})
+        );
+    }
+
+    fn with_allowed(
+        mut field: CreateMetaField,
+        values: &[(Option<&str>, Option<&str>)],
+    ) -> CreateMetaField {
+        field.allowed_values = values
+            .iter()
+            .map(|(id, value)| CreateMetaAllowedValue {
+                id: id.map(str::to_string),
+                value: value.map(str::to_string),
+                children: vec![],
+            })
+            .collect();
+        field
+    }
+
+    #[test]
+    fn values_name_allowed_values_and_are_sent_as_their_ids() {
+        let screen = vec![
+            with_allowed(
+                screen_field("fixVersions", "Fix versions", "array", None),
+                &[(Some("10004"), Some("1.0")), (Some("10005"), Some("2.0"))],
+            ),
+            with_allowed(
+                screen_field(
+                    "customfield_2",
+                    "Team",
+                    "option",
+                    Some("com.atlassian.jira.plugin.system.customfieldtypes:select"),
+                ),
+                &[(Some("10100"), Some("Red")), (Some("10101"), Some("Blue"))],
+            ),
+            // A value with no name is matched by its ID; one with no ID is
+            // not offered.
+            with_allowed(
+                screen_field("customfield_5", "Size", "option", None),
+                &[(Some("7"), None), (None, Some("Huge"))],
+            ),
+            // With no ID to send, a value goes as written.
+            with_allowed(
+                screen_field("customfield_6", "Mood", "option", None),
+                &[(None, Some("Calm"))],
+            ),
+        ];
+        let planned = plan_field_mappings(
+            &[
+                text("Fix versions", "2.0, 10004"),
+                text("Team", "blue"),
+                text("Size", "7"),
+                text("Mood", "anything"),
+            ],
+            &screen,
+        )
+        .unwrap();
+        assert_eq!(
+            planned["fixVersions"]["value"],
+            serde_json::json!(["10005", "10004"])
+        );
+        assert_eq!(
+            planned["customfield_2"]["value"],
+            serde_json::json!(["10101"])
+        );
+        assert_eq!(planned["customfield_5"]["value"], serde_json::json!(["7"]));
+        assert_eq!(
+            planned["customfield_6"]["value"],
+            serde_json::json!(["anything"])
+        );
+
+        let e = plan_field_mappings(&[text("Team", "Purple")], &screen).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "Cannot give field \"Team\" (customfield_2) the value \"Purple\": \"Purple\" is not \
+             one of its options: \"Red\" (id: 10100), \"Blue\" (id: 10101)"
+        );
+        let e = plan_field_mappings(&[text("Size", "Huge")], &screen).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("not one of its options: \"7\" (id: 7)"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn a_cascading_select_value_goes_as_written() {
+        let mut field = screen_field(
+            "customfield_7",
+            "Region",
+            "option-with-child",
+            Some("com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"),
+        );
+        field.allowed_values = vec![CreateMetaAllowedValue {
+            id: Some("20000".to_string()),
+            value: Some("APAC".to_string()),
+            children: vec![CreateMetaAllowedValue {
+                id: Some("20001".to_string()),
+                value: Some("AU".to_string()),
+                children: vec![],
+            }],
+        }];
+        let planned = plan_field_mappings(&[text("Region", "APAC")], &[field]).unwrap();
+        assert_eq!(
+            planned["customfield_7"]["value"],
+            serde_json::json!(["APAC"])
+        );
+    }
+
+    #[test]
+    fn a_field_the_destination_does_not_require_is_refused() {
+        let e = plan_field_mappings(&[text("Description", "x")], &screen()).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Field \"Description\" (description) is not required in the destination, and a move \
+             sets only required fields (Jira ignores the value); set it after the move with a bulk \
+             edit"
         );
     }
 
