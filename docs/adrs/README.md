@@ -41,3 +41,4 @@ by Michael Nygard.
 | [ADR-0029](adr-0029.md)                                 | ✅ Accepted                              | 2026-05-12 | JFM ↔ ADF Converter Strategy                                                                |
 | [ADR-0089](adr-0089.md)                                 | ✅ Accepted                              | 2026-09-27 | `<NAME>_FILE` for Every Secret Environment Variable                                         |
 | [ADR-0090](adr-0090.md)                                 | ✅ Accepted                              | 2026-09-30 | Fetch Secrets On Demand with `<NAME>_COMMAND`                                               |
+| [ADR-0091](adr-0091.md)                                 | ✅ Accepted                              | 2026-11-30 | Hide the Windows Secret Prompt Through `windows-sys`                                        |

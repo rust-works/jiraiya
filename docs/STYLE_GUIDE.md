@@ -698,14 +698,18 @@ Considering the use of `unsafe` code.
 
 ### Guidance
 
-This project forbids `unsafe` code via `#![deny(unsafe_code)]` in `src/lib.rs`. This lint
-is a hard error and applies to the entire crate.
+This project forbids `unsafe` code via `unsafe_code = "deny"` under `[lints.rust]` in
+`Cargo.toml`. This lint is a hard error and applies to the entire crate.
 
 If `unsafe` is ever required (e.g., FFI), it must be:
 
 1. Justified in an ADR
 2. Isolated in a dedicated module
 3. Annotated with a `// SAFETY:` comment per Clippy's `undocumented_unsafe_blocks` lint
+
+The one exception so far is the Windows console-mode calls behind the `auth login` secret
+prompt, in `src/cli/atlassian/auth/hidden_input/console.rs`
+([ADR-0091](adrs/adr-0091.md)). `Cargo.toml` turns `undocumented_unsafe_blocks` on.
 
 ### Motivation
 
