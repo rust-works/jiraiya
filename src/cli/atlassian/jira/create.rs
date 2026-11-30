@@ -272,6 +272,7 @@ where
         ("priority", &params.priority),
         ("parent", &params.parent),
         ("assignee", &params.assignee),
+        ("assignee_account_id", &params.assignee_account_id),
     ] {
         if let Some(value) = value {
             unchecked.insert(name.to_string(), value.clone().into());
@@ -1584,6 +1585,14 @@ mod tests {
         params.priority = Some("Major".to_string());
         params.parent = Some("PROJ-48".to_string());
 
+        dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
+            .await
+            .unwrap();
+
+        // An account ID takes the name's place.
+        params.assignee = None;
+        params.assignee_account_id =
+            Some("123456:00000000-0000-0000-0000-00000000000a".to_string());
         dry_run(&params, || Err(anyhow::anyhow!("no credentials")))
             .await
             .unwrap();

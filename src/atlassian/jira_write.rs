@@ -417,7 +417,9 @@ async fn plan_standard_fields(
         (!requested.is_empty() && requested != existing).then(|| format!("`{name}`"))
     })
     .collect();
-    if !reporter_changes.is_empty() {
+    if !reporter_changes.is_empty() && explicit.contains_key("reporter") {
+        plan.overridden("reporter");
+    } else if !reporter_changes.is_empty() {
         plan.warnings.push(format!(
             "{} {} read-only in a document, so the reporter stays {}; set it with `jira write \
              --reporter <account ID>` (the `reporter` parameter)",
@@ -595,8 +597,9 @@ pub(crate) fn site_spelling(requested: &str, names: &[String]) -> Option<String>
 
 /// Plans the assignee from `assignee_account_id` and `assignee`.
 ///
-/// A changed account ID decides: it is sent as written, with no lookup, and
-/// `''` unassigns. Otherwise a changed display name is looked up, so that a
+/// A changed account ID decides: it is sent as written, with no lookup. An
+/// emptied one is taken as absent, as on a create, so the name decides then.
+/// Otherwise a changed display name is looked up (`''` unassigns), so that a
 /// document whose name alone was edited still applies.
 async fn plan_assignee(
     client: &AtlassianClient,
@@ -614,33 +617,28 @@ async fn plan_assignee(
         .as_deref()
         .unwrap_or_default()
         .trim();
-    let id_changed = document.has("assignee_account_id")
-        && id != current.assignee_account_id.as_deref().unwrap_or_default();
+    let existing_id = current.assignee_account_id.as_deref().unwrap_or_default();
+    let id_changed = !id.is_empty() && id != existing_id;
 
     if id_changed {
         if explicit.contains_key("assignee") {
             plan.overridden("assignee_account_id");
             return Ok(());
         }
+        check_account_id("assignee_account_id", id)?;
         if name_changed {
             plan.warnings.push(
-                "the document's `assignee` was not applied: its `assignee_account_id` changed \
-                 too, and the account ID decides the assignee"
+                "the document's `assignee` was not looked up: its `assignee_account_id` changed \
+                 too, and the issue is assigned to that account ID"
                     .to_string(),
             );
         }
-        let value = if id.is_empty() {
-            serde_json::Value::Null
-        } else {
-            check_account_id("assignee_account_id", id)?;
-            serde_json::json!({ "accountId": id })
-        };
         plan.set(
             "assignee",
-            "assignee",
-            value,
-            preview_optional(existing),
-            preview_optional(id),
+            "assignee_account_id",
+            serde_json::json!({ "accountId": id }),
+            preview_optional(existing_id),
+            preview_str(id),
         );
         return Ok(());
     }
@@ -1574,7 +1572,7 @@ mod tests {
         );
         assert_eq!(
             plan.changes["assignee"].to_string(),
-            format!(r#"assignee: "Alice Example" -> "{BOB_ID}""#)
+            format!(r#"assignee_account_id: "{ALICE_ID}" -> "{BOB_ID}""#)
         );
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1594,7 +1592,7 @@ mod tests {
         );
         assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
         assert!(
-            plan.warnings[0].contains("`assignee` was not applied"),
+            plan.warnings[0].contains("`assignee` was not looked up"),
             "{:?}",
             plan.warnings
         );
@@ -1603,17 +1601,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_emptied_account_id_unassigns() {
+    async fn an_emptied_account_id_leaves_the_name_to_decide() {
+        // As on a create, an empty value is an absent one: the name stays
+        // Alice, so nothing changes, and an emptied name unassigns.
         let server = MockServer::start().await;
         for line in ["assignee_account_id: ''\n", "assignee_account_id:\n"] {
-            let doc = document(&format!("summary: Old summary\n{line}"), "Body\n");
-            let plan = plan(&server, &doc).await.unwrap();
-            assert_eq!(
-                serde_json::to_value(&plan.fields).unwrap(),
-                serde_json::json!({"assignee": null}),
-                "{line:?}"
-            );
+            for (name, wanted) in [
+                ("Alice Example", serde_json::json!({})),
+                ("''", serde_json::json!({"assignee": null})),
+            ] {
+                let doc = document(
+                    &format!("summary: Old summary\nassignee: {name}\n{line}"),
+                    "Body\n",
+                );
+                let plan = plan(&server, &doc).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&plan.fields).unwrap(),
+                    wanted,
+                    "{name:?} {line:?}"
+                );
+            }
         }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unassigned_issue_is_assigned_by_account_id() {
+        let server = MockServer::start().await;
+        let mut unassigned = issue();
+        unassigned.assignee = None;
+        unassigned.assignee_account_id = None;
+        let doc = document(
+            &format!("summary: Old summary\nassignee_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &unassigned,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.changes["assignee"].to_string(),
+            format!(r#"assignee_account_id: (none) -> "{BOB_ID}""#)
+        );
     }
 
     #[tokio::test]
@@ -1737,6 +1772,26 @@ mod tests {
             changed.warnings[0].starts_with("`reporter_account_id` is read-only"),
             "{:?}",
             changed.warnings
+        );
+        // An explicit reporter overrides the document's.
+        let explicit = BTreeMap::from([(
+            "reporter".to_string(),
+            serde_json::json!({"accountId": BOB_ID}),
+        )]);
+        let overridden = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            overridden.warnings,
+            ["the document's `reporter` was not applied: an explicitly supplied value overrides \
+              it"]
         );
         // An emptied reporter is not a change either.
         let doc = document("summary: Old summary\nreporter: ''\n", "Body\n");
