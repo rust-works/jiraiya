@@ -22,9 +22,11 @@ yaml-rust2 = "0.13"
 serde_json = "1.0"
 anyhow = "1.0"
 # Date-time arithmetic and RFC 3339 timestamps. `crate::utils::time` owns the
-# formats timestamps are written in (#2257). No time-zone database: nothing reads
-# the local zone.
-jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+# formats timestamps are written in (#2257). The time-zone database (the system's
+# zoneinfo, bundled only on Windows) serves only to resolve a Confluence site's
+# named zone, to date a new blog post as the site does (#248). Nothing reads the
+# local zone: clippy.toml disallows `ZonedDateTime::now` and `TimeZone::system`.
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 tempfile = "3.27"
 reqwest = { version = "0.13", features = ["form", "json", "multipart", "stream"] }
 tokio = { version = "1.52", features = ["full"] }
