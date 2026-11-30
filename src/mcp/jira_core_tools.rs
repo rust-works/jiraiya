@@ -965,8 +965,13 @@ async fn run_jira_transition(
     let scalars = custom_fields
         .map(json_fields_to_yaml_scalars)
         .unwrap_or_default();
-    let resolved =
-        resolve_transition_fields(&scalars, resolution, &matched, metas.get(&matched.id))?;
+    let resolved = resolve_transition_fields(
+        &scalars,
+        resolution,
+        &matched,
+        metas.get(&matched.id),
+        "the `jira_edit` tool",
+    )?;
 
     // Convert the comment (if any) to ADF once; route it into the transition
     // body when the screen accepts a comment, else post it separately after.
@@ -4660,7 +4665,7 @@ mod tests {
             .unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("the `jira_edit` MCP tool) before or after the transition"),
+                    .contains("set them with the `jira_edit` tool before or after the transition"),
                 "{err}"
             );
         }

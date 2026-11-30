@@ -31,7 +31,9 @@ pub struct ResolvedTransitionFields {
 /// screen [`EditMeta`] of `transition`, before anything is sent.
 ///
 /// `editmeta` is `None` when Jira lists no fields for the transition. Then any
-/// field or resolution is refused, since the transition cannot carry them.
+/// field or resolution is refused, since the transition cannot carry them;
+/// the error suggests `edit_hint` (the caller's way to set fields, e.g.
+/// ``"`jira write --set-field`"``) before or after the transition.
 ///
 /// `scalars` are name→YAML-value pairs (as parsed by
 /// [`parse_set_field`](crate::atlassian::custom_fields::parse_set_field)); they
@@ -46,6 +48,7 @@ pub fn resolve_transition_fields(
     resolution: Option<&str>,
     transition: &JiraTransition,
     editmeta: Option<&EditMeta>,
+    edit_hint: &str,
 ) -> Result<ResolvedTransitionFields> {
     let name = &transition.name;
     let Some(editmeta) = editmeta.filter(|meta| !meta.fields.is_empty()) else {
@@ -57,8 +60,7 @@ pub fn resolve_transition_fields(
             };
             bail!(
                 "Transition \"{name}\" {why}, so it cannot set fields or a resolution; set them \
-                 with a separate edit (`jira write --set-field`, or the `jira_edit` MCP tool) \
-                 before or after the transition"
+                 with {edit_hint} before or after the transition"
             );
         }
         return Ok(ResolvedTransitionFields {
@@ -94,8 +96,8 @@ pub fn resolve_transition_fields(
 /// returns it in the screen's spelling.
 ///
 /// The screen must have a `resolution` field. When it lists the allowed
-/// resolutions, `value` must be one of them, ignoring case; otherwise it is
-/// passed through for Jira to check.
+/// resolutions, `value` must be one of them, ignoring case (a case-only match
+/// must be unique); otherwise it is passed through for Jira to check.
 fn check_resolution<'a>(value: &'a str, name: &str, editmeta: &'a EditMeta) -> Result<&'a str> {
     let Some(field) = editmeta.fields.get("resolution") else {
         bail!("Transition \"{name}\" cannot set a resolution: its screen has no Resolution field");
@@ -106,16 +108,26 @@ fn check_resolution<'a>(value: &'a str, name: &str, editmeta: &'a EditMeta) -> R
     if let Some(exact) = field.allowed_values.iter().find(|v| *v == value) {
         return Ok(exact);
     }
+    let lower = value.to_lowercase();
     let folded: Vec<_> = field
         .allowed_values
         .iter()
-        .filter(|v| v.eq_ignore_ascii_case(value))
+        .filter(|v| v.to_lowercase() == lower)
         .collect();
     match folded.as_slice() {
         [one] => Ok(one),
-        _ => bail!(
+        [] => bail!(
             "Resolution '{value}' is not allowed by transition \"{name}\". Allowed resolutions: {}",
             field.allowed_values.join(", ")
+        ),
+        several => bail!(
+            "Resolution '{value}' matches {} on transition \"{name}\" when case is ignored; \
+             give the exact spelling",
+            several
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
@@ -167,6 +179,22 @@ mod tests {
         }
     }
 
+    /// Calls [`resolve_transition_fields`] with the CLI's edit hint.
+    fn resolve(
+        scalars: &BTreeMap<String, serde_norway::Value>,
+        resolution: Option<&str>,
+        transition: &JiraTransition,
+        editmeta: Option<&EditMeta>,
+    ) -> Result<ResolvedTransitionFields> {
+        resolve_transition_fields(
+            scalars,
+            resolution,
+            transition,
+            editmeta,
+            "`jira write --set-field`",
+        )
+    }
+
     fn done() -> JiraTransition {
         transition("Done", Some(true))
     }
@@ -183,9 +211,7 @@ mod tests {
     #[test]
     fn resolution_becomes_name_shape() {
         let editmeta = meta(&[("resolution", "Resolution", "resolution", None)]);
-        let resolved =
-            resolve_transition_fields(&BTreeMap::new(), Some("Fixed"), &done(), Some(&editmeta))
-                .unwrap();
+        let resolved = resolve(&BTreeMap::new(), Some("Fixed"), &done(), Some(&editmeta)).unwrap();
         assert_eq!(
             resolved.fields.get("resolution"),
             Some(&serde_json::json!({ "name": "Fixed" }))
@@ -197,8 +223,7 @@ mod tests {
         // A free-text custom field on the transition screen passes through.
         let editmeta = meta(&[("customfield_100", "Reason", "string", None)]);
         let resolved =
-            resolve_transition_fields(&scalar("Reason", "because"), None, &done(), Some(&editmeta))
-                .unwrap();
+            resolve(&scalar("Reason", "because"), None, &done(), Some(&editmeta)).unwrap();
         assert_eq!(
             resolved.fields.get("customfield_100"),
             Some(&serde_json::json!("because"))
@@ -212,7 +237,7 @@ mod tests {
         // (JIRA's real `resolution` type isn't scalar-resolvable, but a
         // caller could still target the `resolution` id via `--set-field`).
         let editmeta = meta(&[("resolution", "Resolution", "option", None)]);
-        let err = resolve_transition_fields(
+        let err = resolve(
             &scalar("resolution", "Done"),
             Some("Fixed"),
             &done(),
@@ -227,12 +252,12 @@ mod tests {
         let with = meta(&[("comment", "Comment", "comment", None)]);
         let without = meta(&[("resolution", "Resolution", "resolution", None)]);
         assert!(
-            resolve_transition_fields(&BTreeMap::new(), None, &done(), Some(&with))
+            resolve(&BTreeMap::new(), None, &done(), Some(&with))
                 .unwrap()
                 .comment_on_screen
         );
         assert!(
-            !resolve_transition_fields(&BTreeMap::new(), None, &done(), Some(&without))
+            !resolve(&BTreeMap::new(), None, &done(), Some(&without))
                 .unwrap()
                 .comment_on_screen
         );
@@ -241,17 +266,14 @@ mod tests {
     #[test]
     fn empty_inputs_yield_empty_fields() {
         let editmeta = meta(&[("resolution", "Resolution", "resolution", None)]);
-        let resolved =
-            resolve_transition_fields(&BTreeMap::new(), None, &done(), Some(&editmeta)).unwrap();
+        let resolved = resolve(&BTreeMap::new(), None, &done(), Some(&editmeta)).unwrap();
         assert!(resolved.fields.is_empty());
     }
 
     #[test]
     fn unknown_set_field_names_the_transition_and_lists_its_fields() {
         let editmeta = meta(&[("customfield_100", "Reason", "string", None)]);
-        let err =
-            resolve_transition_fields(&scalar("Nonexistent", "x"), None, &done(), Some(&editmeta))
-                .unwrap_err();
+        let err = resolve(&scalar("Nonexistent", "x"), None, &done(), Some(&editmeta)).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Unknown custom field 'Nonexistent'. Fields on the screen of transition \"Done\":\n  \
@@ -271,13 +293,13 @@ mod tests {
         )]);
         let scalars =
             BTreeMap::from([("Notes".to_string(), serde_norway::Value::Number(3.into()))]);
-        let err = resolve_transition_fields(&scalars, None, &done(), Some(&editmeta)).unwrap_err();
+        let err = resolve(&scalars, None, &done(), Some(&editmeta)).unwrap_err();
         assert!(err.to_string().contains("is a rich-text field"), "{err}");
     }
 
     #[test]
     fn screenless_transition_refuses_a_field() {
-        let err = resolve_transition_fields(
+        let err = resolve(
             &scalar("Story point estimate", "3"),
             None,
             &transition("In Progress", None),
@@ -287,14 +309,13 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Transition \"In Progress\" has no screen, so it cannot set fields or a resolution; \
-             set them with a separate edit (`jira write --set-field`, or the `jira_edit` MCP \
-             tool) before or after the transition"
+             set them with `jira write --set-field` before or after the transition"
         );
     }
 
     #[test]
     fn screenless_transition_refuses_a_resolution() {
-        let err = resolve_transition_fields(
+        let err = resolve(
             &BTreeMap::new(),
             Some("Done"),
             &transition("In Progress", Some(false)),
@@ -310,8 +331,7 @@ mod tests {
 
     #[test]
     fn screen_without_fields_says_so() {
-        let err =
-            resolve_transition_fields(&BTreeMap::new(), Some("Done"), &done(), None).unwrap_err();
+        let err = resolve(&BTreeMap::new(), Some("Done"), &done(), None).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("Transition \"Done\" has no fields on its screen,"),
@@ -321,7 +341,7 @@ mod tests {
 
     #[test]
     fn screenless_transition_with_nothing_to_set_resolves_empty() {
-        let resolved = resolve_transition_fields(
+        let resolved = resolve(
             &BTreeMap::new(),
             None,
             &transition("In Progress", None),
@@ -335,9 +355,7 @@ mod tests {
     #[test]
     fn resolution_needs_a_resolution_field_on_the_screen() {
         let editmeta = meta(&[("comment", "Comment", "comment", None)]);
-        let err =
-            resolve_transition_fields(&BTreeMap::new(), Some("Done"), &done(), Some(&editmeta))
-                .unwrap_err();
+        let err = resolve(&BTreeMap::new(), Some("Done"), &done(), Some(&editmeta)).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Transition \"Done\" cannot set a resolution: its screen has no Resolution field"
@@ -347,9 +365,7 @@ mod tests {
     #[test]
     fn resolution_outside_the_allowed_values_is_refused() {
         let editmeta = resolution_meta(&["Done", "Won't Do"]);
-        let err =
-            resolve_transition_fields(&BTreeMap::new(), Some("Fixed"), &done(), Some(&editmeta))
-                .unwrap_err();
+        let err = resolve(&BTreeMap::new(), Some("Fixed"), &done(), Some(&editmeta)).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Resolution 'Fixed' is not allowed by transition \"Done\". Allowed resolutions: \
@@ -361,8 +377,7 @@ mod tests {
     fn resolution_is_matched_ignoring_case_and_sent_as_listed() {
         let editmeta = resolution_meta(&["Done", "Won't Do"]);
         let resolved =
-            resolve_transition_fields(&BTreeMap::new(), Some("won't do"), &done(), Some(&editmeta))
-                .unwrap();
+            resolve(&BTreeMap::new(), Some("won't do"), &done(), Some(&editmeta)).unwrap();
         assert_eq!(
             resolved.fields.get("resolution"),
             Some(&serde_json::json!({ "name": "Won't Do" }))
@@ -372,9 +387,7 @@ mod tests {
     #[test]
     fn resolution_with_an_exact_match_is_sent_as_given() {
         let editmeta = resolution_meta(&["Done", "DONE"]);
-        let resolved =
-            resolve_transition_fields(&BTreeMap::new(), Some("DONE"), &done(), Some(&editmeta))
-                .unwrap();
+        let resolved = resolve(&BTreeMap::new(), Some("DONE"), &done(), Some(&editmeta)).unwrap();
         assert_eq!(
             resolved.fields.get("resolution"),
             Some(&serde_json::json!({ "name": "DONE" }))
@@ -384,9 +397,21 @@ mod tests {
     #[test]
     fn resolution_matching_several_names_by_case_is_refused() {
         let editmeta = resolution_meta(&["Done", "DONE"]);
-        let err =
-            resolve_transition_fields(&BTreeMap::new(), Some("done"), &done(), Some(&editmeta))
-                .unwrap_err();
-        assert!(err.to_string().contains("Allowed resolutions: Done, DONE"));
+        let err = resolve(&BTreeMap::new(), Some("done"), &done(), Some(&editmeta)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Resolution 'done' matches Done, DONE on transition \"Done\" when case is ignored; \
+             give the exact spelling"
+        );
+    }
+
+    #[test]
+    fn resolution_case_folding_covers_non_ascii_letters() {
+        let editmeta = resolution_meta(&["Résolu"]);
+        let resolved = resolve(&BTreeMap::new(), Some("RÉSOLU"), &done(), Some(&editmeta)).unwrap();
+        assert_eq!(
+            resolved.fields.get("resolution"),
+            Some(&serde_json::json!({ "name": "Résolu" }))
+        );
     }
 }

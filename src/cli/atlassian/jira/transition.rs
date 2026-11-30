@@ -144,8 +144,13 @@ async fn run_execute_transition(
         .iter()
         .map(|s| parse_set_field(s))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let resolved =
-        resolve_transition_fields(&scalars, resolution, matched, metas.get(&matched_id))?;
+    let resolved = resolve_transition_fields(
+        &scalars,
+        resolution,
+        matched,
+        metas.get(&matched_id),
+        "`jira write --set-field`",
+    )?;
 
     // Convert the comment (if any) to ADF once; route it into the transition
     // body when the screen accepts a comment, else post it separately after.
