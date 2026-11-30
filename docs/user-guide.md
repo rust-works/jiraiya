@@ -1381,7 +1381,10 @@ Error: 23456789 is a blog post, not a page: pass `--blog` for a blog post
 ```
 
 The extra request is made only after such a failure, never on a successful
-read. An ID that no blog post has either gets Confluence's error unchanged.
+read. An ID that no blog post has either gets Confluence's error unchanged. If
+Confluence's answer to the extra request does not say (it refuses it, or fails),
+the error offers `--blog` as a possibility instead: "If 23456789 is a blog post,
+pass `--blog` for a blog post".
 
 ### Searching
 

@@ -585,7 +585,8 @@ impl ConfluenceApi {
     }
 
     /// Whether a blog post has ID `id`, or `None` when Confluence's answer does
-    /// not say.
+    /// not say. A 400 says the ID is no content's at all, as for one that is
+    /// not a number.
     async fn is_blog_post(&self, id: &str) -> Option<bool> {
         let url = self
             .content_v2_url(ConfluenceContentType::BlogPost, id)
@@ -593,7 +594,7 @@ impl ConfluenceApi {
         let response = self.client.get_json(&url).await.ok()?;
         match response.status().as_u16() {
             200..=299 => Some(true),
-            404 => Some(false),
+            400 | 404 => Some(false),
             _ => None,
         }
     }
@@ -18780,22 +18781,24 @@ mod tests {
 
     #[tokio::test]
     async fn an_id_no_blog_post_has_keeps_the_page_error() {
-        let (server, api) = mock_api().await;
-        mount_blog_probe(&server, 404).await;
-        let error = api
-            .hint_blog_post(
-                page_failure(404, PAGE_404),
-                ConfluenceContentType::Page,
-                "777",
-                BLOG_FLAG_CLI,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            format!("{error:#}"),
-            format!("{:#}", page_failure(404, PAGE_404).unwrap_err())
-        );
-        assert_eq!(requested(&server).await, ["GET /wiki/api/v2/blogposts/777"]);
+        for probe in [404, 400] {
+            let (server, api) = mock_api().await;
+            mount_blog_probe(&server, probe).await;
+            let error = api
+                .hint_blog_post(
+                    page_failure(404, PAGE_404),
+                    ConfluenceContentType::Page,
+                    "777",
+                    BLOG_FLAG_CLI,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                format!("{:#}", page_failure(404, PAGE_404).unwrap_err())
+            );
+            assert_eq!(requested(&server).await, ["GET /wiki/api/v2/blogposts/777"]);
+        }
     }
 
     #[tokio::test]
