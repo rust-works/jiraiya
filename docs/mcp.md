@@ -486,7 +486,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles)); the inline comments, when a commented span changes     |
 | `confluence_delete`           | the page's status                                                                                                                                   |
 | `confluence_publish`          | the page                                                                                                                                            |
-| `confluence_restore`          | the page                                                                                                                                            |
+| `confluence_restore`          | the page; with `version`, that version's body, when the page has inline-comment spans, and the inline comments, when the restore changes one        |
 | `confluence_blog_create`      | the space                                                                                                                                           |
 | `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes                                                                                   |
 | `confluence_blog_delete`      | the blog post's status                                                                                                                              |

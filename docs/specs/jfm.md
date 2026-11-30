@@ -305,6 +305,18 @@ dropped or covers other text, so a write that keeps every span costs no extra
 request. A detached comment can be attached again: write its span back, or move
 it with `confluence comment reanchor`.
 
+Restoring an earlier version (`confluence restore --version N`,
+`confluence_restore` with `version` over MCP) detaches comments in the same way:
+Confluence puts back the version's body as it stored it, and a comment whose
+span that body lacks is left open and attached to no text, even when the
+version has the commented words. An inline comment adds its span to the stored
+body of the version that is current when it is made, without making a new
+version, so restoring that version, or a later one that kept the span, keeps
+the comment attached. jiraiya compares the current body's marks with those of
+the version to restore, and refuses, warns and lists as for a write;
+`--detach-comments` (`detach_comments: true`) restores anyway. The version's
+body is read only when the current body has an `annotation` mark.
+
 ### Reading Custom Fields
 
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the

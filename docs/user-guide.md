@@ -1094,6 +1094,13 @@ holds the version's title now: Confluence would restore it anyway and leave
 two pages with the same title. `confluence history` lists the versions. Restore
 a trashed page from the trash before restoring one of its versions.
 
+A version whose body lacks the `annotation-id` span of an open inline comment
+that the page has now would detach the comment, as a write that drops the span
+does, so the restore is refused, dry run included, naming the comments.
+`--detach-comments` restores it anyway, with a warning. A version saved while
+the comment was there keeps its span and restores without a word (see
+[inline comments](specs/jfm.md#inline-comments)).
+
 Each command reads the page first. `--dry-run` says what it would do, and
 `--force` skips the question.
 
@@ -1311,7 +1318,8 @@ jiraiya confluence comment reanchor 12345678 --comment 555 \
 
 When you edit a page as JFM, keep the `annotation-id` spans around commented
 text, so that the comments stay attached. A write that drops the span of an
-open comment is refused unless you pass `--detach-comments`.
+open comment is refused unless you pass `--detach-comments`, and so is
+`confluence restore --version` of a version without the span.
 
 ### Labels, watchers and restrictions
 
