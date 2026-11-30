@@ -15,6 +15,7 @@ pub mod dry_run;
 pub mod error;
 pub mod jira_bulk_tools;
 pub mod jira_core_tools;
+pub mod jira_filter_share_tools;
 pub mod jira_filter_tools;
 pub mod jira_tools;
 pub mod local_path;
