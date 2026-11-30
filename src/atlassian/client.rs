@@ -10296,7 +10296,7 @@ mod tests {
 
     #[test]
     fn extract_worklog_comment_none() {
-        assert_eq!(AtlassianClient::extract_worklog_comment(None), None);
+        assert_eq!(AtlassianClient::extract_worklog_comment(None), Ok(None));
     }
 
     #[test]
@@ -10310,7 +10310,7 @@ mod tests {
             }]
         });
         let result = AtlassianClient::extract_worklog_comment(Some(&adf));
-        assert_eq!(result.as_deref(), Some("Fixed the login bug"));
+        assert_eq!(result, Ok(Some("Fixed the login bug".to_string())));
     }
 
     #[test]
@@ -10321,14 +10321,20 @@ mod tests {
             "content": []
         });
         let result = AtlassianClient::extract_worklog_comment(Some(&adf));
-        assert_eq!(result, None);
+        assert_eq!(result, Ok(None));
     }
 
+    /// A comment that is not ADF is reported as not empty, with the reason,
+    /// instead of reading as no comment.
     #[test]
     fn extract_worklog_comment_invalid_json() {
         let invalid = serde_json::json!({"not": "adf"});
-        let result = AtlassianClient::extract_worklog_comment(Some(&invalid));
-        assert_eq!(result, None);
+        let reason = AtlassianClient::extract_worklog_comment(Some(&invalid)).unwrap_err();
+        assert!(
+            reason.starts_with("the comment is not empty but could not be rendered as JFM: "),
+            "{reason}"
+        );
+        assert!(reason.contains("missing field"), "{reason}");
     }
 
     // ── worklog deserialization ────────────────────────────────────
@@ -10444,6 +10450,49 @@ mod tests {
         );
         assert_eq!(result.worklogs[1].author, "Bob");
         assert_eq!(result.worklogs[1].comment, None);
+    }
+
+    /// A comment that cannot be rendered as JFM is marked as such, not
+    /// dropped: the worklog must not read as having no comment.
+    #[tokio::test]
+    async fn get_worklogs_marks_an_unrenderable_comment() {
+        let server = wiremock::MockServer::start().await;
+
+        let worklog_json = serde_json::json!({
+            "worklogs": [
+                {
+                    "id": "100",
+                    "comment": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{"content": [{"type": "text", "text": "lost"}]}]
+                    }
+                },
+                {"id": "101"}
+            ],
+            "total": 2
+        });
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(worklog_json))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client.get_worklogs("PROJ-1", 50).await.unwrap();
+
+        let unrendered = &result.worklogs[0];
+        assert_eq!(unrendered.comment, None);
+        let reason = unrendered.comment_unrendered.as_deref().unwrap();
+        assert!(
+            reason.starts_with("the comment is not empty but could not be rendered as JFM: "),
+            "{reason}"
+        );
+        assert!(reason.contains("missing field `type`"), "{reason}");
+        assert_eq!(result.worklogs[1].comment, None);
+        assert_eq!(result.worklogs[1].comment_unrendered, None);
     }
 
     #[tokio::test]
@@ -12199,14 +12248,22 @@ impl AtlassianClient {
             .worklogs
             .into_iter()
             .take(effective_limit as usize)
-            .map(|w| JiraWorklog {
-                id: w.id,
-                author: w.author.and_then(|a| a.display_name).unwrap_or_default(),
-                time_spent: w.time_spent.unwrap_or_default(),
-                time_spent_seconds: w.time_spent_seconds,
-                started: w.started.unwrap_or_default(),
-                comment: Self::extract_worklog_comment(w.comment.as_ref()),
-                visibility: w.visibility,
+            .map(|w| {
+                let (comment, comment_unrendered) =
+                    match Self::extract_worklog_comment(w.comment.as_ref()) {
+                        Ok(comment) => (comment, None),
+                        Err(unrendered) => (None, Some(unrendered)),
+                    };
+                JiraWorklog {
+                    id: w.id,
+                    author: w.author.and_then(|a| a.display_name).unwrap_or_default(),
+                    time_spent: w.time_spent.unwrap_or_default(),
+                    time_spent_seconds: w.time_spent_seconds,
+                    started: w.started.unwrap_or_default(),
+                    comment,
+                    comment_unrendered,
+                    visibility: w.visibility,
+                }
             })
             .collect();
 
@@ -12368,17 +12425,25 @@ impl AtlassianClient {
     }
 
     /// Renders a worklog comment's ADF as JFM, the form `add_worklog` and
-    /// `update_worklog` take back.
-    fn extract_worklog_comment(adf_value: Option<&serde_json::Value>) -> Option<String> {
-        let adf_value = adf_value?;
-        let adf: AdfDocument = serde_json::from_value(adf_value.clone()).ok()?;
-        let md = adf_to_markdown(&adf).ok()?;
+    /// `update_worklog` take back: `None` when there is no comment or it is
+    /// empty.
+    ///
+    /// A comment that cannot be rendered is an `Err` saying so and why, never
+    /// `None`, so it cannot be mistaken for no comment and overwritten.
+    fn extract_worklog_comment(
+        adf_value: Option<&serde_json::Value>,
+    ) -> std::result::Result<Option<String>, String> {
+        let Some(adf_value) = adf_value else {
+            return Ok(None);
+        };
+        let md = serde_json::from_value::<AdfDocument>(adf_value.clone())
+            .map_err(anyhow::Error::from)
+            .and_then(|adf| adf_to_markdown(&adf))
+            .map_err(|err| {
+                format!("the comment is not empty but could not be rendered as JFM: {err}")
+            })?;
         let trimmed = md.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
     }
 
     /// Lists available transitions for a JIRA issue.

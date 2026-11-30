@@ -3043,7 +3043,10 @@ impl JiraiyaServer {
     /// Tool: list worklog entries for an issue.
     #[tool(
         description = "List worklog entries on a JIRA issue. Returns YAML. Mirrors `jiraiya \
-                       jira worklog list`."
+                       jira worklog list`. Each `comment` is JFM, the form \
+                       `jira_worklog_update` takes back. A worklog whose comment cannot be \
+                       rendered as JFM has `comment_unrendered` (why) instead of `comment`: \
+                       it has a comment, and updating its `comment` replaces it."
     )]
     pub async fn jira_worklog_list(
         &self,
@@ -5479,6 +5482,33 @@ mod tests {
         let yaml = worklog_list_yaml(&client, "PROJ-1", 50).await.unwrap();
         assert!(yaml.contains("Alice"));
         assert!(yaml.contains("1h"));
+    }
+
+    /// A comment that cannot be rendered as JFM is marked, not omitted, so
+    /// the worklog does not read as having no comment.
+    #[tokio::test]
+    async fn worklog_list_yaml_marks_an_unrenderable_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 1,
+                "worklogs": [{
+                    "id": "100",
+                    "comment": {"version": 1, "type": "doc", "content": [{"content": []}]}
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = worklog_list_yaml(&client, "PROJ-1", 50).await.unwrap();
+        let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        let worklog = &listed["worklogs"][0];
+        assert!(worklog.get("comment").is_none(), "{yaml}");
+        assert_eq!(
+            worklog["comment_unrendered"],
+            "the comment is not empty but could not be rendered as JFM: missing field `type`"
+        );
     }
 
     #[tokio::test]
