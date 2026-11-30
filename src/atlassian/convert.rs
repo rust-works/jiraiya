@@ -3324,36 +3324,33 @@ fn try_dispatch_inline_directive(
             node
         }
         "span" => {
-            let mut marks = Vec::new();
-            if let Some(ref attrs) = d.attrs {
-                if let Some(color) = attrs.get("color") {
-                    marks.push(AdfMark::text_color(&span_color(color)));
-                }
-                if let Some(bg) = attrs.get("bg") {
-                    marks.push(AdfMark::background_color(&span_color(bg)));
-                }
-                if attrs.has_flag("sub") {
-                    marks.push(AdfMark::subsup("sub"));
-                }
-                if attrs.has_flag("sup") {
-                    marks.push(AdfMark::subsup("sup"));
-                }
-            }
             // With no mark it reads, or nothing to mark, it is left as written,
             // as a bracketed span is.
+            let attrs = d.attrs.as_ref()?;
+            let mut marks = Vec::new();
+            if let Some(color) = attrs.get("color") {
+                marks.push(AdfMark::text_color(&span_color(color)));
+            }
+            if let Some(bg) = attrs.get("bg") {
+                marks.push(AdfMark::background_color(&span_color(bg)));
+            }
+            if attrs.has_flag("sub") {
+                marks.push(AdfMark::subsup("sub"));
+            }
+            if attrs.has_flag("sup") {
+                marks.push(AdfMark::subsup("sup"));
+            }
             if marks.is_empty() || content.is_empty() {
                 return None;
             }
-            if let Some(ref attrs) = d.attrs {
-                // The attributes follow the content and its closing `]`.
-                let attrs_start = pos + ":span[".len() + content.len() + 1;
-                let written = format!(
-                    ":span[{}]{}",
-                    excerpt(content),
-                    &text[attrs_start..d.end_pos]
-                );
-                report_ignored_attrs(attrs, &written, &SPAN_READS);
-            }
+            // The attributes follow the content and its closing `]`.
+            let attrs_start = pos + ":span[".len() + content.len() + 1;
+            let written = format!(
+                ":span[{}]{}",
+                excerpt(content),
+                &text[attrs_start..d.end_pos]
+            );
+            report_ignored_attrs(attrs, &written, &SPAN_READS);
             // Parse inner content to handle nested syntax (e.g., links).
             let inner = parse_inline_impl(content, false, depth + 1);
             return Some((with_outer_marks(inner, &marks), d.end_pos));
