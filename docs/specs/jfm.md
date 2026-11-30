@@ -1526,9 +1526,11 @@ conversion:
 - a `:::tr` row with no cells, which Confluence refuses;
 - an attribute that a span or a pipe-table cell's `{…}` prefix does not read,
   such as the `color` of `[x]{underline color=#ff0000}` or the `foo` of
-  `| {foo=1} x |`. Each one gets its own warning, which names it and the
-  attribute block it is in (see [Inline Attribute Marks](#inline-attribute-marks)
-  and [Pipe Tables](#pipe-tables-gfm)).
+  `| {foo=1} x |`, or a second value of a key it reads once
+  (`:span[x]{color=#ff0000 color=#00ff00}`). Each one gets its own warning,
+  which names it and quotes the span or cell, with long text shortened (see
+  [Inline Attribute Marks](#inline-attribute-marks) and
+  [Pipe Tables](#pipe-tables-gfm)).
 
 The CLI prints each on stderr as a `warning: …` line. The MCP tools return
 them with their result, so that a caller that cannot see the server's stderr
@@ -1694,8 +1696,10 @@ reads its own attributes:
   the attribute and the span, and when the other kind of span reads the
   attribute, the warning says to nest one span in the other. A flag written
   as a key is not read either: `[x]{annotation-id=a1 underline=yes}` has a
-  comment and no underline, and warns of `underline=yes`. Text that is not a
-  span (below) gives no warning, since it is kept as written.
+  comment and no underline, and warns of `underline=yes`. Nor is a second
+  value of a key (`color`, `bg`), or an `annotation-type` with no
+  `annotation-id` for it. Text that is not a span (below) gives no warning,
+  since it is kept as written.
 - A bracketed span needs `underline` or `annotation-id` (`annotation-type`
   defaults to `inlineComment`), and a `:span` at least one of its four. Without
   them it is not a span, and stays as written: `[x]{color=#ff0000}`, `[x]{sub}`

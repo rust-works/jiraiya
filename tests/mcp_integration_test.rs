@@ -1116,7 +1116,7 @@ async fn atlassian_convert_returns_ignored_attribute_warnings() -> Result<()> {
         "{warnings:?}"
     );
     assert!(
-        warnings[1].starts_with("Ignored `foo=1` on the pipe-table cell prefix `{foo=1}`"),
+        warnings[1].starts_with("Ignored `foo=1` on the pipe-table cell `| {foo=1} H |`"),
         "{warnings:?}"
     );
 

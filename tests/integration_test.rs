@@ -84,7 +84,7 @@ fn binary_warns_of_an_attribute_a_span_ignores() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr,
-        "warning: Ignored `underline` on the span `:span[…]{color=#ff0000 underline}`, which \
+        "warning: Ignored `underline` on the span `:span[x]{color=#ff0000 underline}`, which \
          reads only `color`, `bg`, `sub` and `sup`; for `underline`, put the `:span` inside a \
          bracketed span, as in `[:span[x]{color=#ff0000}]{underline}`\n"
     );
