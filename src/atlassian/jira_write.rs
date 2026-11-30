@@ -19,7 +19,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::custom_fields::{accepts_document_value, resolve_custom_fields};
+use crate::atlassian::custom_fields::{
+    accepts_document_value, on_edit_screen, resolve_custom_fields,
+};
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, CustomFieldSection,
     JfmDocument, JfmFrontmatter, JiraFrontmatter,
@@ -585,7 +587,10 @@ async fn plan_custom_fields(
             (id.to_string(), empty)
         } else {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
-            single(resolve_custom_fields(&one, &[], editmeta)?, name)?
+            single(
+                resolve_custom_fields(&one, &[], editmeta).map_err(on_edit_screen)?,
+                name,
+            )?
         };
         if id == "description" {
             bail!("`{name}` is the description; edit the document body, not `custom_fields`");
@@ -608,7 +613,7 @@ async fn plan_custom_fields(
         }
         let one = std::slice::from_ref(section);
         let (id, payload) = single(
-            resolve_custom_fields(&BTreeMap::new(), one, editmeta)?,
+            resolve_custom_fields(&BTreeMap::new(), one, editmeta).map_err(on_edit_screen)?,
             &section.name,
         )?;
         if id == "description" {
@@ -1282,7 +1287,11 @@ mod tests {
             "Body\n",
         );
         let err = plan(&server, &doc).await.unwrap_err();
-        assert!(err.to_string().contains("Unknown custom field"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("Unknown custom field 'Nonsense'. Fields on the edit screen:"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

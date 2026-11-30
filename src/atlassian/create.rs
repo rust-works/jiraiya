@@ -15,7 +15,7 @@ use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDoc
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_types::{PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::custom_fields::{
-    accepts_document_value, merge_set_field_overrides, resolve_custom_fields,
+    accepts_document_value, merge_set_field_overrides, on_create_screen, resolve_custom_fields,
 };
 use crate::atlassian::document::{
     split_custom_sections, split_frontmatter, CustomFieldSection, JfmDocument, JfmFrontmatter,
@@ -339,7 +339,7 @@ pub async fn resolve_create_custom_fields(
         return Ok(BTreeMap::new());
     }
     let createmeta = read_create_screen(client, project, issue_type).await?;
-    resolve_custom_fields(custom_scalars, custom_sections, &createmeta)
+    resolve_custom_fields(custom_scalars, custom_sections, &createmeta).map_err(on_create_screen)
 }
 
 /// The create screen of a project and issue type, which must have fields.
@@ -395,7 +395,9 @@ pub async fn plan_create_fields(
         None
     };
     let explicit = match &screen {
-        Some(screen) => resolve_custom_fields(&create.set_fields, &[], screen)?,
+        Some(screen) => {
+            resolve_custom_fields(&create.set_fields, &[], screen).map_err(on_create_screen)?
+        }
         None => BTreeMap::new(),
     };
     // Issue #200: one of the two would be silently lost.
@@ -530,7 +532,7 @@ async fn plan_document_custom_fields(
             // No field or several: the resolver says which.
             _ => {}
         }
-        for (id, payload) in resolve_custom_fields(&one, &[], screen)? {
+        for (id, payload) in resolve_custom_fields(&one, &[], screen).map_err(on_create_screen)? {
             plan.add(create, name, id, payload)?;
         }
     }
@@ -543,7 +545,9 @@ async fn plan_document_custom_fields(
             continue;
         }
         let one = std::slice::from_ref(section);
-        for (id, payload) in resolve_custom_fields(&BTreeMap::new(), one, screen)? {
+        for (id, payload) in
+            resolve_custom_fields(&BTreeMap::new(), one, screen).map_err(on_create_screen)?
+        {
             if explicit.contains_key(&id) {
                 plan.overridden(&section.name);
             } else {
@@ -1033,7 +1037,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("Unknown custom field 'Due dat'"),
+            error
+                .to_string()
+                .contains("Unknown custom field 'Due dat'. Fields on the create screen:"),
             "{error}"
         );
     }

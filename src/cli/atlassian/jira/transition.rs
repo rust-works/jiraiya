@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::parse_set_field;
-use crate::atlassian::jira_types::{EditMeta, JiraTransition};
+use crate::atlassian::jira_types::JiraTransition;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -144,9 +144,8 @@ async fn run_execute_transition(
         .iter()
         .map(|s| parse_set_field(s))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let default_meta = EditMeta::default();
-    let editmeta = metas.get(&matched_id).unwrap_or(&default_meta);
-    let resolved = resolve_transition_fields(&scalars, resolution, editmeta)?;
+    let resolved =
+        resolve_transition_fields(&scalars, resolution, matched, metas.get(&matched_id))?;
 
     // Convert the comment (if any) to ADF once; route it into the transition
     // body when the screen accepts a comment, else post it separately after.
@@ -755,6 +754,143 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("collides"));
+    }
+
+    /// Mounts a transition POST that must not be sent.
+    async fn refuse_transition_post(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_screenless_refuses_a_field() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        refuse_transition_post(&server).await;
+
+        let client = mock_client(&server.uri());
+        let set_fields = vec!["Story point estimate=3".to_string()];
+        let err = run_execute_transition(&client, "PROJ-1", "in progress", &set_fields, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "Transition \"In Progress\" has no screen, so it cannot set fields or a resolution"
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_refuses_a_resolution_the_screen_lacks() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "comment": {"name": "Comment", "schema": {"type": "comment"}}
+            }),
+        )
+        .await;
+        refuse_transition_post(&server).await;
+
+        let client = mock_client(&server.uri());
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &[], Some("Done"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Transition \"Resolve\" cannot set a resolution: its screen has no Resolution field"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_checks_the_resolution_against_the_screen() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {
+                    "name": "Resolution",
+                    "schema": {"type": "resolution", "system": "resolution"},
+                    "allowedValues": [
+                        {"id": "1", "name": "Done"},
+                        {"id": "2", "name": "Won't Do"}
+                    ]
+                }
+            }),
+        )
+        .await;
+        refuse_transition_post(&server).await;
+
+        let client = mock_client(&server.uri());
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &[], Some("Fixed"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Resolution 'Fixed' is not allowed by transition \"Resolve\". Allowed resolutions: \
+             Done, Won't Do"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_sends_the_resolution_in_the_screen_spelling() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {
+                    "name": "Resolution",
+                    "schema": {"type": "resolution", "system": "resolution"},
+                    "allowedValues": [{"id": "2", "name": "Won't Do"}]
+                }
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "fields": {"resolution": {"name": "Won't Do"}}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        run_execute_transition(&client, "PROJ-1", "Resolve", &[], Some("won't do"), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_unknown_field_lists_the_transition_screen() {
+        let server = wiremock::MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "customfield_100": {"name": "Severity", "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        refuse_transition_post(&server).await;
+
+        let client = mock_client(&server.uri());
+        let set_fields = vec!["Nope=1".to_string()];
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Unknown custom field 'Nope'. Fields on the screen of transition \"Resolve\":\n  \
+             customfield_100  Severity"
+        );
     }
 
     // ── TransitionCommand variants ─────────────────────────────────
