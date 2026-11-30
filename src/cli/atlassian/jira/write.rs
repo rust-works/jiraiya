@@ -8,7 +8,8 @@ use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, merge_set_field_overrides, parse_set_field, resolve_custom_fields,
+    apply_user_field_overrides, merge_set_field_overrides, on_edit_screen, parse_set_field,
+    resolve_custom_fields,
 };
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection};
@@ -333,7 +334,7 @@ impl WriteCommand {
             std::collections::BTreeMap::new()
         } else {
             let meta = editmeta.insert(client.get_editmeta(&self.key).await?);
-            resolve_custom_fields(scalars, &[], meta)?
+            resolve_custom_fields(scalars, &[], meta).map_err(on_edit_screen)?
         };
 
         // Layer typed user-field knobs on top, rejecting collisions with

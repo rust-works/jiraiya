@@ -23,13 +23,14 @@ use crate::atlassian::create::{
     resolve_jira_create,
 };
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, convert_textarea_string_values, resolve_custom_fields,
+    apply_user_field_overrides, convert_textarea_string_values, on_edit_screen,
+    resolve_custom_fields,
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_types::{
-    EditMeta, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityType,
+    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
@@ -739,7 +740,7 @@ async fn run_jira_edit(
     }
     let scalars = json_fields_to_yaml_scalars(fields);
     let editmeta = cache.editmeta(client, key).await?;
-    let resolved = resolve_custom_fields(&scalars, &[], &editmeta)?;
+    let resolved = resolve_custom_fields(&scalars, &[], &editmeta).map_err(on_edit_screen)?;
 
     if dry_run {
         // Mirror the wire body built by `update_issue_with_custom_fields`.
@@ -949,9 +950,8 @@ async fn run_jira_transition(
     let scalars = custom_fields
         .map(json_fields_to_yaml_scalars)
         .unwrap_or_default();
-    let default_meta = EditMeta::default();
-    let editmeta = metas.get(&matched.id).unwrap_or(&default_meta);
-    let resolved = resolve_transition_fields(&scalars, resolution, editmeta)?;
+    let resolved =
+        resolve_transition_fields(&scalars, resolution, &matched, metas.get(&matched.id))?;
 
     // Convert the comment (if any) to ADF once; route it into the transition
     // body when the screen accepts a comment, else post it separately after.
@@ -1394,7 +1394,9 @@ impl JiraiyaServer {
                        current status, call this tool first with `list = true` (or omit `transition`) \
                        to get the available `{id, name}` pairs as YAML, then call again with one of \
                        those names. For transitions whose screen requires input, pass `resolution` \
-                       (e.g. \"Fixed\") and/or `custom_fields` (a name→value map). Optionally pass \
+                       (e.g. \"Fixed\") and/or `custom_fields` (a name→value map); both are checked \
+                       against the screen first, and a transition without a screen takes neither \
+                       (set fields with `jira_edit` before or after it). Optionally pass \
                        `comment` (JFM markdown): it rides in the transition when the screen accepts \
                        a comment (satisfying a mandatory-comment screen), otherwise it is posted \
                        separately after the transition succeeds."
@@ -4087,7 +4089,7 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Unknown custom field 'Nonexistent'"),
+            msg.contains("Unknown custom field 'Nonexistent'. Fields on the edit screen:"),
             "got: {msg}"
         );
         assert!(msg.contains("Story Points"), "got: {msg}");
@@ -4479,6 +4481,77 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_screenless_refuses_fields_before_sending() {
+        let server = MockServer::start().await;
+        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let custom_fields =
+            std::collections::BTreeMap::from([("Severity".to_string(), serde_json::json!("High"))]);
+        for (resolution, fields) in [(Some("Done"), None), (None, Some(&custom_fields))] {
+            let err = run_jira_transition(
+                &client,
+                "PROJ-1",
+                Some("Resolve"),
+                None,
+                resolution,
+                fields,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("the `jira_edit` MCP tool) before or after the transition"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_checks_the_resolution_against_the_screen() {
+        let server = MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({
+                "resolution": {
+                    "name": "Resolution",
+                    "schema": {"type": "resolution", "system": "resolution"},
+                    "allowedValues": [{"id": "1", "name": "Done"}]
+                }
+            }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            None,
+            Some("Fixed"),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Allowed resolutions: Done"),
+            "{err}"
+        );
     }
 
     // ── run_jira_transition_list ───────────────────────────────────────────

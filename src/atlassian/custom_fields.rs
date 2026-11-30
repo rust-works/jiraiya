@@ -95,17 +95,16 @@ fn lookup_field<'a>(editmeta: &'a EditMeta, key: &str) -> Result<(String, &'a Ed
         .collect();
 
     match matches.as_slice() {
-        [] => {
-            let candidates = editmeta
+        [] => Err(UnknownFieldError {
+            key: key.to_string(),
+            candidates: editmeta
                 .fields
                 .iter()
-                .map(|(id, f)| format!("  {id}  {}", f.name))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Err(anyhow!(
-                "Unknown custom field '{key}'. Available editable fields on this issue:\n{candidates}"
-            ))
+                .map(|(id, f)| (id.clone(), f.name.clone()))
+                .collect(),
+            screen: "this screen".to_string(),
         }
+        .into()),
         [(id, field)] => Ok(((*id).clone(), field)),
         multi => {
             let ids: Vec<_> = multi.iter().map(|(id, _)| id.as_str()).collect();
@@ -115,6 +114,70 @@ fn lookup_field<'a>(editmeta: &'a EditMeta, key: &str) -> Result<(String, &'a Ed
             ))
         }
     }
+}
+
+/// A field name that the screen being written does not have, as
+/// [`resolve_custom_fields`] reports it.
+///
+/// The resolver does not know which screen its [`EditMeta`] came from, so it
+/// says "this screen"; callers name it with [`UnknownFieldError::on_screen`]
+/// (or [`on_edit_screen`] / [`on_create_screen`]).
+#[derive(Debug)]
+pub struct UnknownFieldError {
+    /// The name or ID the caller gave.
+    pub key: String,
+    /// `(id, name)` of every field the screen has.
+    pub candidates: Vec<(String, String)>,
+    /// The screen the candidates come from, e.g. `the edit screen`.
+    pub screen: String,
+}
+
+impl std::fmt::Display for UnknownFieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            key,
+            candidates,
+            screen,
+        } = self;
+        if candidates.is_empty() {
+            return write!(
+                f,
+                "Unknown custom field '{key}'. There are no fields on {screen}."
+            );
+        }
+        write!(f, "Unknown custom field '{key}'. Fields on {screen}:")?;
+        for (id, name) in candidates {
+            write!(f, "\n  {id}  {name}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownFieldError {}
+
+impl UnknownFieldError {
+    /// Names the screen in an [`UnknownFieldError`]; any other error is
+    /// returned unchanged.
+    pub fn on_screen(err: anyhow::Error, screen: &str) -> anyhow::Error {
+        match err.downcast::<Self>() {
+            Ok(unknown) => Self {
+                screen: screen.to_string(),
+                ..unknown
+            }
+            .into(),
+            Err(other) => other,
+        }
+    }
+}
+
+/// Names the edit screen in an [`UnknownFieldError`], for `map_err`.
+pub fn on_edit_screen(err: anyhow::Error) -> anyhow::Error {
+    UnknownFieldError::on_screen(err, "the edit screen")
+}
+
+/// Names the create screen in an [`UnknownFieldError`], for `map_err`.
+pub fn on_create_screen(err: anyhow::Error) -> anyhow::Error {
+    UnknownFieldError::on_screen(err, "the create screen")
 }
 
 /// Resolves a body section's tag (which carries both name and id) against
@@ -1375,6 +1438,42 @@ content:
         assert!(msg.contains("Unknown custom field 'Gamma'"));
         assert!(msg.contains("Alpha"));
         assert!(msg.contains("Beta"));
+    }
+
+    #[test]
+    fn unknown_field_names_the_screen_its_caller_gives() {
+        let editmeta = meta(&[("customfield_1", "Alpha", "string", None)]);
+        let scalars = BTreeMap::from([("Gamma".to_string(), serde_norway::Value::from("x"))]);
+        let unknown = || resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+        let list = "\n  customfield_1  Alpha";
+        assert_eq!(
+            unknown().to_string(),
+            format!("Unknown custom field 'Gamma'. Fields on this screen:{list}")
+        );
+        assert_eq!(
+            on_edit_screen(unknown()).to_string(),
+            format!("Unknown custom field 'Gamma'. Fields on the edit screen:{list}")
+        );
+        assert_eq!(
+            on_create_screen(unknown()).to_string(),
+            format!("Unknown custom field 'Gamma'. Fields on the create screen:{list}")
+        );
+    }
+
+    #[test]
+    fn unknown_field_on_an_empty_screen_says_there_are_none() {
+        let scalars = BTreeMap::from([("Gamma".to_string(), serde_norway::Value::from("x"))]);
+        let err = resolve_custom_fields(&scalars, &[], &EditMeta::default()).unwrap_err();
+        assert_eq!(
+            on_edit_screen(err).to_string(),
+            "Unknown custom field 'Gamma'. There are no fields on the edit screen."
+        );
+    }
+
+    #[test]
+    fn naming_the_screen_leaves_other_errors_alone() {
+        let err = on_create_screen(anyhow!("something else"));
+        assert_eq!(err.to_string(), "something else");
     }
 
     #[test]
