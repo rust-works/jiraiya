@@ -16010,6 +16010,30 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_blog_post_update_that_cannot_be_sent_names_the_blog_post() {
+            let (_server, api) =
+                server_with(post("trashed", 3, "Plan", Some("2026/11/28")), holders()).await;
+            let update = api.plan_trash_restore_of(BLOG, "777").await.unwrap();
+            let (_server, api) = versioned(Some("2026/11/28"), "Plan").await;
+            let restore = api
+                .plan_version_restore_of(BLOG, "777", 1, None, false)
+                .await
+                .unwrap();
+
+            // Nothing listens on port 1, so neither request reaches a server.
+            let offline = ConfluenceApi::new(
+                AtlassianClient::new("http://127.0.0.1:1", "u@t.com", "tok").unwrap(),
+            );
+            let error = offline.send_page_update(&update).await.unwrap_err();
+            assert_eq!(error.to_string(), "Failed to update Confluence blog post");
+            let error = offline.send_version_restore(&restore).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Failed to restore Confluence blog post version"
+            );
+        }
+
+        #[tokio::test]
         async fn a_missing_blog_post_is_not_published() {
             let server = MockServer::start().await;
             let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
