@@ -36,4 +36,20 @@ mod tests {
         };
         assert_eq!(cmd.id, "12345");
     }
+
+    #[tokio::test]
+    async fn execute_reads_the_page_with_the_environments_credentials() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_content_in(&server, ConfluenceContentType::Page, "trashed")
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let err = EditCommand {
+            id: "777".to_string(),
+        }
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("Page 777 is trashed"), "{err}");
+    }
 }

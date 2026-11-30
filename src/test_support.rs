@@ -386,6 +386,35 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
+/// A site holding `content_type` content 777 in `status`.
+pub(crate) async fn mount_content_in(
+    server: &wiremock::MockServer,
+    content_type: crate::atlassian::confluence_types::ConfluenceContentType,
+    status: &str,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/{}/777",
+            content_type.collection()
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "id": "777", "title": "Plan", "status": status, "spaceId": "1",
+                "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": "{\"type\":\"doc\",\"version\":1,\"content\":[]}"}}
+            }),
+        ))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/api/v2/spaces/1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// The hint a command gives, after the error's other lines, when `id` is
 /// read as `asked` content but is the other type's, and `hint` is its
 /// caller's spelling.

@@ -2122,22 +2122,10 @@ mod tests {
         if let ContentMetadata::Confluence { status, .. } = &mut api.content.metadata {
             *status = Some("trashed".to_string());
         }
-        let err = edit_unanswered(&api).await.unwrap_err();
+        let (result, _) = drive_page_edit(&api, "", &[]).await;
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("is trashed"), "{err}");
         assert!(!api.was_update_called());
-    }
-
-    /// Edits the mock content with a terminal that must not be used.
-    async fn edit_unanswered(api: &MockApi) -> Result<()> {
-        run_edit_with(
-            "12345",
-            api,
-            api.content.clone(),
-            "https://example.atlassian.net",
-            &mut |_| panic!("the menu was shown"),
-            &mut |_| panic!("the editor was opened"),
-        )
-        .await
     }
 
     /// The mock page, as a blog post.
@@ -2158,7 +2146,8 @@ mod tests {
     #[tokio::test]
     async fn blog_edit_refuses_a_trashed_blog_post_by_name() {
         let api = mock_blog_post("trashed");
-        let err = edit_unanswered(&api).await.unwrap_err();
+        let (result, _) = drive_page_edit(&api, "", &[]).await;
+        let err = result.unwrap_err();
         assert!(
             err.to_string().starts_with("Blog post 12345 is trashed"),
             "{err}"
@@ -2173,6 +2162,25 @@ mod tests {
             drive_page_edit(&api, "e\na\n", &[("title: Test Page", "title: Renamed")]).await;
         result.unwrap();
         assert!(api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn edit_reads_the_content_as_its_type_and_refuses_a_trashed_one() {
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_content_in(&server, content_type, "trashed").await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+            // It fails before the terminal is used.
+            let err = run_edit(&api, content_type, "777", &server.uri())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("{} 777 is trashed", content_type.capitalized())),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
