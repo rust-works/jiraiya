@@ -915,15 +915,10 @@ async fn atlassian_convert_to_adf_validates_unless_told_not_to() -> Result<()> {
         )
     };
 
-    // By default the nesting is refused, as `jiraiya convert to-adf` refuses it.
+    // By default the nesting is refused, as `jiraiya convert to-adf` refuses
+    // it: a tool error, the shape every failure of this tool takes.
     let message = match call(None).await {
-        Ok(result) => {
-            assert!(
-                result.is_error.unwrap_or(false),
-                "expected a tool error for invalid ADF: {result:?}"
-            );
-            format!("{result:?}")
-        }
+        Ok(result) => panic!("expected a tool error for invalid ADF: {result:?}"),
         Err(err) => err.to_string(),
     };
     assert!(
