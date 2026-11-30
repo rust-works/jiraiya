@@ -30,6 +30,9 @@ jobs:
   # `predicate-quantifier: every` makes a file count as code only when it
   # matches all of the `code` patterns, so the `!` exclusions apply; under the
   # default (`some`) `**` alone matched every file and nothing was ever skipped.
+  # `!*.md` matches root files only, and every PR adds a `changelog.d/`
+  # fragment, so `changelog.d/**` is excluded too or no PR takes the fast path
+  # (the Changelog workflow validates the fragments on every PR regardless).
   # `docs/specs/jfm.md` is compiled into the binary (`src/resources.rs`) and
   # covered by tests, so the `spec` filter puts it back on the full path.
   gate:
@@ -50,6 +53,7 @@ jobs:
             - '!*.md'
             - '!docs/**'
             - '!.claude/skills/**'
+            - '!changelog.d/**'
           spec:
             - 'docs/specs/jfm.md'
     - id: decide
@@ -64,10 +68,17 @@ jobs:
           fi
         fi
 
-  # Required-context jobs (Test, Clippy, Rustfmt, Docs) always run so their
-  # contexts always report `success`; on the fast path every step is skipped,
-  # which is a genuine passing job — not a `skipped` conclusion whose
-  # branch-protection semantics vary. Non-required jobs below skip wholesale.
+  # How the merge queue's required contexts report on the fast path (the
+  # merge queue itself always takes the full path):
+  # - `Test (stable, all)` and `Test (nightly, all)`: the matrix job always
+  #   runs and skips its steps, so each leg reports its own context as
+  #   `success`. A matrix job skipped by a job-level `if` would not report the
+  #   per-leg names. Clippy, Rustfmt and Docs follow the same pattern.
+  # - `Coverage` and `Windows Build`: skipped by their job-level `if`. A job
+  #   skipped by a conditional reports `skipped`, which GitHub counts as
+  #   passing for a required check (only a workflow skipped by `on:` filters
+  #   leaves a required check pending, and this workflow has none).
+  # - `Changelog`: its own workflow, with no path filter; always runs.
   test:
     name: Test
     needs: gate
