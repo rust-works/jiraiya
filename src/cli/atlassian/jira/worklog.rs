@@ -76,47 +76,26 @@ impl ListCommand {
             self.limit,
             &self.output,
             &mut std::io::stdout(),
-            &mut std::io::stderr(),
         )
         .await
     }
 }
 
-/// Fetches worklogs and writes them to `out` in `output` format, with a
-/// warning on `err` for each comment that could not be rendered.
+/// Fetches worklogs and writes them to `out` in `output` format. A comment
+/// that could not be rendered is warned about by the client, through the
+/// command's warning sink (stderr).
 async fn run_list_worklogs(
     client: &AtlassianClient,
     key: &str,
     limit: u32,
     output: &OutputFormat,
     out: &mut (dyn std::io::Write + Send),
-    err: &mut (dyn std::io::Write + Send),
 ) -> Result<()> {
     let result = client.get_worklogs(key, limit).await?;
-    for warning in unrendered_comment_warnings(&result) {
-        writeln!(err, "warning: {warning}").context("Failed to write warning")?;
-    }
     if !write_output(&result, output, out)? {
         write!(out, "{}", render_worklogs(&result)).context("Failed to write worklogs")?;
     }
     Ok(())
-}
-
-/// One warning for each worklog whose comment could not be rendered as JFM,
-/// so it is not taken for a worklog without a comment.
-fn unrendered_comment_warnings(result: &JiraWorklogList) -> Vec<String> {
-    result
-        .worklogs
-        .iter()
-        .filter_map(|worklog| {
-            let reason = worklog.comment_unrendered.as_deref()?;
-            Some(format!(
-                "worklog {} has a comment that `worklog list` cannot show ({reason}); \
-                 `worklog edit --comment` would replace it",
-                worklog.id
-            ))
-        })
-        .collect()
 }
 
 /// How logging or deleting work changes the issue's remaining estimate.
@@ -861,17 +840,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unrendered_comments_are_warned_about_by_worklog_id() {
-        assert_eq!(
-            unrendered_comment_warnings(&worklogs_with_an_unrendered_comment()),
-            vec![format!(
-                "worklog 10001 has a comment that `worklog list` cannot show \
-                 ({UNRENDERED_REASON}); `worklog edit --comment` would replace it"
-            )]
-        );
-    }
-
     // ── run_list_worklogs ──────────────────────────────────────────
 
     /// Mounts a worklog list whose first comment is not valid ADF (a node
@@ -913,28 +881,32 @@ mod tests {
     }
 
     /// Runs `worklog list` against `server` in `output` format, returning
-    /// what it wrote to stdout and stderr.
+    /// what it wrote and the warnings it reported.
     async fn list_worklogs(
         server: &wiremock::MockServer,
         output: OutputFormat,
-    ) -> (String, String) {
+    ) -> (String, Vec<String>) {
         let client = mock_client(&server.uri());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        run_list_worklogs(&client, "PROJ-1", 50, &output, &mut out, &mut err)
-            .await
-            .unwrap();
-        (
-            String::from_utf8(out).unwrap(),
-            String::from_utf8(err).unwrap(),
-        )
+        let mut out = Vec::new();
+        let (result, warnings) = crate::atlassian::warnings::collect(run_list_worklogs(
+            &client, "PROJ-1", 50, &output, &mut out,
+        ))
+        .await;
+        result.unwrap();
+        (String::from_utf8(out).unwrap(), warnings)
     }
 
-    /// The table shows the placeholder and stderr names the worklog.
+    /// The warning `worklog list` reports for worklog 10001's comment.
+    const UNRENDERED_WARNING: &str = "worklog 10001 on PROJ-1: the comment is not empty but \
+         could not be rendered as JFM: missing field `type`; writing a comment to the worklog \
+         replaces it";
+
+    /// The table shows the placeholder, and the worklog is warned about.
     #[tokio::test]
     async fn run_list_worklogs_table_marks_an_unrenderable_comment() {
         let server = wiremock::MockServer::start().await;
         mount_worklogs_with_an_unrenderable_comment(&server).await;
-        let (out, err) = list_worklogs(&server, OutputFormat::Table).await;
+        let (out, warnings) = list_worklogs(&server, OutputFormat::Table).await;
         assert!(
             out.contains("10001  Alice   2h     2026-04-16  [ADF content]\n"),
             "{out}"
@@ -945,14 +917,7 @@ mod tests {
             )),
             "{out}"
         );
-        assert_eq!(err.lines().count(), 1, "{err}");
-        assert!(
-            err.starts_with(
-                "warning: worklog 10001 has a comment that `worklog list` cannot show \
-                 (the comment is not empty but could not be rendered as JFM: missing field `type`"
-            ),
-            "{err}"
-        );
+        assert_eq!(warnings, [UNRENDERED_WARNING]);
     }
 
     /// JSON output carries the marker instead of `comment`, and still warns.
@@ -960,7 +925,7 @@ mod tests {
     async fn run_list_worklogs_json_carries_the_unrendered_marker() {
         let server = wiremock::MockServer::start().await;
         mount_worklogs_with_an_unrenderable_comment(&server).await;
-        let (out, err) = list_worklogs(&server, OutputFormat::Json).await;
+        let (out, warnings) = list_worklogs(&server, OutputFormat::Json).await;
         let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
         let unrendered = &listed["worklogs"][0];
         assert!(unrendered.get("comment").is_none(), "{out}");
@@ -970,7 +935,7 @@ mod tests {
             .starts_with("the comment is not empty but could not be rendered as JFM: "));
         assert_eq!(listed["worklogs"][1]["comment"], JFM_COMMENT);
         assert!(listed["worklogs"][1].get("comment_unrendered").is_none());
-        assert!(err.starts_with("warning: worklog 10001 "), "{err}");
+        assert_eq!(warnings, [UNRENDERED_WARNING]);
     }
 
     #[tokio::test]
@@ -982,19 +947,12 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let error = run_list_worklogs(
-            &client,
-            "PROJ-1",
-            50,
-            &OutputFormat::Table,
-            &mut out,
-            &mut err,
-        )
-        .await
-        .unwrap_err();
+        let mut out = Vec::new();
+        let error = run_list_worklogs(&client, "PROJ-1", 50, &OutputFormat::Table, &mut out)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("500"), "{error}");
-        assert!(out.is_empty() && err.is_empty());
+        assert!(out.is_empty());
     }
 
     // ── comment conversion ─────────────────────────────────────────

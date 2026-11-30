@@ -55,6 +55,7 @@ use crate::atlassian::jira_types::{
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
+use crate::atlassian::warnings;
 use crate::request_log;
 use crate::utils::http::{
     connect_timeout, read_timeout, send_with_retry, send_with_retry_rebuilt, Attempt, Capture,
@@ -10532,8 +10533,17 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.get_worklogs("PROJ-1", 50).await.unwrap();
+        let (result, reported) =
+            crate::atlassian::warnings::collect(client.get_worklogs("PROJ-1", 50)).await;
+        let result = result.unwrap();
 
+        assert_eq!(
+            reported,
+            [
+                "worklog 100 on PROJ-1: the comment is not empty but could not be rendered as \
+              JFM: missing field `type`; writing a comment to the worklog replaces it"
+            ]
+        );
         let unrendered = &result.worklogs[0];
         assert_eq!(unrendered.comment, None);
         let reason = unrendered.comment_unrendered.as_deref().unwrap();
@@ -12290,6 +12300,10 @@ impl AtlassianClient {
     }
 
     /// Lists worklogs for a JIRA issue.
+    ///
+    /// A comment that cannot be rendered as JFM is left out of `comment`,
+    /// marked in `comment_unrendered`, and reported through
+    /// [`warnings::report`], so the worklog does not read as having none.
     pub async fn get_worklogs(&self, key: &str, limit: u32) -> Result<JiraWorklogList> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let url = format!(
@@ -12314,7 +12328,14 @@ impl AtlassianClient {
                 let (comment, comment_unrendered) =
                     match Self::extract_worklog_comment(w.comment.as_ref()) {
                         Ok(comment) => (comment, None),
-                        Err(unrendered) => (None, Some(unrendered)),
+                        Err(unrendered) => {
+                            warnings::report(format!(
+                                "worklog {} on {key}: {unrendered}; writing a comment to \
+                                 the worklog replaces it",
+                                w.id
+                            ));
+                            (None, Some(unrendered))
+                        }
                     };
                 JiraWorklog {
                     id: w.id,

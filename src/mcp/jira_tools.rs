@@ -3045,8 +3045,9 @@ impl JiraiyaServer {
         description = "List worklog entries on a JIRA issue. Returns YAML. Mirrors `jiraiya \
                        jira worklog list`. Each `comment` is JFM, the form \
                        `jira_worklog_update` takes back. A worklog whose comment cannot be \
-                       rendered as JFM has `comment_unrendered` (why) instead of `comment`: \
-                       it has a comment, and updating its `comment` replaces it."
+                       rendered as JFM has `comment_unrendered` (why) instead of `comment`, \
+                       and is named in the result's `warnings`: it has a comment, and \
+                       updating its `comment` replaces it."
     )]
     pub async fn jira_worklog_list(
         &self,
@@ -5501,7 +5502,16 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = worklog_list_yaml(&client, "PROJ-1", 50).await.unwrap();
+        let (yaml, reported) =
+            crate::atlassian::warnings::collect(worklog_list_yaml(&client, "PROJ-1", 50)).await;
+        let yaml = yaml.unwrap();
+        assert_eq!(
+            reported,
+            [
+                "worklog 100 on PROJ-1: the comment is not empty but could not be rendered as \
+              JFM: missing field `type`; writing a comment to the worklog replaces it"
+            ]
+        );
         let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
         let worklog = &listed["worklogs"][0];
         assert!(worklog.get("comment").is_none(), "{yaml}");

@@ -207,8 +207,8 @@ content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 `jira_worklog_add` and `jira_worklog_update` is JFM too, and
 `jira_worklog_list` returns worklog comments in the same form. A worklog whose
 comment cannot be rendered as JFM has `comment_unrendered`, saying why, in
-place of `comment`; it does have a comment, and a `comment` sent to
-`jira_worklog_update` replaces it.
+place of `comment`, and a [warning](#warnings) names it; it does have a
+comment, and a `comment` sent to `jira_worklog_update` replaces it.
 
 ## Common parameters
 
@@ -458,8 +458,9 @@ What a JFM conversion drops (an image's title, the address of an image inside a
 link, and the others listed under
 [conversion warnings](specs/jfm.md#conversion-warnings)), and what Confluence
 will change in a create's or comment's links (a link's title, an `href` it
-stores as `#`; see [Links](specs/jfm.md#links)), come back as one more text
-content block after the tool's own output, which is left as it is:
+stores as `#`; see [Links](specs/jfm.md#links)), and a worklog comment
+`jira_worklog_list` cannot render, come back as one more text content block
+after the tool's own output, which is left as it is:
 
 ```yaml
 warnings:
