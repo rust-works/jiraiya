@@ -425,7 +425,8 @@ fn match_field_id(fields: &[JiraField], entry: &str) -> Result<String> {
 /// [`AtlassianError::JiraAdfFieldRequired`] naming the offending field
 /// IDs. A `reporter` error saying the field cannot be set, which is how Jira
 /// refuses a reporter change without the Modify Reporter permission, returns
-/// [`AtlassianError::JiraReporterRefused`]. All other status codes (and 400
+/// [`AtlassianError::JiraReporterRefused`] when it is the only field error, so
+/// that no other field's error is hidden. All other status codes (and 400
 /// responses with neither) fall back to [`AtlassianError::ApiRequestFailed`].
 fn jira_write_error(status: u16, body: String) -> anyhow::Error {
     if status == 400 {
@@ -434,6 +435,7 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
                 .errors
                 .get("reporter")
                 .filter(|message| message.to_ascii_lowercase().contains("cannot be set"))
+                .filter(|_| parsed.errors.len() == 1)
             {
                 return AtlassianError::JiraReporterRefused {
                     original_message: message.clone(),
@@ -2641,15 +2643,22 @@ mod tests {
 
     #[test]
     fn other_reporter_errors_are_not_called_a_permission_refusal() {
-        let body = r#"{"errorMessages":[],"errors":{"reporter":"Specify a valid value"}}"#;
-        let err = jira_write_error(400, body.to_string());
-        assert!(
-            matches!(
-                err.downcast_ref::<AtlassianError>(),
-                Some(AtlassianError::ApiRequestFailed { status: 400, .. })
-            ),
-            "{err:?}"
-        );
+        // Another reporter error, and a refusal beside another field's error,
+        // which the whole body then shows.
+        for body in [
+            r#"{"errorMessages":[],"errors":{"reporter":"Specify a valid value"}}"#,
+            r#"{"errorMessages":[],"errors":{"reporter":"Field 'reporter' cannot be set.",
+                "duedate":"Error parsing date string"}}"#,
+        ] {
+            let err = jira_write_error(400, body.to_string());
+            assert!(
+                matches!(
+                    err.downcast_ref::<AtlassianError>(),
+                    Some(AtlassianError::ApiRequestFailed { status: 400, .. })
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[tokio::test]

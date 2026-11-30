@@ -148,7 +148,10 @@ pub struct ResolvedJiraCreate {
 impl ResolvedJiraCreate {
     /// Whether the create has to read the site before it can be sent.
     pub fn needs_lookup(&self) -> bool {
-        self.has_custom_values() || self.assignee.is_some() || self.priority.is_some()
+        self.has_custom_values()
+            || self.assignee.is_some()
+            || self.priority.is_some()
+            || self.reporter_account_id.is_some()
     }
 
     /// Whether the document has a body, which is the description.
@@ -177,7 +180,6 @@ impl ResolvedJiraCreate {
     /// Whether any value has to be checked against the create screen.
     fn has_custom_values(&self) -> bool {
         self.parent.is_some()
-            || self.reporter_account_id.is_some()
             || !self.custom_scalars.is_empty()
             || !self.custom_sections.is_empty()
             || !self.set_fields.is_empty()
@@ -485,8 +487,16 @@ pub async fn plan_create_fields(
     client: &AtlassianClient,
     create: &ResolvedJiraCreate,
 ) -> Result<CreateFields> {
+    // The reporter alone does not make the screen required: a create that
+    // worked without reading it still does, without the reporter.
+    let mut unread = None;
     let screen = if create.has_custom_values() {
         Some(read_create_screen(client, &create.project, &create.issue_type).await?)
+    } else if create.reporter_account_id.is_some() {
+        read_create_screen(client, &create.project, &create.issue_type)
+            .await
+            .map_err(|err| unread = Some(err))
+            .ok()
     } else {
         None
     };
@@ -570,10 +580,15 @@ pub async fn plan_create_fields(
                 serde_json::json!({ "accountId": id }),
             );
         } else {
+            let why = match &unread {
+                Some(err) => format!("could not be read ({err:#})"),
+                None => "does not have the Reporter field (setting the reporter needs the Modify \
+                         Reporter permission)"
+                    .to_string(),
+            };
             plan.warnings.push(format!(
-                "`reporter_account_id` is not set, as the create screen of {} {} does not have \
-                 the Reporter field (setting the reporter needs the Modify Reporter \
-                 permission); Jira gives the new issue its default reporter",
+                "`reporter_account_id` is not set, as the create screen of {} {} {why}; Jira \
+                 gives the new issue its default reporter",
                 create.project, create.issue_type
             ));
         }
@@ -1762,6 +1777,20 @@ mod tests {
     }
 
     #[test]
+    fn jira_create_treats_emptied_values_as_absent() {
+        let r = resolve(
+            "priority:\nassignee: ''\nstatus:\nlabels:\ncustom_fields:\nissue_type:\nkey:\n",
+        )
+        .unwrap();
+        assert_eq!(r.priority, None);
+        assert_eq!(r.assignee, None);
+        assert_eq!(r.issue_type, "Task");
+        assert!(r.labels.is_empty());
+        assert!(!r.needs_lookup());
+        assert!(r.warnings().is_empty());
+    }
+
+    #[test]
     fn jira_create_rejects_unknown_frontmatter() {
         let error = resolve("due_date: 2026-01-01\nissuetype: Bug\n")
             .unwrap_err()
@@ -1928,6 +1957,38 @@ mod tests {
               the Reporter field (setting the reporter needs the Modify Reporter permission); \
               Jira gives the new issue its default reporter"]
         );
+    }
+
+    #[tokio::test]
+    async fn plan_skips_the_reporter_when_the_create_screen_cannot_be_read() {
+        // A create that needs nothing else from the screen still goes ahead.
+        let server = wiremock::MockServer::start().await;
+        let create = resolve(&format!("reporter_account_id: {BOB_ID}\n")).unwrap();
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].starts_with(
+                "`reporter_account_id` is not set, as the create screen of PROJ Task could not \
+                 be read ("
+            ),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings[0].ends_with("; Jira gives the new issue its default reporter"),
+            "{:?}",
+            plan.warnings
+        );
+
+        // When another value needs the screen, failing to read it still fails.
+        let create = resolve(&format!(
+            "reporter_account_id: {BOB_ID}\ncustom_fields:\n  Due date: 2026-01-01\n"
+        ))
+        .unwrap();
+        plan_create_fields(&client(&server), &create)
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
