@@ -218,16 +218,17 @@ have one of the forms Atlassian accounts use: a number, a colon and a UUID
 customer's ID. Anything else, such as a display name or an email address, is
 refused with that description. The check covers `--assignee` and `--reporter`,
 a document's account IDs and user fields, `--set-field` and `jira bulk edit`,
-the watcher commands, filter shares (`user:ID`, `--user`) and `filter list
---owner`, `jira user get` and `jira user assignable --account-id`, Confluence's
-`watcher`, `restriction` and `user get` (`--account-id`), and the MCP tools
-that take the same values. Only `--assignee` (MCP: `assignee`) also takes `-1`,
+the watcher commands, `jira notify --user`, filter shares (`user:ID`,
+`--user`) and `filter list --owner`, `jira user get` and
+`jira user assignable --account-id`, Confluence's `watcher`, `restriction`
+and `user get` (`--account-id`), and the MCP tools that take the same values. Only `--assignee` (MCP: `assignee`) also takes `-1`,
 and `""` clears `--assignee` and `--reporter`. A user lookup (`user get`) does
 not fail: each value that is not an account ID gets a record with an `error`,
 and the others are looked up. With a personal access token (Server or Data
-Center), where users have no account IDs, the watcher, filter-share, user and
-Confluence commands are refused for that reason before the check; `jira write`,
-which is refused there anyway, checks `--assignee` and `--reporter` first.
+Center), where users have no account IDs, the watcher, filter-share, user,
+`notify --user` and Confluence commands are refused for that reason before the
+check; `jira write`, which is refused there anyway, checks `--assignee` and
+`--reporter` first.
 
 #### `--set-field`
 
