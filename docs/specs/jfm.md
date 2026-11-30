@@ -692,9 +692,10 @@ observed on Confluence Cloud (for a bare fragment, see below):
   (`mailto:`);
 - any of those schemes but the four below followed by anything but a letter
   or a number (of any script) or `/` (rust-works/jiraiya#303). So
-  `tel:5551234567`, `tel:1/x`, `tel:/+1` and `mailto:é1` are kept, while
-  `tel:+15551234567`, `tel:(555)1234`, `tel:%2B1`, `tel: 1` and
-  `mailto:+1@example.com` become `#`;
+  `tel:5551234567`, `tel:1/x`, `tel:/+1`, `mailto:é1` and `ssh://+h/x` are
+  kept, while `tel:+15551234567`, `tel:(555)1234`, `tel:%2B1`, `tel: 1`,
+  `mailto:+1@example.com` and `mailto:?subject=Hello` become `#`. Percent-encoding
+  the character does not help, since `%` is not kept there either;
 - an `http`, `https`, `ftp` or `ftps` URL without `//` and a host, or whose
   host is an IP address in brackets (`http://[::1]/`) or starts with anything
   but a letter or a number (of any script) or `/` (`http://-/`,
