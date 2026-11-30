@@ -406,14 +406,34 @@ ADF v1.
 | `breakout`        | Trailing block attr: `{breakout=wide breakoutWidth=N}`  |
 | `border`          | On media/table cells: `border-color=#hex border-size=N` |
 
-> **Inline `code` in headings.** ADF's `heading` content model forbids the
-> `code` mark (a heading styles its own text, and Atlassian renders no
-> inline-code styling on headings). A heading authored with backticks —
-> e.g. `` ### `GET /api/services/example` `` — has its `code` mark stripped
-> during JFM→ADF conversion, keeping the text as plain, and a warning is
-> emitted naming the heading. The conversion is intentionally lossy in the
-> safe direction: without stripping, the document would be rejected by the
-> mark validator at write time (issue #1005).
+> **Inline `code` in headings.** Heading text takes the same marks as
+> paragraph text, `code` included: `` ### `GET /api/services/example` `` is a
+> heading whose text `GET /api/services/example` carries the `code` mark, and
+> it is read back the same way. Confluence and Jira both store it. The mark
+> combination rules below apply as in a paragraph, so `` # **a `x` b** `` is
+> bold `a `, monospace `x` and bold ` b`.
+
+> **Marks on inline nodes other than text.** Each inline node takes only its
+> own marks, wherever it is:
+>
+> | Inline node                                                                    | Marks it takes                                 |
+> |--------------------------------------------------------------------------------|------------------------------------------------|
+> | `text`                                                                         | those of its parent (none in a `codeBlock`)    |
+> | `inlineExtension`                                                              | `annotation`, `dataConsumer`, `fragment`       |
+> | `mediaInline`                                                                  | `annotation`, `border`, `dataConsumer`, `link` |
+> | `date`, `emoji`, `hardBreak`, `inlineCard`, `mention`, `placeholder`, `status` | `annotation`                                   |
+>
+> `annotation` (an inline comment) is accepted on all of them because
+> Confluence accepts it, although the ADF schema lists it only for text and
+> `mediaInline`, and Jira refuses it on the rest.
+> Emphasis, strikethrough, links and spans around such a node leave their
+> mark off it: in `**a :mention[X]{id=abc} b**` the text is bold and the
+> mention is not, and a hard break inside bold text carries no mark.
+> Confluence drops these marks when it saves the page and Jira refuses the
+> whole document, so nothing that would be stored is lost. A node read as
+> `:adf-unsupported[]` keeps its own marks unchanged; one that carries a mark
+> it does not take fails validation (`'strong' mark is not permitted on
+> 'mention'`).
 
 > **Repeated marks.** Emphasis inside emphasis of the same kind adds nothing:
 > `_*text*_` is italic and `**__text__**` bold, each carrying its mark once.
@@ -439,7 +459,7 @@ ADF v1.
 > bold ` baz`, and the code font dominates inside the bold sentence exactly
 > as it would have with the (illegal) combined marks. A `link` on the code
 > run is kept (`code`+`link` is legal). The transform is conversion-time
-> only and silent — unlike the heading strip above, nothing is lost.
+> only and silent: nothing is lost.
 >
 > Explicit span-syntax combinations — `` [`text`]{underline} ``,
 > `` :span[`text`]{color=#rrggbb} ``, etc. — are *not* rewritten: the
@@ -689,9 +709,11 @@ As of `SCHEMA_VERSION 57.6.19-2026-10-01`, the validator covers:
 - Per-term quantifiers and content-term sequences (e.g. empty `bulletList`,
   two-`media` `mediaSingle`, or a `layoutSection` with no columns are all
   reported as `AdfSchemaViolation::Arity`).
-- Per-context mark allow-lists (which marks may apply to which nodes — e.g.
-  `code` is rejected on `heading`) and per-mark attribute schemas, reported as
-  `AdfSchemaViolation::DisallowedMark` / `InvalidMarkAttr`.
+- Mark allow-lists (which marks may apply to which nodes — e.g. no mark on
+  `codeBlock` text, and only `annotation` on a `mention`) and per-mark
+  attribute schemas, reported as `AdfSchemaViolation::DisallowedMark` /
+  `InvalidMarkAttr`. Text is checked against its parent's list; every other
+  node against its own.
 - Node attribute-value schemas (allowed values for `panel.panelType`,
   `status.color`, `heading.level`, etc.), reported as
   `AdfSchemaViolation::MissingAttr` / `InvalidAttr`.
