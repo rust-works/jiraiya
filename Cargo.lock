@@ -1085,6 +1085,7 @@ dependencies = [
  "jiff",
  "mime_guess",
  "nix",
+ "percent-encoding",
  "rand",
  "regex",
  "reqwest",
