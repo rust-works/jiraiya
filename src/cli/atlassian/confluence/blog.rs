@@ -1,7 +1,7 @@
 //! CLI commands for Confluence blog posts.
 //!
 //! A blog post is read and written like a page, from the blogposts
-//! collection, so `read`, `write`, `create` and `delete` run the page
+//! collection, so `read`, `edit`, `write`, `create` and `delete` run the page
 //! commands' code for [`ConfluenceContentType::BlogPost`]. They have their own
 //! argument structs so that their help speaks of blog posts and offers no
 //! page-only flags.
@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
-use crate::cli::atlassian::helpers::{create_client, run_read};
+use crate::cli::atlassian::helpers::{create_client, render_content_item, run_edit, run_read};
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
@@ -37,6 +37,11 @@ pub enum BlogSubcommands {
     /// cannot be written to a page by mistake. Preserve the `localId`
     /// attributes when editing: they anchor inline comments.
     Read(ReadCommand),
+    /// Interactive fetch-edit-push cycle for a blog post.
+    ///
+    /// Opens the blog post's document in `$EDITOR` and writes it back as `blog
+    /// write` would, after asking.
+    Edit(EditBlogCommand),
     /// Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool).
     ///
     /// This fully replaces the body. Keep the `localId` attributes that `blog
@@ -54,6 +59,7 @@ impl BlogCommand {
         match self.command {
             BlogSubcommands::List(cmd) => cmd.execute().await,
             BlogSubcommands::Read(cmd) => cmd.execute().await,
+            BlogSubcommands::Edit(cmd) => cmd.execute().await,
             BlogSubcommands::Write(cmd) => {
                 WriteCommand::from(cmd)
                     .execute_as(ConfluenceContentType::BlogPost)
@@ -206,17 +212,64 @@ pub struct ReadCommand {
     /// Output format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// Read a specific historical version instead of the current head
+    /// (e.g. `--version 3`). Confluence stores each version as an immutable
+    /// snapshot; omit for the latest. `confluence history --blog` lists them.
+    #[arg(long)]
+    pub version: Option<u32>,
 }
 
 impl ReadCommand {
     /// Fetches the blog post and outputs it.
     pub async fn execute(self) -> Result<()> {
         let (client, instance_url) = create_client()?;
+        run_read_blog_post(&ConfluenceApi::new(client), &self, &instance_url).await
+    }
+}
+
+/// Fetches the blog post `cmd` names, at its version if it names one, and
+/// outputs it.
+async fn run_read_blog_post(
+    api: &ConfluenceApi,
+    cmd: &ReadCommand,
+    instance_url: &str,
+) -> Result<()> {
+    let out_file = cmd.out_file.as_deref();
+    match cmd.version {
+        Some(version) => {
+            let item = api
+                .get_content_at_version(ConfluenceContentType::BlogPost, &cmd.id, version)
+                .await?;
+            render_content_item(&item, out_file, &cmd.format, instance_url)
+        }
+        None => {
+            run_read(
+                &cmd.id,
+                out_file,
+                &cmd.format,
+                &api.content(ConfluenceContentType::BlogPost),
+                instance_url,
+            )
+            .await
+        }
+    }
+}
+
+/// Interactive fetch-edit-push cycle for a Confluence blog post.
+#[derive(Parser)]
+pub struct EditBlogCommand {
+    /// Confluence blog post ID (e.g., 12345678).
+    pub id: String,
+}
+
+impl EditBlogCommand {
+    /// Fetches the blog post, opens it in the editor, and pushes changes.
+    pub async fn execute(self) -> Result<()> {
+        let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_read(
+        run_edit(
             &self.id,
-            self.out_file.as_deref(),
-            &self.format,
             &api.content(ConfluenceContentType::BlogPost),
             &instance_url,
         )
@@ -514,6 +567,59 @@ mod tests {
         assert!(written.contains("Hello"), "{written}");
     }
 
+    #[tokio::test]
+    async fn read_with_a_version_reads_that_version_of_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("version", "1"))
+            .and(wiremock::matchers::query_param(
+                "body-format",
+                "atlas_doc_format",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "historical",
+                    "spaceId": "98765", "version": {"number": 1},
+                    "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"First draft\"}]}]}"}}
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("post-v1.md");
+        let cmd = ReadCommand {
+            id: "777".to_string(),
+            out_file: Some(out.to_str().unwrap().to_string()),
+            format: ContentFormat::Jfm,
+            version: Some(1),
+        };
+        run_read_blog_post(&api, &cmd, &server.uri()).await.unwrap();
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(written.contains("content_type: blogpost"), "{written}");
+        assert!(written.contains("version: 1"), "{written}");
+        assert!(written.contains("First draft"), "{written}");
+    }
+
+    #[test]
+    fn read_and_edit_parse_their_arguments() {
+        let read = ReadCommand::try_parse_from(["read", "777", "--version", "3"]).unwrap();
+        assert_eq!(read.version, Some(3));
+        let edit = EditBlogCommand::try_parse_from(["edit", "777"]).unwrap();
+        assert_eq!(edit.id, "777");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn list_and_read_run_through_execute() {
         let (server, _api) = mock_site().await;
@@ -551,6 +657,7 @@ mod tests {
                 id: "777".to_string(),
                 out_file: Some(out.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
+                version: None,
             }),
         }
         .execute()
@@ -651,6 +758,10 @@ mod tests {
                 id: "777".to_string(),
                 out_file: None,
                 format: ContentFormat::Jfm,
+                version: Some(1),
+            }),
+            BlogSubcommands::Edit(EditBlogCommand {
+                id: "777".to_string(),
             }),
             BlogSubcommands::Delete(DeleteBlogCommand {
                 id: "777".to_string(),

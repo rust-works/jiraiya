@@ -120,7 +120,7 @@ Commands:
   attachment   Manages attachments on Confluence pages
   download     Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
-  history      Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
+  history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
   compare      Compares two versions of a Confluence page (structural diff)
   user         Confluence user operations
   group        Confluence group operations
@@ -259,6 +259,7 @@ Usage: blog <COMMAND>
 Commands:
   list    Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
   read    Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
+  edit    Interactive fetch-edit-push cycle for a blog post
   write   Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
   create  Creates a new blog post (mirrors the `confluence_blog_create` MCP tool)
   delete  Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool)
@@ -308,6 +309,21 @@ Options:
 
 ================================================================================
 
+jiraiya confluence blog edit - Interactive fetch-edit-push cycle for a blog post
+
+Interactive fetch-edit-push cycle for a blog post
+
+Usage: edit <ID>
+
+Arguments:
+  <ID>  Confluence blog post ID (e.g., 12345678)
+
+Options:
+  -h, --help  Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence blog list - Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
 
 Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
@@ -336,9 +352,10 @@ Arguments:
   <ID>  Confluence blog post ID (e.g., 12345678)
 
 Options:
-      --out-file <PATH>  Output file (writes to stdout if omitted)
-      --format <FORMAT>  Output format [default: jfm] [possible values: jfm, adf]
-  -h, --help             Print help (see more with '--help')
+      --out-file <PATH>    Output file (writes to stdout if omitted)
+      --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
+      --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest. `confluence history --blog` lists them
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================
@@ -794,16 +811,17 @@ Options:
 
 ================================================================================
 
-jiraiya confluence history - Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
+jiraiya confluence history - Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
 
-Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
+Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
 
 Usage: history [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID
+  <ID>  Confluence page ID, or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
       --since <SINCE>    Filter to versions at or after this point. Accepts a numeric version number (e.g. `5`) or an ISO 8601 date or timestamp (e.g. `2026-01-01T00:00:00Z`). Without an offset it is UTC; a date alone is its midnight
       --limit <LIMIT>    Maximum number of versions to return. `0` means unlimited [default: 20]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]

@@ -1441,6 +1441,16 @@ pub enum ConfluenceContentType {
 }
 
 impl ConfluenceContentType {
+    /// The type an ID names: a blog post's when `blog` (the `--blog` flag, or
+    /// the MCP `blog` parameter) is set, a page's otherwise.
+    pub fn from_blog_flag(blog: bool) -> Self {
+        if blog {
+            Self::BlogPost
+        } else {
+            Self::Page
+        }
+    }
+
     /// The v2 collection that serves this type (`pages` or `blogposts`).
     pub fn collection(self) -> &'static str {
         match self {
@@ -1479,6 +1489,15 @@ impl ConfluenceContentType {
         match self {
             Self::Page => "draft",
             Self::BlogPost => "draft blog post",
+        }
+    }
+
+    /// The error context of a response from this type's collection that
+    /// cannot be parsed.
+    pub(crate) fn parse_failure(self) -> &'static str {
+        match self {
+            Self::Page => "Failed to parse Confluence page response",
+            Self::BlogPost => "Failed to parse Confluence blog post response",
         }
     }
 

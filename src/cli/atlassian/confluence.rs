@@ -86,7 +86,7 @@ pub enum ConfluenceSubcommands {
     Download(download::DownloadCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).
     Children(children::ChildrenCommand),
-    /// Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool).
+    /// Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool).
     History(history::HistoryCommand),
     /// Compares two versions of a Confluence page (structural diff).
     Compare(compare::CompareCommandGroup),
@@ -451,6 +451,7 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::History(history::HistoryCommand {
                 id: "12345".to_string(),
+                blog: false,
                 since: None,
                 limit: 20,
                 output: OutputFormat::Table,
@@ -479,6 +480,7 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::History(history::HistoryCommand {
                 id: "12345".to_string(),
+                blog: false,
                 since: None,
                 limit: 20,
                 output: OutputFormat::Table,

@@ -457,10 +457,7 @@ impl ConfluenceApi {
 
         let page: ConfluencePageResponse = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
-            match content_type {
-                ConfluenceContentType::Page => "Failed to parse Confluence page response",
-                ConfluenceContentType::BlogPost => "Failed to parse Confluence blog post response",
-            },
+            content_type.parse_failure(),
         )
         .await?;
 
@@ -3051,17 +3048,27 @@ impl ConfluenceApi {
     /// Cheaper than [`AtlassianApi::get_content`] because it skips the body
     /// and the space-key lookup.
     pub async fn get_page_metadata(&self, page_id: &str) -> Result<PageMetadata> {
-        let url = self.page_url(page_id)?;
+        self.get_metadata_of(ConfluenceContentType::Page, page_id)
+            .await
+    }
+
+    /// [`Self::get_page_metadata`] for a page or blog post.
+    pub async fn get_metadata_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<PageMetadata> {
+        let url = self.content_v2_url(content_type, id)?;
 
         let response = self
             .client
             .get_json(&url)
             .await
-            .context("Failed to fetch Confluence page metadata")?;
+            .with_context(|| format!("Failed to fetch Confluence {content_type} metadata"))?;
 
         let page: ConfluencePageResponse = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence page response",
+            content_type.parse_failure(),
         )
         .await?;
 
@@ -3088,20 +3095,35 @@ impl ConfluenceApi {
         since: Option<&SinceFilter>,
         limit: u32,
     ) -> Result<(Vec<PageVersion>, bool)> {
+        self.list_versions_of(ConfluenceContentType::Page, page_id, since, limit)
+            .await
+    }
+
+    /// [`Self::list_page_versions`] for a page or blog post.
+    pub async fn list_versions_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        since: Option<&SinceFilter>,
+        limit: u32,
+    ) -> Result<(Vec<PageVersion>, bool)> {
         // Page size: cap at 100 per the v2 API; otherwise size to `limit`.
         let page_size = if limit == 0 { 100 } else { limit.min(100) };
-        let mut url = format!("{}/versions?limit={}", self.page_url(page_id)?, page_size);
+        let mut url = format!(
+            "{}/versions?limit={}",
+            self.content_v2_url(content_type, id)?,
+            page_size
+        );
 
         let mut collected: Vec<PageVersion> = Vec::new();
         let mut visited = HashSet::new();
 
         // A response may be empty and still link onwards.
         loop {
-            let response = self
-                .client
-                .get_json(&url)
-                .await
-                .context("Failed to fetch Confluence page versions")?;
+            let response =
+                self.client.get_json(&url).await.with_context(|| {
+                    format!("Failed to fetch Confluence {content_type} versions")
+                })?;
 
             let resp: ConfluenceVersionsResponse = AtlassianClient::parse_json(
                 AtlassianClient::ensure_success(response).await?,
@@ -3144,7 +3166,8 @@ impl ConfluenceApi {
             url = confluence_next_url(self.client.instance_url(), &next_path);
             if !visited.insert(url.clone()) {
                 anyhow::bail!(
-                    "Incomplete listing of page versions: Confluence repeated a next-page link"
+                    "Incomplete listing of {content_type} versions: Confluence repeated a \
+                     next-page link"
                 );
             }
         }
@@ -3556,9 +3579,20 @@ impl ConfluenceApi {
     /// version-comparison tooling to fetch each side of the diff
     /// independently — Confluence stores versions as immutable snapshots.
     pub async fn get_page_at_version(&self, id: &str, version: u32) -> Result<ContentItem> {
+        self.get_content_at_version(ConfluenceContentType::Page, id, version)
+            .await
+    }
+
+    /// [`Self::get_page_at_version`] for a page or blog post.
+    pub async fn get_content_at_version(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        version: u32,
+    ) -> Result<ContentItem> {
         let url = format!(
             "{}?body-format=atlas_doc_format&version={}",
-            self.page_url(id)?,
+            self.content_v2_url(content_type, id)?,
             version
         );
 
@@ -3566,19 +3600,20 @@ impl ConfluenceApi {
             .client
             .get_json(&url)
             .await
-            .context("Failed to fetch Confluence page version")?;
+            .with_context(|| format!("Failed to fetch Confluence {content_type} version"))?;
 
         let page: ConfluencePageResponse = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence page response",
+            content_type.parse_failure(),
         )
         .await?;
 
         debug!(
-            page_id = page.id,
+            id = page.id,
             version,
             title = page.title,
-            "Fetched Confluence page at specific version"
+            content_type = content_type.as_str(),
+            "Fetched Confluence content at specific version"
         );
 
         let body_adf = if let Some(body) = &page.body {
@@ -3601,7 +3636,7 @@ impl ConfluenceApi {
             title: page.title,
             body_adf,
             metadata: ContentMetadata::Confluence {
-                content_type: ConfluenceContentType::Page,
+                content_type,
                 space_key,
                 status: Some(page.status),
                 version: page.version.map(|v| v.number),

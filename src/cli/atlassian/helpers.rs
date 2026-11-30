@@ -533,8 +533,13 @@ async fn run_edit_with(
     println!("Fetching {id}...");
     let item = api.get_content(id).await?;
     // Refuse a page that cannot be written before any work is put into it.
-    if let ContentMetadata::Confluence { status, .. } = &item.metadata {
-        PageStatus::of_page(id, status.as_deref())?;
+    if let ContentMetadata::Confluence {
+        content_type,
+        status,
+        ..
+    } = &item.metadata
+    {
+        PageStatus::of_content(*content_type, id, status.as_deref())?;
     }
 
     // 2. Convert to JFM document
@@ -1817,6 +1822,43 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("is trashed"), "{err}");
         assert!(!api.was_update_called());
+    }
+
+    /// The mock page, as a blog post.
+    fn mock_blog_post(status: &str) -> MockApi {
+        let mut api = MockApi::confluence_page(None);
+        if let ContentMetadata::Confluence {
+            content_type,
+            status: current,
+            ..
+        } = &mut api.content.metadata
+        {
+            *content_type = crate::atlassian::confluence_types::ConfluenceContentType::BlogPost;
+            *current = Some(status.to_string());
+        }
+        api
+    }
+
+    #[tokio::test]
+    async fn blog_edit_refuses_a_trashed_blog_post_by_name() {
+        let api = mock_blog_post("trashed");
+        let err = run_edit("12345", &api, "https://example.atlassian.net")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Blog post 12345 is trashed"),
+            "{err}"
+        );
+        assert!(!api.was_update_called());
+    }
+
+    #[tokio::test]
+    async fn blog_edit_writes_the_blog_posts_document_back() {
+        let api = mock_blog_post("current");
+        let (result, _) =
+            drive_page_edit(&api, "e\na\n", &[("title: Test Page", "title: Renamed")]).await;
+        result.unwrap();
+        assert!(api.was_update_called());
     }
 
     /// Drives `confluence edit` of the mock page: the menu is answered with
