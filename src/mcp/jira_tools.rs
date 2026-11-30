@@ -34,7 +34,8 @@ use crate::atlassian::jira_label::{
 };
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::jira_types::{
-    JiraVisibilityChange, WorklogEstimate, WorklogEstimateMode, WorklogWrite, WorklogWriteOptions,
+    JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
+    WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
@@ -1680,7 +1681,28 @@ pub(crate) async fn worklog_add_yaml(
         .add_worklog(key, time_spent, started, comment.as_ref(), options)
         .await?;
     check_worklog_added(key, &created, options.visibility.as_ref())?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    worklog_report_yaml(&created)
+}
+
+/// A worklog add's or update's answer: `status: ok` and the worklog as Jira
+/// returned it, so the caller has its ID, time spent and restriction without
+/// listing the issue's worklogs.
+#[derive(Serialize)]
+struct WorklogReport<'a> {
+    /// Always `"ok"`, a stable marker for callers.
+    status: &'static str,
+    /// The worklog's fields, alongside `status`.
+    #[serde(flatten)]
+    worklog: &'a JiraWorklog,
+}
+
+/// Renders [`WorklogReport`] for `worklog`.
+fn worklog_report_yaml(worklog: &JiraWorklog) -> Result<String> {
+    serde_norway::to_string(&WorklogReport {
+        status: "ok",
+        worklog,
+    })
+    .context("Failed to serialize worklog as YAML")
 }
 
 pub(crate) async fn worklog_update_yaml(
@@ -1714,7 +1736,7 @@ pub(crate) async fn worklog_update_yaml(
         )
         .await?;
     check_worklog_edited(key, &updated, options.visibility.as_ref())?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    worklog_report_yaml(&updated)
 }
 
 pub(crate) async fn worklog_delete_yaml(
@@ -3410,8 +3432,11 @@ impl JiraiyaServer {
                        `new` with `new_estimate`, `manual` with `reduce_by`). \
                        `notify_users: false` skips the watcher email. `visibility` ({type: \
                        role|group, value: NAME} or {type: group, identifier: GROUP_ID}) \
-                       restricts the worklog. Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira worklog add`.",
+                       restricts the worklog. Returns YAML `status: ok` with the new worklog \
+                       as Jira returned it: its `id` (which `jira_worklog_update` takes), \
+                       `time_spent`, `started`, and the `visibility` Jira applied (absent when \
+                       unrestricted); fails if Jira did not apply the `visibility` asked for. \
+                       Mirrors `jiraiya jira worklog add`.",
         annotations(
             title = "Add Jira worklog",
             read_only_hint = false,
@@ -3454,8 +3479,11 @@ impl JiraiyaServer {
                        `adjust_estimate: new` with `new_estimate`; omitted \
                        fields keep their current value. `adjust_estimate` (`auto` by default, \
                        `leave`, or `new`) sets how the remaining estimate changes, and \
-                       `notify_users: false` skips the watcher email. Returns YAML `{status: \
-                       ok}`. Mirrors `jiraiya jira worklog edit`.",
+                       `notify_users: false` skips the watcher email. Returns YAML `status: ok` \
+                       with the updated worklog as Jira returned it (`id`, `time_spent`, \
+                       `started`, `comment`, and `visibility` when restricted); fails if Jira \
+                       did not apply the restriction change asked for. Mirrors `jiraiya jira \
+                       worklog edit`.",
         annotations(
             title = "Update Jira worklog",
             read_only_hint = false,
@@ -6391,27 +6419,53 @@ mod tests {
         assert!(err.to_string().contains("500"));
     }
 
+    /// The answer carries the new worklog's ID, time spent and the
+    /// restriction Jira applied, next to `status: ok` (#318).
     #[tokio::test]
-    async fn worklog_add_yaml_returns_status_ok() {
+    async fn worklog_add_yaml_returns_the_new_worklog() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/worklog"))
             .and(header("content-type", "application/json"))
-            .respond_with(crate::test_support::worklog_reply(201, None))
+            .and(body_json(serde_json::json!({
+                "timeSpent": "2h",
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(crate::test_support::worklog_reply(
+                201,
+                Some(serde_json::json!({
+                    "type": "role",
+                    "value": "Administrators",
+                    "identifier": "Administrators"
+                })),
+            ))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = worklog_add_yaml(
-            &client,
-            "PROJ-1",
-            "1h",
-            None,
-            Some("did stuff"),
-            &WorklogWriteOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(yaml.contains("ok"));
+        let options = WorklogWriteOptions {
+            visibility: Some(JiraVisibilityChange::Restrict(JiraVisibility {
+                ty: JiraVisibilityType::Role,
+                target: JiraVisibilityTarget::Name("Administrators".to_string()),
+            })),
+            ..WorklogWriteOptions::default()
+        };
+        let yaml = worklog_add_yaml(&client, "PROJ-1", "2h", None, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "status: ok\n\
+             id: '10010'\n\
+             author: Alice\n\
+             time_spent: 2h\n\
+             time_spent_seconds: 7200\n\
+             started: 2026-04-16T09:00:00.000+0000\n\
+             visibility:\n  \
+               type: role\n  \
+               value: Administrators\n  \
+               identifier: Administrators\n"
+        );
     }
 
     #[tokio::test]
@@ -6436,21 +6490,22 @@ mod tests {
         assert!(err.to_string().contains("400"));
     }
 
+    /// The answer carries the updated worklog as Jira returned it (#318).
     #[tokio::test]
-    async fn worklog_update_yaml_returns_status_ok() {
+    async fn worklog_update_yaml_returns_the_updated_worklog() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
-            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "100"})),
-            )
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/10010"))
+            .and(body_json(serde_json::json!({"timeSpent": "2h"})))
+            .respond_with(crate::test_support::worklog_reply(200, None))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
         let yaml = worklog_update_yaml(
             &client,
             "PROJ-1",
-            "100",
+            "10010",
             Some("2h"),
             None,
             None,
@@ -6458,7 +6513,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(
+            yaml,
+            "status: ok\n\
+             id: '10010'\n\
+             author: Alice\n\
+             time_spent: 2h\n\
+             time_spent_seconds: 7200\n\
+             started: 2026-04-16T09:00:00.000+0000\n"
+        );
     }
 
     /// A JFM worklog comment and the ADF it is sent as.
