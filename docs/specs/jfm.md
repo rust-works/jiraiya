@@ -208,7 +208,9 @@ an error.
 
 Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
 `assignee`, `reporter` and `fields` parameters) take precedence over the
-document, with a warning. A dry run lists the field changes and warnings. When
+document, with a warning. The description is the exception: the body already
+supplies it, so a `--set-field` value for it, or a `description` in `fields`
+alongside `content`, is rejected. A dry run lists the field changes and warnings. When
 the CLI has no credentials, `jira write --dry-run` only validates the document
 and prints its values. Without a document, `jira write --set-field ... --dry-run`
 checks each value against the issue's edit screen and shows what would be sent;
