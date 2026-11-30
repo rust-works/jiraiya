@@ -350,11 +350,10 @@ fn scalar_to_api_value(
         ("issuelink", _) => match value {
             serde_norway::Value::String(s) => match flow_collection(s) {
                 // A pre-shaped payload written as text.
-                Some(mapping) if mapping.is_mapping() => yaml_to_json(&mapping),
+                Some(serde_norway::Value::Mapping(mapping)) => issue_reference(&mapping, field),
                 _ => Ok(serde_json::json!({ "key": s })),
             },
-            // Pre-shaped payloads ({"key": ...} / {"id": ...}) pass through.
-            serde_norway::Value::Mapping(_) => yaml_to_json(value),
+            serde_norway::Value::Mapping(mapping) => issue_reference(mapping, field),
             _ => Err(anyhow!(
                 "expected an issue key string (e.g. 'PROJ-123') for issue-link field '{}'",
                 field.name
@@ -369,6 +368,34 @@ fn scalar_to_api_value(
         ("string" | "date" | "datetime", _) => yaml_to_json(value),
         (other, _) => Err(anyhow!(
             "Unsupported field type '{other}' for '{}'; custom field writes currently support option, textfield, number, date, issue-link, and arrays of options, strings/labels, components, or versions",
+            field.name
+        )),
+    }
+}
+
+/// The payload for an issue-link field given as a mapping: `{key: ...}`, or
+/// `{id: ...}` alone.
+///
+/// A mapping that has a `key` is sent as that key alone, whatever else it
+/// holds: the whole issue object an older read wrote carries an `id` too,
+/// which would still name the old issue after the key was edited (issue #142).
+fn issue_reference(
+    mapping: &serde_norway::Mapping,
+    field: &EditMetaField,
+) -> Result<serde_json::Value> {
+    let text = |name: &str| match mapping.get(name) {
+        Some(serde_norway::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(serde_norway::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    if let Some(key) = text("key") {
+        return Ok(serde_json::json!({ "key": key }));
+    }
+    match text("id") {
+        Some(id) if mapping.len() == 1 => Ok(serde_json::json!({ "id": id })),
+        _ => Err(anyhow!(
+            "expected an issue key (e.g. 'PROJ-123'), `{{key: PROJ-123}}` or `{{id: '10001'}}` \
+             for issue-link field '{}'",
             field.name
         )),
     }
@@ -1040,6 +1067,41 @@ mod tests {
             out.get("parent").unwrap(),
             &serde_json::json!({"id": "10042"})
         );
+    }
+
+    #[test]
+    fn scalar_issuelink_field_sends_the_key_of_a_whole_issue_object() {
+        // Issue #142: an older read wrote the whole issue object. Its `id`
+        // still names the old parent after the key is edited, so only the key
+        // is sent.
+        let editmeta = meta(&[("parent", "Parent", "issuelink", None)]);
+        let object = "fields: {summary: Old epic}\nid: '10043'\nkey: PROJ-38\n\
+                      self: https://example.atlassian.net/rest/api/3/issue/10043\n";
+        for value in [
+            serde_norway::from_str(object).unwrap(),
+            serde_norway::Value::String("{id: '10043', key: PROJ-38}".to_string()),
+        ] {
+            let scalars = BTreeMap::from([("Parent".to_string(), value)]);
+            let out = resolve_custom_fields(&scalars, &[], &editmeta).unwrap();
+            assert_eq!(out["parent"], serde_json::json!({"key": "PROJ-38"}));
+        }
+    }
+
+    #[test]
+    fn scalar_issuelink_field_rejects_a_mapping_without_key_or_lone_id() {
+        let editmeta = meta(&[("parent", "Parent", "issuelink", None)]);
+        for yaml in [
+            "summary: Epic",
+            "id: '10043'\nself: https://example.atlassian.net/x",
+        ] {
+            let scalars =
+                BTreeMap::from([("Parent".to_string(), serde_norway::from_str(yaml).unwrap())]);
+            let err = resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("expected an issue key"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

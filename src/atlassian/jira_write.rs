@@ -581,7 +581,7 @@ async fn plan_custom_fields(
         let from = existing
             .first()
             .map_or_else(|| preview_optional(""), preview_raw);
-        plan.set(&id, name, payload, from, render_value(value));
+        plan.set(&id, name, payload, from, preview_document_value(value));
     }
 
     for (section, existing) in sections {
@@ -704,6 +704,9 @@ fn standard_value(issue: &JiraIssue, name: &str) -> Option<serde_json::Value> {
 }
 
 /// Whether a document value is what a read of `raw` would have produced.
+///
+/// The document value is taken as a read would render it, so that an older
+/// document holding a whole issue object compares by its key (issue #142).
 fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
     if is_adf_document(raw) {
         if let Some(markdown) = wanted.as_str() {
@@ -713,10 +716,28 @@ fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
                 .is_some_and(|current| current.trim_matches('\n') == markdown.trim_matches('\n'));
         }
     }
+    let wanted = as_read(wanted);
     match extract_custom_field_scalar(raw) {
-        Some(current) => yaml_equal(wanted, &current),
+        Some(current) => yaml_equal(&wanted, &current),
         None => wanted.is_null() || wanted.as_sequence().is_some_and(Vec::is_empty),
     }
+}
+
+/// A document value as a read renders it: an issue object becomes its key.
+/// Only mappings change; anything else is returned as it is.
+fn as_read(value: &serde_norway::Value) -> serde_norway::Value {
+    if !value.is_mapping() {
+        return value.clone();
+    }
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|json| extract_custom_field_scalar(&json))
+        .unwrap_or_else(|| value.clone())
+}
+
+/// One-line rendering of a document value, as a read would show it.
+fn preview_document_value(value: &serde_norway::Value) -> String {
+    render_value(&as_read(value))
 }
 
 /// YAML equality that does not distinguish `8` from `8.0`.
@@ -1411,6 +1432,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("keep one"), "{err}");
+    }
+
+    /// The `custom_fields:` entry an older `jira read --fields Parent` wrote.
+    fn old_parent_entry(key: &str) -> String {
+        format!(
+            "summary: Old summary\ncustom_fields:\n  Parent:\n    fields:\n      summary: Old epic\n\
+             \x20   id: '10043'\n    key: {key}\n\
+             \x20   self: https://example.atlassian.net/rest/api/3/issue/10043\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn an_edited_key_in_an_old_parent_entry_is_sent_and_shown_as_the_key() {
+        // Issue #142: the whole object used to be sent, and Jira took its
+        // stale `id`.
+        let server = MockServer::start().await;
+        mount_parent_editmeta(&server).await;
+        let doc = document(&old_parent_entry("PROJ-38"), "Body\n");
+        let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-38"}})
+        );
+        assert_eq!(
+            plan.changes["parent"].to_string(),
+            r#"Parent: "PROJ-37" -> "PROJ-38""#
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unedited_old_parent_entry_changes_nothing() {
+        let server = MockServer::start().await;
+        let doc = document(&old_parent_entry("PROJ-37"), "Body\n");
+        let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

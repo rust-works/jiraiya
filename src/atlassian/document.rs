@@ -468,6 +468,8 @@ pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
 /// - Option/select objects (`{self, value, id}`) collapse to their
 ///   `value` string.
 /// - User-picker objects collapse to their `displayName`.
+/// - Issue objects (a parent or another issue-link value) collapse to their
+///   `key`, the form a write takes.
 /// - Arrays recurse per element, dropping null/unknown entries.
 /// - Primitives (bool/number/string) pass through unchanged.
 /// - Unknown objects pass through as a structured YAML mapping.
@@ -495,11 +497,30 @@ pub(crate) fn extract_custom_field_scalar(
                 Some(serde_norway::Value::String(v.to_string()))
             } else if let Some(name) = map.get("displayName").and_then(|v| v.as_str()) {
                 Some(serde_norway::Value::String(name.to_string()))
+            } else if let Some(key) = map
+                .get("key")
+                .and_then(|v| v.as_str())
+                .filter(|key| looks_like_issue_key(key))
+            {
+                Some(serde_norway::Value::String(key.to_string()))
             } else {
                 json_to_yaml(value)
             }
         }
     }
+}
+
+/// Whether `key` has the shape of an issue key (`PROJ-123`), as opposed to,
+/// say, a project key.
+fn looks_like_issue_key(key: &str) -> bool {
+    key.rsplit_once('-').is_some_and(|(project, number)| {
+        !project.is_empty()
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && project
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 
 fn json_to_yaml(value: &serde_json::Value) -> Option<serde_norway::Value> {
@@ -1254,6 +1275,35 @@ mod tests {
                 serde_norway::Value::from(42_i64),
             ])
         );
+    }
+
+    #[test]
+    fn extract_scalar_collapses_an_issue_object_to_its_key() {
+        // Issue #142: a parent or issue-link value reads as the key a write
+        // takes, not as the whole issue.
+        let value = serde_json::json!({
+            "id": "10043",
+            "key": "PROJ-37",
+            "self": "https://example.atlassian.net/rest/api/3/issue/10043",
+            "fields": {"summary": "Old epic", "status": {"name": "To Do"}}
+        });
+        assert_eq!(
+            extract_custom_field_scalar(&value),
+            Some(serde_norway::Value::String("PROJ-37".to_string()))
+        );
+        // A project has a key too, but not an issue key.
+        let project = serde_json::json!({"id": "1", "key": "PROJ", "self": "u"});
+        assert!(extract_custom_field_scalar(&project).unwrap().is_mapping());
+    }
+
+    #[test]
+    fn looks_like_issue_key_accepts_only_issue_keys() {
+        for key in ["PROJ-1", "AB2-123", "MY_PROJ-7"] {
+            assert!(looks_like_issue_key(key), "{key}");
+        }
+        for key in ["PROJ", "PROJ-", "-1", "PROJ-1a", "PR OJ-1"] {
+            assert!(!looks_like_issue_key(key), "{key}");
+        }
     }
 
     #[test]
