@@ -109,7 +109,7 @@ Commands:
   read         Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
   write        Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
   edit         Interactive fetch-edit-push cycle for a Confluence page
-  search       Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
+  search       Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool)
   create       Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
   delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
@@ -1023,19 +1023,22 @@ Options:
 
 ================================================================================
 
-jiraiya confluence search - Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
+jiraiya confluence search - Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool)
 
-Searches Confluence pages using CQL (mirrors the `confluence_search` MCP tool)
+Searches Confluence content using CQL (mirrors the `confluence_search` MCP tool)
 
 Usage: search [OPTIONS]
 
 Options:
-      --cql <CQL>        Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'"). Cannot be combined with the filter flags
-      --space <SPACE>    Filter by space key
-      --title <TITLE>    Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; end a word with `*` for a prefix (e.g. `chil*`)
-      --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
-  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
-  -h, --help             Print help (see more with '--help')
+      --cql <CQL>          Raw CQL query string (e.g., "space = ENG AND title ~ 'architecture'"). Cannot be combined with the filter flags
+      --space <SPACE>      Filter by space key
+      --title <TITLE>      Filter by words in the title. Confluence's `title ~` text search matches whole words, not parts of words; end a word with `*` for a prefix (e.g. `chil*`)
+      --text <TEXT>        Filter by words anywhere in the title, body or labels (Confluence's `text ~` full-text search)
+      --type <TYPE>        Content types to find, comma-separated (e.g. `page,blogpost`; also `attachment`, `comment`, `folder`, `space`). Default: `page`
+      --excerpt <EXCERPT>  Excerpt shown with each hit: the text around the match, the start of the indexed text, or none [default: highlight] [possible values: highlight, indexed, none]
+      --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 25) [default: 25]
+  -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help               Print help (see more with '--help')
 
 
 ================================================================================

@@ -17,9 +17,10 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::auth::{AtlassianAuth, AuthMode};
 use crate::atlassian::confluence_types::{
-    ConfluenceContentSearchResponse, ConfluenceSearchResult, ConfluenceSearchResults,
-    ConfluenceUserGetEntry, ConfluenceUserGetResults, ConfluenceUserRecord,
-    ConfluenceUserSearchResponse, ConfluenceUserSearchResult, ConfluenceUserSearchResults,
+    ConfluenceCqlSearchEntry, ConfluenceCqlSearchResponse, ConfluenceSearchResult,
+    ConfluenceSearchResults, ConfluenceUserGetEntry, ConfluenceUserGetResults,
+    ConfluenceUserRecord, ConfluenceUserSearchResponse, ConfluenceUserSearchResult,
+    ConfluenceUserSearchResults, SearchExcerpt,
 };
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
@@ -524,6 +525,95 @@ fn user_lookup_error(status: u16, body: &str) -> String {
         let snippet: String = summarize_body(body).chars().take(200).collect();
         format!("HTTP {status}: {snippet}")
     }
+}
+
+/// Maps one `GET /wiki/rest/api/search` result to a search hit. `web_base` is
+/// the response's `_links.base`, which the result's relative `url` hangs off.
+fn confluence_search_hit(
+    entry: ConfluenceCqlSearchEntry,
+    web_base: &str,
+) -> ConfluenceSearchResult {
+    let ConfluenceCqlSearchEntry {
+        content,
+        space,
+        user,
+        title,
+        excerpt,
+        url,
+        entity_type,
+        last_modified,
+        result_global_container,
+    } = entry;
+    let entity_type = entity_type.unwrap_or_default();
+    let title = title.map(|t| strip_search_highlights(&t));
+    // The `/spaces/KEY` path of the space the hit is in.
+    let container_key = result_global_container
+        .and_then(|c| c.display_url)
+        .and_then(|path| path.strip_prefix("/spaces/").map(String::from))
+        .filter(|key| !key.is_empty() && !key.contains('/'));
+
+    let mut hit = if let Some(content) = content {
+        let space_key = content
+            .space
+            .and_then(|space| space.key)
+            .or_else(|| {
+                content
+                    .expandable
+                    .and_then(|e| e.space)
+                    .and_then(|s| s.rsplit('/').next().map(String::from))
+            })
+            .or(container_key)
+            .unwrap_or_default();
+        // A comment's or attachment's container is the page holding it; a
+        // page's is its space, which has no title. Otherwise the direct
+        // parent is the last ancestor.
+        let parent = content
+            .container
+            .filter(|c| c.title.is_some())
+            .or_else(|| content.ancestors.into_iter().last());
+        let (parent_id, parent_title) = parent.map_or((None, None), |p| (p.id, p.title));
+        ConfluenceSearchResult {
+            id: content.id,
+            title: content.title.or(title).unwrap_or_default(),
+            space_key,
+            content_type: content.content_type.unwrap_or(entity_type),
+            parent_id,
+            parent_title,
+            ..ConfluenceSearchResult::default()
+        }
+    } else if let Some(space) = space {
+        let key = space.key.or(container_key).unwrap_or_default();
+        ConfluenceSearchResult {
+            id: key.clone(),
+            title: space.name.or(title).unwrap_or_default(),
+            space_key: key,
+            content_type: "space".to_string(),
+            ..ConfluenceSearchResult::default()
+        }
+    } else {
+        let (id, name) = user.map_or((None, None), |u| (u.account_id, u.display_name));
+        ConfluenceSearchResult {
+            id: id.unwrap_or_default(),
+            title: name.or(title).unwrap_or_default(),
+            space_key: container_key.unwrap_or_default(),
+            content_type: entity_type,
+            ..ConfluenceSearchResult::default()
+        }
+    };
+    hit.url = url
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("{}{u}", web_base.trim_end_matches('/')));
+    hit.excerpt = excerpt
+        .map(|e| strip_search_highlights(&e))
+        .filter(|e| !e.trim().is_empty());
+    hit.last_modified = last_modified.filter(|m| !m.is_empty());
+    hit
+}
+
+/// Removes the `@@@hl@@@` / `@@@endhl@@@` markers Confluence puts around
+/// matched words in search titles and excerpts.
+fn strip_search_highlights(text: &str) -> String {
+    text.replace("@@@hl@@@", "").replace("@@@endhl@@@", "")
 }
 
 // ── Tests ──────────────────────────────────────────────────────────
@@ -3541,53 +3631,59 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    /// The query and the options every search sends.
+    const SEARCH_EXPAND: &str = "content.space,content.ancestors,content.container";
+
     #[tokio::test]
     async fn search_confluence_success() {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .and(wiremock::matchers::query_param("cql", "type = page"))
+            .and(wiremock::matchers::query_param("limit", "25"))
+            .and(wiremock::matchers::query_param(
+                "excerpt",
+                "highlight_unescaped",
+            ))
+            .and(wiremock::matchers::query_param("expand", SEARCH_EXPAND))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "results": [
                         {
-                            "id": "12345",
-                            "title": "Architecture Overview",
-                            "_expandable": {"space": "/wiki/rest/api/space/ENG"}
+                            "content": {
+                                "id": "12345",
+                                "type": "page",
+                                "title": "Architecture Overview",
+                                "space": {"key": "ENG", "name": "Engineering"},
+                                "ancestors": [
+                                    {"id": "1", "title": "Home"},
+                                    {"id": "2", "title": "Design"}
+                                ],
+                                "container": {"id": 98, "key": "ENG", "name": "Engineering"}
+                            },
+                            "title": "@@@hl@@@Architecture@@@endhl@@@ Overview",
+                            "excerpt": "The @@@hl@@@architecture@@@endhl@@@ in brief",
+                            "url": "/spaces/ENG/pages/12345/Architecture+Overview",
+                            "entityType": "content",
+                            "lastModified": "2026-11-30T03:07:42.000Z"
                         },
                         {
-                            "id": "67890",
-                            "title": "Getting Started",
-                            "_expandable": {"space": "/wiki/rest/api/space/DOC"}
+                            "content": {
+                                "id": "67890",
+                                "type": "blogpost",
+                                "title": "Release notes",
+                                "_expandable": {"space": "/rest/api/space/DOC"}
+                            },
+                            "title": "Release notes",
+                            "excerpt": "",
+                            "url": "/spaces/DOC/blog/2026/11/30/67890/Release+notes",
+                            "entityType": "content"
                         }
                     ],
-                    "size": 2
+                    "totalSize": 42,
+                    "_links": {"base": "https://example.atlassian.net/wiki"}
                 })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_confluence("type = page", 25).await.unwrap();
-
-        assert_eq!(result.total, 2);
-        assert_eq!(result.results.len(), 2);
-        assert_eq!(result.results[0].id, "12345");
-        assert_eq!(result.results[0].title, "Architecture Overview");
-        assert_eq!(result.results[0].space_key, "ENG");
-        assert_eq!(result.results[1].space_key, "DOC");
-    }
-
-    #[tokio::test]
-    async fn search_confluence_empty() {
-        let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"results": [], "size": 0})),
             )
             .expect(1)
             .mount(&server)
@@ -3595,10 +3691,209 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let result = client
-            .search_confluence("title = \"Nonexistent\"", 25)
+            .search_confluence("type = page", 25, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.total_size, Some(42));
+        assert!(!result.has_more);
+        let page = &result.results[0];
+        assert_eq!(page.id, "12345");
+        assert_eq!(page.title, "Architecture Overview");
+        assert_eq!(page.space_key, "ENG");
+        assert_eq!(page.content_type, "page");
+        assert_eq!(
+            page.url.as_deref(),
+            Some("https://example.atlassian.net/wiki/spaces/ENG/pages/12345/Architecture+Overview")
+        );
+        assert_eq!(page.excerpt.as_deref(), Some("The architecture in brief"));
+        assert_eq!(
+            page.last_modified.as_deref(),
+            Some("2026-11-30T03:07:42.000Z")
+        );
+        // The container is the space, which has no title: the parent is the
+        // last ancestor.
+        assert_eq!(page.parent_id.as_deref(), Some("2"));
+        assert_eq!(page.parent_title.as_deref(), Some("Design"));
+
+        let blog = &result.results[1];
+        assert_eq!(blog.content_type, "blogpost");
+        assert_eq!(blog.space_key, "DOC");
+        assert_eq!(blog.excerpt, None);
+        assert_eq!(blog.last_modified, None);
+        assert_eq!(blog.parent_id, None);
+    }
+
+    /// The JSON shape keeps the fields it had and omits absent new ones.
+    #[test]
+    fn confluence_search_results_serialize_old_and_new_fields() {
+        let results = ConfluenceSearchResults {
+            results: vec![ConfluenceSearchResult {
+                id: "1".to_string(),
+                title: "T".to_string(),
+                space_key: "ENG".to_string(),
+                content_type: "page".to_string(),
+                ..ConfluenceSearchResult::default()
+            }],
+            total: 1,
+            has_more: false,
+            total_size: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&results).unwrap(),
+            serde_json::json!({
+                "results": [{"id": "1", "title": "T", "space_key": "ENG", "type": "page"}],
+                "total": 1,
+                "has_more": false
+            })
+        );
+    }
+
+    /// Comments and attachments sit in the page that holds them; spaces and
+    /// users have no content.
+    #[test]
+    fn confluence_search_hit_maps_each_kind_of_result() {
+        let entry = |value: serde_json::Value| -> ConfluenceCqlSearchEntry {
+            serde_json::from_value(value).unwrap()
+        };
+        let base = "https://example.atlassian.net/wiki/";
+
+        let comment = confluence_search_hit(
+            entry(serde_json::json!({
+                "content": {
+                    "id": "983072",
+                    "type": "comment",
+                    "title": "Re: Plan",
+                    "ancestors": [{"id": "5", "title": "Parent comment"}],
+                    "container": {"id": "524980", "title": "Plan", "type": "page"}
+                },
+                "url": "/spaces/ENG/pages/524980/Plan?focusedCommentId=983072",
+                "resultGlobalContainer": {"title": "Engineering", "displayUrl": "/spaces/ENG"}
+            })),
+            base,
+        );
+        assert_eq!(comment.content_type, "comment");
+        assert_eq!(comment.parent_id.as_deref(), Some("524980"));
+        assert_eq!(comment.parent_title.as_deref(), Some("Plan"));
+        // No expanded space: the space comes from the global container.
+        assert_eq!(comment.space_key, "ENG");
+        assert_eq!(
+            comment.url.as_deref(),
+            Some("https://example.atlassian.net/wiki/spaces/ENG/pages/524980/Plan?focusedCommentId=983072")
+        );
+
+        let space = confluence_search_hit(
+            entry(serde_json::json!({
+                "space": {"key": "ENG", "name": "Engineering"},
+                "title": "Engineering",
+                "url": "/spaces/ENG",
+                "entityType": "space",
+                "lastModified": "2026-11-29T12:40:02.000Z"
+            })),
+            base,
+        );
+        assert_eq!(
+            (
+                space.id.as_str(),
+                space.title.as_str(),
+                space.space_key.as_str()
+            ),
+            ("ENG", "Engineering", "ENG")
+        );
+        assert_eq!(space.content_type, "space");
+        assert_eq!(
+            space.last_modified.as_deref(),
+            Some("2026-11-29T12:40:02.000Z")
+        );
+
+        let space_without_key = confluence_search_hit(
+            entry(serde_json::json!({
+                "space": {},
+                "title": "@@@hl@@@Ops@@@endhl@@@",
+                "resultGlobalContainer": {"displayUrl": "/spaces/OPS"}
+            })),
+            base,
+        );
+        assert_eq!(space_without_key.id, "OPS");
+        assert_eq!(space_without_key.title, "Ops");
+
+        let user = confluence_search_hit(
+            entry(serde_json::json!({
+                "user": {"accountId": "abc", "displayName": "A User"},
+                "title": "A User",
+                "entityType": "user",
+                "url": ""
+            })),
+            base,
+        );
+        assert_eq!(
+            (
+                user.id.as_str(),
+                user.title.as_str(),
+                user.content_type.as_str()
+            ),
+            ("abc", "A User", "user")
+        );
+        assert_eq!(user.url, None);
+        assert_eq!(user.space_key, "");
+
+        let bare = confluence_search_hit(
+            entry(serde_json::json!({"title": "x", "excerpt": "  "})),
+            base,
+        );
+        assert_eq!((bare.id.as_str(), bare.title.as_str()), ("", "x"));
+        assert_eq!(bare.excerpt, None);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_sends_the_excerpt_mode() {
+        for (mode, value) in [
+            (SearchExcerpt::Highlight, "highlight_unescaped"),
+            (SearchExcerpt::Indexed, "indexed_unescaped"),
+            (SearchExcerpt::None, "none"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/rest/api/search"))
+                .and(wiremock::matchers::query_param("excerpt", value))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": []})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            let result = client
+                .search_confluence("type = page", 5, mode)
+                .await
+                .unwrap();
+            assert_eq!(result.total_size, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn search_confluence_empty() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [], "totalSize": 0})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client
+            .search_confluence("title = \"Nonexistent\"", 25, SearchExcerpt::None)
             .await
             .unwrap();
         assert_eq!(result.total, 0);
+        assert_eq!(result.total_size, Some(0));
         assert!(result.results.is_empty());
     }
 
@@ -3606,23 +3901,24 @@ mod tests {
     async fn search_confluence_leftover_rows_already_listed_are_no_more() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [
-                        {"id": "1", "title": "A"},
-                        {"id": "2", "title": "B"},
-                        {"id": "1", "title": "A"}
-                    ]
-                })),
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(content_page(&["1", "2", "1"], None)),
             )
             .mount(&server)
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_confluence("type = page", 2).await.unwrap();
+        let result = client
+            .search_confluence("type = page", 2, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
         assert_eq!(result.results.len(), 2);
         assert!(!result.has_more);
-        let result = client.search_confluence("type = page", 1).await.unwrap();
+        let result = client
+            .search_confluence("type = page", 1, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
         assert!(result.has_more);
     }
 
@@ -3631,7 +3927,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("Invalid CQL"))
             .expect(1)
             .mount(&server)
@@ -3639,38 +3935,10 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client
-            .search_confluence("bad cql !!!", 25)
+            .search_confluence("bad cql !!!", 25, SearchExcerpt::Highlight)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
-    }
-
-    /// `expand=space` replaces the `_expandable.space` link with the space.
-    #[tokio::test]
-    async fn search_confluence_reads_the_expanded_space() {
-        let server = wiremock::MockServer::start().await;
-
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
-            .and(wiremock::matchers::query_param("expand", "space"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{
-                        "id": "111",
-                        "title": "Page",
-                        "space": {"id": 1, "key": "ENG", "name": "Engineering"},
-                        "_expandable": {"container": "/rest/api/space/ENG"}
-                    }],
-                    "size": 1
-                })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_confluence("type = page", 10).await.unwrap();
-        assert_eq!(result.results[0].space_key, "ENG");
     }
 
     /// Every listed field must be requested, and a wiki-markup description
@@ -3894,11 +4162,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "results": [{"id": "111", "title": "No Space"}],
-                    "size": 1
+                    "results": [{"content": {"id": "111", "title": "No Space"}, "entityType": "content"}]
                 })),
             )
             .expect(1)
@@ -3906,8 +4173,14 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_confluence("type = page", 10).await.unwrap();
+        let result = client
+            .search_confluence("type = page", 10, SearchExcerpt::Highlight)
+            .await
+            .unwrap();
         assert_eq!(result.results[0].space_key, "");
+        assert_eq!(result.results[0].content_type, "content");
+        // Without `_links.base`, no URL is made up: there was none.
+        assert_eq!(result.results[0].url, None);
     }
 
     // ── search_jira_users ───────────────────────────────────────
@@ -4396,7 +4669,7 @@ mod tests {
     fn content_page(ids: &[&str], next: Option<&str>) -> serde_json::Value {
         let results: Vec<_> = ids
             .iter()
-            .map(|id| serde_json::json!({"id": id, "title": id}))
+            .map(|id| serde_json::json!({"content": {"id": id, "type": "page", "title": id}}))
             .collect();
         match next {
             Some(next) => serde_json::json!({"results": results, "_links": {"next": next}}),
@@ -4460,13 +4733,13 @@ mod tests {
                 &server,
                 content_page(
                     &["1", "2"],
-                    Some("/rest/api/content/search?cursor=c2%3D&limit=100&start=2"),
+                    Some("/rest/api/search?next=true&cursor=c2%3D&limit=100&start=2"),
                 ),
             )
             .await;
 
             let result = test_client(&server)
-                .search_confluence("type=page", limit)
+                .search_confluence("type=page", limit, SearchExcerpt::Highlight)
                 .await
                 .unwrap();
 
@@ -4476,8 +4749,9 @@ mod tests {
             assert_eq!(
                 requested(&server).await,
                 [
-                    "/wiki/rest/api/content/search?cql=type%3Dpage&limit=100&expand=space",
-                    "/wiki/rest/api/content/search?cursor=c2%3D&limit=100&start=2",
+                    "/wiki/rest/api/search?cql=type%3Dpage&limit=100&excerpt=highlight_unescaped\
+                     &expand=content.space%2Ccontent.ancestors%2Ccontent.container",
+                    "/wiki/rest/api/search?next=true&cursor=c2%3D&limit=100&start=2",
                 ]
             );
         }
@@ -4491,17 +4765,17 @@ mod tests {
                 &server,
                 "cursor",
                 "c2",
-                content_page(&["3", "4"], Some("/rest/api/content/search?cursor=c3")),
+                content_page(&["3", "4"], Some("/rest/api/search?cursor=c3")),
             )
             .await;
             mount_otherwise(
                 &server,
-                content_page(&["1", "2"], Some("/rest/api/content/search?cursor=c2")),
+                content_page(&["1", "2"], Some("/rest/api/search?cursor=c2")),
             )
             .await;
 
             let result = test_client(&server)
-                .search_confluence("type=page", limit)
+                .search_confluence("type=page", limit, SearchExcerpt::Highlight)
                 .await
                 .unwrap();
 
@@ -4516,12 +4790,12 @@ mod tests {
         // Every request gets the same rows and another link.
         mount_otherwise(
             &server,
-            content_page(&["1", "2"], Some("/rest/api/content/search?cursor=again")),
+            content_page(&["1", "2"], Some("/rest/api/search?cursor=again")),
         )
         .await;
 
         let result = test_client(&server)
-            .search_confluence("type=page", 0)
+            .search_confluence("type=page", 0, SearchExcerpt::Highlight)
             .await
             .unwrap();
 
@@ -10972,22 +11246,25 @@ impl AtlassianClient {
         .await
     }
 
-    /// Searches Confluence pages using CQL with auto-pagination.
+    /// Searches Confluence content using CQL with auto-pagination.
     ///
-    /// `limit` controls total results: 0 means unlimited. Pages are followed
-    /// through the response's `_links.next` cursor, which is the only way this
-    /// endpoint advances: it ignores a `start` offset.
+    /// `GET /wiki/rest/api/search`, which returns search results (type,
+    /// excerpt, URL, last change, the count of every match) rather than bare
+    /// content. `limit` controls total results: 0 means unlimited. Pages are
+    /// followed through the response's `_links.next` cursor.
     pub async fn search_confluence(
         &self,
         cql: &str,
         limit: u32,
+        excerpt: SearchExcerpt,
     ) -> Result<ConfluenceSearchResults> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
         let mut seen = HashSet::new();
         let mut has_more = false;
+        let mut total_size = None;
 
-        let base = format!("{}/wiki/rest/api/content/search", self.instance_url);
+        let base = format!("{}/wiki/rest/api/search", self.instance_url);
         let page_size = if limit == 0 {
             PAGE_SIZE
         } else {
@@ -10998,7 +11275,13 @@ impl AtlassianClient {
             &[
                 ("cql", cql),
                 ("limit", &page_size.to_string()),
-                ("expand", "space"),
+                ("excerpt", excerpt.api_value()),
+                // `breadcrumbs` comes back empty, so the parent is read
+                // from the ancestors and the container.
+                (
+                    "expand",
+                    "content.space,content.ancestors,content.container",
+                ),
             ],
         )
         .context("Failed to build Confluence search URL")?
@@ -11007,47 +11290,41 @@ impl AtlassianClient {
         loop {
             let response = self.get_json(&url).await?;
 
-            let resp: ConfluenceContentSearchResponse = Self::parse_json(
+            let resp: ConfluenceCqlSearchResponse = Self::parse_json(
                 Self::ensure_success(response).await?,
                 "Failed to parse Confluence search response",
             )
             .await?;
+            if total_size.is_none() {
+                total_size = resp.total_size;
+            }
+            let links = resp.links.unwrap_or_default();
+            let web_base = links
+                .base
+                .unwrap_or_else(|| format!("{}/wiki", self.instance_url));
 
             let before = all_results.len();
-            for r in resp.results {
+            for entry in resp.results {
+                let hit = confluence_search_hit(entry, &web_base);
+                let key = (hit.content_type.clone(), hit.id.clone());
                 if all_results.len() >= effective_limit {
                     // A row already listed is no more.
-                    if !seen.contains(&r.id) {
+                    if !seen.contains(&key) {
                         has_more = true;
                         break;
                     }
                     continue;
                 }
-                if !seen.insert(r.id.clone()) {
+                if !seen.insert(key) {
                     continue;
                 }
-                // `expand=space` returns the space inline; an unexpanded
-                // result only links to it.
-                let space_key = r
-                    .space
-                    .and_then(|space| space.key)
-                    .or_else(|| {
-                        r.expandable
-                            .and_then(|e| e.space)
-                            .and_then(|s| s.rsplit('/').next().map(String::from))
-                    })
-                    .unwrap_or_default();
-                all_results.push(ConfluenceSearchResult {
-                    id: r.id,
-                    title: r.title,
-                    space_key,
-                });
+                all_results.push(hit);
             }
 
             // Every request has to add a result, so a link that leads back to
             // rows already seen cannot keep the search running.
             let advanced = all_results.len() > before;
-            match resp.links.and_then(|l| l.next) {
+            match links.next {
                 Some(next) if advanced && all_results.len() < effective_limit => {
                     url = confluence_next_url(&self.instance_url, &next);
                 }
@@ -11064,6 +11341,7 @@ impl AtlassianClient {
             results: all_results,
             total,
             has_more,
+            total_size,
         })
     }
 
