@@ -97,7 +97,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   the site where there is something to check. So do dry runs of `jira move`,
   `jira bulk transition`, `jira bulk edit` and `jira bulk delete`, which run
   `--jql` and read the
-  issue types, transitions, fields or statuses they resolve names against, and
+  issue types, transitions, fields, statuses, components or versions they
+  resolve names against, and
   a dry run of `confluence restriction revoke` for a group, which looks the
   group up. The other commands in the table preview without calling the API.
 
@@ -588,7 +589,7 @@ jiraiya jira move PROJ-1 PROJ-2 --project NEW --type Task
 jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
 jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
 jiraiya jira move PROJ-1 --project NEW --type Task --status-map "In Review=In Progress" \
-  --field "Fix versions=10009"
+  --field "Fix versions=1.0" --field "Team=Platform"
 
 # Transition many issues; the name is resolved in each workflow
 jiraiya jira bulk transitions --jql "sprint in openSprints()"
@@ -624,14 +625,26 @@ jiraiya jira bulk create batch.yaml
   each a name (any case) or ID. With any mapping Jira no longer sends the
   statuses the destination lacks to its initial status, so each of them must be
   mapped; one left out is refused before the request, naming the issues in it.
-  The check covers the issues named, not subtasks that move with them.
+  Jira keeps an issue in a status the destination workflow also has and ignores
+  a mapping of it, so mapping such a status to another one is refused:
+  transition the issues after the move instead.
+- Subtasks that move with their parent are not mapped. Jira sends a subtask in
+  a status the destination lacks to the destination's initial status, even
+  when a mapping names that status. A subtask keeps its own field values, and
+  `--field` does not reach it: if one leaves a field the destination requires
+  empty, Jira refuses the whole move (HTTP 400, before anything changes),
+  naming the subtask and the field.
 - `jira move --field NAME=VALUE` gives a value for a field the destination
   requires, named (any case) or by ID as its create screen lists it. Issues
-  that have a value keep it. VALUE is JFM for a rich-text field, `a,b` or
-  `[a, b]` for a list field, and otherwise sent as written, without resolving
-  names (Jira takes IDs for versions and components). With any field Jira no
-  longer infers required values, so give one for each required field that some
-  issue leaves empty.
+  that have a value keep it. VALUE is JFM for a rich-text field and `a,b` or
+  `[a, b]` for a list field. Select options, versions, components and any
+  other values the create screen lists are named (any case) or given by ID,
+  and sent as IDs, since Jira refuses a move that names them (`Select a valid
+  option`, `Version with id '1.0' does not exist`); other values are sent as
+  written. A field the destination does not require is refused: Jira ignores
+  its value in a move, so set it afterwards with `jira bulk edit`. With any
+  field Jira no longer infers required values, so give one for each required
+  field that some issue leaves empty.
 - `jira bulk transition` offers only transitions that need no field input;
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
@@ -662,11 +675,12 @@ jiraiya jira bulk create batch.yaml
   - `--set-field NAME=VALUE` sets a field. VALUE is text read by the field's
     type, as for `jira write --set-field`: list fields (labels, components,
     versions, multi-selects, users, groups) take `a,b` or `[a, b]` and replace
-    what the issues have; priorities, issue types and select options are named
-    (any case) or given by ID, and components and versions are given by ID (or
-    named, when `jira bulk fields -o yaml` lists them as `options`); rich-text
-    fields take JFM; numbers, dates (`2026-12-31`), URLs and estimates (`2h`)
-    are taken as written. Users (the assignee, the reporter and user pickers)
+    what the issues have; priorities, issue types, select options, components
+    and versions are named (any case) or given by ID. Jira lists no `options`
+    for components and versions, so a name is looked up among the project's
+    components or versions (Jira edits them only on issues of one project);
+    rich-text fields take JFM; numbers, dates (`2026-12-31`), URLs and
+    estimates (`2h`) are taken as written. Users (the assignee, the reporter and user pickers)
     take account IDs, alone or as `{name, account_id}` mappings as `jira read`
     writes them, checked like [every account ID](#writing-issues); a display name,
     or `-1`, is refused, and a user is never looked up by name. An empty VALUE (or `[]`) clears a labels,
