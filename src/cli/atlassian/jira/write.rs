@@ -1352,6 +1352,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_fields_only_dry_run_shows_the_values_unchecked() {
+        let mut c = cmd("PROJ-1");
+        c.set_fields = vec!["Description=from set-field".to_string()];
+        c.dry_run = true;
+        let scalars = merge_set_field_overrides(
+            std::collections::BTreeMap::new(),
+            vec![parse_set_field(&c.set_fields[0]).unwrap()],
+        );
+        // Nothing is resolved, so the preview falls back to the values given.
+        assert!(c
+            .dry_run_fields(&scalars, no_credentials)
+            .await
+            .unwrap()
+            .is_none());
+        c.dispatch(no_credentials).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn set_field_description_dry_run_reads_the_edit_screen_only() {
         // Issue #201: the dry run resolves the name to the description field,
         // which its output then reports as overwritten.
