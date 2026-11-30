@@ -50,7 +50,9 @@ pub struct RestoreCommand {
 
     /// Prints what would be restored without restoring it. Reads the page,
     /// and looks up in the space the title a restore from the trash or
-    /// `--restore-title` brings back.
+    /// `--restore-title` brings back. With `--version`, a page with
+    /// inline-comment highlights also has that version's body read, and its
+    /// inline comments when the restore changes a highlight.
     #[arg(long)]
     pub dry_run: bool,
 }

@@ -505,15 +505,25 @@ pub async fn check_restore_anchors(
             )));
         }
     };
+    // Unlike a write's current body, this one is what the restore sends, so
+    // one that cannot be read may drop every highlight.
     let restored_body = match raw_adf(restored.as_deref()) {
         Ok(body) => body,
-        Err(err) => {
+        Err(err) if on_detach == OnDetach::Allow => {
             return Ok(vec![format!(
                 "the body of version {} of page {id} could not be read ({err:#}), so {} was \
                  not checked for inline comments it detaches or rewords",
                 restore.version,
                 change.subject()
             )]);
+        }
+        Err(err) => {
+            return Err(err.context(format!(
+                "The body of version {} of page {id} could not be read to see which inline \
+                 comments restoring it detaches. Nothing was restored{}",
+                restore.version,
+                skip_hint(on_detach, change)
+            )));
         }
     };
     report_anchor_changes(
@@ -658,8 +668,7 @@ async fn report_anchor_changes(
                     "Refusing to restore version {version} of {noun} {id}: its body lacks the \
                      highlight of {count} open inline comment{plural} ({named}). Confluence would \
                      keep {pronoun} open but attached to no text, and nobody is told. Restore a \
-                     version that has the highlights, or attach a comment to text again \
-                     afterwards with `comment reanchor`{hint}"
+                     version that has the highlights, or re-anchor the comments afterwards{hint}"
                 ),
             }
         }
@@ -2755,8 +2764,8 @@ mod tests {
             "Refusing to restore version 2 of page 12345: its body lacks the highlight of 2 open \
              inline comments (comment 101 on \"rollout plan\"; comment 103 on \"hiring \
              freeze\"). Confluence would keep them open but attached to no text, and nobody is \
-             told. Restore a version that has the highlights, or attach a comment to text again \
-             afterwards with `comment reanchor`. To detach them anyway, pass --detach-comments"
+             told. Restore a version that has the highlights, or re-anchor the comments \
+             afterwards. To detach them anyway, pass --detach-comments"
         );
         assert_eq!(requests(&api).await, [VERSION_TWO, LISTING]);
     }
@@ -2863,10 +2872,29 @@ mod tests {
             version_two(Some("{\"content\": 5}".to_string())),
         )
         .await;
-        let warnings =
+        // The version's body is what the restore sends, so one that cannot be
+        // read refuses it unless detaching is allowed.
+        let message = format!(
+            "{:#}",
             check_restore_anchors(&api.api, &version_restore(json(&commented())), REFUSE)
                 .await
-                .unwrap();
+                .unwrap_err()
+        );
+        assert!(
+            message.starts_with(
+                "The body of version 2 of page 12345 could not be read to see which inline \
+                 comments restoring it detaches. Nothing was restored. To restore without the \
+                 check, pass --detach-comments: failed to parse page ADF"
+            ),
+            "{message}"
+        );
+        let warnings = check_restore_anchors(
+            &api.api,
+            &version_restore(json(&commented())),
+            OnDetach::Allow,
+        )
+        .await
+        .unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].starts_with(
