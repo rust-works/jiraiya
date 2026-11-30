@@ -8,7 +8,7 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::time::Duration;
+mod common;
 
 use rmcp::service::ServiceExt;
 use serde_json::{json, Value};
@@ -52,7 +52,7 @@ impl Connection {
 
     /// Reads messages until the response to request `id` arrives.
     async fn response(&mut self, id: u64) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(common::deadline(), async {
             loop {
                 let line = self
                     .lines

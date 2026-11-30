@@ -11,6 +11,8 @@
     clippy::semicolon_if_nothing_returned
 )]
 
+mod common;
+
 use std::fs;
 
 use anyhow::Result;
@@ -1199,7 +1201,7 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
         .await?;
     drop(stdin); // EOF on stdin → server exits its read loop
 
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await??;
+    let status = tokio::time::timeout(common::deadline(), child.wait()).await??;
     // Exit code can be 0 (clean) or non-zero depending on how rmcp treats
     // mid-session EOF; either way main() executed end-to-end.
     let _ = status;
@@ -1227,7 +1229,7 @@ async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
     stdin.write_all(b"not valid json\n").await?;
     drop(stdin);
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+    let output = tokio::time::timeout(common::deadline(), async move {
         let status = child.wait().await?;
         let mut stderr_buf = Vec::new();
         if let Some(mut stderr) = child.stderr.take() {
@@ -1381,17 +1383,13 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
 
     // Collect frames until we see the tools/list response (id=2).
     let mut frames: Vec<serde_json::Value> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + common::deadline();
     loop {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
         let mut line = String::new();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            reader.read_line(&mut line),
-        )
-        .await??;
+        let read = tokio::time::timeout(common::deadline(), reader.read_line(&mut line)).await??;
         if read == 0 {
             break;
         }
@@ -1415,7 +1413,7 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
     }
 
     drop(stdin);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+    let _ = tokio::time::timeout(common::deadline(), child.wait()).await;
 
     assert!(!frames.is_empty(), "server emitted no stdout frames");
     Ok(())
