@@ -107,7 +107,10 @@ Blog post body here.
 takes the space and title from `--space` and `--title` (the `space_key` and
 `title` parameters over MCP) when the document leaves them out, and a write does
 not check a key that is omitted (see below). IDs may be written unquoted
-(`page_id: 12345`), and `version` quoted (`version: '14'`).
+(`page_id: 12345`), and `version` quoted (`version: '14'`). A whole-number
+`title` or `space_key` reads as its digits (`title: 2024`); a decimal or a
+boolean is refused, since YAML reads it otherwise than it is written
+(`title: 1.10` reads as `1.1`), so quote it.
 
 A key not in this table is rejected, by a create (dry run included) as by a
 write, before anything is sent, and the error suggests the known key it most
@@ -119,7 +122,9 @@ space root.
 > **not** used to route requests — the target instance is resolved from
 > `--instance <URL>` (when given), otherwise from the
 > `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. A write
-> refuses a document that names an issue or page on another site. A JIRA
+> refuses a document that names an issue or page on another site. A
+> Confluence create refuses a document from another site when it would use the
+> document's `parent_id`, and otherwise creates it with a warning. A JIRA
 > document carries it in the canonical format above (the read → edit → write
 > round-trip, and `read` populates it); a Confluence document may leave it out.
 > **`jira create` is lenient**: it treats every frontmatter field — `instance`

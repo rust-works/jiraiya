@@ -323,6 +323,10 @@ A file that cannot be read is reported by its resolved, absolute path.
 | `jira_comment` (add)            | `body`                     | `body_path`                          |
 | `jira_comment_edit`             | `body`                     | `body_path`                          |
 
+`confluence_create` and `confluence_blog_create` read frontmatter only from
+`document`: a `content` that opens with a JFM frontmatter block is refused,
+since its `parent_id`, `space_key` and `title` would otherwise be dropped.
+
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
 `file_path` resolve as the `*_path` parameters do, and a file that cannot be
@@ -542,8 +546,8 @@ block. When the call fails, the same block follows the error text in its
 `isError` result. Dry runs report them too.
 
 Some tools also start their text with `warning:` lines of their own: a create
-whose frontmatter an argument overrides, a dry run that could not read the
-site, and a page or blog post write that leaves part of a document out or
+whose frontmatter an argument overrides or whose `instance` names another
+site, a dry run that could not read the site, and a page or blog post write that leaves part of a document out or
 whose links Confluence will change.
 
 ### Response size cap
