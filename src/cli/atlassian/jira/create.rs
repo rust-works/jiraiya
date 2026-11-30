@@ -36,7 +36,7 @@ JFM FRONTMATTER (--format jfm):
     instance       OPTIONAL, NOT used for routing. The target instance comes
                    from --instance, else ATLASSIAN_INSTANCE_URL / settings.json.
                    A document from another site is refused when it gives the
-                   parent (pass --set-field Parent=<KEY> instead), and
+                   parent (pass --set-field parent=<KEY> instead), and
                    otherwise created with a warning.
   `key` and `status` cannot be set on a new issue, and are noted in a warning, as
   are `custom_fields` the create cannot set, such as those of a `jira read
@@ -234,25 +234,35 @@ where
 {
     // A client is built to check the document's site too, which reads
     // nothing. Without credentials the site is not known, so it is not checked.
-    let client = (params.needs_lookup() || !params.site.instance.is_empty()).then(make_client);
-    if let Some(Ok(client)) = &client {
-        params.site.check(client.instance_url())?;
-    }
-    let resolved = match client.filter(|_| params.needs_lookup()) {
-        None => Some(offline_create_fields(params)),
+    let lookup = params.needs_lookup();
+    let names_site = !params.site.instance.is_empty();
+    let client = match (lookup || names_site).then(make_client) {
         Some(Ok(client)) => {
+            params.site.check(client.instance_url())?;
+            Some(client)
+        }
+        // The rest of the input can still be checked offline.
+        Some(Err(err)) => {
+            let unchecked = match (lookup, names_site) {
+                (true, false) => "the priority, assignee and custom fields were",
+                (true, true) => {
+                    "the priority, assignee, custom fields and the document's `instance` were"
+                }
+                (false, _) => "the document's `instance` was",
+            };
+            eprintln!("warning: the site was not read ({err:#}); {unchecked} not validated");
+            None
+        }
+        None => None,
+    };
+    let resolved = match client.filter(|_| lookup) {
+        Some(client) => {
             let plan = plan_create_fields(&client, params).await?;
             print_warnings(&plan.warnings);
             Some(plan.fields)
         }
-        // The rest of the input can still be checked offline.
-        Some(Err(err)) => {
-            eprintln!(
-                "warning: the site was not read ({err:#}); the priority, assignee and custom \
-                 fields were not validated"
-            );
-            None
-        }
+        None if lookup => None,
+        None => Some(offline_create_fields(params)),
     };
     // The values as given, for when they could not be checked.
     let mut unchecked = params.custom_scalars.clone();
@@ -1572,7 +1582,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_parent_set_explicitly_is_not_refused_for_another_site() {
-        // `--set-field Parent=...` replaces the document's parent, so the
+        // `--set-field parent=...` replaces the document's parent, so the
         // document's site only draws the warning.
         let (_dir, file_path) = other_site_doc("parent: PROJ-48\n");
         let server = wiremock::MockServer::start().await;
@@ -1600,7 +1610,7 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let (result, warnings) = crate::atlassian::warnings::collect(
-            create_cmd(&file_path, &["Parent=PROJ-7"], false).dispatch(move || Ok(client)),
+            create_cmd(&file_path, &["parent=PROJ-7"], false).dispatch(move || Ok(client)),
         )
         .await;
         result.unwrap();

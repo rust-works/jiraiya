@@ -817,7 +817,7 @@ impl DocumentSite {
                 Creates::Issue => (
                     "issue",
                     "an issue key names an issue",
-                    "`--set-field Parent=<KEY>` on the CLI",
+                    "`--set-field parent=<KEY>` on the CLI",
                     "parent",
                 ),
             };
@@ -1487,7 +1487,7 @@ mod tests {
             "Refusing to create the issue under parent PROJ-48: the document's `instance` is \
              https://b.example.net, but the issue is being created on https://a.example.net, and \
              an issue key names an issue only on its own site. Create it on that site, pass the \
-             parent explicitly (`--set-field Parent=<KEY>` on the CLI), or change or remove the \
+             parent explicitly (`--set-field parent=<KEY>` on the CLI), or change or remove the \
              `instance` and `parent` lines"
         );
         assert!(warnings.is_empty(), "{warnings:?}");

@@ -363,10 +363,11 @@ written, unquoted too: `summary: 2024` is `2024`, and `summary: 0x10` is `0x10`.
 The frontmatter `instance` never chooses the site. A document whose `instance`
 names another site than the one the issue is created on is refused when it
 gives the `parent`, since an issue key names an issue only on its own site:
-pass the parent with `--set-field Parent=<KEY>`, or change or remove the
-`instance` and `parent` lines. Without a parent from the document it is
-created, with a warning. A `--dry-run` without credentials does not check this,
-as it does not know the site.
+pass the parent with `--set-field parent=<KEY>` (the field's ID, which every
+site has), or change or remove the `instance` and `parent` lines. Without a
+parent from the document it is created, with a warning. A `--dry-run` without
+credentials does not know the site, so it says that the `instance` was not
+checked.
 
 A document's `priority`, `assignee`, `parent`, `labels` and custom fields are
 applied, `key` and `status` produce a warning, and unknown keys are rejected. So
