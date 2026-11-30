@@ -23,9 +23,19 @@ fn help_all_golden() -> Result<()> {
 
 // ── CLI binary invocation tests ─────────────────────────────────
 
+/// The `jiraiya` binary with the request log off, for a test that does not
+/// look at the log: without it, every run would append to the developer's
+/// real log (rust-works/jiraiya#225). Tests of the log point `JIRAIYA_LOG_FILE` at a temp file
+/// instead.
+fn jiraiya_unlogged() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"));
+    command.env("JIRAIYA_LOG_DISABLE", "1");
+    command
+}
+
 #[test]
 fn binary_help_flag_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .arg("--help")
         .output()
         .expect("failed to run binary");
@@ -36,7 +46,7 @@ fn binary_help_flag_succeeds() {
 
 #[test]
 fn binary_version_flag_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .arg("--version")
         .output()
         .expect("failed to run binary");
@@ -47,7 +57,7 @@ fn binary_version_flag_succeeds() {
 
 #[test]
 fn binary_unknown_command_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .arg("nonexistent")
         .output()
         .expect("failed to run binary");
@@ -56,7 +66,7 @@ fn binary_unknown_command_fails() {
 
 #[test]
 fn binary_resources_show_jfm_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["resources", "show", "specs/jfm"])
         .output()
         .expect("failed to run binary");
@@ -69,7 +79,7 @@ fn binary_resources_show_jfm_succeeds() {
 
 #[test]
 fn binary_resources_show_accepts_jiraiya_uri_form() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["resources", "show", "jiraiya://specs/jfm"])
         .output()
         .expect("failed to run binary");
@@ -80,7 +90,7 @@ fn binary_resources_show_accepts_jiraiya_uri_form() {
 
 #[test]
 fn binary_resources_list_includes_specs_jfm() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["resources", "list"])
         .output()
         .expect("failed to run binary");
@@ -91,7 +101,7 @@ fn binary_resources_list_includes_specs_jfm() {
 
 #[test]
 fn binary_resources_show_unknown_id_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["resources", "show", "specs/does-not-exist"])
         .output()
         .expect("failed to run binary");
@@ -103,7 +113,7 @@ fn binary_resources_show_unknown_id_fails() {
 
 #[test]
 fn binary_help_all_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .arg("help-all")
         .output()
         .expect("failed to run binary");
@@ -115,7 +125,7 @@ fn binary_help_all_succeeds() {
 
 #[test]
 fn binary_completions_bash_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["completions", "bash"])
         .output()
         .expect("failed to run binary");
@@ -129,7 +139,7 @@ fn binary_completions_bash_succeeds() {
 
 #[test]
 fn binary_completions_zsh_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["completions", "zsh"])
         .output()
         .expect("failed to run binary");
@@ -143,7 +153,7 @@ fn binary_completions_zsh_succeeds() {
 
 #[test]
 fn binary_completions_fish_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["completions", "fish"])
         .output()
         .expect("failed to run binary");
@@ -157,7 +167,7 @@ fn binary_completions_fish_succeeds() {
 
 #[test]
 fn binary_completions_powershell_succeeds() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["completions", "powershell"])
         .output()
         .expect("failed to run binary");
@@ -336,7 +346,7 @@ fn binary_refuses_an_invalid_instance_url_before_any_request() {
 
 #[test]
 fn binary_completions_unknown_shell_fails() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jiraiya"))
+    let output = jiraiya_unlogged()
         .args(["completions", "banana"])
         .output()
         .expect("failed to run binary");
