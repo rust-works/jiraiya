@@ -642,6 +642,22 @@ mod tests {
             "{err}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A blank one checks no account, as before.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        cmd.account_id = Some(" ".to_string());
+        run_assignable(&client, &cmd).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        assert!(
+            !sent[0].url.query().unwrap_or("").contains("accountId"),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]

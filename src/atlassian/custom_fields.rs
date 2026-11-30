@@ -458,22 +458,18 @@ pub struct UserWithoutAccountId {
 impl std::fmt::Display for UserWithoutAccountId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let field = &self.field;
-        match &self.given {
-            Some(text) => write!(
-                f,
-                "user field '{field}': {text:?} is not an account ID: {ACCOUNT_ID_FORMS}. A user \
-                 is not looked up by display name"
-            )?,
-            None => write!(
-                f,
-                "user field '{field}': the user has no `account_id`, and a user is not looked \
-                 up by display name"
-            )?,
-        }
+        let why = match &self.given {
+            Some(text) => format!(
+                "{text:?} is not an account ID: {ACCOUNT_ID_FORMS}. A user is not looked up by \
+                 display name"
+            ),
+            None => "the user has no `account_id`, and a user is not looked up by display name"
+                .to_string(),
+        };
         write!(
             f,
-            ". Give the account ID, alone or as `{{name: ..., account_id: ...}}`; `jira user \
-             search` (MCP: `jira_user_search`) finds it"
+            "user field '{field}': {why}. Give the account ID, alone or as `{{name: ..., \
+             account_id: ...}}`; `jira user search` (MCP: `jira_user_search`) finds it"
         )
     }
 }
