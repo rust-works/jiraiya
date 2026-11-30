@@ -305,8 +305,13 @@ jiraiya jira transition execute PROJ-123 Done \
   --resolution Done --set-field "Severity=High" --comment "Released in 1.4"
 ```
 
-`--resolution` and `--set-field` are resolved against the transition's screen.
+`--resolution` and `--set-field` are resolved against the transition's screen,
+before anything is sent. An unknown field name lists the fields the screen has,
+and a resolution must be one the screen allows (matched ignoring case).
 [`jira resolution list`](#priorities-and-resolutions) lists the resolution names.
+A transition without a screen (`has_screen: false` in `transition list -o yaml`)
+cannot set fields or a resolution: set them with `jira write --set-field` before
+or after the transition.
 `--comment` takes JFM Markdown. It travels with the transition when the screen
 accepts a comment, which satisfies a screen that requires one; otherwise it is
 added as a separate comment after the transition.
