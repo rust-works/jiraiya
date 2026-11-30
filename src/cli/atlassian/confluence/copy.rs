@@ -57,7 +57,8 @@ pub struct CopyCommand {
     pub title_prefix: Option<String>,
 
     /// Replaces FROM with TO in the title of every page a hierarchy copy
-    /// creates (TO may be empty).
+    /// creates (TO may be empty). Splits at the first `=`, so FROM cannot
+    /// contain one.
     #[arg(
         long,
         value_name = "FROM=TO",
@@ -214,7 +215,7 @@ impl CopyCommand {
         if self.no_wait {
             writeln!(
                 writer,
-                "Started copying page {} and its descendants under page {parent} as \
+                "Started copying page {} and its descendants under parent {parent} as \
                  Confluence task {task_id}. Check it with `jiraiya confluence long-task status \
                  {task_id}`.",
                 self.id
@@ -223,13 +224,19 @@ impl CopyCommand {
         }
         writeln!(
             writer,
-            "Started copying page {} and its descendants under page {parent} as Confluence task \
+            "Started copying page {} and its descendants under parent {parent} as Confluence task \
              {task_id}.",
             self.id
         )?;
         let task = api
             .wait_for_long_task(&task_id, wait.interval, wait.timeout)
-            .await?;
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{e:#}. The copy may still be running: check it with `jiraiya confluence \
+                     long-task status {task_id}`."
+                )
+            })?;
         if let Some(failure) = task.failure() {
             bail!(failure);
         }
@@ -551,7 +558,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Started copying page 12345 and its descendants under page 456 as Confluence task \
+            "Started copying page 12345 and its descendants under parent 456 as Confluence task \
              777.\nCopied 3 pages from page 12345: the new root page is 900.\n"
         );
     }
@@ -579,7 +586,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Started copying page 12345 and its descendants under page 456 as Confluence task \
+            "Started copying page 12345 and its descendants under parent 456 as Confluence task \
              777. Check it with `jiraiya confluence long-task status 777`.\n"
         );
         // Only the copy request: no poll.

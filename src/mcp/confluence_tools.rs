@@ -1901,9 +1901,10 @@ async fn run_confluence_copy(
         if params.title_prefix.is_some()
             || params.title_search.is_some()
             || params.title_replace.is_some()
+            || params.wait.is_some()
         {
             anyhow::bail!(
-                "`title_prefix`, `title_search` and `title_replace` apply only with \
+                "`title_prefix`, `title_search`, `title_replace` and `wait` apply only with \
                  `recursive: true`. Nothing was copied."
             );
         }
@@ -1956,7 +1957,8 @@ async fn run_confluence_copy(
                 Err(e) => (
                     None,
                     Some(format!(
-                        "The copy was started, but waiting for it failed: {e:#}"
+                        "The copy was started, but waiting for it failed: {e:#}. It may still \
+                         be running: check it with `confluence_long_task_status`."
                     )),
                 ),
             }
@@ -10612,6 +10614,15 @@ mod tests {
                 },
                 "only with `recursive: true`",
             ),
+            (
+                ConfluenceCopyParams {
+                    parent_id: parent(),
+                    title: Some("T".to_string()),
+                    wait: Some(false),
+                    ..copy_params()
+                },
+                "only with `recursive: true`",
+            ),
             // Tree copy: a parent, no space or title, search and replace together.
             (
                 ConfluenceCopyParams {
@@ -10792,7 +10803,7 @@ mod tests {
             value["failure"]
                 .as_str()
                 .unwrap()
-                .starts_with("The copy was started, but waiting for it failed"),
+                .starts_with("The copy was started, but waiting for it failed: Failed to read"),
             "{yaml}"
         );
     }

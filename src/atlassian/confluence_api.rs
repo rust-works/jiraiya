@@ -1794,6 +1794,15 @@ impl ConfluenceApi {
             anyhow::bail!("Invalid title {new_title:?}: it must not be empty. Nothing was copied.");
         }
         check_page_title(new_title).context("Nothing was copied")?;
+        match destination {
+            CopyDestination::ParentPage(id) => {
+                path_segment("destination page ID", id).context("Nothing was copied")?;
+            }
+            CopyDestination::Space(key) if key.trim().is_empty() => {
+                anyhow::bail!("The destination space key must not be blank. Nothing was copied.");
+            }
+            CopyDestination::Space(_) => {}
+        }
 
         let mut body = serde_json::Map::new();
         body.insert("destination".to_string(), destination.to_json());
@@ -1897,8 +1906,8 @@ impl ConfluenceApi {
     ///
     /// # Errors
     ///
-    /// When a read fails, or the task has not finished after `timeout`; the
-    /// error names the task so it can be checked later.
+    /// When a read fails, or the task has not finished after `timeout`. The
+    /// error names the task, which may still be running.
     pub async fn wait_for_long_task(
         &self,
         task_id: &str,
@@ -1907,14 +1916,16 @@ impl ConfluenceApi {
     ) -> Result<ConfluenceLongTask> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let task = self.get_long_task(task_id).await?;
+            let task = self
+                .get_long_task(task_id)
+                .await
+                .with_context(|| format!("Failed to read Confluence task {task_id}"))?;
             if task.finished {
                 return Ok(task);
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
-                    "Confluence task {task_id} has not finished after {} s ({}%); check it later \
-                     with `jiraiya confluence long-task status {task_id}`",
+                    "Confluence task {task_id} has not finished after {} s ({}%)",
                     timeout.as_secs(),
                     task.percentage_complete
                 );
@@ -17285,6 +17296,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_long_task_reads_odd_field_types_leniently() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "finished": true,
+                    "successful": true,
+                    "percentageComplete": -1,
+                    "elapsedTime": "12",
+                    "additionalDetails": {"destinationId": 900, "totalPageNeedToCopy": "3"}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let task = api.get_long_task("777").await.unwrap();
+        assert_eq!(task.percentage_complete, 0);
+        assert_eq!(task.elapsed_ms, Some(12));
+        assert_eq!(task.destination_id.as_deref(), Some("900"));
+        assert_eq!(task.pages_to_copy, Some(3));
+
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "percentageComplete": 250,
+                    "additionalDetails": {"destinationId": null, "totalPageNeedToCopy": -2}
+                })),
+            )
+            .mount(&server)
+            .await;
+        let task = api.get_long_task("777").await.unwrap();
+        assert_eq!(task.percentage_complete, 100);
+        assert_eq!(task.destination_id, None);
+        assert_eq!(task.pages_to_copy, None);
+    }
+
+    #[tokio::test]
     async fn get_long_task_reports_a_missing_task_and_refuses_a_bad_id() {
         let (server, api) = mock_api().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -17327,6 +17377,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_page_refuses_a_blank_destination_without_a_request() {
+        let (server, api) = mock_api().await;
+        for (destination, expected) in [
+            (parent(""), "destination page ID"),
+            (CopyDestination::Space(" ".to_string()), "space key"),
+        ] {
+            let error = api
+                .copy_page("12345", &destination, "T", CopyOptions::default())
+                .await
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("Nothing was copied"), "{message}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_for_long_task_names_the_task_when_a_read_fails() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let error = api
+            .wait_for_long_task(
+                "777",
+                std::time::Duration::from_millis(1),
+                LONG_TASK_WAIT_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to read Confluence task 777");
+        assert!(format!("{error:#}").contains("502"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn wait_for_long_task_gives_up_after_the_timeout() {
         let (server, api) = mock_api().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -17344,14 +17431,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("has not finished after 0 s (40%)"),
-            "{message}"
-        );
-        assert!(
-            message.contains("jiraiya confluence long-task status 777"),
-            "{message}"
+        assert_eq!(
+            error.to_string(),
+            "Confluence task 777 has not finished after 0 s (40%)"
         );
     }
 }
