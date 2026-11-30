@@ -902,8 +902,7 @@ withdrawing a vote you have not cast, changes nothing and says so. Jira lists
 voters only to users allowed to see them; when it shows fewer than the count,
 `vote list` says so. Jira refuses to change a vote on a resolved issue, and
 every vote when voting is turned off for the site (the "Allow users to vote on
-issues" option); Jira Server and Data Center also refuse a vote on an issue
-you reported. The error names these causes and keeps Jira's own message.
+issues" option). The error names these causes and keeps Jira's own message.
 
 ### Attachments
 

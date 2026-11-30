@@ -651,8 +651,7 @@ const VOTING_OPTION: &str = "the \"Allow users to vote on issues\" option";
 fn vote_refused(key: &str, verb: &str) -> String {
     format!(
         "Jira refused to {verb} your vote on {key}. It refuses to change a vote on a resolved \
-         issue, and every vote when voting is turned off for the site ({VOTING_OPTION}); Jira \
-         Server and Data Center also refuse a vote on an issue you reported"
+         issue, and every vote when voting is turned off for the site ({VOTING_OPTION})"
     )
 }
 
@@ -10761,7 +10760,7 @@ mod tests {
                     "hasVoted": true,
                     "voters": [
                         {"accountId": "abc", "displayName": "Alice", "active": true},
-                        {"accountId": "no-name"}
+                        {"accountId": "no-name", "emailAddress": "nn@example.com"}
                     ]
                 })),
             )
@@ -10772,9 +10771,13 @@ mod tests {
         let votes = vote_client(&server).get_votes("PROJ-1").await.unwrap();
         assert_eq!(votes.votes, 3);
         assert!(votes.has_voted);
-        // A voter Jira sends without a display name is skipped, not an error.
-        assert_eq!(votes.voters.len(), 1);
+        // A voter Jira sends without a display name is kept, so the list is
+        // not mistaken for one Jira shortened.
+        assert_eq!(votes.voters.len(), 2);
         assert_eq!(votes.voters[0].account_id, "abc");
+        assert_eq!(votes.voters[0].display_name, "Alice");
+        assert_eq!(votes.voters[1].account_id, "no-name");
+        assert_eq!(votes.voters[1].display_name, "");
     }
 
     #[tokio::test]
@@ -16860,11 +16863,21 @@ impl AtlassianClient {
         let json: serde_json::Value =
             Self::parse_json(response, "Failed to parse votes response").await?;
 
+        // Every voter Jira lists is kept, even one without a name, so a list
+        // shorter than the count means Jira hid voters, not that one was
+        // dropped here.
+        let text = |voter: &serde_json::Value, field: &str| {
+            voter[field].as_str().unwrap_or_default().to_string()
+        };
         let voters = json["voters"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| serde_json::from_value::<JiraUser>(v.clone()).ok())
+                    .map(|v| JiraUser {
+                        display_name: text(v, "displayName"),
+                        email_address: v["emailAddress"].as_str().map(str::to_string),
+                        account_id: text(v, "accountId"),
+                    })
                     .collect()
             })
             .unwrap_or_default();
