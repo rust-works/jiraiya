@@ -251,11 +251,13 @@ No secret material is written, on any code path:
 - Request and response bodies are recorded only with `JIRAIYA_LOG_BODIES=1`.
   In a JSON body, the value of any key that looks secret-bearing (by the URL
   rules above, or naming an authorization, cookie or credential) is replaced
-  with `REDACTED`, at any depth, and every other string value gets the URL
-  redaction above for each URL it names. A form body gets the URL redaction
-  above. A body with nothing to redact is recorded as it was sent or
-  received; one with something redacted is re-serialized without its
-  original spacing.
+  with `REDACTED`, at any depth, and every other string, key or value, gets
+  the URL redaction above for each URL it names. Any other text body (a form,
+  an HTML or XML page, plain text) gets the URL redaction above as a whole.
+  A body with nothing to redact is recorded as it was sent or received. A
+  JSON body with something redacted is re-serialized: compact, with object
+  keys in sorted order and numbers in a normal form (one too large for 64
+  bits is rounded).
 - In the `JIRAIYA_*` environment snapshot, any variable whose name contains
   `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `PASSWD` is redacted, and other
   values get the URL redaction above.
