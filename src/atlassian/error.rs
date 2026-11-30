@@ -7,13 +7,31 @@ use thiserror::Error;
 use crate::atlassian::adf_schema::AdfSchemaViolation;
 use crate::atlassian::adf_validated::AdfValidationError;
 use crate::atlassian::confluence_types::ConfluenceContentType;
+use crate::utils::settings::EnvValueSource;
 
 /// Errors that can occur during Atlassian operations.
 #[derive(Error, Debug)]
 pub enum AtlassianError {
-    /// Atlassian credentials are not configured.
-    #[error("Atlassian credentials not configured. Run `jiraiya auth login`")]
-    CredentialsNotFound,
+    /// Atlassian credentials are missing or incomplete.
+    ///
+    /// The message names the missing variables (never a value), where they
+    /// were looked for, and the `auth login` command for the active profile.
+    #[error(
+        "Atlassian credentials {}. Missing: {}. Looked in the process environment and {}. \
+         Run `{}`",
+        if *nothing_set { "not configured" } else { "are incomplete" },
+        missing.join("; "),
+        looked_in(profile.as_deref()),
+        login_command(profile.as_deref())
+    )]
+    CredentialsNotFound {
+        /// Each missing value, named by the variables that would supply it.
+        missing: Vec<String>,
+        /// The active profile, whose `env` map was read instead of the base one.
+        profile: Option<String>,
+        /// Whether no credential value was set at all.
+        nothing_set: bool,
+    },
 
     /// An Atlassian API request failed.
     ///
@@ -158,6 +176,37 @@ const MAX_BODY_CHARS: usize = 2000;
 
 /// The most characters of an HTML page's title that an error message quotes.
 const MAX_TITLE_CHARS: usize = 200;
+
+/// The settings `env` map credentials are read from: the active profile's,
+/// which replaces the base map, or the base map.
+fn looked_in(profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!(
+            "{} (a profile does not read the base env map)",
+            EnvValueSource::SettingsProfile(name.to_string())
+        ),
+        None => EnvValueSource::SettingsEnv.to_string(),
+    }
+}
+
+/// The `auth login` command that writes to the `env` map credentials are
+/// read from, with the profile name quoted for a POSIX shell when it is not a
+/// plain word.
+fn login_command(profile: Option<&str>) -> String {
+    let Some(name) = profile else {
+        return "jiraiya auth login".to_string();
+    };
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let name = if plain {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\'', r"'\''"))
+    };
+    format!("jiraiya --profile {name} auth login")
+}
 
 /// Shortens a response body for an error message.
 ///
@@ -522,8 +571,44 @@ mod tests {
 
     #[test]
     fn credentials_not_found_display() {
-        let err = AtlassianError::CredentialsNotFound;
-        assert!(err.to_string().contains("not configured"));
+        let err = AtlassianError::CredentialsNotFound {
+            missing: vec!["ATLASSIAN_INSTANCE_URL".into(), "ATLASSIAN_EMAIL".into()],
+            profile: None,
+            nothing_set: true,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Atlassian credentials not configured. Missing: ATLASSIAN_INSTANCE_URL; \
+             ATLASSIAN_EMAIL. Looked in the process environment and the env map in \
+             $HOME/.jiraiya/settings.json. Run `jiraiya auth login`"
+        );
+
+        let err = AtlassianError::CredentialsNotFound {
+            missing: vec!["ATLASSIAN_EMAIL".into()],
+            profile: Some("work".into()),
+            nothing_set: false,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Atlassian credentials are incomplete. Missing: ATLASSIAN_EMAIL. Looked in the \
+             process environment and the profile 'work' env map in \
+             $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run \
+             `jiraiya --profile work auth login`"
+        );
+    }
+
+    #[test]
+    fn login_command_quotes_a_profile_name_that_is_not_a_plain_word() {
+        assert_eq!(login_command(None), "jiraiya auth login");
+        assert_eq!(
+            login_command(Some("dc-2.prod_eu")),
+            "jiraiya --profile dc-2.prod_eu auth login"
+        );
+        assert_eq!(
+            login_command(Some("my team's")),
+            r"jiraiya --profile 'my team'\''s' auth login"
+        );
+        assert_eq!(login_command(Some("")), "jiraiya --profile '' auth login");
     }
 
     #[test]

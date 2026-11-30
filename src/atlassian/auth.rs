@@ -132,13 +132,18 @@ pub fn load_credentials_with_instance(
     instance_override: Option<&str>,
 ) -> Result<AtlassianCredentials> {
     let settings = Settings::load_or_warn_default();
+    let env = settings.env_source();
 
-    load_credentials_from(&settings.env_source(), instance_override)
+    load_credentials_from(&env, env.active_profile(), instance_override)
 }
 
 /// Resolves credentials through an injected layered environment source.
+///
+/// `profile` is the active profile `env` reads from, named in the error when
+/// a credential is missing.
 pub(crate) fn load_credentials_from(
     env: &impl EnvSource,
+    profile: Option<&str>,
     instance_override: Option<&str>,
 ) -> Result<AtlassianCredentials> {
     let allow_insecure_http = allow_insecure_http(env);
@@ -150,27 +155,62 @@ pub(crate) fn load_credentials_from(
     }
     let instance_url = instance_override
         .map(str::to_owned)
-        .or(scope.instance_url)
+        .or_else(|| scope.instance_url.clone())
         .filter(|v| !v.trim().is_empty())
-        .ok_or(AtlassianError::CredentialsNotFound)?;
-    // Before the secrets are resolved, so a refused URL runs no helper.
-    let instance_url = validate_instance_url(&instance_url, allow_insecure_http)?;
+        // Before the secrets are resolved, so a refused URL runs no helper.
+        .map(|url| validate_instance_url(&url, allow_insecure_http))
+        .transpose()?;
+    let missing = missing_credentials(&scope, instance_url.is_some());
+    let not_found = |missing: Vec<String>| AtlassianError::CredentialsNotFound {
+        nothing_set: scope.configuration_state == ConfigurationState::Missing
+            && instance_override.is_none(),
+        missing,
+        profile: profile.map(str::to_owned),
+    };
+    let Some(instance_url) = instance_url.filter(|_| missing.is_empty()) else {
+        return Err(not_found(missing).into());
+    };
+    // A source that is set always resolves to a value or an error, so the
+    // `None` arms below are only a guard.
     let auth = if scope.has_pat {
         AtlassianAuth::Bearer {
-            token: secret_var(env, ATLASSIAN_PAT)?.ok_or(AtlassianError::CredentialsNotFound)?,
+            token: secret_var(env, ATLASSIAN_PAT)?
+                .ok_or_else(|| not_found(vec![ATLASSIAN_PAT.to_string()]))?,
         }
     } else {
         AtlassianAuth::Basic {
-            email: env
-                .var(ATLASSIAN_EMAIL)
-                .filter(|v| !v.trim().is_empty())
-                .ok_or(AtlassianError::CredentialsNotFound)?,
+            email: env.var(ATLASSIAN_EMAIL).unwrap_or_default(),
             api_token: secret_var(env, ATLASSIAN_API_TOKEN)?
-                .ok_or(AtlassianError::CredentialsNotFound)?,
+                .ok_or_else(|| not_found(vec![ATLASSIAN_API_TOKEN.to_string()]))?,
         }
     };
     auth.validate()?;
     Ok(AtlassianCredentials { instance_url, auth })
+}
+
+/// Names what [`load_credentials_from`] needs and `scope` lacks, each entry
+/// by the variables that would supply it; empty when nothing is missing.
+///
+/// A token conflict is reported before this is consulted.
+fn missing_credentials(scope: &AtlassianScopeStatus, has_instance: bool) -> Vec<String> {
+    let mut missing = Vec::new();
+    if !has_instance {
+        missing.push(ATLASSIAN_INSTANCE_URL.to_string());
+    }
+    match (scope.has_pat, scope.has_email, scope.has_token) {
+        (true, ..) | (false, true, true) => {}
+        // Named, not built with the resolver's helpers: only the resolver
+        // may spell out a `_COMMAND` companion in code (ADR-0090).
+        (false, true, false) => missing.push(format!(
+            "{ATLASSIAN_API_TOKEN} (or {ATLASSIAN_API_TOKEN}_FILE or {ATLASSIAN_API_TOKEN}_COMMAND)"
+        )),
+        (false, false, true) => missing.push(ATLASSIAN_EMAIL.to_string()),
+        (false, false, false) => missing.push(format!(
+            "{ATLASSIAN_EMAIL} and {ATLASSIAN_API_TOKEN} (Cloud), or {ATLASSIAN_PAT} \
+             (Server and Data Center)"
+        )),
+    }
+    missing
 }
 
 /// Configuration presence, without resolving or authenticating secrets.
@@ -1031,7 +1071,7 @@ mod tests {
 
     #[test]
     fn pat_loads_without_email_and_is_redacted() {
-        let creds = load_credentials_from(&pat_env(), None).unwrap();
+        let creds = load_credentials_from(&pat_env(), None, None).unwrap();
         assert_eq!(creds.instance_url, "https://self.example/jira");
         assert_eq!(creds.auth.mode(), AuthMode::Bearer);
         assert!(!format!("{creds:?}").contains("private-pat"));
@@ -1053,7 +1093,9 @@ mod tests {
         let scope = scope_status_from(&env);
         assert_eq!(scope.configuration_state, ConfigurationState::Conflict);
         assert_eq!(scope.auth_mode, None);
-        let err = load_credentials_from(&env, None).unwrap_err().to_string();
+        let err = load_credentials_from(&env, None, None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("conflict"));
         assert!(!err.contains("/does/not/exist"));
     }
@@ -1083,7 +1125,8 @@ mod tests {
     fn pat_file_and_helper_use_secret_resolver() {
         let (_dir, path) = secret_file("file-pat\n");
         let env = MapEnv::new().with("ATLASSIAN_PAT_FILE", &path);
-        let creds = load_credentials_from(&env, Some("https://self.example/confluence/")).unwrap();
+        let creds =
+            load_credentials_from(&env, None, Some("https://self.example/confluence/")).unwrap();
         assert!(
             matches!(creds.auth, AtlassianAuth::Bearer { token } if token.expose_secret() == "file-pat")
         );
@@ -1091,7 +1134,7 @@ mod tests {
         #[cfg(unix)]
         {
             let env = MapEnv::new().with("ATLASSIAN_PAT_COMMAND", "/usr/bin/printf helper-pat");
-            let creds = load_credentials_from(&env, Some("https://self.example")).unwrap();
+            let creds = load_credentials_from(&env, None, Some("https://self.example")).unwrap();
             assert!(
                 matches!(creds.auth, AtlassianAuth::Bearer { token } if token.expose_secret() == "helper-pat")
             );
@@ -1102,19 +1145,19 @@ mod tests {
     fn invalid_and_missing_credentials_do_not_fall_back() {
         for token in [" ", "pat\r\nInjected: yes"] {
             let env = MapEnv::new().with(ATLASSIAN_PAT, token);
-            let err = load_credentials_from(&env, Some("https://self.example")).unwrap_err();
+            let err = load_credentials_from(&env, None, Some("https://self.example")).unwrap_err();
             if !token.trim().is_empty() {
                 assert!(!err.to_string().contains(token));
             }
         }
         let env = MapEnv::new().with(ATLASSIAN_API_TOKEN, "cloud-token");
-        assert!(load_credentials_from(&env, Some("https://self.example")).is_err());
-        assert!(load_credentials_from(&MapEnv::new(), Some("https://self.example")).is_err());
-        assert!(load_credentials_from(&pat_env(), Some(" ")).is_err());
+        assert!(load_credentials_from(&env, None, Some("https://self.example")).is_err());
+        assert!(load_credentials_from(&MapEnv::new(), None, Some("https://self.example")).is_err());
+        assert!(load_credentials_from(&pat_env(), None, Some(" ")).is_err());
         let env = MapEnv::new()
             .with(ATLASSIAN_PAT, "pat")
             .with("ATLASSIAN_PAT_FILE", "/missing");
-        assert!(load_credentials_from(&env, Some("https://self.example")).is_err());
+        assert!(load_credentials_from(&env, None, Some("https://self.example")).is_err());
     }
 
     struct Layered<'a> {
@@ -1149,7 +1192,7 @@ mod tests {
             raw: MapEnv::new(),
             profile: Some("work"),
         };
-        let creds = load_credentials_from(&source, Some("https://self.example")).unwrap();
+        let creds = load_credentials_from(&source, None, Some("https://self.example")).unwrap();
         assert!(
             matches!(creds.auth, AtlassianAuth::Bearer { token } if token.expose_secret() == "profile-pat")
         );
@@ -1157,7 +1200,7 @@ mod tests {
             raw: MapEnv::new().with(ATLASSIAN_PAT, "process-pat"),
             ..source
         };
-        let creds = load_credentials_from(&source, Some("https://self.example")).unwrap();
+        let creds = load_credentials_from(&source, None, Some("https://self.example")).unwrap();
         assert!(
             matches!(creds.auth, AtlassianAuth::Bearer { token } if token.expose_secret() == "process-pat")
         );
@@ -1240,7 +1283,7 @@ mod tests {
     }
 
     fn load_error(env: &MapEnv, instance_override: Option<&str>) -> String {
-        load_credentials_from(env, instance_override)
+        load_credentials_from(env, None, instance_override)
             .unwrap_err()
             .to_string()
     }
@@ -1297,13 +1340,14 @@ mod tests {
         let env = pat_env()
             .with(ATLASSIAN_INSTANCE_URL, "http://jira.internal:8080/jira/")
             .with(ALLOW_INSECURE_HTTP_ENV, "1");
-        let creds = load_credentials_from(&env, None).unwrap();
+        let creds = load_credentials_from(&env, None, None).unwrap();
         assert_eq!(creds.instance_url, "http://jira.internal:8080/jira");
         // Never for Atlassian Cloud.
         let env = env.with(ATLASSIAN_INSTANCE_URL, "http://example.atlassian.net");
         assert!(load_error(&env, None).contains("unencrypted"));
         // A loopback mock server needs no opt-in.
-        let creds = load_credentials_from(&basic_env("http://127.0.0.1:4321/"), None).unwrap();
+        let creds =
+            load_credentials_from(&basic_env("http://127.0.0.1:4321/"), None, None).unwrap();
         assert_eq!(creds.instance_url, "http://127.0.0.1:4321");
     }
 
@@ -1383,6 +1427,183 @@ mod tests {
         assert_eq!(
             saved["profiles"]["dc"]["env"][ATLASSIAN_INSTANCE_URL],
             "http://jira.internal/jira"
+        );
+        drop(guard);
+    }
+
+    // ── Missing credentials (#159) ──
+
+    const TOKEN_MISSING: &str = "ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or \
+                                 ATLASSIAN_API_TOKEN_COMMAND)";
+    const AUTH_MISSING: &str = "ATLASSIAN_EMAIL and ATLASSIAN_API_TOKEN (Cloud), or \
+                                ATLASSIAN_PAT (Server and Data Center)";
+
+    /// The `Missing:` list of the error `load_credentials_from` returns.
+    fn missing_in(env: &MapEnv, instance_override: Option<&str>) -> String {
+        let msg = load_credentials_from(env, None, instance_override)
+            .unwrap_err()
+            .to_string();
+        let start = msg.find("Missing: ").expect(&msg) + "Missing: ".len();
+        let end = msg.find(". Looked in").expect(&msg);
+        msg[start..end].to_string()
+    }
+
+    #[test]
+    fn a_missing_credential_is_named_by_its_variables() {
+        let url = "https://example.atlassian.net";
+        let instance = MapEnv::new().with(ATLASSIAN_INSTANCE_URL, url);
+        let cases = [
+            (
+                MapEnv::new(),
+                None,
+                format!("ATLASSIAN_INSTANCE_URL; {AUTH_MISSING}"),
+            ),
+            (instance.clone(), None, AUTH_MISSING.to_string()),
+            (
+                instance.clone().with(ATLASSIAN_EMAIL, "me@example.com"),
+                None,
+                TOKEN_MISSING.to_string(),
+            ),
+            (
+                instance.clone().with(ATLASSIAN_API_TOKEN, "token"),
+                None,
+                "ATLASSIAN_EMAIL".to_string(),
+            ),
+            (
+                // A token from a file counts as set without being read.
+                instance.with("ATLASSIAN_API_TOKEN_FILE", "/does/not/exist"),
+                None,
+                "ATLASSIAN_EMAIL".to_string(),
+            ),
+            (
+                MapEnv::new()
+                    .with(ATLASSIAN_EMAIL, "me@example.com")
+                    .with(ATLASSIAN_API_TOKEN, "token"),
+                None,
+                "ATLASSIAN_INSTANCE_URL".to_string(),
+            ),
+            (
+                MapEnv::new().with(ATLASSIAN_PAT, "pat"),
+                None,
+                "ATLASSIAN_INSTANCE_URL".to_string(),
+            ),
+            (
+                MapEnv::new().with(ATLASSIAN_EMAIL, "me@example.com"),
+                Some(url),
+                TOKEN_MISSING.to_string(),
+            ),
+        ];
+        for (env, instance_override, expected) in cases {
+            assert_eq!(missing_in(&env, instance_override), expected, "{env:?}");
+        }
+    }
+
+    #[test]
+    fn the_missing_credentials_error_says_whether_anything_was_set() {
+        let msg = load_error(&MapEnv::new(), None);
+        assert!(
+            msg.starts_with("Atlassian credentials not configured. Missing:"),
+            "{msg}"
+        );
+        // An instance from `--instance` is something.
+        let msg = load_error(&MapEnv::new(), Some("https://example.atlassian.net"));
+        assert!(
+            msg.starts_with("Atlassian credentials are incomplete. Missing:"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn the_missing_credentials_error_never_shows_a_value() {
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://secret-site.atlassian.net")
+            .with("ATLASSIAN_API_TOKEN_COMMAND", "/opt/helper --vault work");
+        let msg = load_error(&env, None);
+        assert!(msg.contains("Missing: ATLASSIAN_EMAIL."), "{msg}");
+        assert!(!msg.contains("secret-site"), "{msg}");
+        assert!(!msg.contains("/opt/helper"), "{msg}");
+    }
+
+    #[test]
+    fn the_missing_credentials_error_names_the_profile_map_and_its_login() {
+        // The issue's first reproduction: profile `work` has the instance URL
+        // and email but no token; the base map's token is not read.
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "env": {"ATLASSIAN_API_TOKEN": "base-token"},
+            "profiles": {"work": {"env": {
+                "ATLASSIAN_INSTANCE_URL": "https://example.atlassian.net",
+                "ATLASSIAN_EMAIL": "me@example.com"
+            }}}
+        }))
+        .unwrap();
+        let source = Layered {
+            settings: &settings,
+            raw: MapEnv::new(),
+            profile: Some("work"),
+        };
+        let msg = load_credentials_from(&source, Some("work"), None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            msg,
+            format!(
+                "Atlassian credentials are incomplete. Missing: {TOKEN_MISSING}. Looked in the \
+                 process environment and the profile 'work' env map in \
+                 $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run \
+                 `jiraiya --profile work auth login`"
+            )
+        );
+        assert!(!msg.contains("base-token"), "{msg}");
+    }
+
+    #[test]
+    fn a_refused_instance_url_is_reported_before_a_missing_credential() {
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "example.atlassian.net")
+            .with(ATLASSIAN_EMAIL, "me@example.com");
+        let msg = load_error(&env, None);
+        assert!(msg.contains("does not start with https://"), "{msg}");
+        assert!(!msg.contains("Missing:"), "{msg}");
+    }
+
+    /// The whole path the CLI and MCP server take, with `--profile work`
+    /// (exported as `JIRAIYA_PROFILE`) and a temporary `HOME`.
+    #[test]
+    fn load_credentials_names_the_active_profile_from_the_environment() {
+        let guard = EnvGuard::take();
+        let dir = with_empty_home(&guard);
+        let jiraiya_dir = dir.path().join(".jiraiya");
+        fs::create_dir_all(&jiraiya_dir).unwrap();
+        fs::write(
+            jiraiya_dir.join("settings.json"),
+            r#"{"profiles":{"work":{"env":{
+                "ATLASSIAN_INSTANCE_URL":"https://example.atlassian.net",
+                "ATLASSIAN_EMAIL":"me@example.com"}}}}"#,
+        )
+        .unwrap();
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "work");
+
+        let msg = load_credentials().unwrap_err().to_string();
+        assert!(msg.contains(&format!("Missing: {TOKEN_MISSING}.")), "{msg}");
+        assert!(msg.contains("the profile 'work' env map"), "{msg}");
+        assert!(
+            msg.ends_with("Run `jiraiya --profile work auth login`"),
+            "{msg}"
+        );
+
+        // The issue's second reproduction: no profile, the instance URL and
+        // email exported, nothing in settings.json.
+        std::env::remove_var(crate::utils::settings::PROFILE_ENV_VAR);
+        std::env::set_var(ATLASSIAN_INSTANCE_URL, "https://example.atlassian.net");
+        std::env::set_var(ATLASSIAN_EMAIL, "me@example.com");
+        let msg = load_credentials().unwrap_err().to_string();
+        assert_eq!(
+            msg,
+            format!(
+                "Atlassian credentials are incomplete. Missing: {TOKEN_MISSING}. Looked in the \
+                 process environment and the env map in $HOME/.jiraiya/settings.json. Run \
+                 `jiraiya auth login`"
+            )
         );
         drop(guard);
     }

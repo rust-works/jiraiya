@@ -241,6 +241,15 @@ pub struct SettingsEnvRef<'a> {
     active_profile: Option<String>,
 }
 
+impl SettingsEnvRef<'_> {
+    /// The profile whose `env` map this source reads instead of the base
+    /// one, or `None` when no profile is active.
+    #[must_use]
+    pub fn active_profile(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+}
+
 impl EnvSource for SettingsEnvRef<'_> {
     fn var(&self, key: &str) -> Option<String> {
         self.settings

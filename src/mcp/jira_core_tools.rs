@@ -5125,6 +5125,41 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
+    /// A tool run with `JIRAIYA_PROFILE` and an incomplete profile names what
+    /// is missing and the login for that profile (#159).
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_read_without_a_token_names_it_and_the_profile_login() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let home = guard.clear_credentials();
+        let jiraiya_dir = home.path().join(".jiraiya");
+        std::fs::create_dir_all(&jiraiya_dir).unwrap();
+        std::fs::write(
+            jiraiya_dir.join("settings.json"),
+            r#"{"profiles":{"work":{"env":{
+                "ATLASSIAN_INSTANCE_URL":"https://example.atlassian.net",
+                "ATLASSIAN_EMAIL":"me@example.com"}}}}"#,
+        )
+        .unwrap();
+        std::env::set_var(crate::utils::settings::PROFILE_ENV_VAR, "work");
+
+        let err = JiraiyaServer::new()
+            .jira_read(Parameters(JiraReadParams {
+                key: "PROJ-1".to_string(),
+                format: None,
+                output_file: None,
+                fields: None,
+                all_fields: None,
+                overwrite: None,
+            }))
+            .await
+            .unwrap_err();
+        let msg = err.message.to_string();
+        assert!(msg.contains("Missing: ATLASSIAN_API_TOKEN (or"), "{msg}");
+        assert!(msg.contains("the profile 'work' env map"), "{msg}");
+        assert!(msg.contains("`jiraiya --profile work auth login`"), "{msg}");
+        assert!(!msg.contains("me@example.com"), "{msg}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn jira_comment_edit_handler_requires_body_or_path() {
         // Neither body source supplied → tool error before any client/HTTP.

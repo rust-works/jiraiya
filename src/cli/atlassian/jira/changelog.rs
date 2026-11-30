@@ -666,7 +666,13 @@ mod tests {
         }
         .into();
         assert!(stops_the_run(&rejected.context("reading")));
-        assert!(stops_the_run(&AtlassianError::CredentialsNotFound.into()));
+        let missing: anyhow::Error = AtlassianError::CredentialsNotFound {
+            missing: vec!["ATLASSIAN_API_TOKEN".to_string()],
+            profile: None,
+            nothing_set: false,
+        }
+        .into();
+        assert!(stops_the_run(&missing));
     }
 
     #[test]
