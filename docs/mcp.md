@@ -215,14 +215,15 @@ Each has a `title` (such as "Search Jira issues") and sets all four hints:
 - `destructiveHint` is `true` for a call that can delete, remove or revoke
   something, overwrite existing content or field values, or run a workflow
   transition. `confluence_restore` (whose `version` form replaces the body)
-  and `confluence_attachment_update` count as overwrites. That
-  includes every [`confirm: true`](#confirm-true) tool,
-  `confluence_restriction_grant` (a restriction locks others out of the
-  page), and every tool that can write a local file, since `overwrite`
-  replaces one. Creates, adds, uploads, and changes of where something sits
-  or what state it is in (rank, sprint and board moves, page moves, parent
-  links, publishing a draft, releasing or archiving a version, completing a
-  task, resolving a comment) are not destructive.
+  and `confluence_attachment_update` count as overwrites, and
+  `jira_link_parent` counts as a removal, since `remove: true` takes an
+  issue out of its parent. That includes every
+  [`confirm: true`](#confirm-true) tool, `confluence_restriction_grant` (a
+  restriction locks others out of the page), and every tool that can write a
+  local file, since `overwrite` replaces one. Creates, adds, uploads, and
+  changes of where something sits or what state it is in (rank, sprint and
+  board moves, page moves, publishing a draft, releasing or archiving a
+  version, completing a task, resolving a comment) are not destructive.
 - `idempotentHint` is `true` when repeating the call with the same arguments
   changes nothing more: deletes, removes, adds of a label or watcher, and
   sets of a value. Creates, comments, uploads, transitions and downloads are
