@@ -235,9 +235,10 @@ impl FieldPlan {
 
     /// Sends field `id`, already planned, as the name `name`.
     fn rename(&mut self, id: &str, name: String) {
-        if let Some(change) = self.changes.get_mut(id) {
-            change.to = preview_str(&name);
-        }
+        let to = preview_str(&name);
+        self.changes
+            .entry(id.to_string())
+            .and_modify(|change| change.to = to);
         self.fields
             .insert(id.to_string(), serde_json::json!({ "name": name }));
     }
