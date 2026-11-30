@@ -91,7 +91,9 @@ pub struct CreateCommand {
     /// fields send `{"value": ...}`, number fields send the number, rich-text
     /// fields convert JFM markdown, and so on. Array fields (labels,
     /// components, versions) accept comma-separated values (`Labels=a,b,c`)
-    /// or a list (`Labels=[a, b]`).
+    /// or a list (`Labels=[a, b]`). A user-valued custom field takes an
+    /// account ID (a list of them for a multi-user field), never a display
+    /// name.
     ///
     /// NAME resolves against the project + issue-type create screen: a
     /// `customfield_<digits>` id matches first, otherwise the display name.

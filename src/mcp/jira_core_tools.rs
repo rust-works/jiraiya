@@ -297,7 +297,10 @@ pub struct JiraEditParams {
     /// (becomes `{"value": ...}`), multi-selects an array of option strings,
     /// labels a plain string array, number/date fields the bare scalar,
     /// issue-link fields (e.g. Parent) an issue key string (becomes
-    /// `{"key": ...}`). Rich-text fields (e.g. Acceptance Criteria) take JFM
+    /// `{"key": ...}`), user-valued custom fields (user pickers) an account
+    /// ID or `{name, account_id}` as `jira_read` gives it (becomes
+    /// `{"accountId": ...}`; a list of them for a multi-user field; a display
+    /// name is refused, never looked up). Rich-text fields (e.g. Acceptance Criteria) take JFM
     /// markdown (auto-converted to ADF; the empty string `""` clears the
     /// field) or a raw ADF document object (`{"type": "doc", ...}`) which is
     /// validated and forwarded as-is.
@@ -333,9 +336,9 @@ pub struct JiraTransitionParams {
     pub resolution: Option<String>,
     /// Optional transition-screen fields, as a map of field name (or canonical
     /// id) → value. Values are coerced to the API shape the same way
-    /// `jira_write`'s `fields` are (select/option → option string, arrays a
-    /// string array, number/date the bare scalar). Names resolve against the
-    /// transition's screen fields.
+    /// `jira_edit`'s `fields` are (select/option → option string, arrays a
+    /// string array, number/date the bare scalar, a user-valued custom field
+    /// an account ID). Names resolve against the transition's screen fields.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// If true, returns the available transitions without applying one.
@@ -1719,7 +1722,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Set arbitrary fields on an existing JIRA issue by field display name or \
                        canonical id — labels, selects, story points, dates, rich-text custom \
-                       fields (e.g. Acceptance Criteria), parent, and other editable fields. \
+                       fields (e.g. Acceptance Criteria), parent, user-valued custom fields (by \
+                       account ID, never a display name), and other editable fields. \
                        Names are resolved against the issue's edit screen and values coerced to \
                        the API shape, so pass natural values: `{\"Labels\": [\"a\", \"b\"], \
                        \"Story Points\": 8, \"Acceptance Criteria\": \"- one\\n- two\"}`. String \
@@ -8135,5 +8139,158 @@ mod tests {
             .unwrap_err(),
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── user-valued custom fields by account ID (issue #374) ──
+
+    /// Invented account IDs.
+    const CAROL_ID: &str = "123456:00000000-0000-0000-0000-00000000000d";
+    const DAN_ID: &str = "123456:00000000-0000-0000-0000-00000000000e";
+
+    /// The fields of a screen with the user picker `Reviewer` and the
+    /// multi-user picker `Approvers`.
+    fn user_screen() -> serde_json::Value {
+        let types = "com.atlassian.jira.plugin.system.customfieldtypes";
+        serde_json::json!({
+            "customfield_20": {"name": "Reviewer",
+                "schema": {"type": "user", "custom": format!("{types}:userpicker")}},
+            "customfield_21": {"name": "Approvers",
+                "schema": {"type": "array", "items": "user",
+                    "custom": format!("{types}:multiuserpicker")}}
+        })
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sets_a_changed_user_field_by_account_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1",
+                "fields": {
+                    "summary": "T",
+                    "customfield_20": {"accountId": CAROL_ID, "displayName": "Carol Example",
+                        "accountType": "atlassian"}
+                },
+                "names": {"customfield_20": "Reviewer"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": user_screen()})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"accountId": DAN_ID},
+                    "customfield_21": [{"accountId": CAROL_ID}, {"accountId": DAN_ID}],
+                    "description": adf_paragraph("Body")
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let content = format!(
+            "---\ntype: jira\ninstance: ''\nkey: PROJ-1\nsummary: T\ncustom_fields:\n  \
+             Reviewer:\n    name: Dan Example\n    account_id: {DAN_ID}\n  Approvers: \
+             '{CAROL_ID}, {DAN_ID}'\n---\n\nBody\n"
+        );
+        write_content(&server, &content, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_edit_sets_a_user_field_by_account_id_and_refuses_a_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"fields": user_screen()})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"accountId": CAROL_ID},
+                    "customfield_21": [{"accountId": DAN_ID}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let fields = edit_fields(&[
+            ("Reviewer", serde_json::json!(CAROL_ID)),
+            (
+                "Approvers",
+                serde_json::json!([{"name": "Dan Example", "account_id": DAN_ID}]),
+            ),
+        ]);
+        run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap();
+
+        let fields = edit_fields(&[("Reviewer", serde_json::json!("Carol Example"))]);
+        let err = run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"Carol Example\" is not an account ID"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_sets_a_user_field_by_account_id() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(&server, "PROJ", "Task", user_screen()).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_partial_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"accountId": CAROL_ID},
+                    "customfield_21": [{"accountId": DAN_ID}]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100", "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        // From a document, as a read writes the users.
+        let doc = format!(
+            "---\ntype: jira\nproject: PROJ\nsummary: S\nissue_type: Task\ncustom_fields:\n  \
+             Reviewer:\n    name: Carol Example\n    account_id: {CAROL_ID}\n  \
+             Approvers:\n  - name: Dan Example\n    account_id: {DAN_ID}\n---\n\nBody\n"
+        );
+        let yaml = run_jira_create(&client, &jira_create_doc_params(&doc, None))
+            .await
+            .unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
+        // From `custom_fields`, by the ID alone.
+        let params = JiraCreateParams {
+            custom_fields: Some(std::collections::BTreeMap::from([
+                ("Reviewer".to_string(), serde_json::json!(CAROL_ID)),
+                ("Approvers".to_string(), serde_json::json!([DAN_ID])),
+            ])),
+            ..jira_create_params(Some("PROJ"), Some("S"), Some("Body"), Some("Task"))
+        };
+        let yaml = run_jira_create(&client, &params).await.unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
     }
 }

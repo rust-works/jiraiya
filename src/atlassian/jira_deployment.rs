@@ -116,6 +116,18 @@ pub(crate) fn contains_adf(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether `value` names a user by account ID (an object with an `accountId`)
+/// at any depth, such as a user-valued custom field in a transition.
+pub(crate) fn names_account_id(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.contains_key("accountId") || map.values().any(names_account_id)
+        }
+        serde_json::Value::Array(items) => items.iter().any(names_account_id),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -310,6 +322,24 @@ mod tests {
             serde_json::json!(null),
         ] {
             assert!(!contains_adf(&plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn names_account_id_finds_a_user_at_any_depth() {
+        let user = serde_json::json!({"accountId": "abc1"});
+        assert!(names_account_id(&user));
+        assert!(names_account_id(&serde_json::json!([&user])));
+        assert!(names_account_id(
+            &serde_json::json!({"set": [{"user": user}]})
+        ));
+        for plain in [
+            serde_json::json!("abc1"),
+            serde_json::json!({"name": "Fixed"}),
+            serde_json::json!([{"value": "High"}]),
+            serde_json::json!(null),
+        ] {
+            assert!(!names_account_id(&plain), "{plain}");
         }
     }
 
@@ -826,6 +856,18 @@ mod tests {
         );
         refused!(s, |c| c.get_jira_user("abc"), gap);
         refused!(s, |c| c.get_jira_users(&["abc".to_string()]), gap);
+        // A transition that sets a user field by account ID (issue #374).
+        for user in [
+            serde_json::json!({"accountId": "abc1"}),
+            serde_json::json!([{"accountId": "abc1"}]),
+        ] {
+            let fields = BTreeMap::from([("customfield_20".to_string(), user)]);
+            refused!(
+                s,
+                |c| c.do_transition_with_fields("PROJ-1", "31", &fields, None, None),
+                gap
+            );
+        }
         refused!(s, |c| c.get_watchers("PROJ-1"), gap);
         refused!(s, |c| c.add_watcher("PROJ-1", "abc"), gap);
         refused!(s, |c| c.remove_watcher("PROJ-1", "abc"), gap);
