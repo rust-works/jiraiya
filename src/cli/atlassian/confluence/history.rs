@@ -122,7 +122,7 @@ pub async fn run_history(
     output: &OutputFormat,
 ) -> Result<()> {
     let history = api
-        .hint_blog_post(
+        .hint_content_type(
             fetch_history(api, content_type, id, since, limit).await,
             content_type,
             id,
@@ -683,23 +683,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_blog_post_id_without_the_flag_says_to_pass_it() {
-        let (server, api) = setup_api().await;
-        crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
-        let err = run_history(
-            &api,
-            ConfluenceContentType::Page,
-            "777",
-            None,
-            0,
-            &OutputFormat::Table,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            crate::test_support::blog_post_hint("777", "`--blog`")
-        );
-        crate::test_support::assert_blog_post_probed(&server, "777").await;
+    async fn the_other_content_types_id_says_how_to_read_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let (server, api) = setup_api().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let err = run_history(&api, asked, "777", None, 0, &OutputFormat::Table)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                other_type_hint(
+                    "777",
+                    asked,
+                    crate::atlassian::confluence_api::BLOG_FLAG_CLI
+                )
+            );
+            assert_other_type_probed(&server, "777", asked).await;
+        }
     }
 }

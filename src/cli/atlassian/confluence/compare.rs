@@ -178,7 +178,7 @@ impl CompareCommand {
     async fn run(self, api: &ConfluenceApi, instance_url: &str) -> Result<()> {
         let output = self.output.clone();
         let compare = api
-            .hint_blog_post(
+            .hint_content_type(
                 run_compare(api, instance_url, &self).await,
                 ConfluenceContentType::from_blog_flag(self.blog),
                 &self.id,
@@ -1577,14 +1577,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_of_a_blog_post_id_without_the_flag_says_to_pass_it() {
-        let (server, api) = setup_api().await;
-        crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
-        let err = cmd("777").run(&api, &server.uri()).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            crate::test_support::blog_post_hint("777", "`--blog`")
-        );
-        crate::test_support::assert_blog_post_probed(&server, "777").await;
+    async fn run_of_the_other_content_types_id_says_how_to_read_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            let (server, api) = setup_api().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let command = CompareCommand { blog, ..cmd("777") };
+            let err = command.run(&api, &server.uri()).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                other_type_hint(
+                    "777",
+                    asked,
+                    crate::atlassian::confluence_api::BLOG_FLAG_CLI
+                )
+            );
+            assert_other_type_probed(&server, "777", asked).await;
+        }
     }
 }

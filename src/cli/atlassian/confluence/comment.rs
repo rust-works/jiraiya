@@ -377,7 +377,7 @@ async fn run_audit(
     output: &OutputFormat,
 ) -> Result<()> {
     let drifts = api
-        .hint_blog_post(
+        .hint_content_type(
             audit_inline_comments(api, content_type, id).await,
             content_type,
             id,
@@ -467,7 +467,7 @@ impl ReanchorCommand {
             )
             .await;
             let preview = api
-                .hint_blog_post(preview, content_type, &self.id, BLOG_FLAG_CLI)
+                .hint_content_type(preview, content_type, &self.id, BLOG_FLAG_CLI)
                 .await?;
             describe_reanchor_preview(content_type, &self.id, &preview)
         } else {
@@ -499,7 +499,7 @@ impl ReanchorCommand {
         )
         .await;
         let outcome = api
-            .hint_blog_post(outcome, content_type, &self.id, BLOG_FLAG_CLI)
+            .hint_content_type(outcome, content_type, &self.id, BLOG_FLAG_CLI)
             .await?;
         writeln!(
             writer,
@@ -737,7 +737,7 @@ async fn run_list_comments(
     output: &OutputFormat,
 ) -> Result<()> {
     let comments = api
-        .hint_blog_post(
+        .hint_content_type(
             fetch_comments(api, content_type, id, kind).await,
             content_type,
             id,
@@ -844,7 +844,7 @@ async fn run_add_comment(
 ) -> Result<()> {
     let added = api.add_comment_to(content_type, id, adf).await;
     let comment_id = api
-        .hint_blog_post(added, content_type, id, BLOG_FLAG_CLI)
+        .hint_content_type(added, content_type, id, BLOG_FLAG_CLI)
         .await?;
     writeln!(
         writer,
@@ -873,7 +873,7 @@ async fn run_add_inline(
         run_add_inline_comment(api, content_type, id, adf, &anchor, writer).await
     }
     .await;
-    api.hint_blog_post(added, content_type, id, BLOG_FLAG_CLI)
+    api.hint_content_type(added, content_type, id, BLOG_FLAG_CLI)
         .await
 }
 
@@ -3307,55 +3307,60 @@ mod tests {
         assert!(output.is_empty());
     }
 
-    // ── A blog post's ID without --blog ─────────────────────────────
+    // ── The other content type's ID ─────────────────────────────────
 
     #[tokio::test]
-    async fn a_blog_post_id_without_the_flag_says_to_pass_it() {
+    async fn the_other_content_types_id_says_how_to_read_it() {
         use crate::test_support::{
-            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
         };
-        let page = ConfluenceContentType::Page;
-        let hint = blog_post_hint("777", "`--blog`");
         let adf = ValidatedAdfDocument::empty();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let hint = other_type_hint(
+                "777",
+                asked,
+                crate::atlassian::confluence_api::BLOG_FLAG_CLI,
+            );
 
-        // Listed: the comment listings answer 400.
-        for kind in [
-            CommentKindFilter::All,
-            CommentKindFilter::Footer,
-            CommentKindFilter::Inline,
-        ] {
+            // Listed: the comment listings answer 400.
+            for kind in [
+                CommentKindFilter::All,
+                CommentKindFilter::Footer,
+                CommentKindFilter::Inline,
+            ] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = mock_api(&server);
+                let err = run_list_comments(&api, asked, "777", kind, 0, &OutputFormat::Table)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), hint);
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+
+            // Added: the new comment's container is not found.
             let server = wiremock::MockServer::start().await;
-            mount_blog_post_read_as_page(&server, "777").await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
             let api = mock_api(&server);
-            let err = run_list_comments(&api, page, "777", kind, 0, &OutputFormat::Table)
+            let mut out = Vec::new();
+            let err = run_add_comment(&api, asked, "777", &adf, &mut out)
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), hint);
-            assert_blog_post_probed(&server, "777").await;
+            assert!(out.is_empty());
+            assert_other_type_probed(&server, "777", asked).await;
+
+            // Added inline: the read that finds the anchor is not found.
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let api = mock_api(&server);
+            let err = run_add_inline(&api, asked, "777", &adf, "text", None, &mut out)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), hint);
+            assert!(out.is_empty());
+            assert_other_type_probed(&server, "777", asked).await;
         }
-
-        // Added: the new comment's container is not found.
-        let server = wiremock::MockServer::start().await;
-        mount_blog_post_read_as_page(&server, "777").await;
-        let api = mock_api(&server);
-        let mut out = Vec::new();
-        let err = run_add_comment(&api, page, "777", &adf, &mut out)
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), hint);
-        assert!(out.is_empty());
-        assert_blog_post_probed(&server, "777").await;
-
-        // Added inline: the read that finds the anchor is not found.
-        let server = wiremock::MockServer::start().await;
-        mount_blog_post_read_as_page(&server, "777").await;
-        let api = mock_api(&server);
-        let err = run_add_inline(&api, page, "777", &adf, "text", None, &mut out)
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), hint);
-        assert!(out.is_empty());
-        assert_blog_post_probed(&server, "777").await;
     }
 
     #[tokio::test]
@@ -3412,40 +3417,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_and_reanchor_of_a_blog_post_id_without_the_flag_say_to_pass_it() {
+    async fn audit_and_reanchor_of_the_other_content_types_id_say_how_to_read_it() {
         use crate::test_support::{
-            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
         };
-        let hint = blog_post_hint("777", "`--blog`");
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            let hint = other_type_hint(
+                "777",
+                asked,
+                crate::atlassian::confluence_api::BLOG_FLAG_CLI,
+            );
 
-        let server = wiremock::MockServer::start().await;
-        mount_blog_post_read_as_page(&server, "777").await;
-        let err = run_audit(
-            &mock_api(&server),
-            ConfluenceContentType::Page,
-            "777",
-            &OutputFormat::Table,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.to_string(), hint);
-        assert_blog_post_probed(&server, "777").await;
-
-        // A dry run, and a forced re-anchor.
-        for (force, dry_run) in [(false, true), (true, false)] {
             let server = wiremock::MockServer::start().await;
-            mount_blog_post_read_as_page(&server, "777").await;
-            let mut cmd = reanchor_command(force, dry_run);
-            cmd.id = "777".to_string();
-            let mut reader = io::Cursor::new(Vec::new());
-            let mut writer = Vec::new();
-            let err = cmd
-                .execute_with_io(&mock_api(&server), &mut reader, &mut writer)
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let err = run_audit(&mock_api(&server), asked, "777", &OutputFormat::Table)
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), hint);
-            assert!(writer.is_empty());
-            assert_blog_post_probed(&server, "777").await;
+            assert_other_type_probed(&server, "777", asked).await;
+
+            // A dry run, and a forced re-anchor.
+            for (force, dry_run) in [(false, true), (true, false)] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let mut cmd = reanchor_command(force, dry_run);
+                cmd.id = "777".to_string();
+                cmd.blog = blog;
+                let mut reader = io::Cursor::new(Vec::new());
+                let mut writer = Vec::new();
+                let err = cmd
+                    .execute_with_io(&mock_api(&server), &mut reader, &mut writer)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), hint);
+                assert!(writer.is_empty());
+                assert_other_type_probed(&server, "777", asked).await;
+            }
         }
     }
 }

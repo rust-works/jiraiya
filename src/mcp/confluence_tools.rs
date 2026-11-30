@@ -1390,7 +1390,7 @@ pub async fn fetch_history_yaml(
     )
     .await;
     let history = api
-        .hint_blog_post(history, content_type, id, BLOG_FLAG_MCP)
+        .hint_content_type(history, content_type, id, BLOG_FLAG_MCP)
         .await?;
     to_yaml(&history)
 }
@@ -1435,7 +1435,7 @@ pub async fn fetch_compare_yaml(
         output: OutputFormat::Yaml,
     };
     let out = api
-        .hint_blog_post(
+        .hint_content_type(
             run_compare(api, instance_url, &cmd).await,
             ConfluenceContentType::from_blog_flag(cmd.blog),
             &cmd.id,
@@ -1597,7 +1597,7 @@ pub async fn list_comments_yaml(
         CommentKindSelector::All => CommentKindFilter::All,
     };
     let comments = api
-        .hint_blog_post(
+        .hint_content_type(
             fetch_comments(api, content_type, id, kind).await,
             content_type,
             id,
@@ -1661,7 +1661,7 @@ pub async fn add_comment_result(
     let adf = comment_body(content)?;
     let added = api.add_comment_to(content_type, id, &adf).await;
     let comment_id = api
-        .hint_blog_post(added, content_type, id, BLOG_FLAG_MCP)
+        .hint_content_type(added, content_type, id, BLOG_FLAG_MCP)
         .await?;
 
     let result = CommentAddResult {
@@ -1698,7 +1698,7 @@ pub async fn add_inline_comment_result(
     }
     .await;
     let (anchor, comment_id) = api
-        .hint_blog_post(added, content_type, id, BLOG_FLAG_MCP)
+        .hint_content_type(added, content_type, id, BLOG_FLAG_MCP)
         .await?;
 
     let result = CommentAddResult {
@@ -1747,7 +1747,7 @@ pub async fn audit_comments_yaml(
     id: &str,
 ) -> Result<String> {
     let drifts = api
-        .hint_blog_post(
+        .hint_content_type(
             audit_inline_comments(api, content_type, id).await,
             content_type,
             id,
@@ -1843,7 +1843,7 @@ pub async fn reanchor_comment_result(
     )
     .await;
     let outcome = api
-        .hint_blog_post(outcome, content_type, id, BLOG_FLAG_MCP)
+        .hint_content_type(outcome, content_type, id, BLOG_FLAG_MCP)
         .await?;
     to_yaml(&outcome)
 }
@@ -1856,7 +1856,7 @@ pub async fn list_labels_yaml(
     limit: usize,
 ) -> Result<String> {
     let mut labels = api
-        .hint_blog_post(
+        .hint_content_type(
             api.get_labels_of(content_type, id).await,
             content_type,
             id,
@@ -14320,84 +14320,91 @@ mod tests {
         assert!(requests_of(&server, "PUT").await.is_empty());
     }
 
-    // ── A blog post's ID without `blog: true` ───────────────────────
+    // ── The other content type's ID ─────────────────────────────────
 
     #[tokio::test]
-    async fn tools_given_a_blog_post_id_without_the_flag_say_to_pass_it() {
+    async fn tools_given_the_other_content_types_id_say_how_to_read_it() {
         use crate::test_support::{
-            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
         };
-        let page = ConfluenceContentType::Page;
-        let hint = blog_post_hint("777", "`blog: true`");
-        for tool in [
-            "history",
-            "comment_list_all",
-            "comment_list_footer",
-            "comment_list_inline",
-            "comment_add",
-            "comment_add_inline",
-            "label_list",
-        ] {
-            let server = wiremock::MockServer::start().await;
-            mount_blog_post_read_as_page(&server, "777").await;
-            let api = phase2d_mock_api(&server);
-            let result = match tool {
-                "history" => fetch_history_yaml(&api, page, "777", None, 20).await,
-                "comment_list_all" => {
-                    list_comments_yaml(&api, page, "777", CommentKindSelector::All, 25).await
-                }
-                "comment_list_footer" => {
-                    list_comments_yaml(&api, page, "777", CommentKindSelector::Footer, 25).await
-                }
-                "comment_list_inline" => {
-                    list_comments_yaml(&api, page, "777", CommentKindSelector::Inline, 25).await
-                }
-                "comment_add" => add_comment_result(&api, page, "777", "A comment").await,
-                "comment_add_inline" => {
-                    add_inline_comment_result(&api, page, "777", "A comment", "text", None).await
-                }
-                _ => list_labels_yaml(&api, page, "777", 0).await,
-            };
-            assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
-            assert_blog_post_probed(&server, "777").await;
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let hint = other_type_hint("777", asked, BLOG_FLAG_MCP);
+            for tool in [
+                "history",
+                "comment_list_all",
+                "comment_list_footer",
+                "comment_list_inline",
+                "comment_add",
+                "comment_add_inline",
+                "label_list",
+            ] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = phase2d_mock_api(&server);
+                let result = match tool {
+                    "history" => fetch_history_yaml(&api, asked, "777", None, 20).await,
+                    "comment_list_all" => {
+                        list_comments_yaml(&api, asked, "777", CommentKindSelector::All, 25).await
+                    }
+                    "comment_list_footer" => {
+                        list_comments_yaml(&api, asked, "777", CommentKindSelector::Footer, 25)
+                            .await
+                    }
+                    "comment_list_inline" => {
+                        list_comments_yaml(&api, asked, "777", CommentKindSelector::Inline, 25)
+                            .await
+                    }
+                    "comment_add" => add_comment_result(&api, asked, "777", "A comment").await,
+                    "comment_add_inline" => {
+                        add_inline_comment_result(&api, asked, "777", "A comment", "text", None)
+                            .await
+                    }
+                    _ => list_labels_yaml(&api, asked, "777", 0).await,
+                };
+                assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
+                assert_other_type_probed(&server, "777", asked).await;
+            }
         }
     }
 
     #[tokio::test]
-    async fn compare_audit_and_reanchor_of_a_blog_post_id_without_the_flag_say_to_pass_it() {
+    async fn compare_audit_and_reanchor_of_the_other_content_types_id_say_how_to_read_it() {
         use crate::test_support::{
-            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
         };
-        let page = ConfluenceContentType::Page;
-        let hint = blog_post_hint("777", "`blog: true`");
-        for tool in ["compare", "audit", "reanchor_dry_run", "reanchor"] {
-            let server = wiremock::MockServer::start().await;
-            mount_blog_post_read_as_page(&server, "777").await;
-            let api = phase2d_mock_api(&server);
-            let result = match tool {
-                "compare" => {
-                    let params = ConfluenceCompareParams {
-                        id: "777".to_string(),
-                        blog: false,
-                        from: None,
-                        to: None,
-                        detail: None,
-                        include: None,
-                        ignore_whitespace: None,
-                        min_change_chars: None,
-                        filter_sections: None,
-                        budget: None,
-                    };
-                    fetch_compare_yaml(&api, &server.uri(), &params).await
-                }
-                "audit" => audit_comments_yaml(&api, page, "777").await,
-                _ => {
-                    let dry_run = tool == "reanchor_dry_run";
-                    reanchor_comment_result(&api, page, "777", "ic1", "text", None, dry_run).await
-                }
-            };
-            assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
-            assert_blog_post_probed(&server, "777").await;
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            let hint = other_type_hint("777", asked, BLOG_FLAG_MCP);
+            for tool in ["compare", "audit", "reanchor_dry_run", "reanchor"] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = phase2d_mock_api(&server);
+                let result = match tool {
+                    "compare" => {
+                        let params = ConfluenceCompareParams {
+                            id: "777".to_string(),
+                            blog,
+                            from: None,
+                            to: None,
+                            detail: None,
+                            include: None,
+                            ignore_whitespace: None,
+                            min_change_chars: None,
+                            filter_sections: None,
+                            budget: None,
+                        };
+                        fetch_compare_yaml(&api, &server.uri(), &params).await
+                    }
+                    "audit" => audit_comments_yaml(&api, asked, "777").await,
+                    _ => {
+                        let dry_run = tool == "reanchor_dry_run";
+                        reanchor_comment_result(&api, asked, "777", "ic1", "text", None, dry_run)
+                            .await
+                    }
+                };
+                assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
+                assert_other_type_probed(&server, "777", asked).await;
+            }
         }
     }
 }
