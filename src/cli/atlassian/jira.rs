@@ -578,6 +578,41 @@ mod tests {
         assert!(cmd.execute().await.is_ok());
     }
 
+    /// The `Board` arm through `board epics`: `BoardCommand`'s dispatch and
+    /// `EpicsCommand::execute` (create_client and the epic listing).
+    #[tokio::test]
+    async fn jira_command_execute_board_epics_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .and(wiremock::matchers::query_param("done", "true"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"isLast": true, "values": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let cmd = JiraCommand {
+            command: JiraSubcommands::Board(board::BoardCommand {
+                command: board::BoardSubcommands::Epics(board::EpicsCommand {
+                    board_id: 3,
+                    done: Some(true),
+                    limit: 50,
+                    output: OutputFormat::Yaml,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        assert!(cmd.execute().await.is_ok());
+    }
+
     /// The `Component` arm — also drives `ComponentCommand`'s own dispatch and
     /// `ListCommand::execute`.
     #[tokio::test]
