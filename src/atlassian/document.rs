@@ -171,11 +171,11 @@ pub struct ConfluenceFrontmatter {
     pub page_id: String,
 
     /// Page title. Empty when the document does not say.
-    #[serde(default, deserialize_with = "deserialize_text")]
+    #[serde(default, deserialize_with = "deserialize_title")]
     pub title: String,
 
     /// Space key (e.g., "ENG"). Empty when the document does not say.
-    #[serde(default, deserialize_with = "deserialize_text")]
+    #[serde(default, deserialize_with = "deserialize_space_key")]
     pub space_key: String,
 
     /// Page status ("current" or "draft").
@@ -202,6 +202,82 @@ pub struct ConfluenceFrontmatter {
 /// Deserializes a string that a blank value (a YAML null) leaves empty.
 fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Reads a Confluence `title` or `space_key`: a string, or a whole number
+/// written unquoted (`title: 2024`), which reads as its digits. A null reads as
+/// `None`.
+///
+/// A decimal or a boolean is refused rather than stringified, since YAML reads
+/// it as something other than what was written (`title: 1.10` is `1.1`).
+struct TextVisitor {
+    /// The key being read, named in errors.
+    key: &'static str,
+}
+
+impl TextVisitor {
+    /// Refuses `value`, which YAML read as a `kind` (a decimal or a boolean).
+    fn refuse<E: serde::de::Error>(&self, kind: &str, value: impl std::fmt::Display) -> E {
+        E::custom(format!(
+            "the `{key}` reads as the {kind} {value}, not as text: put it in quotes \
+             (`{key}: \"...\"`) so that it reads as written",
+            key = self.key
+        ))
+    }
+}
+
+impl serde::de::Visitor<'_> for TextVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a {}, as text", self.key)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Err(self.refuse("number", value))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Err(self.refuse("boolean", value))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+/// Deserializes `title` (see [`TextVisitor`]), empty when null.
+fn deserialize_title<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(deserializer
+        .deserialize_any(TextVisitor { key: "title" })?
+        .unwrap_or_default())
+}
+
+/// Deserializes `space_key` (see [`TextVisitor`]), empty when null.
+fn deserialize_space_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(deserializer
+        .deserialize_any(TextVisitor { key: "space_key" })?
+        .unwrap_or_default())
 }
 
 /// Reads a Confluence ID written as a string or a non-negative integer. A null
@@ -748,7 +824,7 @@ pub(crate) fn opens_frontmatter(input: &str) -> bool {
 ///
 /// Anything else that starts with `---` is markdown that starts with a
 /// horizontal rule.
-fn declares_jfm_frontmatter(input: &str) -> bool {
+pub(crate) fn declares_jfm_frontmatter(input: &str) -> bool {
     let Some(rest) = after_opening_delimiter(input) else {
         return false;
     };
@@ -2058,6 +2134,53 @@ mod tests {
         assert_eq!(fm.title, "");
         assert_eq!(fm.space_key, "");
         assert!(confluence_frontmatter("title: [a]\n").is_err());
+    }
+
+    #[test]
+    fn a_confluence_title_or_space_key_may_be_a_whole_number() {
+        // Issue #277: `title: 2024` failed with "invalid type: integer".
+        let fm = confluence_frontmatter("title: 2024\nspace_key: 42\n").unwrap();
+        assert_eq!(fm.title, "2024");
+        assert_eq!(fm.space_key, "42");
+        let fm = confluence_frontmatter("title: -7\nspace_key: '1.10'\n").unwrap();
+        assert_eq!(fm.title, "-7");
+        assert_eq!(fm.space_key, "1.10");
+    }
+
+    #[test]
+    fn a_confluence_title_or_space_key_that_is_not_text_says_to_quote_it() {
+        for (yaml, wanted) in [
+            (
+                "title: 1.10\n",
+                "the `title` reads as the number 1.1, not as text: put it in quotes \
+                 (`title: \"...\"`) so that it reads as written",
+            ),
+            ("title: true\n", "the `title` reads as the boolean true"),
+            (
+                "space_key: 2.5\n",
+                "the `space_key` reads as the number 2.5",
+            ),
+            (
+                "space_key: false\n",
+                "the `space_key` reads as the boolean false",
+            ),
+            ("space_key: [a]\n", "expected a space_key, as text"),
+        ] {
+            let err = format!("{:#}", confluence_frontmatter(yaml).unwrap_err());
+            assert!(err.contains(wanted), "{yaml:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_text_visitor_takes_what_other_formats_send() {
+        use serde::de::value::Error;
+        use serde::de::Visitor;
+        let visitor = || TextVisitor { key: "title" };
+        assert_eq!(
+            visitor().visit_i64::<Error>(-5).unwrap().as_deref(),
+            Some("-5")
+        );
+        assert_eq!(visitor().visit_none::<Error>().unwrap(), None);
     }
 
     #[test]
