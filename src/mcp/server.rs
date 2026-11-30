@@ -683,16 +683,21 @@ mod tests {
             let schema = &*tool.input_schema;
             let properties = schema
                 .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .unwrap_or_else(|| panic!("{name}: schema has no object `properties`"));
+                .and_then(serde_json::Value::as_object);
+            assert!(
+                properties.is_some(),
+                "{name}: schema has no object `properties`"
+            );
+            let properties = properties.unwrap();
             assert_eq!(
                 schema.get("additionalProperties"),
                 Some(&serde_json::Value::Bool(false)),
                 "{name}: schema is not closed"
             );
 
-            let message = params_check::unknown_arguments_error(name, schema, Some(bogus))
-                .unwrap_or_else(|| panic!("{name}: accepted an unknown parameter"));
+            let message = params_check::unknown_arguments_error(name, schema, Some(bogus));
+            assert!(message.is_some(), "{name}: accepted an unknown parameter");
+            let message = message.unwrap();
             assert!(
                 message.contains("unknown parameter \"bogus_parameter_153\""),
                 "{name}: {message}"
