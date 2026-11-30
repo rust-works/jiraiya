@@ -18,7 +18,8 @@ pub use crate::cli::format::{
 
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_types::{
-    BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceSpacePage, PageSummaryPage,
+    BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpacePage,
+    PageSummaryPage,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceGroupSearchResults, ConfluenceSearchResults, ConfluenceUserGetResults,
@@ -78,6 +79,12 @@ pub fn format_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
         table.push_str(&line(row.iter().map(String::as_str).collect()));
     }
     table
+}
+
+impl JsonlSerialize for ConfluenceFolder {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
+    }
 }
 
 impl JsonlSerialize for AgileBoardList {
