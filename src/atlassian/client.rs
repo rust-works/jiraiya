@@ -19774,8 +19774,11 @@ mod server_dc_tests {
     #[tokio::test]
     async fn changelog_keeps_the_oldest_entries_up_to_the_limit() {
         let server = MockServer::start().await;
+        // Without a total there is nothing to warn about.
+        let mut issue = changelog_issue();
+        issue["changelog"].as_object_mut().unwrap().remove("total");
         changelog_request()
-            .respond_with(ResponseTemplate::new(200).set_body_json(changelog_issue()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(issue))
             .expect(1)
             .mount(&server)
             .await;
