@@ -1050,6 +1050,50 @@ null for a change Jira made itself.
 `jira dev` shows what Jira has from its development integrations, such as GitHub
 or Bitbucket.
 
+### Jira Server and Data Center
+
+With a personal access token (`--auth-mode bearer`, `ATLASSIAN_PAT`), jiraiya
+treats the site as Jira Server or Data Center. Those serve REST API v2
+(`/rest/api/2`), not Cloud's v3. They take rich text as wiki markup rather than
+ADF, and they name users by user name rather than account ID. A command either
+calls the v2 endpoint, or is refused before anything is sent:
+
+```text
+Error: Reading a Jira issue is not supported on Jira Server/Data Center yet: it reads or writes rich text as ADF, and Server and Data Center use wiki markup instead, so nothing was sent. See "Jira Server and Data Center" in the user guide for what works there
+```
+
+These commands, and their MCP tools, work with a personal access token:
+
+| Area                    | Commands                                                                                                        |
+|-------------------------|-----------------------------------------------------------------------------------------------------------------|
+| Issues                  | `delete`, `label add/remove`, `link create/list/remove/types/parent`, `link remote create/list/delete`          |
+| Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field                              |
+| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment, `worklog delete`                          |
+| Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                               |
+| Attachments             | `attachment list/upload/download/delete`                                                                        |
+| Projects and fields     | `project read`, `project statuses`, `field list`                                                                |
+| Versions and components | every `version` and `component` command                                                                         |
+| Boards and sprints      | every `board`, `sprint`, `backlog` and `rank` command (agile 1.0)                                               |
+| Filters                 | `filter show/create/update/delete` without shares or editors, `filter list --favourite`, `filter share default` |
+| Other                   | `auth status`                                                                                                   |
+
+These are refused until each gets its Server/Data Center form:
+
+- **Rich text** (ADF on Cloud, wiki markup there): `read`, `write`, `edit`,
+  `create`, `comment list/add/edit`, `worklog list`, and a comment on
+  `transition execute`, `worklog add` or `worklog edit`.
+- **Cloud-only endpoints**: `search`, `changelog`, `priority list`,
+  `resolution list`, `project list`, `field options`, `filter list` (except
+  `--favourite`), `filter favourite/unfavourite`, `move` and every `bulk`
+  command.
+- **A different response shape**: `project create-meta` and
+  `project issue-types`.
+- **Account and group IDs**: `user search/assignable/get`,
+  `watcher list/add/remove`, `filter share add/list/remove`, and shares or
+  editors on `filter create/update`.
+
+Confluence commands still call Cloud endpoints with a personal access token.
+
 ## Confluence
 
 ### Reading and writing pages

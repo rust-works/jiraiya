@@ -200,9 +200,12 @@ jiraiya --profile self-hosted auth status
   Jira and `/rest/api/user/current` for Confluence, both under the instance URL
   (no `/wiki` is added). An anonymous answer counts as a failure even with HTTP
   200.
-- **Limits.** PAT support covers authentication and this current-user check.
-  Most commands still call Cloud endpoints and send Cloud payloads and account
-  IDs, so they may fail on Server or Data Center. Cloud OAuth 2.0 (3LO) is not
+- **Limits.** With a PAT, Jira commands call REST API v2 (`/rest/api/2`)
+  where its request and response match Cloud's v3. Those that carry rich text
+  (ADF on Cloud, wiki markup there), use Cloud-only endpoints or name users by
+  account ID are refused before anything is sent. The user guide lists
+  [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
+  Confluence commands still call Cloud endpoints. Cloud OAuth 2.0 (3LO) is not
   supported.
 - The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
   token is configured), `auth_mode` and `configuration_state` (`missing`,
