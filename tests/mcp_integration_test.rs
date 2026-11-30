@@ -933,6 +933,64 @@ async fn atlassian_convert_returns_conversion_warnings_after_the_document() -> R
 }
 
 #[tokio::test]
+async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result<()> {
+    // Issues #162, #124 and #204: a comment body's warnings reach the client.
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/wiki/api/v2/footer-comments"))
+        .and(body_partial_json(serde_json::json!({"pageId": "12345"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c9"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _env = AtlassianEnvGuard::new(&server.uri(), "user@test.com", "token")?;
+    let (client, server_handle) = spawn_server().await;
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_comment_add").with_arguments(
+                serde_json::json!({
+                    "id": "12345",
+                    "content": "Call [the desk](tel:+1555 \"Desk\").\n\n\
+                                ![a](https://example.com/a.png \"t\")",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "{result:?}");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("comment_id: c9"), "{texts:?}");
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    let warnings: Vec<&str> = warnings["warnings"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("An image has no title"),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[1].contains("link titles will not be stored"),
+        "{warnings:?}"
+    );
+    assert!(warnings[2].contains("\"the desk\" as `#`"), "{warnings:?}");
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn atlassian_convert_invalid_direction_returns_error() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
     let outcome = client

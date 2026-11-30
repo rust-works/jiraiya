@@ -15,8 +15,9 @@ use std::collections::BTreeSet;
 
 use anyhow::{bail, Result};
 
-use crate::atlassian::adf::{AdfDocument, AdfNode};
+use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
+use crate::atlassian::confluence_links::link_warnings;
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -274,13 +275,7 @@ pub fn plan_page_write(
         current_title: current.title.clone(),
         warnings: Vec::new(),
     };
-    if has_link_title(&content.adf.content) {
-        plan.warnings.push(
-            "Confluence discards a link's title, so the document's link titles will not be \
-             stored"
-                .to_string(),
-        );
-    }
+    plan.warnings.extend(link_warnings(&content.adf));
     let Some(frontmatter) = &content.frontmatter else {
         return Ok(plan);
     };
@@ -318,20 +313,6 @@ pub fn plan_page_write(
     }
 
     Ok(plan)
-}
-
-/// Whether a run of `nodes`, at any depth, carries a link mark with a title.
-fn has_link_title(nodes: &[AdfNode]) -> bool {
-    nodes.iter().any(|node| {
-        node.marks.iter().flatten().any(|mark| {
-            mark.mark_type == "link"
-                && mark
-                    .attrs
-                    .as_ref()
-                    .and_then(|attrs| attrs.get("title"))
-                    .is_some_and(|title| !title.is_null())
-        }) || node.content.as_deref().is_some_and(has_link_title)
-    })
 }
 
 /// Ways in which `frontmatter` describes something other than the target.
@@ -621,6 +602,22 @@ mod tests {
         .unwrap()
         .warnings
         .is_empty());
+    }
+
+    #[test]
+    fn an_href_confluence_replaces_is_reported() {
+        // Issue #204: Confluence stores some hrefs as `#`.
+        let plan = plan(
+            &content("Body", "Call [the desk](tel:+1555) or [top](#top)"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains("\"the desk\" as `#`"),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]

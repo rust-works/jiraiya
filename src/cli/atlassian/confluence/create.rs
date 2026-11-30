@@ -7,6 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_links::report_link_warnings;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::resolve_confluence_create;
 use crate::cli::atlassian::format::ContentFormat;
@@ -142,6 +143,7 @@ impl CreateCommand {
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
+        report_link_warnings(&adf);
 
         let space = self
             .space
@@ -363,6 +365,40 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.space, "ENG");
         assert_eq!(params.title, "New Page");
+    }
+
+    #[test]
+    fn resolving_either_format_reports_what_confluence_changes_in_links() {
+        // Issues #124 and #204: `confluence create` warns about links.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jfm = temp_dir.path().join("page.md");
+        fs::write(
+            &jfm,
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: T\nspace_key: ENG\n---\n\n[a](https://example.com \"t\") [b](javascript:x)\n",
+        )
+        .unwrap();
+        let adf = temp_dir.path().join("page.json");
+        fs::write(
+            &adf,
+            r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"link","attrs":{"href":"https://example.com","title":"t"}}]},{"type":"text","text":" "},{"type":"text","text":"b","marks":[{"type":"link","attrs":{"href":"javascript:x"}}]}]}]}"#,
+        )
+        .unwrap();
+        for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
+            let cmd = CreateCommand {
+                file: Some(file.to_str().unwrap().to_string()),
+                format,
+                space: Some("ENG".to_string()),
+                title: Some("New Page".to_string()),
+                parent: None,
+                dry_run: false,
+            };
+            let (params, warnings) =
+                crate::atlassian::warnings::collect_sync(|| cmd.resolve_params());
+            params.unwrap();
+            assert_eq!(warnings.len(), 2, "{file:?}: {warnings:?}");
+            assert!(warnings[0].contains("link titles"), "{warnings:?}");
+            assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+        }
     }
 
     #[test]

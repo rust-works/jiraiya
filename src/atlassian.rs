@@ -15,6 +15,7 @@ pub mod attrs;
 pub mod auth;
 pub mod client;
 pub mod confluence_api;
+pub mod confluence_links;
 pub mod confluence_task;
 pub mod confluence_types;
 pub mod confluence_write;
