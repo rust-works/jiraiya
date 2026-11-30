@@ -245,7 +245,11 @@ children could not be listed. Its result lists the pages of that call;
 Every text body a write tool takes inline can instead be read from a file, so
 the assistant does not have to emit a large body token by token. Each body
 parameter has a `_path` sibling; the two are mutually exclusive, and where a
-body is required exactly one must be given.
+body is required exactly one must be given. The path resolves as `output_file`
+does: a relative path against the MCP server's working directory and a leading
+`~` against the home directory, so the file `confluence_read` wrote to
+`output_file: "~/page.md"` can be sent back with `content_path: "~/page.md"`.
+A file that cannot be read is reported by its resolved, absolute path.
 
 | Tool                            | Inline                     | Path alternative                     |
 |---------------------------------|----------------------------|--------------------------------------|
