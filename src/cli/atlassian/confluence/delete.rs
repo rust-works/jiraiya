@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
-use crate::atlassian::confluence_api::{ensure_discardable, ConfluenceApi};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -22,8 +22,9 @@ pub struct DeleteCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without deleting it. Reads the page to
-    /// name it.
+    /// Prints what the delete would do without doing it: move the page to
+    /// the trash, purge it or discard it, or refuse. Reads the page to name it
+    /// and check its status.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -69,43 +70,23 @@ impl DeleteCommand {
             let status = match &item.metadata {
                 ContentMetadata::Confluence { status, .. } => status.as_deref(),
                 ContentMetadata::Jira { .. } => None,
-            };
-            if self.draft {
-                ensure_discardable(content_type, &self.id, status.unwrap_or("current"))?;
-            } else if status == Some("draft") {
-                anyhow::bail!(
-                    "{} {} is a draft that has never been published: discard it with --draft, \
-                     which deletes it permanently",
-                    content_type.capitalized(),
-                    self.id
-                );
             }
-            let draft = content_type.draft_noun();
-            let (prompt, dry_run_message) = if self.draft {
-                (
-                    format!(
-                        "Discard {draft} {} ({})? It is deleted permanently, not moved to the \
-                         trash. [y/N] ",
-                        self.id, item.title
-                    ),
-                    format!(
-                        "Would discard {draft} {} ({}) permanently.",
-                        self.id, item.title
-                    ),
-                )
-            } else {
-                let suffix = if self.purge { " (purge)" } else { "" };
-                (
-                    format!(
-                        "Delete {content_type} {} ({}){}? [y/N] ",
-                        self.id, item.title, suffix
-                    ),
-                    format!(
-                        "Would delete {content_type} {} ({}){}.",
-                        self.id, item.title, suffix
-                    ),
-                )
-            };
+            .unwrap_or("current");
+            let removal =
+                ContentRemoval::plan(content_type, &self.id, status, self.purge, self.draft)
+                    .map_err(|e| {
+                        if self.dry_run {
+                            let verb = if self.draft { "Discarding" } else { "Deleting" };
+                            e.context(format!(
+                                "{verb} {content_type} {} ({}) would be refused",
+                                self.id, item.title
+                            ))
+                        } else {
+                            e
+                        }
+                    })?;
+            let (prompt, dry_run_message) =
+                removal_messages(content_type, &self.id, &item.title, status, removal);
 
             let outcome = guard_destructive_with_io(
                 &GuardOptions {
@@ -144,6 +125,59 @@ impl DeleteCommand {
         }
 
         Ok(())
+    }
+}
+
+/// The confirmation question and the dry-run line for `removal` of
+/// `content_type` `id`, titled `title`, whose status is `status`: each says
+/// what the delete will do.
+fn removal_messages(
+    content_type: ConfluenceContentType,
+    id: &str,
+    title: &str,
+    status: &str,
+    removal: ContentRemoval,
+) -> (String, String) {
+    match removal {
+        ContentRemoval::Trash => {
+            // Name any status but the usual one, such as an archived page.
+            let status = if status == "current" {
+                String::new()
+            } else {
+                format!("{status} ")
+            };
+            (
+                format!("Move {status}{content_type} {id} ({title}) to the trash? [y/N] "),
+                format!("Would move {status}{content_type} {id} ({title}) to the trash."),
+            )
+        }
+        ContentRemoval::TrashThenPurge => (
+            format!(
+                "Delete {content_type} {id} ({title}) permanently? It is moved to the trash, \
+                 then purged, and cannot be restored. [y/N] "
+            ),
+            format!(
+                "Would delete {content_type} {id} ({title}) permanently: move it to the trash, \
+                 then purge it."
+            ),
+        ),
+        ContentRemoval::Purge => (
+            format!(
+                "Purge trashed {content_type} {id} ({title})? It is deleted permanently and \
+                 cannot be restored. [y/N] "
+            ),
+            format!("Would purge trashed {content_type} {id} ({title}): delete it permanently."),
+        ),
+        ContentRemoval::Discard => {
+            let draft = content_type.draft_noun();
+            (
+                format!(
+                    "Discard {draft} {id} ({title})? It is deleted permanently, not moved to the \
+                     trash. [y/N] "
+                ),
+                format!("Would discard {draft} {id} ({title}) permanently."),
+            )
+        }
     }
 }
 
@@ -289,12 +323,15 @@ mod tests {
         .await
         .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Would delete page 12345 (Architecture Overview)."));
+        assert_eq!(
+            out,
+            "Would move page 12345 (Architecture Overview) to the trash.\n"
+        );
         assert!(!out.contains("Deleted page 12345"));
     }
 
     #[tokio::test]
-    async fn execute_with_dry_run_and_purge_includes_suffix() {
+    async fn execute_with_dry_run_and_purge_says_it_trashes_then_purges() {
         let (_server, api) = setup_mock().await;
 
         let cmd = DeleteCommand {
@@ -316,7 +353,11 @@ mod tests {
         .await
         .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("(purge)"));
+        assert_eq!(
+            out,
+            "Would delete page 12345 (Architecture Overview) permanently: move it to the trash, \
+             then purge it.\n"
+        );
     }
 
     #[tokio::test]
@@ -348,7 +389,7 @@ mod tests {
         .await
         .unwrap();
         let out = String::from_utf8(output).unwrap();
-        assert!(out.contains("Delete page 12345 (Architecture Overview)?"));
+        assert!(out.starts_with("Move page 12345 (Architecture Overview) to the trash? [y/N] "));
         assert!(out.contains("Deleted page 12345"));
     }
 
@@ -669,7 +710,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("discard it with --draft"));
+            .contains("discard it with `--draft`"));
         assert!(out.is_empty());
         assert!(deletes(&server).await.is_empty());
     }
@@ -781,8 +822,9 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert_eq!(
             err,
-            "Blog post 777 is a draft that has never been published: discard it with --draft, \
-             which deletes it permanently"
+            "Blog post 777 is a draft that has never been published, so it was not deleted: \
+             discard it with `--draft` (`draft: true` over MCP), which deletes it permanently \
+             rather than moving it to the trash"
         );
         assert!(out.is_empty());
         assert!(deletes(&server).await.is_empty());
@@ -813,6 +855,218 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
+    }
+
+    // ── Issue #196: the dry run and the question say what the delete does ──
+
+    /// A server holding page 12345 (Notes) or blog post 777 (Launch) in
+    /// `status`, that accepts every `DELETE` of it.
+    async fn site_with(
+        content_type: ConfluenceContentType,
+        status: &str,
+    ) -> (MockServer, ConfluenceApi, DeleteCommand) {
+        let (server, api, id, collection) = match content_type {
+            ConfluenceContentType::Page => {
+                let (server, api) = setup_page_in(status).await;
+                (server, api, "12345", "pages")
+            }
+            ConfluenceContentType::BlogPost => {
+                let (server, api) = setup_blog_post_in(status).await;
+                (server, api, "777", "blogposts")
+            }
+        };
+        Mock::given(method("DELETE"))
+            .and(path(format!("/wiki/api/v2/{collection}/{id}")))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let cmd = DeleteCommand {
+            id: id.to_string(),
+            force: false,
+            dry_run: false,
+            purge: false,
+            draft: false,
+        };
+        (server, api, cmd)
+    }
+
+    /// `noun id (title)` of the item [`site_with`] holds.
+    fn named(content_type: ConfluenceContentType) -> String {
+        match content_type {
+            ConfluenceContentType::Page => "page 12345 (Notes)".to_string(),
+            ConfluenceContentType::BlogPost => "blog post 777 (Launch)".to_string(),
+        }
+    }
+
+    const BOTH: [ConfluenceContentType; 2] =
+        [ConfluenceContentType::Page, ConfluenceContentType::BlogPost];
+
+    /// Each status the delete acts on, with `--purge` or not: the dry run
+    /// line, the question, and the `DELETE` queries a "y" sends.
+    #[tokio::test]
+    async fn the_dry_run_and_the_question_say_what_the_delete_does() {
+        type Case = (
+            &'static str,
+            bool,
+            &'static str,
+            &'static str,
+            &'static [Option<&'static str>],
+        );
+        let cases: [Case; 5] = [
+            (
+                "current",
+                false,
+                "Would move {} to the trash.\n",
+                "Move {} to the trash? [y/N] ",
+                &[None],
+            ),
+            (
+                "archived",
+                false,
+                "Would move archived {} to the trash.\n",
+                "Move archived {} to the trash? [y/N] ",
+                &[None],
+            ),
+            (
+                "current",
+                true,
+                "Would delete {} permanently: move it to the trash, then purge it.\n",
+                "Delete {} permanently? It is moved to the trash, then purged, and cannot be \
+                 restored. [y/N] ",
+                &[None, Some("purge=true")],
+            ),
+            (
+                "archived",
+                true,
+                "Would delete {} permanently: move it to the trash, then purge it.\n",
+                "Delete {} permanently? It is moved to the trash, then purged, and cannot be \
+                 restored. [y/N] ",
+                &[None, Some("purge=true")],
+            ),
+            (
+                "trashed",
+                true,
+                "Would purge trashed {}: delete it permanently.\n",
+                "Purge trashed {}? It is deleted permanently and cannot be restored. [y/N] ",
+                &[Some("purge=true")],
+            ),
+        ];
+        for content_type in BOTH {
+            let name = named(content_type);
+            for (status, purge, dry_run_line, question, queries) in cases {
+                let case = format!("{content_type} {status} purge={purge}");
+
+                let (server, api, cmd) = site_with(content_type, status).await;
+                let dry_run = DeleteCommand {
+                    purge,
+                    dry_run: true,
+                    ..cmd
+                };
+                let (result, out) = run_as(content_type, &api, dry_run, b"").await;
+                result.unwrap();
+                assert_eq!(out, dry_run_line.replace("{}", &name), "{case}");
+                assert!(deletes(&server).await.is_empty(), "{case}");
+
+                let (server, api, cmd) = site_with(content_type, status).await;
+                let asked = DeleteCommand { purge, ..cmd };
+                let (result, out) = run_as(content_type, &api, asked, b"y\n").await;
+                result.unwrap();
+                assert!(
+                    out.starts_with(&question.replace("{}", &name)),
+                    "{case}: {out}"
+                );
+                let sent: Vec<Option<String>> = queries
+                    .iter()
+                    .map(|query| query.map(str::to_string))
+                    .collect();
+                assert_eq!(deletes(&server).await, sent, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_trashed_item_without_purge_says_it_would_be_refused() {
+        for content_type in BOTH {
+            let (server, api, cmd) = site_with(content_type, "trashed").await;
+            let cmd = DeleteCommand {
+                dry_run: true,
+                ..cmd
+            };
+            let (result, out) = run_as(content_type, &api, cmd, b"").await;
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Deleting {} would be refused", named(content_type))
+            );
+            assert!(
+                format!("{err:#}").contains("is already in the trash; pass --purge"),
+                "{err:#}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(deletes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trashed_item_without_purge_is_refused_before_asking() {
+        for content_type in BOTH {
+            let (server, api, cmd) = site_with(content_type, "trashed").await;
+            let (result, out) = run_as(content_type, &api, cmd, b"y\n").await;
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("is already in the trash; pass --purge"),
+                "{err}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(deletes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_draft_without_the_flag_says_it_would_be_refused() {
+        for content_type in BOTH {
+            let (server, api, cmd) = site_with(content_type, "draft").await;
+            let cmd = DeleteCommand {
+                purge: true,
+                dry_run: true,
+                ..cmd
+            };
+            let (result, out) = run_as(content_type, &api, cmd, b"").await;
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Deleting {} would be refused", named(content_type))
+            );
+            assert!(
+                format!("{err:#}").contains("discard it with `--draft`"),
+                "{err:#}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(deletes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_discarding_a_published_item_says_it_would_be_refused() {
+        for content_type in BOTH {
+            for status in ["current", "archived", "trashed"] {
+                let (server, api, cmd) = site_with(content_type, status).await;
+                let cmd = DeleteCommand {
+                    draft: true,
+                    dry_run: true,
+                    ..cmd
+                };
+                let (result, out) = run_as(content_type, &api, cmd, b"").await;
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("Discarding {} would be refused", named(content_type))
+                );
+                assert!(format!("{err:#}").contains("discarded"), "{err:#}");
+                assert!(out.is_empty(), "{out}");
+                assert!(deletes(&server).await.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -899,7 +1153,7 @@ mod tests {
         .unwrap();
         let out = String::from_utf8(output).unwrap();
         assert!(
-            out.contains("Delete blog post 777 (Release notes)? [y/N]"),
+            out.contains("Move blog post 777 (Release notes) to the trash? [y/N]"),
             "{out}"
         );
         assert!(

@@ -385,13 +385,15 @@ pub struct DeleteBlogCommand {
     #[arg(long)]
     pub force: bool,
 
-    /// Prints what would be deleted without deleting it. Reads the blog post
-    /// to name it.
+    /// Prints what the delete would do without doing it: move the blog post
+    /// to the trash, purge it or discard it, or refuse. Reads the blog post to
+    /// name it and check its status.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Permanently purges the blog post instead of moving it to the trash
-    /// (requires space admin).
+    /// Deletes the blog post permanently instead of moving it to the trash
+    /// (requires space admin). A blog post not yet in the trash is moved there
+    /// first; one already there can only be purged.
     #[arg(long)]
     pub purge: bool,
 
