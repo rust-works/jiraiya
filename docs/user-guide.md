@@ -1180,9 +1180,10 @@ jiraiya confluence restriction revoke 12345678 --operation read --group develope
 
 `label add` prints the labels as Confluence stores them. Before sending anything
 it refuses a name containing a space, which Confluence would split into several
-labels, or a character Confluence does not allow in a label
-(`! # & ( ) * . : ; < > ? @ [ ] ^`, or whitespace such as a tab), and names every
-such label. It sends at most 20 labels per request, so if a later request fails
+labels, a character Confluence does not allow in a label
+(`! # & ( ) * . : ; < > ? @ [ ] ^`, NUL, or whitespace such as a tab), or more
+than the 255 characters Confluence allows (it counts a character outside the
+Basic Multilingual Plane, such as an emoji, as two), and names every such label. It sends at most 20 labels per request, so if a later request fails
 the error says how many were added first. `label remove`
 tries every label and, if any cannot be removed, says which were and which were
 not.

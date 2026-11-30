@@ -289,9 +289,11 @@ These behave as the CLI does:
 
 - `confluence_label_add` returns the labels as Confluence stores them
   (lowercased). Before sending anything it refuses a name with a space or a
-  comma, which Confluence would split into several labels, or with a character
-  Confluence does not allow in a label (`! # & ( ) * . : ; < > ? @ [ ] ^`, or
-  whitespace such as a tab), and names every such label.
+  comma, which Confluence would split into several labels, with a character
+  Confluence does not allow in a label (`! # & ( ) * . : ; < > ? @ [ ] ^`, NUL,
+  or whitespace such as a tab), or longer than the 255 characters Confluence
+  allows (it counts a character outside the Basic Multilingual Plane, such as
+  an emoji, as two), and names every such label.
 - `confluence_label_remove` tries every label. If any cannot be removed, the
   error says which were removed and which were not.
 - `confluence_copy` returns the title of the new page. Confluence renames a
