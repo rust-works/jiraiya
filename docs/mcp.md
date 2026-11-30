@@ -180,11 +180,11 @@ refuses the release while any remain. `jira_version_delete` takes
 `move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
 custom fields as well as fix and affected versions; that needs Jira Cloud.
 
-### Confluence (58 tools)
+### Confluence (59 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_children`, `confluence_download` (recursive, to disk)                                           |
+| Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_long_task_status`, `confluence_children`, `confluence_download` (recursive, to disk)            |
 | Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_delete`                                                                                                                                                                                                                 |
 | To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                              |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                         |
@@ -427,6 +427,19 @@ These behave as the CLI does:
   error says which were removed and which were not.
 - `confluence_copy` returns the title of the new page. Confluence renames a
   copy whose title is taken, and `requested_title` then gives the one asked for.
+  It takes `parent_id` (a page or folder) or `space_key` (the top of a space).
+  `include` lists what is carried: `attachments`, `labels`, `permissions`
+  (restrictions) and `properties`, by default all but `permissions`; `[]`
+  carries nothing. With `recursive: true` it copies the page and all its
+  descendants under `parent_id` as a Confluence long-running task, renaming the
+  copies with `title_prefix` and `title_search`/`title_replace`; a copy into the
+  source's own space needs one of them, as titles are unique in a space. It
+  waits up to 60 s for the task by default and returns `task_id`, the finished
+  `task` (`destination_id` is the new root page, `pages_to_copy` the count) and
+  any `failure`. Once the task is started the result always names `task_id`,
+  even when the task or the wait failed, so a retry does not copy the tree
+  twice; `wait: false` returns only `task_id`, and
+  `confluence_long_task_status` reads the task later.
 - `confluence_move` refuses a target in another space, and moves nothing,
   unless `allow_cross_space` is true. The result names the page's `space_key`,
   and `previous_space_key` when the move changed it. It succeeds once the page
