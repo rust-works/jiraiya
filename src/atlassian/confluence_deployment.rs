@@ -677,6 +677,11 @@ mod tests {
             V1Form
         );
         refused!(s, |c| c.list_attachments("12345", None, 10), V1Form);
+        refused!(
+            s,
+            |c| c.list_attachments_of(Page, "12345", None, 10),
+            V1Form
+        );
         refused!(s, |c| c.delete_attachment("att1", false), V1Form);
         refused!(s, |c| c.get_attachment("att1"), V1Form);
         refused!(s, |c| c.download_attachment_bytes(&attachment), V1Form);
@@ -720,6 +725,8 @@ mod tests {
         refused!(s, |c| c.get_folder("f1"), CloudOnly);
         refused!(s, |c| c.plan_folder_delete("f1"), CloudOnly);
         refused!(s, |c| c.delete_folder("f1"), CloudOnly);
+        refused!(s, |c| c.plan_folder_restore("f1"), CloudOnly);
+        refused!(s, |c| c.restore_folder("f1"), CloudOnly);
     }
 
     #[tokio::test]

@@ -4567,6 +4567,7 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ConfluenceAttachmentPage> {
+        self.require_cloud("Listing Confluence attachments", Gap::V1Form)?;
         self.list_attachments_in(content_type.collection(), id, cursor, limit)
             .await
     }
@@ -5267,6 +5268,7 @@ impl ConfluenceApi {
     /// would restore it regardless, leaving two folders with one title, a
     /// state its create refuses to reach.
     pub async fn plan_folder_restore(&self, folder_id: &str) -> Result<FolderRestore> {
+        self.require_cloud("Restoring a Confluence folder", Gap::CloudOnly)?;
         let response = self.read_folder_response(folder_id).await?;
         let version = response.version.as_ref().map_or(1, |v| v.number);
         let folder = self.folder_from(response);
@@ -5306,6 +5308,7 @@ impl ConfluenceApi {
     /// [`Self::plan_folder_restore`] refuses it, so one restored meanwhile is
     /// not sent a second request.
     pub async fn restore_folder(&self, folder_id: &str) -> Result<ConfluenceFolder> {
+        self.require_cloud("Restoring a Confluence folder", Gap::CloudOnly)?;
         let restore = self.plan_folder_restore(folder_id).await?;
         let response = self
             .client
