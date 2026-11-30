@@ -1523,7 +1523,12 @@ conversion:
   has no place for;
 - the address of an image inside a link, which keeps only its alt text;
 - a link on an inline node that cannot carry one, such as a mention;
-- a `:::tr` row with no cells, which Confluence refuses.
+- a `:::tr` row with no cells, which Confluence refuses;
+- an attribute that a span or a pipe-table cell's `{…}` prefix does not read,
+  such as the `color` of `[x]{underline color=#ff0000}` or the `foo` of
+  `| {foo=1} x |`. Each one gets its own warning, which names it and the
+  attribute block it is in (see [Inline Attribute Marks](#inline-attribute-marks)
+  and [Pipe Tables](#pipe-tables-gfm)).
 
 The CLI prints each on stderr as a `warning: …` line. The MCP tools return
 them with their result, so that a caller that cannot see the server's stderr
@@ -1684,7 +1689,13 @@ reads its own attributes:
 - The attributes a span reads can be combined in it:
   `:span[x]{color=#ff0000 bg=#ffff00}`, or `[x]{underline annotation-id=...}`.
 - A span ignores any other attribute, so `[x]{underline color=#ff0000}` is
-  underlined and has no colour.
+  underlined and has no colour. The conversion gives a
+  [warning](#conversion-warnings) for each attribute a span ignores. It names
+  the attribute and the span, and when the other kind of span reads the
+  attribute, the warning says to nest one span in the other. A flag written
+  as a key is not read either: `[x]{annotation-id=a1 underline=yes}` has a
+  comment and no underline, and warns of `underline=yes`. Text that is not a
+  span (below) gives no warning, since it is kept as written.
 - A bracketed span needs `underline` or `annotation-id` (`annotation-type`
   defaults to `inlineComment`), and a `:span` at least one of its four. Without
   them it is not a span, and stays as written: `[x]{color=#ff0000}`, `[x]{sub}`
@@ -1813,7 +1824,9 @@ the cell, and are the same as a directive cell's (`colspan`, `rowspan`, `bg`,
   as it was read.
 - A `{...}` at the start of a cell that reads as attributes always is the
   cell's attributes, so text that would read so is written `\{` (`| \{x} |`).
-  An attribute the cell does not have is ignored.
+  An attribute the cell does not read is ignored with a
+  [warning](#conversion-warnings) that names it: `| {foo=1} x |` is a cell
+  with `{}` attributes, and the conversion warns that it ignored `foo=1`.
 - An empty paragraph is an empty cell (`|  |`).
 
 ### Directive Tables
