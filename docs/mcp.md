@@ -212,6 +212,23 @@ comment, and a `comment` sent to `jira_worklog_update` replaces it.
 
 ## Common parameters
 
+### Unknown parameters
+
+Every tool refuses an argument it does not take, before it does anything, and
+its input schema says so with `additionalProperties: false`. A misspelled
+option such as `dryRun` for `dry_run` is therefore an error, not a call that
+runs as if the option had not been given. The error names each unknown
+argument, suggests the closest accepted one, and lists the accepted
+parameters:
+
+```text
+invalid parameters for confluence_create: unknown parameter "dryRun" (did you mean "dry_run"?); accepted parameters: ...
+```
+
+It is returned as a tool error (`isError: true`), like a missing or mistyped
+argument. Keys inside a map-valued parameter, such as `fields` or `set_fields`,
+are not checked, and a `_meta` key inside the arguments is ignored.
+
 ### `output_file` on read tools
 
 `jira_read` and `confluence_read` accept an optional `output_file` path. When

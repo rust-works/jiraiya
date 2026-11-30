@@ -457,6 +457,107 @@ async fn jira_delete_without_confirm_returns_error() -> Result<()> {
     Ok(())
 }
 
+fn arguments(value: serde_json::Value) -> rmcp::model::JsonObject {
+    value.as_object().unwrap().clone()
+}
+
+/// Issue #153: every advertised tool closes its schema to undeclared
+/// arguments and refuses one through the real transport, before it looks up
+/// credentials or sends a request. Walks every listed tool so a new one
+/// cannot regress.
+#[tokio::test]
+async fn every_tool_refuses_an_unknown_parameter() -> Result<()> {
+    let _env = AtlassianEnvGuard::empty()?;
+    let (client, server_handle) = spawn_server().await;
+    let tools = client.list_tools(Option::default()).await?;
+    assert!(tools.tools.len() >= 90, "found {}", tools.tools.len());
+
+    let mut problems = Vec::new();
+    for tool in &tools.tools {
+        let name = tool.name.to_string();
+        if tool.input_schema.get("additionalProperties") != Some(&serde_json::Value::Bool(false)) {
+            problems.push(format!(
+                "{name}: schema does not set additionalProperties: false"
+            ));
+        }
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(name.clone())
+                    .with_arguments(arguments(serde_json::json!({"bogus_parameter_153": true}))),
+            )
+            .await?;
+        let text = tool_call_text(&result);
+        if result.is_error != Some(true)
+            || !text.contains(&format!(
+                "invalid parameters for {name}: unknown parameter \"bogus_parameter_153\""
+            ))
+        {
+            problems.push(format!("{name}: not refused: {text}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+/// Issue #153: `dryRun` for `dry_run` on `confluence_create` created the page.
+/// It is now refused with a suggestion, and nothing reaches the instance.
+#[tokio::test]
+async fn misspelled_dry_run_is_refused_without_a_request() -> Result<()> {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let _env = AtlassianEnvGuard::new(&mock.uri(), "user@example.com", "token")?;
+    let (client, server_handle) = spawn_server().await;
+
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("confluence_create").with_arguments(arguments(
+                serde_json::json!({
+                    "space_key": "SPACE",
+                    "title": "Test",
+                    "content": "Test",
+                    "dryRun": true,
+                }),
+            )),
+        )
+        .await?;
+    assert_eq!(result.is_error, Some(true));
+    let text = tool_call_text(&result);
+    assert!(
+        text.contains("unknown parameter \"dryRun\" (did you mean \"dry_run\"?)"),
+        "{text}"
+    );
+    assert!(text.contains("accepted parameters: "), "{text}");
+
+    // A typed nested object refuses a misspelled key too.
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("jira_comment").with_arguments(arguments(
+                serde_json::json!({
+                    "key": "PROJ-1",
+                    "action": "add",
+                    "body": "Test",
+                    "visibility": {"type": "group", "vaule": "staff"},
+                }),
+            )),
+        )
+        .await?;
+    assert_eq!(result.is_error, Some(true));
+    let text = tool_call_text(&result);
+    assert!(text.contains("unknown field `vaule`"), "{text}");
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    mock.verify().await;
+    Ok(())
+}
+
 /// Lock held for the duration of any test that mutates the Atlassian
 /// environment variables. The env is process-global, so parallel tests in
 /// this binary that depend on `HOME` / `ATLASSIAN_*` must not run

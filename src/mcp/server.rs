@@ -5,15 +5,16 @@ use std::sync::Arc;
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     model::{
-        CallToolResponse, ContentBlock as Content, Implementation, ListResourceTemplatesResult,
-        ListResourcesResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-        ReadResourceResponse, ServerCapabilities, ServerConfig,
+        CallToolResponse, CallToolResult, ContentBlock as Content, Implementation,
+        ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams, ProtocolVersion,
+        ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool_handler, ErrorData as McpError, RoleServer, ServerHandler,
 };
 
 use super::catalogue_cache::CatalogueCache;
+use super::params_check;
 use super::resources;
 use crate::atlassian::warnings;
 use crate::request_log;
@@ -51,6 +52,12 @@ impl JiraiyaServer {
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
+        let mut tool_router = tool_router;
+        // Every tool refuses arguments it does not take (#153); say so in the
+        // advertised schema, which `call_tool` then checks against.
+        for route in tool_router.map.values_mut() {
+            params_check::close_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+        }
 
         Self {
             tool_router,
@@ -76,22 +83,38 @@ impl ServerHandler for JiraiyaServer {
     ///
     /// Mirrors the dispatch the `#[tool_handler]` macro would otherwise
     /// generate; defining it here makes the macro skip its own `call_tool`.
+    ///
+    /// An argument the tool's input schema does not declare is refused before
+    /// the tool runs (#153), as a tool error like rmcp's own argument errors,
+    /// so a misspelled option such as `dryRun` cannot be silently dropped.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tool = request.name.to_string();
+        let rejection = self.tool_router.get(&tool).and_then(|attr| {
+            params_check::unknown_arguments_error(
+                &tool,
+                &attr.input_schema,
+                request.arguments.as_ref(),
+            )
+        });
         let ctx = request_log::RequestLogContext::mcp(tool.clone());
         request_log::CTX
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
-                let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
-                let (exit_code, error) = match &result {
-                    Ok(_) => (0, None),
-                    Err(e) => (1, Some(e.to_string())),
+                let (result, reported, rejected) = if let Some(message) = rejection {
+                    let result = CallToolResult::error(vec![Content::text(message.clone())]);
+                    (Ok(result.into()), Vec::new(), Some(message))
+                } else {
+                    let tcc =
+                        rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+                    let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
+                    (result, reported, None)
                 };
+                let error = rejected.or_else(|| result.as_ref().err().map(ToString::to_string));
+                let exit_code = i32::from(error.is_some());
                 request_log::record_invocation(request_log::InvocationOutcome {
                     command: vec![tool],
                     command_line: Vec::new(),
@@ -624,5 +647,93 @@ mod tests {
         ] {
             assert!(server.tool_router.has_route(name), "missing tool: {name}");
         }
+    }
+
+    /// Issue #153: every tool's advertised schema is closed to arguments it
+    /// does not declare, and the check `call_tool` runs refuses a bogus one
+    /// while accepting every declared parameter. Walks the whole router so a
+    /// new tool cannot slip through.
+    #[test]
+    fn every_tool_refuses_unknown_arguments() {
+        let server = JiraiyaServer::new();
+        let tools = server.tool_router.list_all();
+        assert!(tools.len() >= 90, "found {}", tools.len());
+
+        let bogus = serde_json::json!({"bogus_parameter_153": true});
+        let bogus = bogus.as_object().unwrap();
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            let schema = &*tool.input_schema;
+            let properties = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .unwrap_or_else(|| panic!("{name}: schema has no object `properties`"));
+            assert_eq!(
+                schema.get("additionalProperties"),
+                Some(&serde_json::Value::Bool(false)),
+                "{name}: schema is not closed"
+            );
+
+            let message = params_check::unknown_arguments_error(name, schema, Some(bogus))
+                .unwrap_or_else(|| panic!("{name}: accepted an unknown parameter"));
+            assert!(
+                message.contains("unknown parameter \"bogus_parameter_153\""),
+                "{name}: {message}"
+            );
+
+            let known: rmcp::model::JsonObject = properties
+                .keys()
+                .map(|key| (key.clone(), serde_json::Value::Null))
+                .collect();
+            assert_eq!(
+                params_check::unknown_arguments_error(name, schema, Some(&known)),
+                None,
+                "{name}: refused a declared parameter"
+            );
+        }
+    }
+
+    /// Issue #153: map-valued parameters stay open; only the top-level
+    /// argument names are closed.
+    #[test]
+    fn map_parameters_stay_open() {
+        let server = JiraiyaServer::new();
+        let tool = server.tool_router.get("jira_bulk_edit").unwrap();
+        let set_fields = &tool.input_schema["properties"]["set_fields"];
+        assert_eq!(set_fields["type"], "object", "{set_fields}");
+        assert_ne!(set_fields["additionalProperties"], false, "{set_fields}");
+    }
+
+    /// Issue #153: typed nested objects refuse a misspelled key too, rather
+    /// than dropping it.
+    #[test]
+    fn nested_parameter_objects_deny_unknown_fields() {
+        use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
+        use crate::mcp::jira_core_tools::JiraVisibilityParam;
+        use crate::mcp::jira_tools::WorklogVisibilityParam;
+
+        let err = serde_json::from_value::<JiraVisibilityParam>(
+            serde_json::json!({"type": "group", "vaule": "staff"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `vaule`"), "{err}");
+        let err = serde_json::from_value::<WorklogVisibilityParam>(
+            serde_json::json!({"type": "group", "vaule": "staff"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `vaule`"), "{err}");
+        let err = serde_json::from_value::<BulkIssueSpec>(
+            serde_json::json!({"project": "PROJ", "summary": "s", "issuetype": "Bug"}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `issuetype`"),
+            "{err}"
+        );
+        let err = serde_json::from_value::<BulkLinkSpec>(
+            serde_json::json!({"link_type": "Blocks", "inward": "a", "outward": "b", "type": "x"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `type`"), "{err}");
     }
 }

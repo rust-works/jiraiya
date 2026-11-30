@@ -46,6 +46,12 @@ Each field's doc comment becomes its description in the JSON schema, which is al
 an assistant knows about it. Optional fields are `Option<T>` with
 `#[serde(default)]`; say what happens when they are omitted.
 
+The server refuses an argument the schema does not declare, so a misspelled
+`dry_run` fails rather than being ignored, and it sets `additionalProperties:
+false` on the schema itself: the struct needs no `deny_unknown_fields`. A struct
+used as a field's type, or as the items of a list, is not covered by that check;
+give it `#[serde(deny_unknown_fields)]`.
+
 ### 3. Helper
 
 Keep the work in a function that takes a client and returns the text of the
