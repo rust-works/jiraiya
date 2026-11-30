@@ -1500,7 +1500,13 @@ pub async fn reply_comment_result(
     let reply = api.add_comment_reply(comment_id, kind, &adf).await?;
     let result = CommentReplyResult {
         ok: true,
-        message: reply_headline(&reply, "`confluence_comment_replies`"),
+        message: reply_headline(
+            &reply,
+            &format!(
+                "`confluence_comment_replies` with `comment_id: {}` and `kind: {}`",
+                reply.parent_id, reply.kind
+            ),
+        ),
         id: reply.id.as_deref(),
         kind: reply.kind,
         parent_comment_id: &reply.parent_id,
@@ -7944,7 +7950,8 @@ mod tests {
             parsed["message"].as_str(),
             Some(
                 "Added reply to footer comment c1. Confluence did not return its ID; \
-                 `confluence_comment_replies` on comment c1 shows it."
+                 `confluence_comment_replies` with `comment_id: c1` and `kind: footer` \
+                 shows it."
             )
         );
         assert!(parsed.get("notes").is_none(), "{yaml}");

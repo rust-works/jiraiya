@@ -882,7 +882,11 @@ async fn run_reply_comment(
 /// What `comment reply` reports: the new comment's ID, the thread it joined
 /// when that is not the comment named, and a resolved thread that stays so.
 pub(crate) fn describe_reply(reply: &CommentReply) -> String {
-    let mut out = reply_headline(reply, "`jiraiya confluence comment replies`");
+    let replies = format!(
+        "`jiraiya confluence comment replies {} --kind {}`",
+        reply.parent_id, reply.kind
+    );
+    let mut out = reply_headline(reply, &replies);
     for note in reply_notes(reply, "`jiraiya confluence comment reopen`") {
         out.push('\n');
         out.push_str(&note);
@@ -891,8 +895,8 @@ pub(crate) fn describe_reply(reply: &CommentReply) -> String {
 }
 
 /// `Added reply <ID> to <kind> comment <PARENT>.`, saying so when the ID is
-/// unknown and pointing at `replies` (the surface's command that lists the
-/// thread's replies) to find it.
+/// unknown and pointing at `replies` (the surface's call that lists the
+/// replies of the comment the reply was attached to) to find it.
 pub(crate) fn reply_headline(reply: &CommentReply, replies: &str) -> String {
     match &reply.id {
         Some(id) => format!(
@@ -901,8 +905,8 @@ pub(crate) fn reply_headline(reply: &CommentReply, replies: &str) -> String {
         ),
         None => format!(
             "Added reply to {} comment {}. Confluence did not return its ID; \
-             {replies} on comment {} shows it.",
-            reply.kind, reply.parent_id, reply.parent_id
+             {replies} shows it.",
+            reply.kind, reply.parent_id
         ),
     }
 }
@@ -2709,7 +2713,7 @@ mod tests {
         assert_eq!(
             describe_reply(&reply),
             "Added reply to inline comment 555. Confluence did not return its ID; \
-             `jiraiya confluence comment replies` on comment 555 shows it.\n\
+             `jiraiya confluence comment replies 555 --kind inline` shows it.\n\
              Comment 777 is a reply, so the reply joined the thread of comment 555.\n\
              The thread stays resolved; `jiraiya confluence comment reopen` on comment 555 \
              reopens it."
@@ -3013,7 +3017,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "Added reply to footer comment 555. Confluence did not return its ID; \
-             `jiraiya confluence comment replies` on comment 555 shows it.\n"
+             `jiraiya confluence comment replies 555 --kind footer` shows it.\n"
         );
     }
 
