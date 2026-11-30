@@ -150,6 +150,28 @@ the title and body are then applied, with a warning; `confluence edit` has no
 such override. Confluence requires titles to be unique within a space, so change
 the `title` when copying a page within one.
 
+#### Page Titles
+
+Confluence refuses two kinds of title, and its error for a long one does not
+mention the title, so jiraiya checks both first:
+
+- **Length.** A title may have at most 255 characters, counted in UTF-16 code
+  units as Confluence counts them: an emoji counts twice, and spaces at either
+  end count. A longer title is rejected before anything is read or sent, by
+  `confluence create`, `write`, `edit` and `copy`, the blog post commands, and
+  their MCP tools. The limit is the same for a blog post.
+- **Uniqueness.** A space holds one page per title among its current and
+  archived pages, compared without letter case or surrounding space. Drafts and
+  trashed pages hold none. A create of a published page, and a write that
+  changes a published page's title, look the title up in the space first and
+  name the page that holds it. A draft may take any title (publishing it later
+  needs a free one), and a page may change the case of its own title. A copy
+  is not checked: Confluence numbers a copy whose title is taken. Pages and
+  blog posts do not share titles. A blog post's title is not looked up.
+  Confluence refuses a blog post titled like another blog post of the space,
+  at least one of the same date, so a blog post's real create or write may
+  still fail where its dry run passed.
+
 #### Drafts and Trashed Pages
 
 A draft is updated as a draft: a write never publishes it. Publish it with
@@ -191,8 +213,9 @@ line, and for markdown or ADF input, only this last condition applies: the
 write replaces whatever version is current.
 
 Markdown without frontmatter (MCP only) and ADF input carry no metadata: only
-the body is written. A dry run reads the page and reports the same errors as the
-write; without credentials it only checks the input.
+the body is written. A dry run reads the page, and the space's titles when the
+title changes, and reports the same errors as the write; without credentials it
+only checks the input.
 
 ### Reading Custom Fields
 
@@ -313,8 +336,13 @@ page, so a document with a `parent_id` does not make one either.
 
 A create dry run (`--dry-run`, or `dry_run: true`) checks what the create would
 check before writing: a JIRA assignee is looked up and custom fields are resolved
-against the create screen, and a Confluence space is looked up. Without
-credentials it says that these were not checked.
+against the create screen. For a Confluence page, the space is looked up, the
+title is checked against the space (see [Page Titles](#page-titles)), and the
+parent is read: it must exist, must not be trashed or archived (a draft, a
+folder, a whiteboard or a database will do), and must be in the same space, as
+the page is created in its parent's space. For a blog post, the space is
+looked up. Without credentials it says that these were not checked; the title's
+length is checked either way.
 
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an

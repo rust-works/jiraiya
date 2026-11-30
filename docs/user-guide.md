@@ -731,6 +731,13 @@ jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 A document with `status: draft` creates a draft, which `confluence publish`
 publishes.
 
+Before a create, jiraiya checks the title and the parent as Confluence would,
+and `--dry-run` makes the same checks: a title over 255 characters, or one that
+another current or archived page of the space has (ignoring case), is refused,
+and so is a parent that does not exist, is trashed or archived, or is in another
+space. A write that changes a page's title checks it the same way. See
+[page titles](specs/jfm.md#page-titles).
+
 `move` puts the page in the target's space, whatever the position: the target
 is its new parent with `append`, and its sibling with `before` and `after`. The
 target can be a page or a folder. Moving a page to another space changes its
