@@ -595,7 +595,17 @@ impl ConfluenceApi {
     /// Whether a blog post has ID `id`, or `None` when Confluence's answer does
     /// not say. A 400 says the ID is no content's at all, as for one that is
     /// not a number.
+    ///
+    /// Under a personal access token it asks nothing and answers `Some(false)`:
+    /// Server and Data Center have no v2 API to ask, and the v1 calls they
+    /// serve take a blog post's ID as well as a page's.
     async fn is_blog_post(&self, id: &str) -> Option<bool> {
+        if self
+            .require_cloud("Asking whether an ID is a blog post's", Gap::V1Form)
+            .is_err()
+        {
+            return Some(false);
+        }
         let url = self
             .content_v2_url(ConfluenceContentType::BlogPost, id)
             .ok()?;

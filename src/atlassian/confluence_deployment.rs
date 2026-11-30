@@ -472,6 +472,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_blog_post_hint_asks_nothing_under_a_pat() {
+        let s = MockServer::start().await;
+        let failed: Result<()> = Err(crate::atlassian::error::AtlassianError::ApiRequestFailed {
+            status: 404,
+            body: "Cannot find a page with id 12345".to_string(),
+        }
+        .into());
+        let error = pat(&s)
+            .hint_blog_post(failed, Page, "12345", "--blog")
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("--blog"), "{error:#}");
+        assert!(sent(&s).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn watchers_by_account_id_and_label_watches_are_refused() {
         let s = MockServer::start().await;
         let page = WatchTarget::Content("12345");
