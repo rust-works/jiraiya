@@ -1054,6 +1054,16 @@ mod tests {
     }
 
     #[test]
+    fn the_table_helpers_tell_a_mismatch() {
+        // A row whose stored form differs from what is reported fails.
+        assert!(!reports(None, Hash));
+        assert!(!reports(Some(&HrefChange::CommentAddress), Kept));
+        // Only `Hash` has a reason.
+        assert_eq!(hash_reason("#a\u{fffe}b", LinkWrite::Update), None);
+        assert_eq!(hash_reason("#top", LinkWrite::Comment), None);
+    }
+
+    #[test]
     fn hrefs_confluence_keeps_are_not_reported() {
         for write in WRITES {
             for href in KEPT {
