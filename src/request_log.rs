@@ -17,8 +17,8 @@
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
 //!   (`&`- or `;`-separated, also inside a nested URL, raw or percent-encoded)
 //!   and userinfo passwords are redacted (`redact_url`) before writing, in a
-//!   URL field and in any URL an error's text names (`redact_urls_in_text`),
-//!   and request/response bodies
+//!   URL field and in any URL an error's text, a header value or a JSON string
+//!   value names (`redact_urls_in_text`), and request/response bodies
 //!   are opt-in via `JIRAIYA_LOG_BODIES=1`, with secret-looking JSON values
 //!   redacted and each body cut to [`MAX_LOGGED_BODY_BYTES`].
 //! - **Never from unit tests.** Under `cfg(test)` [`record`] keeps records in
@@ -836,7 +836,26 @@ pub fn record_http_with(
     error: Option<&str>,
     extra: HttpExtra,
 ) {
-    if disabled() {
+    record_http_in(
+        &SystemEnv, service, method, url, started, status, error, extra,
+    );
+}
+
+/// [`record_http_with`], reading `JIRAIYA_LOG_DISABLE` and the header and
+/// body gates through `env` (STYLE-0028), so a test can switch them on
+/// without changing the process environment.
+#[allow(clippy::too_many_arguments)]
+fn record_http_in(
+    env: &impl EnvSource,
+    service: &str,
+    method: &str,
+    url: &str,
+    started: Instant,
+    status: Option<u16>,
+    error: Option<&str>,
+    extra: HttpExtra,
+) {
+    if disabled_with(env) {
         return;
     }
     let ctx = current_context();
@@ -849,7 +868,7 @@ pub fn record_http_with(
     rec.status_code = status;
     rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
     rec.error = error.map(redact_urls_in_text);
-    apply_extra(&mut rec, extra, &SystemEnv);
+    apply_extra(&mut rec, extra, env);
     record(&rec);
 }
 
@@ -939,8 +958,9 @@ fn is_text_type(essence: &str) -> bool {
 }
 
 /// Replaces, in a JSON body, the value of every key that looks secret-bearing
-/// with `REDACTED`, at any depth. A body that is not JSON, or has no such key,
-/// is returned unchanged.
+/// with `REDACTED`, at any depth, and gives every other string value the URL
+/// redaction ([`redact_urls_in_text`]). A body that is not JSON, or has
+/// nothing to redact, is returned unchanged.
 fn redact_body(body: String) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
         return body;
@@ -951,7 +971,9 @@ fn redact_body(body: String) -> String {
     serde_json::to_string(&value).unwrap_or(body)
 }
 
-/// Redacts secret-looking keys of `value` in place, reporting whether any were.
+/// Redacts secret-looking keys of `value` in place, and secret-bearing URL
+/// parameters in its other strings (rust-works/jiraiya#298), reporting whether
+/// anything was.
 fn redact_json(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
@@ -969,6 +991,12 @@ fn redact_json(value: &mut serde_json::Value) -> bool {
         serde_json::Value::Array(items) => items
             .iter_mut()
             .fold(false, |redacted, item| redact_json(item) | redacted),
+        serde_json::Value::String(text) => {
+            let redacted = redact_urls_in_text(text);
+            let changed = redacted != *text;
+            *text = redacted;
+            changed
+        }
         _ => false,
     }
 }
@@ -1057,10 +1085,16 @@ const SENSITIVE_HEADER_MARKERS: &[&str] = &[
     "credential",
 ];
 
-/// Replaces sensitive header values with `REDACTED`, passing others through.
+/// Replaces sensitive header values with `REDACTED`, and gives the others the
+/// URL redaction.
 ///
 /// A header is sensitive when its lowercased name is in [`SENSITIVE_HEADERS`]
-/// or contains any [`SENSITIVE_HEADER_MARKERS`] substring.
+/// or contains any [`SENSITIVE_HEADER_MARKERS`] substring. Any other value
+/// goes through `redact_urls_in_text`, so a secret-bearing parameter in a
+/// URL it names (a `Location`, `Referer` or `Link`, or an off-list header) is
+/// replaced with `REDACTED` (rust-works/jiraiya#298). Every header is scanned,
+/// not a list of URL-bearing names, and a value with nothing to redact is
+/// kept byte-for-byte.
 pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     headers
         .iter()
@@ -1075,7 +1109,7 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
                 if redacted {
                     "REDACTED".to_string()
                 } else {
-                    value.clone()
+                    redact_urls_in_text(value)
                 },
             )
         })
@@ -2873,5 +2907,199 @@ mod tests {
         let fields = header_fields(&headers);
         assert_eq!(fields["accept"], "a/b, c/d");
         assert_eq!(fields["x-benign-name"], "REDACTED");
+    }
+
+    // --- rust-works/jiraiya#298: URLs inside header values and JSON strings ---
+
+    #[test]
+    fn header_values_have_their_urls_redacted() {
+        let headers = BTreeMap::from([
+            (
+                "Location".to_string(),
+                "https://example.atlassian.net/cb?state=1&access_token=s3cret".to_string(),
+            ),
+            (
+                "content-location".to_string(),
+                "/rest/api/3/x?api_key=s3cret".to_string(),
+            ),
+            (
+                "Referer".to_string(),
+                "https://example.atlassian.net/p#id_token=s3cret".to_string(),
+            ),
+            (
+                "Link".to_string(),
+                r#"<https://example.atlassian.net/n?page=2>; rel="next", <https://example.atlassian.net/l?sig=s3cret>; rel="last""#
+                    .to_string(),
+            ),
+            (
+                "X-Redirect-To".to_string(),
+                "https://example.com/?client_secret=s3cret".to_string(),
+            ),
+            (
+                "X-Auth-Url".to_string(),
+                "https://example.com/?page=1".to_string(),
+            ),
+        ]);
+        let out = redact_headers(&headers);
+        assert_eq!(
+            out["Location"],
+            "https://example.atlassian.net/cb?state=1&access_token=REDACTED"
+        );
+        assert_eq!(out["content-location"], "/rest/api/3/x?api_key=REDACTED");
+        assert_eq!(
+            out["Referer"],
+            "https://example.atlassian.net/p#id_token=REDACTED"
+        );
+        assert_eq!(
+            out["Link"],
+            r#"<https://example.atlassian.net/n?page=2>; rel="next", <https://example.atlassian.net/l?sig=REDACTED>; rel="last""#
+        );
+        assert_eq!(
+            out["X-Redirect-To"],
+            "https://example.com/?client_secret=REDACTED"
+        );
+        // A header redacted by name is still replaced whole.
+        assert_eq!(out["X-Auth-Url"], "REDACTED");
+    }
+
+    #[test]
+    fn header_values_with_nothing_to_redact_are_byte_identical() {
+        let headers = BTreeMap::from([
+            (
+                "content-type".to_string(),
+                "multipart/form-data; boundary=a?b#c".to_string(),
+            ),
+            (
+                "location".to_string(),
+                "https://example.atlassian.net/browse/PROJ-1?focusedId=2#comment-3".to_string(),
+            ),
+            (
+                "link".to_string(),
+                r#"<https://example.atlassian.net/n?page=2&limit=50>; rel="next""#.to_string(),
+            ),
+            ("retry-after".to_string(), "  30 ".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ]);
+        assert_eq!(redact_headers(&headers), headers);
+    }
+
+    #[test]
+    fn json_string_values_have_their_urls_redacted() {
+        let body = r#"{"next":"https://example.atlassian.net/cb?token=s3cret",
+            "links":["https://example.atlassian.net/a?page=1","/b#access_token=s3cret"],
+            "deep":{"text":"see https://example.atlassian.net/c?sig=s3cret, then retry"},
+            "client_secret":"https://example.atlassian.net/?x=1","n":1,"ok":true,"none":null}"#;
+        let out: serde_json::Value = serde_json::from_str(&redact_body(body.to_string())).unwrap();
+        assert_eq!(
+            out["next"],
+            "https://example.atlassian.net/cb?token=REDACTED"
+        );
+        assert_eq!(out["links"][0], "https://example.atlassian.net/a?page=1");
+        assert_eq!(out["links"][1], "/b#access_token=REDACTED");
+        assert_eq!(
+            out["deep"]["text"],
+            "see https://example.atlassian.net/c?sig=REDACTED, then retry"
+        );
+        // A secret-looking key is still replaced whole.
+        assert_eq!(out["client_secret"], "REDACTED");
+        assert_eq!(out["n"], 1);
+        assert_eq!(out["ok"], true);
+        assert!(out["none"].is_null());
+
+        // A body that is a single JSON string is redacted the same way.
+        assert_eq!(
+            redact_body(r#""https://example.atlassian.net/?jwt=s3cret""#.to_string()),
+            r#""https://example.atlassian.net/?jwt=REDACTED""#
+        );
+    }
+
+    #[test]
+    fn json_bodies_whose_urls_have_nothing_to_redact_are_byte_identical() {
+        let body = "{ \"self\" : \"https://example.atlassian.net/rest/api/3/issue/1?expand=names\",\n  \"links\": [ \"/wiki/x#heading\", \"plain text?\" ] }";
+        assert_eq!(redact_body(body.to_string()), body);
+    }
+
+    #[test]
+    fn logged_headers_and_bodies_have_their_urls_redacted_in_the_record() {
+        let env = crate::test_support::env::MapEnv::new()
+            .with("JIRAIYA_LOG_HEADERS", "1")
+            .with("JIRAIYA_LOG_BODIES", "1");
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_http_in(
+                &env,
+                "jira",
+                "POST",
+                "https://example.atlassian.net/rest/api/3/search/jql",
+                Instant::now(),
+                Some(302),
+                None,
+                HttpExtra {
+                    request_headers: BTreeMap::from([(
+                        "referer".to_string(),
+                        "https://example.atlassian.net/p?access_token=s3cret".to_string(),
+                    )]),
+                    response_headers: BTreeMap::from([
+                        (
+                            "location".to_string(),
+                            "https://example.atlassian.net/cb?code=1&access_token=s3cret"
+                                .to_string(),
+                        ),
+                        ("x-arequestid".to_string(), "42".to_string()),
+                    ]),
+                    request_body: Some(
+                        r#"{"jql":"project = PROJ","nextPageToken":"s3cret"}"#.to_string(),
+                    ),
+                    response_body: Some(
+                        r#"{"next":"https://example.atlassian.net/cb?token=s3cret","total":1}"#
+                            .to_string(),
+                    ),
+                    ..HttpExtra::default()
+                },
+            );
+        });
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let rec = &records[0];
+        assert_eq!(
+            rec.request_headers["referer"],
+            "https://example.atlassian.net/p?access_token=REDACTED"
+        );
+        assert_eq!(
+            rec.response_headers["location"],
+            "https://example.atlassian.net/cb?code=1&access_token=REDACTED"
+        );
+        assert_eq!(rec.response_headers["x-arequestid"], "42");
+        assert_eq!(
+            rec.request_body.as_deref(),
+            Some(r#"{"jql":"project = PROJ","nextPageToken":"REDACTED"}"#)
+        );
+        assert_eq!(
+            rec.response_body.as_deref(),
+            Some(r#"{"next":"https://example.atlassian.net/cb?token=REDACTED","total":1}"#)
+        );
+        let line = serde_json::to_string(rec).unwrap();
+        assert!(!line.contains("s3cret"), "{line}");
+    }
+
+    #[test]
+    fn record_http_in_writes_nothing_when_the_log_is_disabled() {
+        let env = crate::test_support::env::MapEnv::new().with("JIRAIYA_LOG_DISABLE", "1");
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+        CTX.sync_scope(ctx, || {
+            record_http_in(
+                &env,
+                "jira",
+                "GET",
+                "https://example.atlassian.net/",
+                Instant::now(),
+                Some(200),
+                None,
+                HttpExtra::default(),
+            );
+        });
+        assert!(test_sink::records_for(&id).is_empty());
     }
 }
