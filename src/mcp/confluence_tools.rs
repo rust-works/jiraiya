@@ -7082,6 +7082,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_labels_result_refuses_forbidden_characters_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let labels = ["good", "inv:colon", "a&b"].map(String::from);
+
+        let err = add_labels_result(&phase2d_mock_api(&server), "12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with(
+                "Invalid label names \"inv:colon\" (has ':'), \"a&b\" (has '&'): Confluence \
+                 does not allow"
+            ),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn add_labels_result_api_error_propagates() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))

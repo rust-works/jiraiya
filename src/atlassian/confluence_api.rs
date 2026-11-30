@@ -1891,15 +1891,14 @@ impl ConfluenceApi {
 
     /// Adds one or more labels to a Confluence page.
     ///
-    /// A name Confluence would store as something else, one with a space or a
-    /// comma, is refused before anything is sent. Returns the names added, as
-    /// Confluence stores them.
+    /// A name Confluence would store as something else (one with a space or a
+    /// comma) or would reject (one with a character it forbids) is refused
+    /// before anything is sent. Returns the names added, as Confluence stores
+    /// them.
     pub async fn add_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/label", self.content_url(page_id)?);
         let names = label_names(labels)?;
-        for name in &names {
-            check_label_can_be_added(name)?;
-        }
+        check_labels_can_be_added(&names)?;
 
         // Confluence takes at most `LABELS_PER_REQUEST` labels in one request
         // (`labels.too.many.entries`), so more are sent in batches.
@@ -2810,17 +2809,84 @@ pub(crate) fn label_names(labels: &[String]) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Rejects a name Confluence would not store as one label: it splits on spaces
-/// and commas.
-fn check_label_can_be_added(name: &str) -> Result<()> {
-    if name.contains(|c: char| c == ',' || c.is_ascii_whitespace()) {
-        anyhow::bail!(
-            "Invalid label name {name:?}: Confluence splits a label at spaces and commas, so it \
-             would add several. Join the words with \"-\" or \"_\", or list the labels \
-             separately. Nothing was added."
-        );
+/// The punctuation Confluence refuses in a label (`label.contains.invalid.chars`).
+///
+/// Space and comma are on Confluence's list too, but a request with one is not
+/// refused: Confluence splits the name into several labels there.
+const LABEL_FORBIDDEN_PUNCTUATION: &str = "!#&()*.:;<>?@[]^";
+
+/// Whether Confluence refuses `c` in a label, leaving aside the space and the
+/// comma, at which it splits a label instead.
+///
+/// Confluence treats whitespace as Java's `Character.isWhitespace` does: the
+/// Unicode white space other than the no-break spaces (U+00A0, U+2007, U+202F)
+/// and U+0085, plus the separators U+001C to U+001F.
+fn is_forbidden_label_char(c: char) -> bool {
+    if c == ' ' {
+        return false;
     }
-    Ok(())
+    LABEL_FORBIDDEN_PUNCTUATION.contains(c)
+        || ('\u{1c}'..='\u{1f}').contains(&c)
+        || (c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
+}
+
+/// Rejects the names Confluence would not store as one label each: those it
+/// splits (at a space or a comma) and those it refuses (with a forbidden
+/// character). Every such name is named, so one run finds them all.
+fn check_labels_can_be_added(names: &[String]) -> Result<()> {
+    let mut split = Vec::new();
+    let mut forbidden = Vec::new();
+    for name in names {
+        if name.contains([' ', ',']) {
+            split.push(format!("{name:?}"));
+        }
+        let mut chars: Vec<char> = Vec::new();
+        for c in name.chars().filter(|&c| is_forbidden_label_char(c)) {
+            if !chars.contains(&c) {
+                chars.push(c);
+            }
+        }
+        if !chars.is_empty() {
+            let chars: Vec<String> = chars.iter().map(|c| format!("{c:?}")).collect();
+            forbidden.push(format!("{name:?} (has {})", chars.join(", ")));
+        }
+    }
+
+    let mut problems = Vec::new();
+    if !split.is_empty() {
+        problems.push(format!(
+            "{} {}: Confluence splits a label at spaces and commas, so it would add several. \
+             Join the words with \"-\" or \"_\", or list the labels separately",
+            label_name_noun(split.len()),
+            split.join(", ")
+        ));
+    }
+    if !forbidden.is_empty() {
+        problems.push(format!(
+            "{} {}: Confluence does not allow any of {} or whitespace other than a space in a \
+             label",
+            label_name_noun(forbidden.len()),
+            forbidden.join(", "),
+            LABEL_FORBIDDEN_PUNCTUATION
+                .chars()
+                .map(String::from)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("{}. Nothing was added.", problems.join("; "))
+}
+
+/// "Invalid label name" or "Invalid label names", by how many there are.
+fn label_name_noun(count: usize) -> &'static str {
+    if count == 1 {
+        "Invalid label name"
+    } else {
+        "Invalid label names"
+    }
 }
 
 /// The name of a local file, as the default name of its attachment.
@@ -6800,6 +6866,99 @@ mod tests {
             );
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_labels_refuses_every_character_confluence_forbids() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        // Each refused by Confluence Cloud with `label.contains.invalid.chars`.
+        let forbidden = "!#&()*.:;<>?@[]^\t\n\r\u{b}\u{c}\u{1c}\u{1f}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{3000}";
+        for c in forbidden.chars() {
+            let labels = ["fine".to_string(), format!("a{c}b")];
+            let error = api.add_labels("12345", &labels).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Invalid label name {:?} (has {c:?}): Confluence does not allow any of \
+                     ! # & ( ) * . : ; < > ? @ [ ] ^ or whitespace other than a space in a \
+                     label. Nothing was added.",
+                    format!("a{c}b")
+                ),
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_labels_names_every_label_it_refuses() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let labels = ["good", "inv:colon", "a&b&c.d", "two words", "x,y", "ok"].map(String::from);
+
+        let error = ConfluenceApi::new(client)
+            .add_labels("12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            error,
+            "Invalid label names \"two words\", \"x,y\": Confluence splits a label at spaces and \
+             commas, so it would add several. Join the words with \"-\" or \"_\", or list the \
+             labels separately; Invalid label names \"inv:colon\" (has ':'), \"a&b&c.d\" (has \
+             '&', '.'): Confluence does not allow any of ! # & ( ) * . : ; < > ? @ [ ] ^ or \
+             whitespace other than a space in a label. Nothing was added."
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_labels_sends_the_characters_confluence_accepts() {
+        let server = wiremock::MockServer::start().await;
+        // Each accepted by Confluence Cloud, including the no-break spaces.
+        let accepted = [
+            "a-b",
+            "a_b",
+            "a/b",
+            "a+b",
+            "a=b",
+            "a$b%c",
+            "a'b\"c",
+            "a\\b",
+            "a{b}c",
+            "a|b~c",
+            "a`b",
+            "café",
+            "日本",
+            "a\u{a0}b",
+            "a\u{2007}b",
+            "a\u{202f}b",
+            "a\u{85}b",
+        ]
+        .map(String::from);
+        let body: Vec<_> = accepted
+            .iter()
+            .map(|name| serde_json::json!({"prefix": "global", "name": name}))
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_json(serde_json::Value::Array(
+                body,
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        let added = ConfluenceApi::new(client)
+            .add_labels("12345", &accepted)
+            .await
+            .unwrap();
+
+        assert_eq!(added.len(), accepted.len());
     }
 
     #[tokio::test]
