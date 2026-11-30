@@ -3,3 +3,11 @@ cognitive-complexity-threshold = 25
 type-complexity-threshold = 250
 msrv = "1.92.0"
 
+
+# Nothing reads the local time zone: output must not depend on the machine's
+# zone (#248 added a time-zone database only to resolve named zones).
+disallowed-methods = [
+    { path = "jiff::ZonedDateTime::now", reason = "reads the local time zone; use a named zone" },
+    { path = "jiff::tz::TimeZone::system", reason = "reads the local time zone; use a named zone" },
+    { path = "jiff::tz::TimeZone::try_system", reason = "reads the local time zone; use a named zone" },
+]
