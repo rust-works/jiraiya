@@ -275,7 +275,8 @@ draft can hold something other than the page, and anyone who then publishes
 from the editor publishes that:
 
 - **A version restore that restores the title** (`confluence restore --version
-  --restore-title`) leaves the old title in the draft, while the body follows.
+  --restore-title`, or `confluence blog restore`) leaves the old title in the
+  draft, while the body follows.
   Publishing from the editor would put back the title the restore replaced.
 - **A write that publishes the draft's own pending change** can merge that
   change into the draft a second time, doubling the edited text.
@@ -285,9 +286,10 @@ from the editor publishes that:
 So after changing a page through jiraiya, check it in the Confluence editor
 before publishing from there.
 
-`confluence publish` (`confluence_publish` over MCP) therefore publishes only a
-draft that has never been published, and refuses a published page or blog
-post. The API offers no reliable way to publish a published item's draft:
+`confluence publish` and `confluence blog publish` (`confluence_publish` and
+`confluence_blog_publish` over MCP) therefore publish only a draft that has
+never been published, and refuse a published page or blog post. The API offers
+no reliable way to publish a published item's draft:
 
 - no endpoint publishes it, so a client would have to send the draft's title
   and body itself, and Confluence's own v1 "publish draft" request publishes
