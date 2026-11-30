@@ -1499,7 +1499,7 @@ over it provide **no** mutual exclusion across modules (issue #821/#950/#1030),
 and `set_var`/`remove_var` are `unsafe` in Rust 2024. Injecting the resolved
 value removes the shared hazard entirely: env-dependent tests become pure,
 order-independent, lock-free, and fully parallel. A fresh bespoke env lock
-added *after* #821 (`datadog/*`) is exactly the regression this rule prevents.
+added *after* #821 is exactly the regression this rule prevents.
 
 ## STYLE-0029: MCP tool & parameter description checklist
 
@@ -1614,7 +1614,7 @@ trimmed, two-set is an error per layer) — see
 [ADR-0089](adrs/adr-0089.md) — and a `<NAME>_COMMAND` companion that runs a
 helper program and reads its output ([ADR-0090](adrs/adr-0090.md),
 [secret-commands.md](secret-commands.md)). Only the resolver, the settings
-writers and the `claude-cli` scrub may spell either companion. Document
+writers and the secret command runner may spell either companion. Document
 `<NAME>_FILE` and `<NAME>_COMMAND` next to the variable in its operator guide. A secret-shaped name that genuinely must not accept `_FILE`
 goes in `EXEMPT_SECRET_ENV_VARS` with its reason. Test the call site's `_FILE`
 path with `MapEnv` and `test_support::env::secret_file` (STYLE-0028).
@@ -1622,9 +1622,8 @@ path with `MapEnv` and `test_support::env::secret_file` (STYLE-0028).
 A secret stored as a settings.json field rather than an environment variable
 gets a `<field>_file` companion. Resolve the pair with
 `secret_env::resolve_secret_pair`, labelled with the full settings key, and
-never `.clone()` the plain field into a credential. (No field is one today: the
-named Gmail and Drive accounts' `client_secret`/`refresh_token`, the only
-examples, moved to gwi in #2203.)
+never `.clone()` the plain field into a credential. (No settings field holds a
+secret in jiraiya today; credentials live in the `env` maps.)
 
 ### Motivation
 

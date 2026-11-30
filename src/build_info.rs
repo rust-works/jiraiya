@@ -3,8 +3,9 @@
 //!
 //! Two binaries built from different commits of the *same* crate version are
 //! otherwise indistinguishable by [`crate::VERSION`] alone; this module carries
-//! the commit SHA, dirty flag, commit date, and build timestamp so
-//! `jiraiya --version` reports exactly which code is running. Every git-derived
+//! the commit SHA, dirty flag, commit date, and build timestamp, so
+//! `jiraiya --version` can say which commit is running (see [`long_version`]
+//! for the part it prints). Every git-derived
 //! value is optional: a build made outside a git checkout (a crates.io download
 //! or release tarball) simply reports `None`, and every consumer degrades
 //! gracefully. See [`Provenance`].
@@ -52,8 +53,12 @@ pub fn build_timestamp() -> Option<String> {
         .map(crate::utils::time::rfc3339_offset)
 }
 
-/// Git provenance of the running binary, as a serialisable snapshot of what
-/// [`long_version`] prints for `jiraiya --version`.
+/// Git provenance of the running binary, as a serialisable snapshot of every
+/// constant in this module.
+///
+/// Nothing in jiraiya serialises it today: omni-dev reported it from its
+/// daemon, which jiraiya does not have, and `jiraiya --version` prints the
+/// shorter [`long_version`] from the constants directly.
 ///
 /// Every field is optional and additive: each is omitted from the serialised
 /// form when absent, so a binary built without git metadata serialises to `{}`
