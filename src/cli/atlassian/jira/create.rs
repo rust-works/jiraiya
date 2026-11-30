@@ -1131,14 +1131,18 @@ mod tests {
     #[tokio::test]
     async fn run_create_sends_the_documents_priority_and_assignee() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                    {"accountId": "abc", "displayName": "Alice", "active": true}
-                ])),
-            )
-            .mount(&server)
-            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .and(wiremock::matchers::query_param("query", "Alice"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "abc", "displayName": "Alice", "active": true}
+            ])),
+        )
+        .mount(&server)
+        .await;
         crate::test_support::mount_project_priorities(&server, "PROJ", &["Major"]).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -1169,18 +1173,30 @@ mod tests {
     #[tokio::test]
     async fn dry_run_checks_the_assignee() {
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
-            .mount(&server)
-            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
         let mut params = sample_params();
         params.assignee = Some("Nobody".to_string());
         let client = mock_client(&server.uri());
 
         let error = dry_run(&params, || Ok(client)).await.unwrap_err();
 
-        assert!(error.to_string().contains("Nobody"), "{error}");
+        let error = error.to_string();
+        assert!(error.contains("Nobody"), "{error}");
+        assert!(
+            error.contains("who can be assigned issues in PROJ"),
+            "{error}"
+        );
+        assert!(
+            error.contains("`jira user assignable --project PROJ`"),
+            "{error}"
+        );
     }
 
     /// A `jira create` of `file` with `set_fields`.

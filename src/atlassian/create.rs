@@ -24,7 +24,7 @@ use crate::atlassian::document::{
     JfmFrontmatter, JiraCreateFrontmatter,
 };
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_types::{EditMeta, JiraCreatedIssue, JiraField};
+use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
 use crate::atlassian::jira_write::{
     matching_ids, resolve_assignee, site_spelling, FRONTMATTER_KEYS,
 };
@@ -516,6 +516,7 @@ pub async fn plan_create_fields(
             let account_id = resolve_assignee(
                 client,
                 assignee,
+                &AssignableScope::Projects(vec![create.project.clone()]),
                 "Give their display name or email in `assignee:`, or remove the line and assign \
                  the new issue with `jira write --assignee <account ID>` (the `assignee` \
                  parameter of `jira_write`)",
@@ -1701,14 +1702,17 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(site))
             .mount(&server)
             .await;
-        wiremock::Mock::given(wiremock::matchers::path("/rest/api/3/user/search"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                    {"accountId": "abc", "displayName": "Alice", "active": true}
-                ])),
-            )
-            .mount(&server)
-            .await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/rest/api/3/user/assignable/search",
+        ))
+        .and(wiremock::matchers::query_param("project", "PROJ"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "abc", "displayName": "Alice", "active": true}
+            ])),
+        )
+        .mount(&server)
+        .await;
         crate::test_support::mount_project_priorities(&server, "PROJ", &["Major", "Minor"]).await;
         server
     }

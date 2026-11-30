@@ -27,7 +27,7 @@ use crate::atlassian::document::{
     JfmDocument, JfmFrontmatter, JiraFrontmatter,
 };
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
+use crate::atlassian::jira_types::{AssignableScope, EditMeta, FieldSelection, JiraIssue};
 
 /// Frontmatter keys a `type: jira` document may carry.
 pub(crate) const FRONTMATTER_KEYS: [&str; 12] = [
@@ -386,8 +386,9 @@ async fn plan_standard_fields(
                 let account_id = resolve_assignee(
                     client,
                     requested,
-                    "Find the account ID with `jira user search` (`jira_user_search`) and \
-                     pass it as `jira write --assignee` (the `assignee` parameter)",
+                    &AssignableScope::Issue(current.key.clone()),
+                    "Give their display name or email in `assignee:`, or their account ID as \
+                     `jira write --assignee` (the `assignee` parameter of `jira_write`)",
                 )
                 .await?;
                 plan.set(
@@ -590,15 +591,17 @@ pub(crate) fn site_spelling(requested: &str, names: &[String]) -> Option<String>
         .cloned()
 }
 
-/// Finds the one active user a frontmatter `assignee` names. `otherwise` tells
-/// the caller what to do when there is no such single user.
+/// Finds the one active user a frontmatter `assignee` names among the users
+/// who can be assigned `scope`. `otherwise` tells the caller what to do when
+/// there is no such single user.
 pub(crate) async fn resolve_assignee(
     client: &AtlassianClient,
     assignee: &str,
+    scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
     let found = client
-        .search_jira_users(assignee, 50)
+        .search_assignable_jira_users(scope, Some(assignee), None, 0)
         .await
         .with_context(|| format!("Failed to look up assignee `{assignee}`"))?;
     let wanted = assignee.to_lowercase();
@@ -616,8 +619,12 @@ pub(crate) async fn resolve_assignee(
     match matches.as_slice() {
         [user] => Ok(user.account_id.clone()),
         _ => bail!(
-            "assignee `{assignee}` matches {} active users, so it cannot be applied. {otherwise}",
-            matches.len()
+            "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot \
+             be applied; `jira user assignable {}` (`jira_user_assignable`) lists them. \
+             {otherwise}",
+            matches.len(),
+            scope.describe(),
+            scope.cli_flag(),
         ),
     }
 }
@@ -1115,7 +1122,8 @@ mod tests {
     async fn every_writable_standard_field_is_planned() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/api/3/user/search"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
             .and(query_param("query", "Bob Example"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
                 {"accountId": "bob-id", "displayName": "Bob Example", "active": true},
@@ -1372,13 +1380,24 @@ mod tests {
     async fn an_assignee_that_matches_no_single_user_is_rejected() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/api/3/user/search"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("query", "Nobody"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
             .mount(&server)
             .await;
         let doc = document("summary: Old summary\nassignee: Nobody\n", "Body\n");
-        let err = plan(&server, &doc).await.unwrap_err();
-        assert!(err.to_string().contains("matches 0 active users"), "{err}");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(
+            err.contains("matches 0 active users who can be assigned PROJ-1"),
+            "{err}"
+        );
+        assert!(
+            err.contains("`jira user assignable --issue PROJ-1`"),
+            "{err}"
+        );
+        assert!(err.contains("`jira_user_assignable`"), "{err}");
     }
 
     #[tokio::test]
