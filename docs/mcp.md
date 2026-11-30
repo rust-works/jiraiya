@@ -263,9 +263,11 @@ The output path (`output_dir`, or `output_path` for
 `confluence_attachment_download`) resolves as `output_file` does: a relative
 path against the MCP server's working directory and a leading `~` against the
 home directory, so `output_dir: "~/dl"` writes to `dl` in the home directory
-rather than to a directory named `~`. The result reports the absolute directory
-and the absolute path of each file written, and an error names the absolute
-path it refers to.
+rather than to a directory named `~` (`~user` is not expanded). The result
+reports the absolute paths: `output_dir` and each file's `path` for the Jira
+tools, the file's `path` for `confluence_attachment_download`, and `output_dir`
+for `confluence_download`, whose page paths are relative to it. An error names
+the absolute path it refers to.
 
 ### Page trees
 
@@ -306,7 +308,8 @@ A file that cannot be read is reported by its resolved, absolute path.
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
 `confluence_attachment_update`) always read from disk. Their `file_paths` and
 `file_path` resolve as the `*_path` parameters do, and a file that cannot be
-read is reported by its resolved, absolute path.
+read, or a directory, is refused by its resolved, absolute path before anything
+is sent.
 
 `confluence_attachment_upload` only creates attachments. Confluence matches
 names without regard to case, so a name the page already has, in any case, is
