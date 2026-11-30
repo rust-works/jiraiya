@@ -1840,6 +1840,15 @@ impl ConfluenceContentType {
         }
     }
 
+    /// The other type: a blog post for a page, a page for a blog post.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Page => Self::BlogPost,
+            Self::BlogPost => Self::Page,
+        }
+    }
+
     /// The v2 collection that serves this type (`pages` or `blogposts`).
     pub fn collection(self) -> &'static str {
         match self {

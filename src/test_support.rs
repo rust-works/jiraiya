@@ -374,16 +374,37 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
-/// The hint a command gives for blog post `id` read as a page, after the
-/// error's other lines, when `flag` is how its caller names a blog post.
-pub(crate) fn blog_post_hint(id: &str, flag: &str) -> String {
-    format!("{id} is a blog post, not a page: pass {flag} for a blog post")
+/// The hint a command gives, after the error's other lines, when `id` is
+/// read as `asked` content but is the other type's, and `hint` is its
+/// caller's spelling.
+pub(crate) fn other_type_hint(
+    id: &str,
+    asked: crate::atlassian::confluence_types::ConfluenceContentType,
+    hint: crate::atlassian::confluence_api::ContentTypeHint,
+) -> String {
+    let actual = asked.other();
+    let advice = match actual {
+        crate::atlassian::confluence_types::ConfluenceContentType::Page => hint.page,
+        crate::atlassian::confluence_types::ConfluenceContentType::BlogPost => hint.blog_post,
+    };
+    format!(
+        "{id} is a {}, not a {}: {advice}",
+        actual.noun(),
+        asked.noun()
+    )
 }
 
-/// Mocks Confluence's answers when blog post `id` is asked for as a page, as
-/// a test site gave them: the comment listings answer 400 "Invalid input", a
-/// new comment 404, any other page request 404, and the blog post itself 200.
-pub(crate) async fn mount_blog_post_read_as_page(server: &wiremock::MockServer, id: &str) {
+/// Mocks Confluence's answers when `id`, the other type's, is asked for as
+/// `asked` content, as a test site gave them: the comment listings answer 400
+/// "Invalid input", a new comment 404, any other request for it 404, and the
+/// other type's read of it 200.
+pub(crate) async fn mount_read_as_the_other_type(
+    server: &wiremock::MockServer,
+    id: &str,
+    asked: crate::atlassian::confluence_types::ConfluenceContentType,
+) {
+    let actual = asked.other();
+    let collection = asked.collection();
     let error = |status: u16, title: &str| {
         wiremock::ResponseTemplate::new(status).set_body_json(serde_json::json!({
             "errors": [{"status": status, "code": "NOT_FOUND", "title": title, "detail": null}]
@@ -391,16 +412,19 @@ pub(crate) async fn mount_blog_post_read_as_page(server: &wiremock::MockServer, 
     };
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path_regex(format!(
-            r"^/wiki/api/v2/pages/{id}/(footer|inline)-comments$"
+            r"^/wiki/api/v2/{collection}/{id}/(footer|inline)-comments$"
         )))
         .respond_with(error(400, "Invalid input"))
         .mount(server)
         .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path_regex(format!(
-            r"^/wiki/api/v2/pages/{id}(/.*)?$"
+            r"^/wiki/api/v2/{collection}/{id}(/.*)?$"
         )))
-        .respond_with(error(404, &format!("Cannot find a page with id [{id}]")))
+        .respond_with(error(
+            404,
+            &format!("Cannot find a {} with id [{id}]", asked.as_str()),
+        ))
         .mount(server)
         .await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -409,28 +433,36 @@ pub(crate) async fn mount_blog_post_read_as_page(server: &wiremock::MockServer, 
         ))
         .respond_with(error(
             404,
-            &format!("Could not find container with id [{id}], type [page], and status [current]"),
+            &format!(
+                "Could not find container with id [{id}], type [{}], and status [current]",
+                asked.as_str()
+            ),
         ))
         .mount(server)
         .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path(format!(
-            "/wiki/api/v2/blogposts/{id}"
+            "/wiki/api/v2/{}/{id}",
+            actual.collection()
         )))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": id,
                 "status": "current",
-                "title": "A blog post"
+                "title": "Some content"
             })),
         )
         .mount(server)
         .await;
 }
 
-/// Asserts that `server` was asked once for blog post `id`, after the
-/// requests for it as a page, and for nothing else.
-pub(crate) async fn assert_blog_post_probed(server: &wiremock::MockServer, id: &str) {
+/// Asserts that `server` was asked once for `id` as the other type than
+/// `asked`, last, and otherwise only for it as `asked` content or for comments.
+pub(crate) async fn assert_other_type_probed(
+    server: &wiremock::MockServer,
+    id: &str,
+    asked: crate::atlassian::confluence_types::ConfluenceContentType,
+) {
     let requests: Vec<String> = server
         .received_requests()
         .await
@@ -438,7 +470,8 @@ pub(crate) async fn assert_blog_post_probed(server: &wiremock::MockServer, id: &
         .iter()
         .map(|r| format!("{} {}", r.method, r.url.path()))
         .collect();
-    let probe = format!("GET /wiki/api/v2/blogposts/{id}");
+    let probe = format!("GET /wiki/api/v2/{}/{id}", asked.other().collection());
+    let as_asked = format!("/{}/", asked.collection());
     assert_eq!(requests.last(), Some(&probe), "{requests:?}");
     assert_eq!(
         requests.iter().filter(|r| **r == probe).count(),
@@ -448,7 +481,7 @@ pub(crate) async fn assert_blog_post_probed(server: &wiremock::MockServer, id: &
     assert!(
         requests
             .iter()
-            .all(|r| *r == probe || r.contains("/pages/") || r.contains("-comments")),
+            .all(|r| *r == probe || r.contains(&as_asked) || r.contains("-comments")),
         "{requests:?}"
     );
 }

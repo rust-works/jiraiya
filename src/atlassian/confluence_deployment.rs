@@ -472,19 +472,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_blog_post_hint_asks_nothing_under_a_pat() {
+    async fn the_content_type_hint_asks_nothing_under_a_pat() {
+        use crate::atlassian::confluence_api::BLOG_FLAG_CLI;
+        use crate::atlassian::confluence_types::ConfluenceContentType::BlogPost;
         let s = MockServer::start().await;
-        let failed: Result<()> = Err(crate::atlassian::error::AtlassianError::ApiRequestFailed {
-            status: 404,
-            body: "Cannot find a page with id 12345".to_string(),
+        for asked in [Page, BlogPost] {
+            let failed: Result<()> =
+                Err(crate::atlassian::error::AtlassianError::ApiRequestFailed {
+                    status: 404,
+                    body: "Cannot find content with id 12345".to_string(),
+                }
+                .into());
+            let error = pat(&s)
+                .hint_content_type(failed, asked, "12345", BLOG_FLAG_CLI)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("--blog"), "{error:#}");
+            assert!(sent(&s).await.is_empty());
         }
-        .into());
-        let error = pat(&s)
-            .hint_blog_post(failed, Page, "12345", "--blog")
-            .await
-            .unwrap_err();
-        assert!(!error.to_string().contains("--blog"), "{error:#}");
-        assert!(sent(&s).await.is_empty());
     }
 
     #[tokio::test]

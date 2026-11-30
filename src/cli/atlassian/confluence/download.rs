@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 
 use crate::atlassian::api::AtlassianApi;
-use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentTypeHint, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{
     ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
 };
@@ -180,10 +180,10 @@ pub struct DownloadParams {
     pub id: Option<String>,
     /// The ID is a blog post's, downloaded on its own.
     pub blog: bool,
-    /// How the caller says the ID is a blog post's, named when a page
-    /// download is given a blog post's ID: [`BLOG_FLAG_CLI`] or
+    /// How the caller says the ID is a blog post's or a page's, named when a
+    /// download is given the other type's ID: [`BLOG_FLAG_CLI`] or
     /// [`crate::atlassian::confluence_api::BLOG_FLAG_MCP`].
-    pub blog_flag: &'static str,
+    pub blog_flag: ContentTypeHint,
     /// Space key — download all top-level pages in the space.
     pub space: Option<String>,
     /// Target directory for downloaded files.
@@ -286,7 +286,7 @@ pub async fn run_download(
     let roots = match params.id.as_deref() {
         Some(id) => {
             let content_type = ConfluenceContentType::from_blog_flag(params.blog);
-            api.hint_blog_post(roots, content_type, id, params.blog_flag)
+            api.hint_content_type(roots, content_type, id, params.blog_flag)
                 .await?
         }
         None => roots?,
@@ -3423,34 +3423,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_blog_post_id_without_the_flag_names_the_callers_flag() {
-        for flag in [
-            BLOG_FLAG_CLI,
-            crate::atlassian::confluence_api::BLOG_FLAG_MCP,
-        ] {
-            let server = wiremock::MockServer::start().await;
-            crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
-            let api = build_arc_api(&server);
-            let temp = tempfile::tempdir().unwrap();
-            let params = DownloadParams {
-                id: Some("777".to_string()),
-                blog_flag: flag,
-                ..base_params(temp.path(), server.uri())
-            };
-            let err = run_download(&api, &params).await.unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                crate::test_support::blog_post_hint("777", flag)
-            );
-            // The page, then each other container that could have the ID,
-            // then the blog post.
-            let requests = requested(&server).await;
-            assert_eq!(
-                requests.first().map(String::as_str),
-                Some("/wiki/api/v2/pages/777")
-            );
-            assert_eq!(requests.last().map(String::as_str), Some(BLOG_PATH));
-            assert!(!temp.path().join("manifest.json").exists());
+    async fn the_other_content_types_id_names_the_callers_flag() {
+        for blog in [false, true] {
+            let asked = ConfluenceContentType::from_blog_flag(blog);
+            for flag in [
+                BLOG_FLAG_CLI,
+                crate::atlassian::confluence_api::BLOG_FLAG_MCP,
+            ] {
+                let server = wiremock::MockServer::start().await;
+                crate::test_support::mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = build_arc_api(&server);
+                let temp = tempfile::tempdir().unwrap();
+                let params = DownloadParams {
+                    id: Some("777".to_string()),
+                    blog,
+                    blog_flag: flag,
+                    ..base_params(temp.path(), server.uri())
+                };
+                let err = run_download(&api, &params).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    crate::test_support::other_type_hint("777", asked, flag)
+                );
+                // The content as asked for (for a page, then each other
+                // container that could have the ID), then the other type.
+                let requests = requested(&server).await;
+                let (first, last) = if blog {
+                    (BLOG_PATH, "/wiki/api/v2/pages/777")
+                } else {
+                    ("/wiki/api/v2/pages/777", BLOG_PATH)
+                };
+                assert_eq!(requests.first().map(String::as_str), Some(first));
+                assert_eq!(requests.last().map(String::as_str), Some(last));
+                assert!(!temp.path().join("manifest.json").exists());
+            }
         }
     }
 }
