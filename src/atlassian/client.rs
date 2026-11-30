@@ -7841,12 +7841,75 @@ mod tests {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/status"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client.get_board_configuration(8).await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_with_a_pat_names_statuses_from_api_2() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/7/configuration",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 7, "name": "Board",
+                    "columnConfig": {"columns": [
+                        {"name": "Done", "statuses": [{"id": "10009"}]}
+                    ]}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/2/status"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "10009", "name": "Done", "statusCategory": {"key": "done"}}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = pat_client(&server.uri())
+            .get_board_configuration(7)
+            .await
+            .unwrap();
+        assert_eq!(config.columns[0].statuses[0].name.as_deref(), Some("Done"));
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_without_column_statuses_skips_the_status_list() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/7/configuration",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 7, "name": "Board",
+                    "columnConfig": {"columns": [{"name": "Unmapped", "statuses": []}]}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let config = client.get_board_configuration(7).await.unwrap();
+        assert!(config.columns[0].statuses.is_empty());
     }
 
     #[tokio::test]
@@ -15923,22 +15986,35 @@ impl AtlassianClient {
     /// Fetches a board's configuration: columns, filter, estimation and rank
     /// field.
     ///
-    /// Jira names each column's statuses by ID only, so Jira's status list
-    /// (`GET /rest/api/3/status`) is read at the same time to give each its
-    /// name and category. That lookup is best-effort: when it fails, or does
-    /// not hold a status, the status keeps its ID alone.
+    /// Jira names each column's statuses by ID only, so when a column holds
+    /// any, Jira's status list is read next to give each its name and
+    /// category. That lookup is best-effort: when it fails (logged as a
+    /// warning), or does not hold a status, the status keeps its ID alone.
     pub async fn get_board_configuration(&self, board_id: u64) -> Result<AgileBoardConfig> {
         let url = format!(
             "{}/rest/agile/1.0/board/{}/configuration",
             self.instance_url, board_id
         );
-        let (response, statuses) = tokio::join!(self.get_json(&url), self.status_lookup());
+        let response = self.get_json(&url).await?;
         let raw: AgileBoardConfigResponse = Self::parse_json(
-            Self::ensure_success(response?).await?,
+            Self::ensure_success(response).await?,
             "Failed to parse board configuration response",
         )
         .await?;
-        let statuses = statuses.unwrap_or_default();
+        let has_statuses = raw
+            .column_config
+            .as_ref()
+            .is_some_and(|config| config.columns.iter().any(|c| !c.statuses.is_empty()));
+        let statuses = if has_statuses {
+            self.status_lookup().await.unwrap_or_else(|err| {
+                tracing::warn!(
+                    "Could not read Jira's status list to name the board's statuses: {err:#}"
+                );
+                HashMap::new()
+            })
+        } else {
+            HashMap::new()
+        };
         let (columns, constraint_type) = match raw.column_config {
             Some(config) => (
                 config
@@ -15987,11 +16063,18 @@ impl AtlassianClient {
         })
     }
 
-    /// Reads Jira's status list (`GET /rest/api/3/status`, every status in
-    /// an active workflow) as a map from status ID to its name and category
-    /// key.
+    /// Reads Jira's status list (every status in an active workflow) as a
+    /// map from status ID to its name and category key.
+    ///
+    /// Jira Cloud serves it at `GET /rest/api/3/status`; Server and Data
+    /// Center (a personal access token) serve only `/rest/api/2/status`, with
+    /// the same shape.
     async fn status_lookup(&self) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
-        let url = format!("{}/rest/api/3/status", self.instance_url);
+        let version = match self.auth_mode {
+            AuthMode::Basic => 3,
+            AuthMode::Bearer => 2,
+        };
+        let url = format!("{}/rest/api/{version}/status", self.instance_url);
         let response = self.get_json(&url).await?;
         let entries: Vec<JiraStatusEntry> = Self::parse_json(
             Self::ensure_success(response).await?,

@@ -1057,7 +1057,8 @@ pub struct AgileBoardColumnStatus {
     /// Status name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Status category key: `new`, `indeterminate` or `done`.
+    /// Jira's status category key: `new`, `indeterminate`, `done`, or
+    /// `undefined` for a status with no category.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }
