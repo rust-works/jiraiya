@@ -448,6 +448,14 @@ title.
 A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 `[]()` names nothing, and stays as written.
 
+The URL is the link mark's `href`, which the ADF schema types as a plain
+string, so any URL is accepted: an absolute URL, a fragment such as
+`[top](#section)`, or a relative reference such as
+`[x](/wiki/spaces/ENG/overview)`. Confluence stores fragments and relative
+references as written, and replaces an `href` it cannot keep (such as `tel:`
+or `javascript:` links, or a bare path with a space) with `#`; Jira stores any
+`href` as written.
+
 A link cannot hold another link. As in CommonMark, the inner one is the link and
 the outer brackets and destination are text: `[a [b](https://example.com/in) c](https://example.com/out)`
 is the text `[a `, `b` linked to `https://example.com/in`, and
@@ -489,7 +497,10 @@ code blocks with language `adf-unsupported`:
 
 On conversion back to ADF, these blocks are deserialized and restored to
 their original ADF structure, enabling lossless round-trips for unsupported
-content.
+content. A restored node whose type the ADF schema does not know is accepted
+under any parent when the document is validated (see
+[Forward-compatibility notes](#forward-compatibility-notes)), so a page holding
+one can be written back unchanged.
 
 A `codeBlock` that a fence cannot hold exactly is preserved the same way:
 one whose code contains a carriage return, or whose language has surrounding
@@ -610,7 +621,14 @@ exhaustive list. Consult the schema module for the full set.
   blockquotes, panels, expands, decision lists, tables, or layout sections.
 - **`layoutSection`** permits only `layoutColumn` children — layout sections
   cannot be nested directly. Use multiple `:::column`s within a single
-  `::::layout` instead.
+  `::::layout` instead. A layout takes one or more columns: Confluence stores
+  any number (its editor offers one to five), although the published schema
+  says two or three.
+- **`multiBodiedExtension`** (a multi-body macro, such as tabs) is permitted
+  only at the top level of a document, and holds only `extensionFrame`s, each
+  of one or more blocks. Confluence stores one placed anywhere else as a plain
+  `extension`, or fails the write. JFM has no syntax for it; it is read and
+  written as an `adf-unsupported` block.
 - **`decisionItem`** and **`taskItem`** are inline-only — they cannot
   contain block content.
 
@@ -636,9 +654,16 @@ When the desired nesting is rejected, common rewrites are:
   and count toward the parent's arity. This preserves the round-trip
   guarantee from [ADR-0020](../adrs/adr-0020.md) for nodes the snapshot
   does not yet model.
-- Unknown parent node types are treated permissively: their subtrees are
-  not walked. A future Atlassian node type therefore does not become a
-  validation failure until its content model is added to the schema.
+- Unknown node types are treated permissively: a node whose type the schema
+  does not know is accepted under any parent and counts toward the parent's
+  arity, and its subtree is not walked. A node restored from an
+  `adf-unsupported` block, or a future Atlassian node type, therefore does
+  not become a validation failure until its content model is added to the
+  schema. A known node type in the wrong place is still reported.
+- `multiBodiedExtension` and `extensionFrame`, which Confluence uses but the
+  pinned `full.json` does not model, are taken from the same package's
+  `stage-0.json`. The drift check compares only the `full.json`
+  transcription.
 
 ### Coverage and limits
 
@@ -646,7 +671,7 @@ As of `SCHEMA_VERSION 57.6.19-2026-10-01`, the validator covers:
 
 - Allowed-children sets for every container node type.
 - Per-term quantifiers and content-term sequences (e.g. empty `bulletList`,
-  two-`media` `mediaSingle`, or a `layoutSection` with one column are all
+  two-`media` `mediaSingle`, or a `layoutSection` with no columns are all
   reported as `AdfSchemaViolation::Arity`).
 - Per-context mark allow-lists (which marks may apply to which nodes — e.g.
   `code` is rejected on `heading`) and per-mark attribute schemas, reported as
