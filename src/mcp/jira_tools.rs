@@ -25,6 +25,7 @@ use super::catalogue_cache::CatalogueCache;
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::server::JiraiyaServer;
+use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::request_url::path_segment;
@@ -1379,7 +1380,7 @@ pub struct WorklogAddParams {
     /// ISO 8601 timestamp when the work started.
     #[serde(default)]
     pub started: Option<String>,
-    /// Optional plain-text comment.
+    /// Optional comment in JFM markdown, the form `jira_worklog_list` returns.
     #[serde(default)]
     pub comment: Option<String>,
 }
@@ -1406,7 +1407,8 @@ pub struct WorklogUpdateParams {
     /// New ISO 8601 start timestamp. Omit to leave unchanged.
     #[serde(default)]
     pub started: Option<String>,
-    /// New plain-text comment. Omit to leave unchanged.
+    /// New comment in JFM markdown, the form `jira_worklog_list` returns. Omit to
+    /// leave unchanged; an empty string clears it.
     #[serde(default)]
     pub comment: Option<String>,
 }
@@ -1431,8 +1433,9 @@ pub(crate) async fn worklog_add_yaml(
     started: Option<&str>,
     comment: Option<&str>,
 ) -> Result<String> {
+    let comment = comment.map(body_to_validated_adf).transpose()?;
     client
-        .add_worklog(key, time_spent, started, comment)
+        .add_worklog(key, time_spent, started, comment.as_ref())
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -1450,8 +1453,9 @@ pub(crate) async fn worklog_update_yaml(
             "Nothing to update: supply at least one of `time_spent`, `started`, or `comment`."
         ));
     }
+    let comment = comment.map(body_to_validated_adf).transpose()?;
     client
-        .update_worklog(key, worklog_id, time_spent, started, comment)
+        .update_worklog(key, worklog_id, time_spent, started, comment.as_ref())
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -2763,8 +2767,9 @@ impl JiraiyaServer {
     /// Tool: log time on an issue.
     #[tool(
         description = "Log time on a JIRA issue. `time_spent` accepts JIRA's duration format \
-                       (e.g., `1h 30m`, `2d`). Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira worklog add`."
+                       (e.g., `1h 30m`, `2d`). The optional `comment` is JFM markdown, the form \
+                       `jira_worklog_list` returns. Returns YAML `{status: ok}`. Mirrors \
+                       `jiraiya jira worklog add`."
     )]
     pub async fn jira_worklog_add(
         &self,
@@ -2790,9 +2795,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
-                       e.g. `1h 30m`), `started` (ISO 8601), or `comment`; omitted fields keep \
-                       their current value. Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira worklog edit`."
+                       e.g. `1h 30m`), `started` (ISO 8601), or `comment` (JFM markdown, the \
+                       form `jira_worklog_list` returns; an empty string clears it); omitted \
+                       fields keep their current value. Returns YAML `{status: ok}`. Mirrors \
+                       `jiraiya jira worklog edit`."
     )]
     pub async fn jira_worklog_update(
         &self,
@@ -5111,6 +5117,106 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("ok"));
+    }
+
+    /// A JFM worklog comment and the ADF it is sent as.
+    const WORKLOG_JFM: &str = "Fixed `a_b` in *main*";
+
+    fn worklog_adf() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Fixed "},
+                    {"type": "text", "text": "a_b", "marks": [{"type": "code"}]},
+                    {"type": "text", "text": " in "},
+                    {"type": "text", "text": "main", "marks": [{"type": "em"}]}
+                ]
+            }]
+        })
+    }
+
+    /// JFM that converts but fails ADF validation.
+    const BAD_WORKLOG_JFM: &str = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+
+    #[tokio::test]
+    async fn worklog_add_yaml_sends_the_comment_as_adf() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(body_json(serde_json::json!({
+                "timeSpent": "1h",
+                "comment": worklog_adf()
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        worklog_add_yaml(&client, "PROJ-1", "1h", None, Some(WORKLOG_JFM))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worklog_update_yaml_sends_the_comment_as_adf() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(body_json(serde_json::json!({"comment": worklog_adf()})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(WORKLOG_JFM))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worklog_add_and_update_yaml_reject_invalid_comments_before_call() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = worklog_add_yaml(&client, "PROJ-1", "1h", None, Some(BAD_WORKLOG_JFM))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+        let err = worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(BAD_WORKLOG_JFM))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+    }
+
+    /// The comment `jira_worklog_list` returns, sent back to
+    /// `jira_worklog_update`, is stored unchanged.
+    #[tokio::test]
+    async fn worklog_list_then_update_leaves_the_comment_unchanged() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total": 1,
+                "worklogs": [{"id": "100", "comment": worklog_adf()}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(body_json(serde_json::json!({"comment": worklog_adf()})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = worklog_list_yaml(&client, "PROJ-1", 50).await.unwrap();
+        let listed: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        let comment = listed["worklogs"][0]["comment"].as_str().unwrap();
+        assert_eq!(comment, WORKLOG_JFM);
+        worklog_update_yaml(&client, "PROJ-1", "100", None, None, Some(comment))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

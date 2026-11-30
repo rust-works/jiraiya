@@ -9223,27 +9223,75 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// A worklog comment in JFM, and the ADF it converts to.
+    fn worklog_comment() -> (ValidatedAdfDocument, serde_json::Value) {
+        let adf = crate::atlassian::adf_validated::body_to_validated_adf("Fixed `a_b` in *main*")
+            .unwrap();
+        let json = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Fixed "},
+                    {"type": "text", "text": "a_b", "marks": [{"type": "code"}]},
+                    {"type": "text", "text": " in "},
+                    {"type": "text", "text": "main", "marks": [{"type": "em"}]}
+                ]
+            }]
+        });
+        (adf, json)
+    }
+
     #[tokio::test]
     async fn add_worklog_with_all_fields() {
         let server = wiremock::MockServer::start().await;
+        let (comment, comment_json) = worklog_comment();
 
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "2h 30m",
+                "started": "2026-04-16T09:00:00.000+0000",
+                "comment": comment_json
+            })))
             .respond_with(wiremock::ResponseTemplate::new(201))
             .expect(1)
             .mount(&server)
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client
+        client
             .add_worklog(
                 "PROJ-1",
                 "2h 30m",
                 Some("2026-04-16T09:00:00.000+0000"),
-                Some("Fixed the bug"),
+                Some(&comment),
             )
+            .await
+            .unwrap();
+    }
+
+    /// Without a comment, the body carries no `comment` field.
+    #[tokio::test]
+    async fn add_worklog_without_comment_sends_none() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"timeSpent": "2h"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
             .await;
-        assert!(result.is_ok());
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .add_worklog("PROJ-1", "2h", None, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -9280,16 +9328,117 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let (comment, _) = worklog_comment();
         let result = client
             .update_worklog(
                 "PROJ-1",
                 "10010",
                 Some("3h"),
                 Some("2026-04-16T09:00:00.000+0000"),
-                Some("Corrected estimate"),
+                Some(&comment),
             )
             .await;
         assert!(result.is_ok());
+    }
+
+    /// The update sends the comment's ADF, and only the fields given.
+    #[tokio::test]
+    async fn update_worklog_sends_comment_adf() {
+        let server = wiremock::MockServer::start().await;
+        let (comment, comment_json) = worklog_comment();
+
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"comment": comment_json}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .update_worklog("PROJ-1", "10010", None, None, Some(&comment))
+            .await
+            .unwrap();
+    }
+
+    /// An empty document is sent as is: Jira takes it as clearing the comment.
+    #[tokio::test]
+    async fn update_worklog_sends_empty_comment_to_clear_it() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/10010",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "comment": {"version": 1, "type": "doc", "content": []}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .update_worklog(
+                "PROJ-1",
+                "10010",
+                None,
+                None,
+                Some(&ValidatedAdfDocument::empty()),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The comment `get_worklogs` lists converts back to the ADF it was read
+    /// from, so a list then edit leaves the comment unchanged.
+    #[tokio::test]
+    async fn listed_worklog_comment_round_trips_to_the_same_adf() {
+        let server = wiremock::MockServer::start().await;
+        let stored = serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Fixed "},
+                    {"type": "text", "text": "a_b", "marks": [{"type": "code"}]},
+                    {"type": "text", "text": " in "},
+                    {"type": "text", "text": "main", "marks": [{"type": "em"}]},
+                    {"type": "text", "text": " "},
+                    {"type": "text", "text": "link", "marks": [
+                        {"type": "link", "attrs": {"href": "https://example.com"}}
+                    ]},
+                    {"type": "text", "text": "; literal *stars* and `ticks`"}
+                ]
+            }]
+        });
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 1,
+                    "worklogs": [{"id": "1", "comment": stored}]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let listed = client.get_worklogs("PROJ-1", 50).await.unwrap();
+        let jfm = listed.worklogs[0].comment.clone().unwrap();
+        assert_eq!(
+            jfm,
+            "Fixed `a_b` in *main* [link](https://example.com); literal \\*stars\\* and \\`ticks\\`"
+        );
+        let resent = crate::atlassian::adf_validated::body_to_validated_adf(&jfm).unwrap();
+        assert_eq!(serde_json::to_value(&resent).unwrap(), stored);
     }
 
     #[tokio::test]
@@ -10413,12 +10562,15 @@ impl AtlassianClient {
     }
 
     /// Adds a worklog entry to a JIRA issue.
+    ///
+    /// The comment is an ADF document (converted from JFM by the caller), the
+    /// same representation [`Self::get_worklogs`] renders back as JFM.
     pub async fn add_worklog(
         &self,
         key: &str,
         time_spent: &str,
         started: Option<&str>,
-        comment: Option<&str>,
+        comment: Option<&ValidatedAdfDocument>,
     ) -> Result<()> {
         let url = format!("{}/worklog", self.issue_url(key)?);
 
@@ -10430,18 +10582,9 @@ impl AtlassianClient {
             body["started"] = serde_json::Value::String(started.to_string());
         }
 
-        if let Some(comment_text) = comment {
-            body["comment"] = serde_json::json!({
-                "type": "doc",
-                "version": 1,
-                "content": [{
-                    "type": "paragraph",
-                    "content": [{
-                        "type": "text",
-                        "text": comment_text
-                    }]
-                }]
-            });
+        if let Some(adf) = comment {
+            body["comment"] =
+                serde_json::to_value(adf).context("Failed to serialize worklog comment")?;
         }
 
         let response = self.post_json(&url, &body).await?;
@@ -10464,14 +10607,15 @@ impl AtlassianClient {
     ///
     /// Issues a `PUT /rest/api/3/issue/{key}/worklog/{id}` with only the fields
     /// that are `Some`; omitted fields keep their current value. The comment is
-    /// sent as an ADF document, mirroring [`Self::add_worklog`].
+    /// sent as an ADF document, mirroring [`Self::add_worklog`]; an empty
+    /// document clears it.
     pub async fn update_worklog(
         &self,
         key: &str,
         worklog_id: &str,
         time_spent: Option<&str>,
         started: Option<&str>,
-        comment: Option<&str>,
+        comment: Option<&ValidatedAdfDocument>,
     ) -> Result<()> {
         let url = self.worklog_url(key, worklog_id)?;
 
@@ -10488,20 +10632,10 @@ impl AtlassianClient {
                 serde_json::Value::String(started.to_string()),
             );
         }
-        if let Some(comment_text) = comment {
+        if let Some(adf) = comment {
             body.insert(
                 "comment".to_string(),
-                serde_json::json!({
-                    "type": "doc",
-                    "version": 1,
-                    "content": [{
-                        "type": "paragraph",
-                        "content": [{
-                            "type": "text",
-                            "text": comment_text
-                        }]
-                    }]
-                }),
+                serde_json::to_value(adf).context("Failed to serialize worklog comment")?,
             );
         }
 
@@ -10527,7 +10661,8 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Extracts plain text from a worklog comment ADF value.
+    /// Renders a worklog comment's ADF as JFM, the form `add_worklog` and
+    /// `update_worklog` take back.
     fn extract_worklog_comment(adf_value: Option<&serde_json::Value>) -> Option<String> {
         let adf_value = adf_value?;
         let adf: AdfDocument = serde_json::from_value(adf_value.clone()).ok()?;

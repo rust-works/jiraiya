@@ -2952,7 +2952,7 @@ Arguments:
 Options:
       --time-spent <TIME_SPENT>  Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m")
       --started <STARTED>        When the work was started (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
-      --comment <COMMENT>        Comment describing the work performed
+      --comment <COMMENT>        Comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form)
   -h, --help                     Print help
 
 
@@ -2989,7 +2989,7 @@ Arguments:
 Options:
       --time-spent <TIME_SPENT>  New time spent in JIRA duration format (e.g., "2h 30m")
       --started <STARTED>        New start time (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
-      --comment <COMMENT>        New comment describing the work performed
+      --comment <COMMENT>        New comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form). An empty string clears the comment
   -h, --help                     Print help
 
 
