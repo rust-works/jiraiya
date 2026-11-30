@@ -408,6 +408,30 @@ mod tests {
         assert!(run_add(&api, "12345", &["arch".to_string()]).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn run_add_refuses_forbidden_characters_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let labels = ["good", "inv:colon", "a&b"].map(String::from);
+
+        let error = run_add(&api, "12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.starts_with(
+                "Invalid label names \"inv:colon\" (has ':'), \"a&b\" (has '&'): Confluence \
+                 does not allow"
+            ),
+            "{error}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     // ── run_remove (wiremock) ─────────────────────────────────
 
     fn label_api(server: &wiremock::MockServer) -> ConfluenceApi {
