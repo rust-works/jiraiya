@@ -734,6 +734,51 @@ mod tests {
         clear_credentials_env();
     }
 
+    /// Exercises the `Template` dispatch arms in `ConfluenceCommand::execute`:
+    /// each template command builds its client and fails on transport.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_template_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let list = ConfluenceCommand {
+            command: ConfluenceSubcommands::Template(template::TemplateCommand {
+                command: template::TemplateSubcommands::List(template::ListCommand {
+                    space: None,
+                    blueprints: false,
+                    cursor: None,
+                    limit: 25,
+                    output: OutputFormat::Table,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let list_err = list.execute().await.err().map(|e| e.to_string());
+        let read = ConfluenceCommand {
+            command: ConfluenceSubcommands::Template(template::TemplateCommand {
+                command: template::TemplateSubcommands::Read(template::ReadCommand {
+                    id: "77".to_string(),
+                    format: crate::atlassian::confluence_template::TemplateFormat::Jfm,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let read_err = read.execute().await.err().map(|e| e.to_string());
+
+        clear_credentials_env();
+        assert_eq!(
+            list_err.as_deref(),
+            Some("Failed to fetch Confluence content templates")
+        );
+        assert_eq!(
+            read_err.as_deref(),
+            Some("Failed to fetch the Confluence template")
+        );
+    }
+
     /// Exercises the `LongTask` dispatch arm in `ConfluenceCommand::execute`.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
