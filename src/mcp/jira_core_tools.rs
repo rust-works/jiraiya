@@ -1207,7 +1207,9 @@ async fn run_jira_transition(
                 id = matched.id,
             )
         })
-        .map_err(|err| TransitionComment::transition_failed(comment, on_screen, &before, key, err))?;
+        .map_err(|err| {
+            TransitionComment::transition_failed(comment, on_screen, &before, key, err)
+        })?;
 
     let report = TransitionComment::finish(comment, client, key, on_screen, before)
         .await
@@ -1702,7 +1704,8 @@ impl JiraiyaServer {
                        (set fields with `jira_edit` before or after it). Optionally pass \
                        `comment` (JFM markdown): it is sent in the transition request when the \
                        transition has a screen (`has_screen`), so both apply or neither does; \
-                       otherwise it is posted separately after the transition succeeds. `visibility` restricts that \
+                       otherwise it is posted separately after the transition succeeds (before \
+                       it when restricted). `visibility` restricts that \
                        comment to a group or project role on either path, and the result reports \
                        the restriction Jira applied.",
         annotations(
