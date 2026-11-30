@@ -771,10 +771,11 @@ impl DocumentSite {
     /// A document from another site is refused when the create would use its
     /// `parent_id`, since a page ID identifies a page only together with its
     /// site (as a write refuses a document whose `page_id` is from another
-    /// site). Otherwise it is created, and the returned warning says so.
-    pub fn check(&self, instance_url: &str) -> Result<Option<String>> {
+    /// site). Otherwise it is created, and a warning (see
+    /// [`crate::atlassian::warnings`]) says so.
+    pub fn check(&self, instance_url: &str) -> Result<()> {
         if self.instance.is_empty() || same_site(&self.instance, instance_url) {
-            return Ok(None);
+            return Ok(());
         }
         if let Some(parent_id) = &self.parent_id {
             anyhow::bail!(
@@ -786,10 +787,11 @@ impl DocumentSite {
                 self.instance
             );
         }
-        Ok(Some(format!(
-            "warning: the document's `instance` is {}, but it is being created on {instance_url}",
+        crate::atlassian::warnings::report(format!(
+            "the document's `instance` is {}, but it is being created on {instance_url}",
             self.instance
-        )))
+        ));
+        Ok(())
     }
 }
 
@@ -841,7 +843,10 @@ pub fn resolve_confluence_create(
                 match serde_norway::from_value(value)
                     .context("Failed to parse JFM frontmatter YAML")?
                 {
-                    JfmFrontmatter::Confluence(fm) => fm,
+                    JfmFrontmatter::Confluence(mut fm) => {
+                        fm.keep_text_as_written(yaml);
+                        fm
+                    }
                     JfmFrontmatter::Jira(_) => {
                         anyhow::bail!(
                             "Cannot create a Confluence {content_type} from JIRA frontmatter"
@@ -1354,49 +1359,50 @@ mod tests {
             instance: instance.to_string(),
             parent_id: parent.map(ToString::to_string),
         };
-        let target = "https://a.example.net";
+        let check = |site: DocumentSite| {
+            crate::atlassian::warnings::collect_sync(|| site.check("https://a.example.net"))
+        };
         // The same site, spelt differently, or no site, is silent.
         for instance in ["", "https://a.example.net", "HTTPS://A.example.net/wiki/"] {
-            assert_eq!(site(instance, Some("42")).check(target).unwrap(), None);
+            let (result, warnings) = check(site(instance, Some("42")));
+            result.unwrap();
+            assert!(warnings.is_empty(), "{instance}: {warnings:?}");
         }
         // Another site is reported.
+        let (result, warnings) = check(site("https://b.example.net", None));
+        result.unwrap();
         assert_eq!(
-            site("https://b.example.net", None).check(target).unwrap(),
-            Some(
-                "warning: the document's `instance` is https://b.example.net, but it is being \
-                 created on https://a.example.net"
-                    .to_string()
-            )
+            warnings,
+            [
+                "the document's `instance` is https://b.example.net, but it is being created on \
+              https://a.example.net"
+            ]
         );
         // And refused when the parent is the document's.
-        let err = site("https://b.example.net", Some("42"))
-            .check(target)
-            .unwrap_err()
-            .to_string();
+        let (result, warnings) = check(site("https://b.example.net", Some("42")));
         assert_eq!(
-            err,
+            result.unwrap_err().to_string(),
             "Refusing to create the page under parent 42: the document's `instance` is \
              https://b.example.net, but the page is being created on https://a.example.net, and \
              a page ID names a page only on its own site. Create it on that site, pass the \
              parent explicitly (`--parent`, the `parent_id` parameter over MCP), or change or \
              remove the `instance` and `parent_id` lines"
         );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
-    fn confluence_create_takes_a_whole_number_title_and_space_key() {
-        // Issue #277: these failed with "invalid type: integer".
-        let doc = "---\ntype: confluence\ntitle: 2024\nspace_key: 42\n---\n\nB\n";
-        let r =
-            resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None).unwrap();
-        assert_eq!((r.title.as_str(), r.space_key.as_str()), ("2024", "42"));
-        let doc = "---\ntype: confluence\ntitle: 1.10\nspace_key: ENG\n---\n\nB\n";
-        let err = resolve_confluence_create(ConfluenceContentType::Page, doc, None, None, None)
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("the `title` reads as the number 1.1, not as text"),
-            "{err:#}"
-        );
+    fn confluence_create_reads_a_numeric_title_and_space_key_as_written() {
+        // Issue #277: these failed with "invalid type: integer", and must not
+        // read as other digits.
+        for (title, space_key) in [("2024", "42"), ("1.10", "0x10"), ("True", "+1")] {
+            let doc = format!(
+                "---\ntype: confluence\ntitle: {title}\nspace_key: {space_key}\n---\n\nB\n"
+            );
+            let r = resolve_confluence_create(ConfluenceContentType::Page, &doc, None, None, None)
+                .unwrap();
+            assert_eq!((r.title.as_str(), r.space_key.as_str()), (title, space_key));
+        }
     }
 
     #[test]

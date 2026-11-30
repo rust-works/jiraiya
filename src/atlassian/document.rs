@@ -204,26 +204,17 @@ fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Reads a Confluence `title` or `space_key`: a string, or a whole number
-/// written unquoted (`title: 2024`), which reads as its digits. A null reads as
-/// `None`.
+/// Reads a Confluence `title` or `space_key`: a string, or a scalar that YAML
+/// reads as a number or a boolean (`title: 2024`), stringified. A null reads
+/// as `None`.
 ///
-/// A decimal or a boolean is refused rather than stringified, since YAML reads
-/// it as something other than what was written (`title: 1.10` is `1.1`).
+/// A stringified number or boolean may differ from what was written
+/// (`title: 1.10` reads as `1.1`, `title: 0x10` as `16`), so a parse of the
+/// frontmatter then restores the text as written with
+/// [`ConfluenceFrontmatter::keep_text_as_written`].
 struct TextVisitor {
     /// The key being read, named in errors.
     key: &'static str,
-}
-
-impl TextVisitor {
-    /// Refuses `value`, which YAML read as a `kind` (a decimal or a boolean).
-    fn refuse<E: serde::de::Error>(&self, kind: &str, value: impl std::fmt::Display) -> E {
-        E::custom(format!(
-            "the `{key}` reads as the {kind} {value}, not as text: put it in quotes \
-             (`{key}: \"...\"`) so that it reads as written",
-            key = self.key
-        ))
-    }
 }
 
 impl serde::de::Visitor<'_> for TextVisitor {
@@ -246,11 +237,11 @@ impl serde::de::Visitor<'_> for TextVisitor {
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-        Err(self.refuse("number", value))
+        Ok(Some(value.to_string()))
     }
 
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
-        Err(self.refuse("boolean", value))
+        Ok(Some(value.to_string()))
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
@@ -259,6 +250,74 @@ impl serde::de::Visitor<'_> for TextVisitor {
 
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(None)
+    }
+}
+
+/// Reads a scalar as the text it is written with: YAML hands a plain scalar
+/// to a string deserializer as written, whatever it would otherwise read as.
+/// Anything else reads as `None`.
+struct WrittenVisitor;
+
+impl<'de> serde::de::Visitor<'de> for WrittenVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a scalar")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        serde::de::IgnoredAny.visit_seq(seq).map(|_| None)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        serde::de::IgnoredAny.visit_map(map).map(|_| None)
+    }
+}
+
+/// Deserializes a scalar as written (see [`WrittenVisitor`]).
+fn deserialize_written<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    deserializer.deserialize_str(WrittenVisitor)
+}
+
+impl ConfluenceFrontmatter {
+    /// Gives `title` and `space_key` the text `yaml`, the frontmatter they
+    /// were parsed from, writes them with (issue #277).
+    ///
+    /// The frontmatter is read through a tagged enum or a YAML value, which
+    /// hands an unquoted `title: 0x10` to [`TextVisitor`] as the number 16.
+    /// Read on their own as strings, the keys give the text as written. A key
+    /// that is empty (or null) is left alone.
+    pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Written {
+            #[serde(deserialize_with = "deserialize_written")]
+            title: Option<String>,
+            #[serde(deserialize_with = "deserialize_written")]
+            space_key: Option<String>,
+        }
+        // The frontmatter has been parsed, so this does not fail.
+        let Ok(written) = serde_norway::from_str::<Written>(yaml) else {
+            return;
+        };
+        for (value, written) in [
+            (&mut self.title, written.title),
+            (&mut self.space_key, written.space_key),
+        ] {
+            if let Some(written) = written.filter(|_| !value.is_empty()) {
+                *value = written;
+            }
+        }
     }
 }
 
@@ -914,8 +973,11 @@ impl JfmDocument {
             )
         })?;
 
-        let frontmatter: JfmFrontmatter = serde_norway::from_str(frontmatter_yaml)
+        let mut frontmatter: JfmFrontmatter = serde_norway::from_str(frontmatter_yaml)
             .context("Failed to parse JFM frontmatter YAML")?;
+        if let JfmFrontmatter::Confluence(confluence) = &mut frontmatter {
+            confluence.keep_text_as_written(frontmatter_yaml);
+        }
 
         Ok(Self { frontmatter, body })
     }
@@ -2137,38 +2199,53 @@ mod tests {
     }
 
     #[test]
-    fn a_confluence_title_or_space_key_may_be_a_whole_number() {
-        // Issue #277: `title: 2024` failed with "invalid type: integer".
-        let fm = confluence_frontmatter("title: 2024\nspace_key: 42\n").unwrap();
-        assert_eq!(fm.title, "2024");
-        assert_eq!(fm.space_key, "42");
-        let fm = confluence_frontmatter("title: -7\nspace_key: '1.10'\n").unwrap();
-        assert_eq!(fm.title, "-7");
-        assert_eq!(fm.space_key, "1.10");
+    fn a_confluence_title_or_space_key_reads_as_written() {
+        // Issue #277: `title: 2024` failed with "invalid type: integer", and
+        // a number or boolean must not read otherwise than it is written.
+        for written in [
+            "2024",
+            "-7",
+            "1.10",
+            "0x10",
+            "0o17",
+            "0b10",
+            "+1",
+            "-0",
+            "1e3",
+            ".inf",
+            "True",
+            "false",
+            "007",
+            "'0x10'",
+            "\"a\\tb\"",
+        ] {
+            let fm = confluence_frontmatter(&format!("title: {written}\nspace_key: {written}\n"))
+                .unwrap();
+            let wanted = match written {
+                "'0x10'" => "0x10",
+                "\"a\\tb\"" => "a\tb",
+                plain => plain,
+            };
+            assert_eq!((fm.title.as_str(), fm.space_key.as_str()), (wanted, wanted));
+        }
+        assert!(confluence_frontmatter("space_key: {a: 1}\n").is_err());
     }
 
     #[test]
-    fn a_confluence_title_or_space_key_that_is_not_text_says_to_quote_it() {
-        for (yaml, wanted) in [
-            (
-                "title: 1.10\n",
-                "the `title` reads as the number 1.1, not as text: put it in quotes \
-                 (`title: \"...\"`) so that it reads as written",
-            ),
-            ("title: true\n", "the `title` reads as the boolean true"),
-            (
-                "space_key: 2.5\n",
-                "the `space_key` reads as the number 2.5",
-            ),
-            (
-                "space_key: false\n",
-                "the `space_key` reads as the boolean false",
-            ),
-            ("space_key: [a]\n", "expected a space_key, as text"),
-        ] {
-            let err = format!("{:#}", confluence_frontmatter(yaml).unwrap_err());
-            assert!(err.contains(wanted), "{yaml:?}: {err}");
-        }
+    fn keeping_the_written_text_leaves_an_empty_key_and_bad_yaml_alone() {
+        let mut fm = ConfluenceFrontmatter {
+            title: String::new(),
+            space_key: "16".to_string(),
+            ..ConfluenceFrontmatter::default()
+        };
+        fm.keep_text_as_written("title: ~\nspace_key: [1]\n");
+        assert_eq!((fm.title.as_str(), fm.space_key.as_str()), ("", "16"));
+        fm.keep_text_as_written("space_key: {a: 1}\n");
+        assert_eq!(fm.space_key, "16");
+        fm.keep_text_as_written("space_key: [");
+        assert_eq!(fm.space_key, "16");
+        fm.keep_text_as_written("space_key: 0x10\n");
+        assert_eq!(fm.space_key, "0x10");
     }
 
     #[test]
@@ -2181,6 +2258,7 @@ mod tests {
             Some("-5")
         );
         assert_eq!(visitor().visit_none::<Error>().unwrap(), None);
+        assert_eq!(WrittenVisitor.visit_unit::<Error>().unwrap(), None);
     }
 
     #[test]
