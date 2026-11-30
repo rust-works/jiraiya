@@ -20,7 +20,7 @@ use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
     create_content, delete_or_discard, parse_format, read_content, write_content,
-    ConfluenceCreateParams, WriteOptions,
+    ConfluenceCreateParams, DeleteOptions, WriteOptions,
 };
 use super::content_input::require_content_input;
 use super::error::tool_error;
@@ -177,8 +177,9 @@ pub struct ConfluenceBlogDeleteParams {
     pub id: String,
     /// Must be `true` to confirm this destructive operation.
     pub confirm: bool,
-    /// Permanently purges the blog post instead of moving it to the trash.
-    /// Requires space admin permission.
+    /// Deletes the blog post permanently instead of moving it to the trash. A
+    /// blog post not yet in the trash is moved there first; one already there
+    /// can only be purged. Requires space admin permission.
     #[serde(default)]
     pub purge: Option<bool>,
     /// Discards a draft blog post that has never been published. Confluence
@@ -186,6 +187,11 @@ pub struct ConfluenceBlogDeleteParams {
     /// with `purge`.
     #[serde(default)]
     pub draft: Option<bool>,
+    /// Reads the blog post and returns what the delete would do, and the
+    /// requests it would send, without deleting anything; fails where the
+    /// delete would be refused. Does not need `confirm`. Defaults to `false`.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -362,11 +368,15 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a Confluence blog post. By default it is moved to the space's trash, \
                        from which it can be restored; set `purge: true` to delete it permanently \
-                       instead (requires space admin). A draft blog post that has never been \
-                       published is not deleted but discarded, with `draft: true`: it is deleted \
-                       permanently and does not go to the trash. Requires `confirm: true` to \
-                       prevent accidental deletions. Mirrors `jiraiya confluence blog delete \
-                       --force` (and `--draft`)."
+                       instead (requires space admin; a blog post already in the trash can only \
+                       be purged). A draft blog post that has never been published is not \
+                       deleted but discarded, with `draft: true`: it is deleted permanently and \
+                       does not go to the trash. Requires `confirm: true` to prevent accidental \
+                       deletions. Set `dry_run: true` (no `confirm` needed) to read the blog post \
+                       and return what the delete would do (`outcome`) and the requests it would \
+                       send, or the reason it would be refused, without deleting anything. \
+                       Mirrors `jiraiya confluence blog delete --force` (and `--draft`, \
+                       `--dry-run`)."
     )]
     pub async fn confluence_blog_delete(
         &self,
@@ -375,9 +385,12 @@ impl JiraiyaServer {
         let text = delete_or_discard(
             ConfluenceContentType::BlogPost,
             &params.id,
-            params.confirm,
-            params.purge.unwrap_or(false),
-            params.draft.unwrap_or(false),
+            DeleteOptions {
+                confirm: params.confirm,
+                purge: params.purge.unwrap_or(false),
+                draft: params.draft.unwrap_or(false),
+                dry_run: params.dry_run,
+            },
         )
         .await
         .map_err(tool_error)?;
@@ -726,6 +739,7 @@ mod tests {
                 confirm: false,
                 purge: None,
                 draft: None,
+                dry_run: false,
             }))
             .await
             .unwrap_err();
@@ -742,6 +756,7 @@ mod tests {
                 confirm: true,
                 purge: Some(true),
                 draft: None,
+                dry_run: false,
             }))
             .await
             .unwrap();
@@ -787,6 +802,7 @@ mod tests {
             confirm,
             purge,
             draft,
+            dry_run: false,
         };
 
         // Nothing is sent without `confirm`, with `purge`, or without `draft`.
