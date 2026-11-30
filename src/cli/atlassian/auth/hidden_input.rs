@@ -320,9 +320,8 @@ mod tests {
     #[test]
     fn stdin_is_not_hidden_when_it_is_not_a_terminal() {
         // Under `cargo test` stdin is not a terminal unless run by hand from
-        // one, in which case there is nothing to assert.
-        if !io::stdin().is_terminal() {
-            assert!(hide_stdin().is_none());
-        }
+        // one, in which case there is nothing to assert. (One expression, so
+        // no branch's closing brace counts as a line of its own.)
+        assert!(io::stdin().is_terminal() || hide_stdin().is_none());
     }
 }
