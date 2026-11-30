@@ -235,6 +235,14 @@ that says to pass `blog: true`, except `confluence_label_add` and
 on a blog post's ID without it. That costs one extra request, made only after
 Confluence answers the page request with a 404 or a 400. When Confluence's
 answer to it does not say, the error offers `blog: true` as a possibility.
+Given a page's `id` with `blog: true`, they fail with an error that says to
+drop `blog: true`, found the same way. `confluence_read`,
+`confluence_read_to_file` and `confluence_write`, given a blog post's `id`,
+fail with an error naming `confluence_blog_read`,
+`confluence_blog_read_to_file` or `confluence_blog_write`, and the blog post
+tools given a page's `id` name the page tools.
+`confluence_compare`'s errors name its `from` and `to` parameters, as in
+`` Failed to resolve `from` "previous" `` for a page with one version.
 
 `confluence_publish` and `confluence_blog_publish` publish only a draft that has
 never been published. The unpublished changes of a published page or blog post
