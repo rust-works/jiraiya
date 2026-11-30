@@ -24,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
 };
-use crate::atlassian::confluence_links::{link_warnings, report_link_warnings};
+use crate::atlassian::confluence_links::{check_links, link_warnings};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -1445,11 +1445,11 @@ pub async fn list_comment_replies_yaml(
     })
 }
 
-/// Converts a comment body, reporting what Confluence will change in its
-/// links (see [`report_link_warnings`]).
+/// Converts a comment body, refusing one Confluence would refuse and
+/// reporting what it will change in the body's links (see [`check_links`]).
 fn comment_body(content: &str) -> Result<ValidatedAdfDocument> {
     let adf = body_to_validated_adf(content)?;
-    report_link_warnings(&adf);
+    check_links(&adf)?;
     Ok(adf)
 }
 
@@ -3512,7 +3512,7 @@ pub(super) async fn create_content(
         ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
-    report_link_warnings(&adf);
+    check_links(&adf)?;
 
     if params.dry_run {
         return confluence_create_dry_run(
@@ -4737,6 +4737,57 @@ mod tests {
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
     }
 
+    /// A body linking `docs` to an address holding U+0001, as JFM and as ADF.
+    const CONTROL_JFM: &str = "See [docs](<https://example.com/a\u{1}b>).";
+    const CONTROL_ADF: &str = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"https://example.com/a\u0001b"}}]}]}]}"#;
+
+    /// Asserts `err` is the refusal of [`CONTROL_JFM`] or [`CONTROL_ADF`].
+    fn assert_control_refusal(err: &anyhow::Error) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("the link \"docs\" holds U+0001 in its `href`"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_refuses_a_control_character_before_any_request() {
+        // Issue #253: Confluence refuses the body with an HTTP 400 naming
+        // nothing, so it is refused before a client is built.
+        for (content, format) in [(CONTROL_JFM, "jfm"), (CONTROL_ADF, "adf")] {
+            for dry_run in [false, true] {
+                let format = parse_format(Some(format)).unwrap();
+                let err = run_confluence_write("12345", content, format, dry_run, false, false)
+                    .await
+                    .unwrap_err();
+                assert_control_refusal(&err);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_refuses_a_control_character_before_any_request() {
+        // Issue #253, in both modes.
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let doc = format!(
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: T\nspace_key: ENG\n---\n\n{CONTROL_JFM}\n"
+        );
+        let mut from_content = confluence_create_doc_params("", None);
+        from_content.document = None;
+        from_content.space_key = Some("ENG".to_string());
+        from_content.title = Some("T".to_string());
+        from_content.content = Some(CONTROL_ADF.to_string());
+        from_content.format = Some("adf".to_string());
+        for params in [confluence_create_doc_params(&doc, None), from_content] {
+            let err = run_confluence_create(&params).await.unwrap_err();
+            assert_control_refusal(&err);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn run_confluence_create_invalid_adf_errors() {
         let _lock = env_lock();
@@ -5636,6 +5687,24 @@ mod tests {
             .filter(|r| r.method != wiremock::http::Method::GET)
             .count();
         assert_eq!(sent, 4);
+    }
+
+    #[tokio::test]
+    async fn comment_tools_refuse_a_control_character_before_any_request() {
+        // Issue #253, for every comment body.
+        let server = wiremock::MockServer::start().await;
+        let api = phase2d_mock_api(&server);
+        let page = ConfluenceContentType::Page;
+        let results = [
+            add_comment_result(&api, page, "12345", CONTROL_JFM).await,
+            add_inline_comment_result(&api, page, "12345", CONTROL_JFM, "x", None).await,
+            reply_comment_result(&api, "c1", CommentKind::Footer, CONTROL_JFM).await,
+            edit_comment_result(&api, "c9", CommentKind::Footer, CONTROL_JFM, None).await,
+        ];
+        for result in results {
+            assert_control_refusal(&result.unwrap_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1,4 +1,5 @@
-//! What Confluence changes in a body's links when it stores them.
+//! What Confluence changes in a body's links when it stores them, and what in
+//! a body's attributes it refuses.
 //!
 //! The ADF schema types a link's `href` as any string and gives it a `title`,
 //! and jiraiya sends both as written. Confluence keeps neither as sent:
@@ -15,6 +16,15 @@
 //! some 200 forms of `href` written to a test page and read back. An `href` it
 //! does not recognise is taken to be kept, so a form it misses goes unreported
 //! rather than being reported wrongly.
+//!
+//! A control character that XML 1.0 forbids is different: in an `href`, a
+//! link's `title` or another attribute, Confluence refuses the whole body with
+//! an HTTP 400 that names nothing (rust-works/jiraiya#253), so
+//! [`check_control_characters`] refuses it first. Such a body cannot have been
+//! read from Confluence, which never stores one. In a text node Confluence
+//! drops these characters instead, so text is not checked.
+
+use anyhow::{bail, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::warnings;
@@ -51,12 +61,145 @@ pub fn link_warnings(doc: &AdfDocument) -> Vec<String> {
     warnings
 }
 
-/// Reports [`link_warnings`] for a body sent to Confluence without a write
-/// plan (a create or a comment), through [`warnings::report`].
-pub fn report_link_warnings(doc: &AdfDocument) {
+/// Checks a body sent to Confluence without a write plan (a create or a
+/// comment): refuses one [`check_control_characters`] refuses, then reports
+/// [`link_warnings`] through [`warnings::report`].
+pub fn check_links(doc: &AdfDocument) -> Result<()> {
+    check_control_characters(doc)?;
     for warning in link_warnings(doc) {
         warnings::report(warning);
     }
+    Ok(())
+}
+
+/// Whether Confluence refuses a body that holds `c` in an attribute: the
+/// control characters XML 1.0 forbids, which are U+0000 to U+001F except a
+/// tab, a line feed and a carriage return.
+fn is_refused(c: char) -> bool {
+    matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}')
+}
+
+/// Refuses `doc` when any attribute of its nodes or marks, at any depth, holds
+/// a control character Confluence refuses (U+0000 to U+001F except a tab, a
+/// line feed and a carriage return), naming each one.
+///
+/// Text is not checked: Confluence drops these characters from it.
+pub fn check_control_characters(doc: &AdfDocument) -> Result<()> {
+    let mut found = Vec::new();
+    refused_in(&doc.content, &mut found);
+    let Some((_, first)) = found.first() else {
+        return Ok(());
+    };
+    let encoded = format!("%{:02X}", u32::from(*first));
+    let places: Vec<&str> = found.iter().map(|(place, _)| place.as_str()).collect();
+    bail!(
+        "Confluence refuses a body with a control character other than a tab or a line break in \
+         an attribute: {}. Remove the character; in an address, percent-encode it instead ({} is \
+         `{encoded}`)",
+        places.join("; "),
+        code_point(*first)
+    )
+}
+
+/// `c` as `U+XXXX`.
+fn code_point(c: char) -> String {
+    format!("U+{:04X}", u32::from(c))
+}
+
+/// The first refused character in a string anywhere in `value`, with that
+/// string.
+fn refused_char(value: &serde_json::Value) -> Option<(char, &str)> {
+    match value {
+        serde_json::Value::String(text) => text
+            .chars()
+            .find(|&c| is_refused(c))
+            .map(|c| (c, text.as_str())),
+        serde_json::Value::Array(items) => items.iter().find_map(refused_char),
+        serde_json::Value::Object(map) => map.values().find_map(refused_char),
+        _ => None,
+    }
+}
+
+/// The attributes of `attrs` that hold a refused character, in order, each
+/// with the character and the string holding it.
+fn refused_attrs(attrs: Option<&serde_json::Value>) -> Vec<(&str, char, &str)> {
+    let Some(serde_json::Value::Object(map)) = attrs else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| refused_char(value).map(|(c, text)| (name.as_str(), c, text)))
+        .collect()
+}
+
+/// Describes one attribute holding a refused character.
+fn refused_place(owner: &str, name: &str, c: char, text: &str) -> String {
+    format!("{owner} holds {} in its `{name}` ({text:?})", code_point(c))
+}
+
+/// Walks `nodes` and everything under them, adding to `found` each attribute
+/// that holds a refused character, with that character. Neighbouring nodes
+/// that carry the same link, such as `[**a** b](x)`, are one link.
+fn refused_in(nodes: &[AdfNode], found: &mut Vec<(String, char)>) {
+    let mut previous_link: Option<&AdfMark> = None;
+    for (index, node) in nodes.iter().enumerate() {
+        let owner = format!("{} `{}`", article(&node.node_type), node.node_type);
+        let mut own = refused_attrs(node.attrs.as_ref());
+        if let Some(local_id) = &node.local_id {
+            if let Some(c) = local_id.chars().find(|&c| is_refused(c)) {
+                own.push(("localId", c, local_id));
+            }
+        }
+        if let Some((c, text)) = node.parameters.as_ref().and_then(refused_char) {
+            own.push(("parameters", c, text));
+        }
+        for (name, c, text) in own {
+            found.push((refused_place(&owner, name, c, text), c));
+        }
+
+        let link = node.marks.iter().flatten().find(|m| m.mark_type == "link");
+        for mark in node.marks.iter().flatten() {
+            let refused = refused_attrs(mark.attrs.as_ref());
+            if refused.is_empty() {
+                continue;
+            }
+            let owner = if mark.mark_type != "link" {
+                format!("the `{}` mark of {owner}", mark.mark_type)
+            } else if previous_link == Some(mark) {
+                // Named with the start of its link.
+                continue;
+            } else {
+                let rest = nodes[index + 1..].iter().take_while(|n| same_link(n, mark));
+                let text: String = std::iter::once(node).chain(rest).map(node_label).collect();
+                if text.trim().is_empty() {
+                    "a link".to_string()
+                } else {
+                    format!("the link \"{}\"", text.trim())
+                }
+            };
+            for (name, c, text) in refused {
+                found.push((refused_place(&owner, name, c, text), c));
+            }
+        }
+        previous_link = link;
+
+        if let Some(children) = &node.content {
+            refused_in(children, found);
+        }
+    }
+}
+
+/// The indefinite article for `word`.
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+/// Whether `node` carries a link mark equal to `link`.
+fn same_link(node: &AdfNode, link: &AdfMark) -> bool {
+    node.marks.iter().flatten().any(|mark| mark == link)
 }
 
 /// Why Confluence replaces `href` with `#`, or `None` when it keeps it.
@@ -72,7 +215,7 @@ pub fn rewritten_href(href: &str) -> Option<&'static str> {
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
-        return Some("it holds a line break or another control character");
+        return Some("it holds a tab, a line break or another control character");
     }
     if href.contains(['<', '>', '|', '`']) {
         return Some("it holds `<`, `>`, `|` or a backtick");
@@ -518,10 +661,181 @@ mod tests {
     }
 
     #[test]
-    fn report_link_warnings_reports_each_warning() {
+    fn check_links_reports_each_warning() {
         let doc = markdown_to_adf("[a](https://example.com \"t\") [b](tel:1)").unwrap();
-        let ((), reported) = warnings::collect_sync(|| report_link_warnings(&doc));
+        let (checked, reported) = warnings::collect_sync(|| check_links(&doc));
+        checked.unwrap();
         assert_eq!(reported, link_warnings(&doc));
         assert_eq!(reported.len(), 2);
+    }
+
+    #[test]
+    fn check_links_refuses_before_reporting() {
+        let doc = linked("tel:1\u{1}");
+        let (checked, reported) = warnings::collect_sync(|| check_links(&doc));
+        assert!(checked.is_err());
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    /// A paragraph holding the text `docs` linked to `href`.
+    fn linked(href: &str) -> AdfDocument {
+        doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "docs", "marks": [{"type": "link", "attrs": {"href": href}}]}
+        ]}]))
+    }
+
+    /// A document whose content is `content`.
+    fn doc_of(content: serde_json::Value) -> AdfDocument {
+        serde_json::from_value(serde_json::json!({"version": 1, "type": "doc", "content": content}))
+            .unwrap()
+    }
+
+    /// The message [`check_control_characters`] refuses `doc` with.
+    fn refusal(doc: &AdfDocument) -> String {
+        check_control_characters(doc).unwrap_err().to_string()
+    }
+
+    /// The control characters Confluence Cloud refused in an `href`, written to
+    /// a test page one at a time.
+    fn refused_chars() -> impl Iterator<Item = char> {
+        ('\u{0}'..='\u{1f}').filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+    }
+
+    #[test]
+    fn each_character_confluence_refuses_in_an_href_is_refused() {
+        let refused: Vec<char> = refused_chars().collect();
+        assert_eq!(refused.len(), 29);
+        for c in refused {
+            let doc = linked(&format!("https://example.com/a{c}b"));
+            let message = refusal(&doc);
+            assert!(message.contains(&code_point(c)), "{message}");
+        }
+    }
+
+    #[test]
+    fn characters_confluence_accepts_in_an_href_are_not_refused() {
+        for c in [
+            '\t', '\n', '\r', '\u{7f}', '\u{80}', '\u{85}', '\u{9f}', '\u{2028}', '\u{fffe}',
+        ] {
+            let doc = linked(&format!("https://example.com/a{c}b"));
+            assert!(check_control_characters(&doc).is_ok(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_link_attribute_and_character() {
+        assert_eq!(
+            refusal(&linked("https://example.com/a\u{1}b")),
+            "Confluence refuses a body with a control character other than a tab or a line break \
+             in an attribute: the link \"docs\" holds U+0001 in its `href` \
+             (\"https://example.com/a\\u{1}b\"). Remove the character; in an address, \
+             percent-encode it instead (U+0001 is `%01`)"
+        );
+        assert!(refusal(&linked("a\u{1b}")).ends_with("(U+001B is `%1B`)"));
+    }
+
+    #[test]
+    fn a_link_split_across_marks_is_named_once_with_all_its_text() {
+        let doc = markdown_to_adf("Call [**our** desk](tel:1) now").unwrap();
+        let mut doc = doc;
+        let paragraph = doc.content[0].content.as_mut().unwrap();
+        for node in paragraph.iter_mut() {
+            for mark in node.marks.iter_mut().flatten() {
+                if mark.mark_type == "link" {
+                    mark.attrs = Some(serde_json::json!({"href": "tel:\u{b}1"}));
+                }
+            }
+        }
+        let message = refusal(&doc);
+        assert_eq!(message.matches("holds").count(), 1, "{message}");
+        assert!(
+            message.contains("the link \"our desk\" holds U+000B"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn two_neighbouring_links_are_named_apart() {
+        let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "a", "marks": [{"type": "link", "attrs": {"href": "x\u{1}"}}]},
+            {"type": "text", "text": "b", "marks": [{"type": "link", "attrs": {"href": "y\u{2}"}}]}
+        ]}]));
+        let message = refusal(&doc);
+        assert!(
+            message.contains("the link \"a\" holds U+0001 in its `href` (\"x\\u{1}\"); the link \"b\" holds U+0002"),
+            "{message}"
+        );
+        assert!(message.ends_with("(U+0001 is `%01`)"), "{message}");
+    }
+
+    #[test]
+    fn a_link_title_and_a_link_without_text_are_refused() {
+        let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "t", "marks": [
+                {"type": "link", "attrs": {"href": "https://example.com/", "title": "a\u{1}"}}
+            ]},
+            {"type": "mention", "attrs": {"id": "a"},
+             "marks": [{"type": "link", "attrs": {"href": "x\u{1}"}}]}
+        ]}]));
+        let message = refusal(&doc);
+        assert!(
+            message.contains("the link \"t\" holds U+0001 in its `title`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("; a link holds U+0001 in its `href`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_node_attribute_at_any_depth_is_refused() {
+        let doc = doc_of(serde_json::json!([
+            {"type": "codeBlock", "attrs": {"language": "py\u{1}"},
+             "content": [{"type": "text", "text": "x"}]},
+            {"type": "blockquote", "content": [{"type": "paragraph", "content": [
+                {"type": "inlineCard", "attrs": {"url": "https://example.com/\u{c}"}}
+            ]}]},
+            {"type": "extension", "attrs": {"extensionKey": "k", "extensionType": "t",
+             "parameters": {"macroParams": {"a": {"value": "v\u{1f}"}}, "z": ["\u{e}"]}}},
+            {"type": "expand", "localId": "id\u{8}", "parameters": {"p": ["\u{0}"]},
+             "content": [{"type": "paragraph"}]}
+        ]));
+        let message = refusal(&doc);
+        for place in [
+            "a `codeBlock` holds U+0001 in its `language` (\"py\\u{1}\")",
+            "an `inlineCard` holds U+000C in its `url`",
+            "an `extension` holds U+001F in its `parameters` (\"v\\u{1f}\")",
+            "an `expand` holds U+0008 in its `localId`",
+            "an `expand` holds U+0000 in its `parameters`",
+        ] {
+            assert!(message.contains(place), "{place}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_mark_other_than_a_link_is_named_by_its_type() {
+        let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "x", "marks": [{"type": "annotation",
+             "attrs": {"id": "\u{1}", "annotationType": "inlineComment"}}]}
+        ]}]));
+        assert!(
+            refusal(&doc).contains("the `annotation` mark of a `text` holds U+0001 in its `id`"),
+            "{}",
+            refusal(&doc)
+        );
+    }
+
+    #[test]
+    fn control_characters_in_text_are_not_refused() {
+        let text: String = refused_chars().collect();
+        let doc = doc_of(serde_json::json!([
+            {"type": "paragraph", "content": [{"type": "text", "text": text}]},
+            {"type": "codeBlock", "attrs": {"language": "rust"},
+             "content": [{"type": "text", "text": text}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "x",
+             "marks": [{"type": "link", "attrs": {"href": "https://example.com/", "count": 1}}]}]}
+        ]));
+        check_control_characters(&doc).unwrap();
     }
 }

@@ -570,6 +570,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_control_character_confluence_refuses_is_refused_before_any_client_is_built() {
+        // Issue #253, for either format and a dry run too.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jfm = temp_dir.path().join("page.md");
+        fs::write(
+            &jfm,
+            DOCUMENT.replacen("Page body", "See [docs](<https://example.com/a\u{1}b>).", 1),
+        )
+        .unwrap();
+        let adf = temp_dir.path().join("page.json");
+        fs::write(
+            &adf,
+            r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"a\u0001b"}}]}]}]}"#,
+        )
+        .unwrap();
+        for (file, adf_format) in [(&jfm, false), (&adf, true)] {
+            for dry_run in [false, true] {
+                let mut cmd = command(file);
+                if adf_format {
+                    cmd.format = ContentFormat::Adf;
+                }
+                cmd.dry_run = dry_run;
+                let err = cmd
+                    .dispatch(ConfluenceContentType::Page, || unreachable!())
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("the link \"docs\" holds U+0001 in its `href`"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_adf_nesting_is_rejected_before_any_client_is_built() {
         // Issue #714: when --dry-run is NOT set, the ADF is wrapped in
         // `ValidatedAdfDocument` before a client is built. A body that produces

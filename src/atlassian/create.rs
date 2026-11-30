@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_links::report_link_warnings;
+use crate::atlassian::confluence_links::check_links;
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
 use crate::atlassian::confluence_write::check_frontmatter_keys;
 use crate::atlassian::custom_fields::{
@@ -846,7 +846,7 @@ pub fn resolve_confluence_create(
     };
 
     let adf = markdown_to_validated_adf(&body)?;
-    report_link_warnings(&adf);
+    check_links(&adf)?;
 
     let mut shadowed = Vec::new();
 
