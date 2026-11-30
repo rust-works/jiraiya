@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_links::report_link_warnings;
+use crate::atlassian::confluence_links::check_links;
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
@@ -679,7 +679,7 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
             ValidatedAdfDocument::try_new(adf)?
         }
     };
-    report_link_warnings(&validated);
+    check_links(&validated)?;
     Ok(validated)
 }
 
@@ -1201,6 +1201,29 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("link titles"), "{warnings:?}");
         assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn parse_input_refuses_a_control_character_confluence_refuses() {
+        // Issue #253, for either format.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jfm = temp_dir.path().join("comment.md");
+        fs::write(&jfm, "[docs](<https://example.com/a\u{1}b>)\n").unwrap();
+        let adf = temp_dir.path().join("comment.json");
+        fs::write(
+            &adf,
+            r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"a\u0001b"}}]}]}]}"#,
+        )
+        .unwrap();
+        for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
+            let err = parse_comment_input(Some(file.to_str().unwrap()), format)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the link \"docs\" holds U+0001 in its `href`"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

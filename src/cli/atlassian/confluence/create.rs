@@ -7,7 +7,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_links::report_link_warnings;
+use crate::atlassian::confluence_links::check_links;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::resolve_confluence_create;
 use crate::cli::atlassian::format::ContentFormat;
@@ -146,7 +146,7 @@ impl CreateCommand {
         let adf: AdfDocument =
             serde_json::from_str(&input).context("Failed to parse ADF JSON input")?;
         let adf = ValidatedAdfDocument::try_new(adf)?;
-        report_link_warnings(&adf);
+        check_links(&adf)?;
 
         let space = self
             .space
@@ -401,6 +401,44 @@ mod tests {
             assert_eq!(warnings.len(), 2, "{file:?}: {warnings:?}");
             assert!(warnings[0].contains("link titles"), "{warnings:?}");
             assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_control_character_confluence_refuses_is_refused_before_a_client_is_made() {
+        // Issue #253: Confluence refuses the body with an HTTP 400 naming
+        // nothing.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let jfm = temp_dir.path().join("page.md");
+        fs::write(
+            &jfm,
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: T\nspace_key: ENG\n---\n\n[docs](<https://example.com/a\u{1}b>)\n",
+        )
+        .unwrap();
+        let adf = temp_dir.path().join("page.json");
+        fs::write(
+            &adf,
+            r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"a\u0001b"}}]}]}]}"#,
+        )
+        .unwrap();
+        for (file, format) in [(&jfm, ContentFormat::Jfm), (&adf, ContentFormat::Adf)] {
+            let cmd = CreateCommand {
+                file: Some(file.to_str().unwrap().to_string()),
+                format,
+                space: Some("ENG".to_string()),
+                title: Some("New Page".to_string()),
+                parent: None,
+                dry_run: false,
+            };
+            let err = cmd
+                .dispatch(|| unreachable!())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the link \"docs\" holds U+0001 in its `href`"),
+                "{err}"
+            );
         }
     }
 

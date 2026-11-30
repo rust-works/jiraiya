@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_links::link_warnings;
+use crate::atlassian::confluence_links::{check_control_characters, link_warnings};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -134,7 +134,9 @@ pub struct PageContent {
     /// Frontmatter of a JFM document; `None` for bare markdown or ADF.
     pub frontmatter: Option<JfmFrontmatter>,
 
-    /// Converted body. Not yet validated.
+    /// Converted body. Not yet validated against the ADF schema, but free of
+    /// the control characters Confluence refuses (see
+    /// [`check_control_characters`]).
     pub adf: AdfDocument,
 
     /// Markdown the body was converted from, for validation diagnostics.
@@ -171,6 +173,7 @@ impl PageContent {
         }
 
         let adf = markdown_to_adf(&document.body)?;
+        check_control_characters(&adf)?;
         Ok(Self {
             frontmatter: Some(document.frontmatter),
             adf,
@@ -181,9 +184,11 @@ impl PageContent {
 
     /// Converts markdown that carries no frontmatter.
     pub fn from_markdown(markdown: &str) -> Result<Self> {
+        let adf = markdown_to_adf(markdown)?;
+        check_control_characters(&adf)?;
         Ok(Self {
             frontmatter: None,
-            adf: markdown_to_adf(markdown)?,
+            adf,
             source: Some(markdown.to_string()),
             present: BTreeSet::new(),
         })
@@ -191,9 +196,11 @@ impl PageContent {
 
     /// Parses an ADF JSON body.
     pub fn from_adf_json(json: &str) -> Result<Self> {
+        let adf = AdfDocument::from_json_str(json)?;
+        check_control_characters(&adf)?;
         Ok(Self {
             frontmatter: None,
-            adf: AdfDocument::from_json_str(json)?,
+            adf,
             source: None,
             present: BTreeSet::new(),
         })
@@ -598,6 +605,23 @@ mod tests {
     fn content(from: &str, to: &str) -> PageContent {
         assert!(DOCUMENT.contains(from), "{from:?}");
         PageContent::from_document(&DOCUMENT.replacen(from, to, 1)).unwrap()
+    }
+
+    #[test]
+    fn every_kind_of_content_refuses_a_control_character_confluence_refuses() {
+        // Issue #253: Confluence refuses such a body with an HTTP 400.
+        let body = "[docs](<https://example.com/a\u{b}b>)";
+        let adf = r#"{"version":1,"type":"doc","content":[{"type":"codeBlock","attrs":{"language":"a\u000bb"}}]}"#;
+        for result in [
+            PageContent::from_document(&DOCUMENT.replacen("Body", body, 1)),
+            PageContent::from_markdown(body),
+            PageContent::from_adf_json(adf),
+        ] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("holds U+000B in its"), "{err}");
+        }
+        // Text keeps them: Confluence drops them from it.
+        PageContent::from_markdown("a\u{b}b").unwrap();
     }
 
     #[test]
