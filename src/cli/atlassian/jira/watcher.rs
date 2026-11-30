@@ -452,7 +452,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("No Jira user has the account ID `someone@example.com`"),
+            err.contains("Jira found no user with the account ID `someone@example.com`"),
             "{err}"
         );
         assert!(err.contains("jira user search"), "{err}");
@@ -826,15 +826,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("No Jira user has the account ID `not-an-account`"),
+            err.contains("Jira found no user with the account ID `not-an-account`"),
             "{err}"
         );
         assert!(!err.contains("credentials"), "{err}");
     }
 
     /// When the caller cannot see every watcher, an account missing from the
-    /// list may still be watching, so the removal is sent; a 401 for it is
-    /// explained by the account lookup.
+    /// list may still be watching, so the removal is sent and the count read
+    /// again; a 401 for it is explained by the account lookup.
     #[tokio::test]
     async fn remove_execute_incomplete_list_sends_the_removal() {
         let server = wiremock::MockServer::start().await;
@@ -845,6 +845,18 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"watchCount": 2, "watchers": []})),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/watchers",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"watchCount": 1, "watchers": []})),
             )
             .mount(&server)
             .await;
@@ -883,7 +895,7 @@ mod tests {
         let err = run_force_remove(&server, "nope").await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("No Jira user has the account ID `nope`"),
+                .contains("Jira found no user with the account ID `nope`"),
             "{err}"
         );
     }

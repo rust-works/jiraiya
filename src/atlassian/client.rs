@@ -441,12 +441,21 @@ fn validate_iso_date(date: Option<&str>, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a watcher list shows every watcher. Jira lists only the watchers
+/// the caller may see, while `watchCount` counts them all.
+fn watcher_list_complete(list: &JiraWatcherList) -> bool {
+    list.watchers.len() >= list.watch_count as usize
+}
+
 /// The error for a watcher change naming an account ID Jira does not know.
+///
+/// Jira gives the same answer for an account the caller may not see, so the
+/// message says so rather than claiming the account does not exist.
 fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "No Jira user has the account ID `{account_id}`, so the watchers of {key} were not \
-         changed. An account ID is not a name or an email address: `jira user search` \
-         (MCP: `jira_user_search`) finds one"
+        "Jira found no user with the account ID `{account_id}` (or none you may see), so the \
+         watchers of {key} were not changed. An account ID is not a name or an email address: \
+         `jira user search` (MCP: `jira_user_search`) finds one"
     )
 }
 
@@ -5209,10 +5218,8 @@ mod tests {
             ),
             (None, None, Some(""), serde_json::json!({"goal": ""})),
         ] {
+            // Setting `closed` needs no read: it changes nothing on a closed sprint.
             let server = wiremock::MockServer::start().await;
-            if state.is_some() {
-                mount_sprint_42(&server, "active").await;
-            }
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
                 .and(wiremock::matchers::body_json(expected))
@@ -5233,15 +5240,16 @@ mod tests {
     /// with success, so the change is refused before anything is sent.
     #[tokio::test]
     async fn update_sprint_refuses_ignored_changes_to_a_closed_sprint() {
-        for (state, start, end, named) in [
+        for (state, start, end, named, pronoun) in [
             (
                 None,
                 Some("2026-10-01"),
                 Some("2026-10-10"),
                 "start date, end date",
+                "them",
             ),
-            (Some("active"), None, None, "state"),
-            (Some("closed"), None, Some("2026-10-10"), "state, end date"),
+            (Some("active"), None, None, "state", "it"),
+            (Some("closed"), None, Some("2026-10-10"), "end date", "it"),
         ] {
             let server = wiremock::MockServer::start().await;
             mount_sprint_42(&server, "closed").await;
@@ -5261,7 +5269,8 @@ mod tests {
                 err,
                 format!(
                     "Sprint 42 is closed: Jira changes only the name and goal of a closed sprint \
-                     and would ignore the new {named}. Nothing was sent"
+                     and would ignore the new {named}. Nothing was sent; leave {pronoun} out to \
+                     change the name or goal"
                 )
             );
         }
@@ -5293,42 +5302,46 @@ mod tests {
             .unwrap();
     }
 
-    /// A sprint that cannot be read is not updated.
+    /// A sprint that cannot be read, or whose answer does not parse, is
+    /// updated as asked: the check is best-effort and Jira answers the update.
+    /// Setting `closed` on a closed sprint changes nothing and is sent too.
     #[tokio::test]
-    async fn update_sprint_reports_a_failed_read() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
-            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
-            .expect(1)
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .expect(0)
-            .mount(&server)
-            .await;
+    async fn update_sprint_sends_the_update_when_the_state_is_unknown_or_unchanged() {
+        for (get, state) in [
+            (wiremock::ResponseTemplate::new(403), "active"),
+            (
+                wiremock::ResponseTemplate::new(200).set_body_string("not json"),
+                "active",
+            ),
+            (
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 42, "name": "S", "state": "closed"})),
+                "closed",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+                .respond_with(get)
+                .expect(u64::from(state == "active"))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/rest/agile/1.0/sprint/42"))
+                .and(wiremock::matchers::body_json(
+                    serde_json::json!({"name": "Renamed", "state": state}),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client
-            .update_sprint(42, None, Some("active"), None, None, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("404"), "{err}");
-
-        server.reset().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
-            .mount(&server)
-            .await;
-        let err = client
-            .update_sprint(42, None, Some("active"), None, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("Failed to parse sprint response"),
-            "{err}"
-        );
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            client
+                .update_sprint(42, Some("Renamed"), Some(state), None, None, None)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -7438,6 +7451,137 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("HTTP 404"), "{err}");
+    }
+
+    /// Answers `GET .../PROJ-1/watchers` once with `first` and then with
+    /// `then`, each a `(visible account IDs, watchCount)` pair.
+    async fn mount_watcher_reads(
+        server: &wiremock::MockServer,
+        first: (&[&str], u32),
+        then: (&[&str], u32),
+    ) {
+        let body = |(ids, count): (&[&str], u32)| {
+            let watchers: Vec<_> = ids
+                .iter()
+                .map(|id| serde_json::json!({"accountId": id, "displayName": id}))
+                .collect();
+            serde_json::json!({"watchCount": count, "watchers": watchers})
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/watchers",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body(first)))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/watchers",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body(then)))
+            .mount(server)
+            .await;
+    }
+
+    /// When the caller cannot see every watcher, an add is sent and the
+    /// watcher count read again: an account already watching out of sight
+    /// leaves it unchanged, so the add is not reported as a change.
+    #[tokio::test]
+    async fn add_watcher_with_a_partial_list_compares_the_count() {
+        for (after, changed) in [(3, false), (4, true)] {
+            let server = wiremock::MockServer::start().await;
+            mount_watcher_reads(&server, (&["me"], 3), (&["me"], after)).await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            assert_eq!(
+                client.add_watcher_if_absent("PROJ-1", "abc").await.unwrap(),
+                changed
+            );
+        }
+    }
+
+    /// The same for a removal of an account the caller cannot see.
+    #[tokio::test]
+    async fn remove_watcher_with_a_partial_list_compares_the_count() {
+        for (after, changed) in [(3, false), (2, true)] {
+            let server = wiremock::MockServer::start().await;
+            mount_watcher_reads(&server, (&["me"], 3), (&["me"], after)).await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::query_param("accountId", "abc"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+            assert_eq!(
+                client
+                    .remove_watcher_if_present("PROJ-1", "abc")
+                    .await
+                    .unwrap(),
+                changed
+            );
+        }
+    }
+
+    /// A complete list without the account settles that nothing is to be
+    /// removed, even when the account lookup itself fails.
+    #[tokio::test]
+    async fn remove_watcher_not_listed_ignores_a_failed_lookup() {
+        let server = wiremock::MockServer::start().await;
+        mount_watcher_reads(&server, (&[], 0), (&[], 0)).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/user"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(401)
+                    .insert_header("X-Seraph-LoginReason", "AUTHENTICATED_FAILED"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert!(!client
+            .remove_watcher_if_present("PROJ-1", "abc")
+            .await
+            .unwrap());
+    }
+
+    /// Jira may reject a malformed account ID with 400; that is explained like
+    /// a 404.
+    #[tokio::test]
+    async fn add_watcher_explains_a_400_for_an_unknown_account() {
+        let server = wiremock::MockServer::start().await;
+        mount_watcher_reads(&server, (&[], 0), (&[], 0)).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/user"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .add_watcher_if_absent("PROJ-1", "x y")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Jira found no user with the account ID `x y`"),
+            "{err}"
+        );
     }
 
     // ── remove_watcher ────────────────────────────────────────────
@@ -10560,28 +10704,30 @@ impl AtlassianClient {
     ) -> Result<()> {
         let url = format!("{}/rest/agile/1.0/sprint/{}", self.instance_url, sprint_id);
 
+        // Setting a closed sprint's state to `closed` changes nothing, so it
+        // is not among the fields Jira would ignore.
         let ignored_when_closed: Vec<&str> = [
-            (state, "state"),
+            (state.filter(|s| *s != "closed"), "state"),
             (start_date, "start date"),
             (end_date, "end date"),
         ]
         .iter()
         .filter_map(|(value, field)| value.map(|_| *field))
         .collect();
-        if !ignored_when_closed.is_empty() {
-            let response = self.get_json(&url).await?;
-            let sprint: AgileSprintEntry = Self::parse_json(
-                Self::ensure_success(response).await?,
-                "Failed to parse sprint response",
-            )
-            .await?;
-            if sprint.state == "closed" {
-                anyhow::bail!(
-                    "Sprint {sprint_id} is closed: Jira changes only the name and goal of a \
-                     closed sprint and would ignore the new {}. Nothing was sent",
-                    ignored_when_closed.join(", ")
-                );
-            }
+        if !ignored_when_closed.is_empty()
+            && self.sprint_state(&url).await.as_deref() == Some("closed")
+        {
+            anyhow::bail!(
+                "Sprint {sprint_id} is closed: Jira changes only the name and goal of a closed \
+                 sprint and would ignore the new {}. Nothing was sent; leave {} out to change \
+                 the name or goal",
+                ignored_when_closed.join(", "),
+                if ignored_when_closed.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            );
         }
 
         let mut body = serde_json::Map::new();
@@ -10617,6 +10763,19 @@ impl AtlassianClient {
         Self::ensure_success(response).await?;
 
         Ok(())
+    }
+
+    /// The state of the sprint at `url`, or `None` when it cannot be read; the
+    /// update that asked for it is then sent as asked, and Jira answers it.
+    async fn sprint_state(&self, url: &str) -> Option<String> {
+        let response = Self::ensure_success(self.get_json(url).await.ok()?)
+            .await
+            .ok()?;
+        let sprint: AgileSprintEntry =
+            Self::parse_json(response, "Failed to parse sprint response")
+                .await
+                .ok()?;
+        Some(sprint.state)
     }
 
     /// Deletes a sprint.
@@ -11766,15 +11925,21 @@ impl AtlassianClient {
     /// Jira answers an add for an account it already lists with success, and
     /// one for an account it does not know with a bare 404, so the watchers are
     /// read first and a failed add is explained by looking the account up.
+    /// When the list does not show every watcher (the caller may not be
+    /// allowed to see them all), the add is sent and the watcher count read
+    /// again to tell whether it changed anything.
     pub async fn add_watcher_if_absent(&self, key: &str, account_id: &str) -> Result<bool> {
-        let watchers = self.get_watchers(key).await?;
-        if watchers.watchers.iter().any(|w| w.account_id == account_id) {
+        let before = self.get_watchers(key).await?;
+        if before.watchers.iter().any(|w| w.account_id == account_id) {
             return Ok(false);
         }
-        match self.add_watcher(key, account_id).await {
-            Ok(()) => Ok(true),
-            Err(err) => Err(self.explain_watcher_failure(err, key, account_id).await),
+        if let Err(err) = self.add_watcher(key, account_id).await {
+            return Err(self.explain_watcher_failure(err, key, account_id).await);
         }
+        if watcher_list_complete(&before) {
+            return Ok(true);
+        }
+        Ok(self.get_watchers(key).await?.watch_count > before.watch_count)
     }
 
     /// Removes a watcher if the account watches the issue, and returns
@@ -11785,24 +11950,30 @@ impl AtlassianClient {
     /// like rejected credentials. So the watchers are read first, and an
     /// account missing from them is looked up instead of removed. When the
     /// list does not show every watcher (the caller may not be allowed to see
-    /// them all), the removal is sent as asked.
+    /// them all), the removal is sent and the watcher count read again to tell
+    /// whether it changed anything.
     pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
-        let watchers = self.get_watchers(key).await?;
-        let listed = watchers.watchers.iter().any(|w| w.account_id == account_id);
-        let complete = watchers.watchers.len() >= watchers.watch_count as usize;
+        let before = self.get_watchers(key).await?;
+        let listed = before.watchers.iter().any(|w| w.account_id == account_id);
+        let complete = watcher_list_complete(&before);
         if !listed && complete {
-            if self.jira_account_exists(account_id).await? == Some(false) {
+            // The list settles that nothing is to be removed; the lookup only
+            // tells a mistyped account ID apart, so its own failure is moot.
+            if matches!(self.jira_account_exists(account_id).await, Ok(Some(false))) {
                 return Err(unknown_watcher_account(key, account_id));
             }
             return Ok(false);
         }
-        match self.remove_watcher(key, account_id).await {
-            Ok(()) => Ok(true),
-            Err(err) => Err(self.explain_watcher_failure(err, key, account_id).await),
+        if let Err(err) = self.remove_watcher(key, account_id).await {
+            return Err(self.explain_watcher_failure(err, key, account_id).await);
         }
+        if listed {
+            return Ok(true);
+        }
+        Ok(self.get_watchers(key).await?.watch_count < before.watch_count)
     }
 
-    /// Replaces the 401 or 404 of a failed watcher change with an
+    /// Replaces the 400, 401 or 404 of a failed watcher change with an
     /// unknown-account error when Jira does not know the account; keeps
     /// Jira's error otherwise.
     async fn explain_watcher_failure(
@@ -11814,7 +11985,7 @@ impl AtlassianClient {
         let account_suspect = matches!(
             err.downcast_ref::<AtlassianError>(),
             Some(AtlassianError::ApiRequestFailed {
-                status: 401 | 404,
+                status: 400 | 401 | 404,
                 ..
             })
         );
