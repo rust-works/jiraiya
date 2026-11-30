@@ -15964,14 +15964,10 @@ mod request_log_tests {
     /// value redacted, as its `url` does (rust-works/jiraiya#272).
     #[tokio::test]
     async fn a_send_error_is_recorded_with_its_url_redacted() {
-        // A loopback port nothing listens on refuses the connection.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let instance = format!("http://127.0.0.1:{port}");
-        let client = AtlassianClient::new(&instance, "user@test.com", "secret").unwrap();
+        // Port 0 can never be connected to, so the request is never sent, with
+        // no race for a freed port another test could bind meanwhile.
+        let instance = "http://127.0.0.1:0";
+        let client = AtlassianClient::new(instance, "user@test.com", "secret").unwrap();
         let url = format!("{instance}/rest/api/3/myself?access_token=s3cret");
         let ctx = RequestLogContext::cli();
         let id = ctx.invocation_id.clone();

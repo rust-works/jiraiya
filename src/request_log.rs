@@ -1208,10 +1208,16 @@ fn redact_pairs(pairs: &str) -> String {
         .map(|segment| match segment.split_once('=') {
             Some((raw_key, _)) => {
                 // Decode only the key (handles `access%5Ftoken` and `+`); the
-                // raw key text is preserved in the output.
+                // raw key text is preserved in the output. A key that holds a
+                // `?` or `#` is matched by its last part too: in free text the
+                // URL can start after one (`mean?https://h/p?sig=…`), which
+                // leaves the URL glued to the key (rust-works/jiraiya#272).
                 let sensitive = url::form_urlencoded::parse(raw_key.as_bytes())
                     .next()
-                    .is_some_and(|(key, _)| sensitive_query_key(&key));
+                    .is_some_and(|(key, _)| {
+                        let last = key.rsplit(['?', '#']).next().unwrap_or(&key);
+                        sensitive_query_key(&key) || sensitive_query_key(last)
+                    });
                 if sensitive {
                     format!("{raw_key}=REDACTED")
                 } else {
@@ -1757,6 +1763,20 @@ mod tests {
             "GET \"https://h/a?sig=REDACTED\", then\n<https://h/cb#access_token=REDACTED>; \
              /rest/b?x-amz-signature=REDACTED."
         );
+    }
+
+    #[test]
+    fn a_url_after_a_question_mark_or_hash_in_the_same_word_is_redacted() {
+        assert_eq!(
+            redact_urls_in_text("mean?https://h/p?sig=s3cret"),
+            "mean?https://h/p?sig=REDACTED"
+        );
+        assert_eq!(
+            redact_urls_in_text("see #1(https://h/p?x-amz-credential=s3cret)."),
+            "see #1(https://h/p?x-amz-credential=REDACTED)."
+        );
+        // The whole key still counts, as before.
+        assert_eq!(redact_url("/p?x-amz-a?b=s3cret"), "/p?x-amz-a?b=REDACTED");
     }
 
     #[test]
