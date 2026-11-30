@@ -9,7 +9,7 @@
 //! production paths that mutate the settings file. Writes target the active
 //! profile's `env` when a profile is given, mirroring the read-side isolation
 //! of [`Settings::resolve_with`] (issue #1116). Because the `env` maps hold
-//! credentials (Atlassian, Datadog), every write is hardened: parent directory
+//! Atlassian credentials, every write is hardened: parent directory
 //! `0700`, file `0600`, re-tightened on each write (issue #1128).
 
 use std::collections::{BTreeSet, HashMap};
@@ -111,13 +111,12 @@ pub struct Profile {
 /// Every field is optional; an unset field falls back to the built-in default,
 /// so an absent `mcp` block preserves the server's behaviour byte-for-byte. See
 /// [`Settings::load_mcp`] for the loader and `crate::mcp` for the wiring.
+///
+/// Unknown keys are ignored rather than rejected. In particular a legacy
+/// `default_model` key, which omni-dev's `ai_chat` tool read and jiraiya never
+/// has, still loads: settings files written for omni-dev keep working.
 #[derive(Debug, Default, Deserialize)]
 pub struct McpSettings {
-    /// Default AI model for the `ai_chat` tool, used when the tool's own
-    /// `model` parameter is absent. Falls back to the model registry default.
-    #[serde(default)]
-    pub default_model: Option<String>,
-
     /// Default tracing directive for the server (e.g. `"info"`,
     /// `"jiraiya::mcp=debug"`). `RUST_LOG` overrides this when set; the
     /// built-in fallback is `"warn"`.
@@ -261,7 +260,7 @@ impl EnvSource for SettingsEnvRef<'_> {
 /// Process-wide de-duplication for [`Settings::load_or_warn_default`]'s
 /// warning (issue #1744). Remembers the last failure warned about: a repeat
 /// of the same failure is silent, while a successful load forgets it — so a
-/// long-lived process (the daemon, the MCP server) warns afresh if the file is
+/// long-lived process (the MCP server) warns afresh if the file is
 /// fixed and later broken again, even with an identical error.
 struct LoadWarnDedup(Mutex<Option<String>>);
 
@@ -1195,7 +1194,7 @@ mod tests {
         let err = Settings::upsert_env_vars_in(
             &path,
             None,
-            &[("DATADOG_SITE", "eu"), ("ATLASSIAN_PAT", "s3cr3t-value")],
+            &[("EXAMPLE_SETTING", "eu"), ("ATLASSIAN_PAT", "s3cr3t-value")],
         )
         .unwrap_err()
         .to_string();
@@ -1227,7 +1226,7 @@ mod tests {
         assert_eq!(read_json(&path)["env"]["ATLASSIAN_PAT"], "v");
         // A command in another map, or for a non-secret key, never blocks.
         Settings::upsert_env_vars_in(&path, None, &[("ATLASSIAN_API_TOKEN", "v")]).unwrap();
-        Settings::upsert_env_vars_in(&path, None, &[("DATADOG_SITE", "eu")]).unwrap();
+        Settings::upsert_env_vars_in(&path, None, &[("EXAMPLE_SETTING", "eu")]).unwrap();
     }
 
     #[test]
@@ -1597,18 +1596,41 @@ mod tests {
     fn settings_parse_mcp_section_from_json() {
         let json = r#"{
             "mcp": {
-                "default_model": "claude-sonnet-4-6",
                 "log_level": "info",
                 "max_response_bytes": 204800
             }
         }"#;
         let settings: Settings = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            settings.mcp.default_model.as_deref(),
-            Some("claude-sonnet-4-6")
-        );
         assert_eq!(settings.mcp.log_level.as_deref(), Some("info"));
         assert_eq!(settings.mcp.max_response_bytes, Some(204_800));
+    }
+
+    #[test]
+    fn settings_ignore_legacy_mcp_default_model() {
+        // `default_model` was omni-dev's `ai_chat` default and jiraiya never
+        // read it. A settings file that still has it must load, with the keys
+        // jiraiya does read intact, rather than fail to parse.
+        let (_tmp, path) = temp_settings_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "env": { "ATLASSIAN_EMAIL": "me@example.com" },
+                "mcp": {
+                    "default_model": "claude-sonnet-4-6",
+                    "log_level": "info",
+                    "max_response_bytes": 204800
+                }
+            }"#,
+        )
+        .unwrap();
+        let settings = Settings::load_from_path(&path).unwrap();
+        assert_eq!(settings.mcp.log_level.as_deref(), Some("info"));
+        assert_eq!(settings.mcp.max_response_bytes, Some(204_800));
+        assert_eq!(
+            settings.env.get("ATLASSIAN_EMAIL").map(String::as_str),
+            Some("me@example.com")
+        );
     }
 
     #[test]
@@ -1616,7 +1638,6 @@ mod tests {
         // An absent `mcp` block must leave every field unset so callers fall
         // back to the built-in defaults (byte-for-byte behaviour, issue #620).
         let settings: Settings = serde_json::from_str(r#"{ "env": {} }"#).unwrap();
-        assert!(settings.mcp.default_model.is_none());
         assert!(settings.mcp.log_level.is_none());
         assert!(settings.mcp.max_response_bytes.is_none());
     }
@@ -1627,7 +1648,6 @@ mod tests {
         let settings: Settings =
             serde_json::from_str(r#"{ "mcp": { "log_level": "debug" } }"#).unwrap();
         assert_eq!(settings.mcp.log_level.as_deref(), Some("debug"));
-        assert!(settings.mcp.default_model.is_none());
         assert!(settings.mcp.max_response_bytes.is_none());
     }
 
