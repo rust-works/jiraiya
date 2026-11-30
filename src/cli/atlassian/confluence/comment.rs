@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
 use crate::atlassian::confluence_types::{
     CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
@@ -230,16 +230,13 @@ impl AddInlineCommand {
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
-        let anchor = api
-            .resolve_anchor_in(content_type, &self.id, &self.anchor_text, self.match_index)
-            .await?;
-        run_add_inline_comment(
+        run_add_inline(
             &api,
-            content_type,
+            ConfluenceContentType::from_blog_flag(self.blog),
             &self.id,
             &adf,
-            &anchor,
+            &self.anchor_text,
+            self.match_index,
             &mut io::stdout(),
         )
         .await
@@ -726,7 +723,14 @@ async fn run_list_comments(
     limit: usize,
     output: &OutputFormat,
 ) -> Result<()> {
-    let comments = fetch_comments(api, content_type, id, kind).await?;
+    let comments = api
+        .hint_blog_post(
+            fetch_comments(api, content_type, id, kind).await,
+            content_type,
+            id,
+            BLOG_FLAG_CLI,
+        )
+        .await?;
     print_limited_comments(comments, limit, output)
 }
 
@@ -825,13 +829,39 @@ async fn run_add_comment(
     adf: &ValidatedAdfDocument,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let comment_id = api.add_comment_to(content_type, id, adf).await?;
+    let added = api.add_comment_to(content_type, id, adf).await;
+    let comment_id = api
+        .hint_blog_post(added, content_type, id, BLOG_FLAG_CLI)
+        .await?;
     writeln!(
         writer,
         "{}",
         describe_added_comment(comment_id.as_deref(), content_type, id)
     )?;
     Ok(())
+}
+
+/// Anchors an inline comment to `anchor_text` (its `match_index`th
+/// occurrence, 1-based) on a page or blog post, posts it, and reports the new
+/// comment's ID.
+async fn run_add_inline(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    adf: &ValidatedAdfDocument,
+    anchor_text: &str,
+    match_index: Option<usize>,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let added = async {
+        let anchor = api
+            .resolve_anchor_in(content_type, id, anchor_text, match_index)
+            .await?;
+        run_add_inline_comment(api, content_type, id, adf, &anchor, writer).await
+    }
+    .await;
+    api.hint_blog_post(added, content_type, id, BLOG_FLAG_CLI)
+        .await
 }
 
 /// Posts an inline comment to a page or blog post and reports the new
@@ -3262,5 +3292,109 @@ mod tests {
             "{err}"
         );
         assert!(output.is_empty());
+    }
+
+    // ── A blog post's ID without --blog ─────────────────────────────
+
+    #[tokio::test]
+    async fn a_blog_post_id_without_the_flag_says_to_pass_it() {
+        use crate::test_support::{
+            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+        };
+        let page = ConfluenceContentType::Page;
+        let hint = blog_post_hint("777", "`--blog`");
+        let adf = ValidatedAdfDocument::empty();
+
+        // Listed: the comment listings answer 400.
+        for kind in [
+            CommentKindFilter::All,
+            CommentKindFilter::Footer,
+            CommentKindFilter::Inline,
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_blog_post_read_as_page(&server, "777").await;
+            let api = mock_api(&server);
+            let err = run_list_comments(&api, page, "777", kind, 0, &OutputFormat::Table)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), hint);
+            assert_blog_post_probed(&server, "777").await;
+        }
+
+        // Added: the new comment's container is not found.
+        let server = wiremock::MockServer::start().await;
+        mount_blog_post_read_as_page(&server, "777").await;
+        let api = mock_api(&server);
+        let mut out = Vec::new();
+        let err = run_add_comment(&api, page, "777", &adf, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), hint);
+        assert!(out.is_empty());
+        assert_blog_post_probed(&server, "777").await;
+
+        // Added inline: the read that finds the anchor is not found.
+        let server = wiremock::MockServer::start().await;
+        mount_blog_post_read_as_page(&server, "777").await;
+        let api = mock_api(&server);
+        let err = run_add_inline(&api, page, "777", &adf, "text", None, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), hint);
+        assert!(out.is_empty());
+        assert_blog_post_probed(&server, "777").await;
+    }
+
+    #[tokio::test]
+    async fn run_add_inline_anchors_the_comment_and_posts_it() {
+        let server = wiremock::MockServer::start().await;
+        let adf = r#"{"version":1,"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"a phrase and a phrase"}]}]}"#;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345",
+                    "title": "T",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "body": {"atlas_doc_format": {"value": adf}}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "300"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut output = Vec::new();
+        run_add_inline(
+            &mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &ValidatedAdfDocument::empty(),
+            "phrase",
+            Some(2),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added inline comment 300 to page 12345, anchored to \"phrase\" (occurrence 2 of 2).\n"
+        );
     }
 }

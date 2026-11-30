@@ -318,7 +318,7 @@ pub(crate) fn is_site_unavailable_page(body: &str) -> bool {
 /// address, rather than that the item the request named does not exist:
 /// Atlassian Cloud's page for an unknown site, another web page, or the REST
 /// layer's answer for a path nothing serves.
-fn is_no_api_page(body: &str) -> bool {
+pub(crate) fn is_no_api_page(body: &str) -> bool {
     is_site_unavailable_page(body) || is_html(body) || body.contains("null for uri:")
 }
 

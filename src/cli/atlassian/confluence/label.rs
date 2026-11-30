@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
 
-use crate::atlassian::confluence_api::{label_names, ConfluenceApi};
+use crate::atlassian::confluence_api::{label_names, ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
@@ -79,7 +79,14 @@ async fn run_list(
     id: &str,
     output: &OutputFormat,
 ) -> Result<()> {
-    let labels = api.get_labels_of(content_type, id).await?;
+    let labels = api
+        .hint_blog_post(
+            api.get_labels_of(content_type, id).await,
+            content_type,
+            id,
+            BLOG_FLAG_CLI,
+        )
+        .await?;
     display_labels(&labels, output)
 }
 
@@ -939,5 +946,24 @@ mod tests {
         .execute()
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_of_a_blog_post_id_without_the_flag_says_to_pass_it() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
+        let err = run_list(
+            &label_api(&server),
+            ConfluenceContentType::Page,
+            "777",
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            crate::test_support::blog_post_hint("777", "`--blog`")
+        );
+        crate::test_support::assert_blog_post_probed(&server, "777").await;
     }
 }
