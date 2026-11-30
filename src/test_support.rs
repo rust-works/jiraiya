@@ -707,6 +707,25 @@ pub(crate) mod timestamp_forms {
     }
 }
 
+/// Jira's answer to a worklog add (`201`) or update (`200`): the worklog,
+/// restricted to `visibility` (Jira's `visibility` object) when given.
+pub(crate) fn worklog_reply(
+    status: u16,
+    visibility: Option<serde_json::Value>,
+) -> wiremock::ResponseTemplate {
+    let mut worklog = serde_json::json!({
+        "id": "10010",
+        "author": {"displayName": "Alice"},
+        "timeSpent": "2h",
+        "timeSpentSeconds": 7200,
+        "started": "2026-04-16T09:00:00.000+0000"
+    });
+    if let Some(visibility) = visibility {
+        worklog["visibility"] = visibility;
+    }
+    wiremock::ResponseTemplate::new(status).set_body_json(worklog)
+}
+
 #[cfg(test)]
 mod capture_writer_tests {
     use super::*;
