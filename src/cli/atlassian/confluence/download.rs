@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 
 use crate::atlassian::api::AtlassianApi;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{
     ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
 };
@@ -180,6 +180,10 @@ pub struct DownloadParams {
     pub id: Option<String>,
     /// The ID is a blog post's, downloaded on its own.
     pub blog: bool,
+    /// How the caller says the ID is a blog post's, named when a page
+    /// download is given a blog post's ID: [`BLOG_FLAG_CLI`] or
+    /// [`crate::atlassian::confluence_api::BLOG_FLAG_MCP`].
+    pub blog_flag: &'static str,
     /// Space key — download all top-level pages in the space.
     pub space: Option<String>,
     /// Target directory for downloaded files.
@@ -208,6 +212,7 @@ impl DownloadParams {
         Self {
             id: cmd.id,
             blog: cmd.blog,
+            blog_flag: BLOG_FLAG_CLI,
             space: cmd.space,
             output_dir: cmd.output_dir,
             format: cmd.format,
@@ -277,7 +282,15 @@ pub async fn run_download(
         params.space.as_deref(),
         params.blog,
     )
-    .await?;
+    .await;
+    let roots = match params.id.as_deref() {
+        Some(id) => {
+            let content_type = ConfluenceContentType::from_blog_flag(params.blog);
+            api.hint_blog_post(roots, content_type, id, params.blog_flag)
+                .await?
+        }
+        None => roots?,
+    };
     if roots.is_empty() {
         eprintln!("No pages to download.");
         return Ok(BTreeMap::new());
@@ -1918,6 +1931,7 @@ mod tests {
         DownloadParams {
             id: Some("12345".to_string()),
             blog: false,
+            blog_flag: BLOG_FLAG_CLI,
             space: None,
             output_dir: output_dir.to_path_buf(),
             format: ContentFormat::Jfm,
@@ -3330,5 +3344,37 @@ mod tests {
     #[test]
     fn a_server_id_cannot_leave_the_output_directory() {
         assert_eq!(directory_name("../../x", "A/../B"), "______x-a-b");
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_id_without_the_flag_names_the_callers_flag() {
+        for flag in [
+            BLOG_FLAG_CLI,
+            crate::atlassian::confluence_api::BLOG_FLAG_MCP,
+        ] {
+            let server = wiremock::MockServer::start().await;
+            crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
+            let api = build_arc_api(&server);
+            let temp = tempfile::tempdir().unwrap();
+            let params = DownloadParams {
+                id: Some("777".to_string()),
+                blog_flag: flag,
+                ..base_params(temp.path(), server.uri())
+            };
+            let err = run_download(&api, &params).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                crate::test_support::blog_post_hint("777", flag)
+            );
+            // The page, then each other container that could have the ID,
+            // then the blog post.
+            let requests = requested(&server).await;
+            assert_eq!(
+                requests.first().map(String::as_str),
+                Some("/wiki/api/v2/pages/777")
+            );
+            assert_eq!(requests.last().map(String::as_str), Some(BLOG_PATH));
+            assert!(!temp.path().join("manifest.json").exists());
+        }
     }
 }

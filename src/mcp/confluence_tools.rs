@@ -1434,7 +1434,14 @@ pub async fn fetch_compare_yaml(
         budget: params.budget.unwrap_or(DEFAULT_OUTPUT_BUDGET),
         output: OutputFormat::Yaml,
     };
-    let out = run_compare(api, instance_url, &cmd).await?;
+    let out = api
+        .hint_blog_post(
+            run_compare(api, instance_url, &cmd).await,
+            ConfluenceContentType::from_blog_flag(cmd.blog),
+            &cmd.id,
+            BLOG_FLAG_MCP,
+        )
+        .await?;
     to_yaml(&out)
 }
 
@@ -1739,7 +1746,14 @@ pub async fn audit_comments_yaml(
     content_type: ConfluenceContentType,
     id: &str,
 ) -> Result<String> {
-    let drifts = audit_inline_comments(api, content_type, id).await?;
+    let drifts = api
+        .hint_blog_post(
+            audit_inline_comments(api, content_type, id).await,
+            content_type,
+            id,
+            BLOG_FLAG_MCP,
+        )
+        .await?;
     to_yaml(&drifts)
 }
 
@@ -1827,7 +1841,10 @@ pub async fn reanchor_comment_result(
         match_index,
         dry_run,
     )
-    .await?;
+    .await;
+    let outcome = api
+        .hint_blog_post(outcome, content_type, id, BLOG_FLAG_MCP)
+        .await?;
     to_yaml(&outcome)
 }
 
@@ -5152,6 +5169,7 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
     let download_params = DownloadParams {
         id: params.id,
         blog: params.blog,
+        blog_flag: BLOG_FLAG_MCP,
         space: params.space,
         output_dir: output_dir.clone(),
         format,
@@ -14337,6 +14355,44 @@ mod tests {
                     add_inline_comment_result(&api, page, "777", "A comment", "text", None).await
                 }
                 _ => list_labels_yaml(&api, page, "777", 0).await,
+            };
+            assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
+            assert_blog_post_probed(&server, "777").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn compare_audit_and_reanchor_of_a_blog_post_id_without_the_flag_say_to_pass_it() {
+        use crate::test_support::{
+            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+        };
+        let page = ConfluenceContentType::Page;
+        let hint = blog_post_hint("777", "`blog: true`");
+        for tool in ["compare", "audit", "reanchor_dry_run", "reanchor"] {
+            let server = wiremock::MockServer::start().await;
+            mount_blog_post_read_as_page(&server, "777").await;
+            let api = phase2d_mock_api(&server);
+            let result = match tool {
+                "compare" => {
+                    let params = ConfluenceCompareParams {
+                        id: "777".to_string(),
+                        blog: false,
+                        from: None,
+                        to: None,
+                        detail: None,
+                        include: None,
+                        ignore_whitespace: None,
+                        min_change_chars: None,
+                        filter_sections: None,
+                        budget: None,
+                    };
+                    fetch_compare_yaml(&api, &server.uri(), &params).await
+                }
+                "audit" => audit_comments_yaml(&api, page, "777").await,
+                _ => {
+                    let dry_run = tool == "reanchor_dry_run";
+                    reanchor_comment_result(&api, page, "777", "ic1", "text", None, dry_run).await
+                }
             };
             assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
             assert_blog_post_probed(&server, "777").await;
