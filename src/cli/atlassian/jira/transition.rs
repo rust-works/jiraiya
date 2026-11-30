@@ -1073,6 +1073,35 @@ mod tests {
         );
     }
 
+    /// An error that is not Jira's answer to the transition does not say
+    /// that Jira refused it.
+    #[test]
+    fn an_error_other_than_a_refusal_does_not_say_jira_refused() {
+        let comment = comment("note", None);
+        for err in [
+            anyhow::anyhow!("connection reset"),
+            AtlassianError::CredentialsNotFound {
+                missing: Vec::new(),
+                profile: None,
+                nothing_set: true,
+            }
+            .into(),
+        ] {
+            let err = TransitionComment::transition_failed(
+                comment.as_ref(),
+                true,
+                &CommentBefore::Nothing,
+                "PROJ-1",
+                err,
+            );
+            assert!(
+                err.to_string()
+                    .contains("Jira did not confirm it: check PROJ-1's status"),
+                "{err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn run_execute_transition_comment_posted_separately_when_screenless() {
         let server = wiremock::MockServer::start().await;
