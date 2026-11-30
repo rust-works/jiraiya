@@ -223,7 +223,9 @@ No secret material is written, on any code path:
   a fixed list (`Authorization`, `Cookie`, and others) or contains `auth`,
   `token`, `key`, `secret`, `cookie`, `password`, `session`, `signature` or
   `credential` (case-insensitive), or when the client marked its value
-  sensitive, as it does the credentials it sends.
+  sensitive, as it does the credentials it sends. Every other header value
+  gets the URL redaction below for each URL it names, such as a `Location`,
+  `Referer` or `Link`.
 - URL query and fragment parameters whose keys look secret-bearing have their
   **values** replaced with `REDACTED`: keys ending in `token`, `secret`,
   `password`, `passwd`, `signature`, `apikey`, `api_key` or `api-key`; the
@@ -249,7 +251,11 @@ No secret material is written, on any code path:
 - Request and response bodies are recorded only with `JIRAIYA_LOG_BODIES=1`.
   In a JSON body, the value of any key that looks secret-bearing (by the URL
   rules above, or naming an authorization, cookie or credential) is replaced
-  with `REDACTED`, at any depth, and a form body gets the URL redaction above.
+  with `REDACTED`, at any depth, and every other string value gets the URL
+  redaction above for each URL it names. A form body gets the URL redaction
+  above. A body with nothing to redact is recorded as it was sent or
+  received; one with something redacted is re-serialized without its
+  original spacing.
 - In the `JIRAIYA_*` environment snapshot, any variable whose name contains
   `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `PASSWD` is redacted, and other
   values get the URL redaction above.
