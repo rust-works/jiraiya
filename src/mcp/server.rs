@@ -906,6 +906,9 @@ mod tests {
             "jira_bulk_transition_list",
             "jira_bulk_edit",
             "jira_bulk_fields",
+            "jira_bulk_delete",
+            "jira_bulk_watch",
+            "jira_bulk_unwatch",
             "jira_bulk_status",
         ] {
             assert!(server.tool_router.has_route(name), "missing tool: {name}");

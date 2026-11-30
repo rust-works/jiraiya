@@ -1,6 +1,7 @@
 //! MCP tool handlers for Jira bulk operations: `jira_move`,
 //! `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`,
-//! `jira_bulk_fields` and `jira_bulk_status`.
+//! `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`,
+//! `jira_bulk_unwatch` and `jira_bulk_status`.
 //!
 //! Each handler builds a client and delegates to a `*_yaml` helper, which
 //! tests drive against a `wiremock` server. The engine is
@@ -8,7 +9,9 @@
 //! move` and `jiraiya jira bulk`.
 //!
 //! The writes change up to 1,000 issues at once, so like the deleting tools
-//! they refuse to run without `confirm: true`, unless `dry_run` is set.
+//! they refuse to run without `confirm: true`, unless `dry_run` is set. Watch
+//! and unwatch are the exception: they change only the caller's own watch,
+//! send no notification and can be undone, so they take no `confirm`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -26,9 +29,10 @@ use super::error::tool_error;
 use super::server::JiraiyaServer;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    check_move_parent, derive_edit_actions, edit_request_body, ensure_every_issue_grouped,
-    move_request_body, plan_bulk_transition, resolve_issue_selection, resolve_issue_type,
-    transition_request_body, wait_for_bulk_task, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
+    check_move_parent, delete_request_body, derive_edit_actions, describe_keys, edit_request_body,
+    ensure_every_issue_grouped, issue_count, move_request_body, plan_bulk_transition,
+    resolve_issue_selection, resolve_issue_type, transition_request_body, wait_for_bulk_task,
+    watch_request_body, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
 use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
@@ -64,7 +68,7 @@ fn require_confirm(what: &str, confirm: bool, dry_run: bool) -> Result<()> {
 /// The result of a submitted bulk write.
 #[derive(Debug, Serialize)]
 struct SubmittedReport {
-    /// `move`, `transition` or `edit`.
+    /// `move`, `transition`, `edit`, `delete`, `watch` or `unwatch`.
     operation: &'static str,
     /// How many issues the request named.
     issue_count: usize,
@@ -276,10 +280,55 @@ pub struct BulkEditParams {
     pub confirm: bool,
 }
 
+/// Parameters for the `jira_bulk_delete` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BulkDeleteParams {
+    /// Issue keys to delete (at most 1,000). Give `keys` or `jql`, not both.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// JQL query selecting the issues instead of `keys`; it must match 1 to
+    /// 1,000 issues. Preview what it matches with `dry_run: true` first.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// Whether Jira emails a bulk change notification. Defaults to `true`.
+    #[serde(default)]
+    pub send_notification: Option<bool>,
+    /// Wait for the task to finish and include its result.
+    #[serde(default)]
+    pub wait: bool,
+    /// Return how many issues the selection matched and the request that
+    /// would be sent, instead of deleting them.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Must be `true` to delete the issues, permanently (not needed for
+    /// `dry_run`).
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// Parameters for the `jira_bulk_watch` and `jira_bulk_unwatch` tools.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BulkWatchParams {
+    /// Issue keys (at most 1,000). Give `keys` or `jql`, not both.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// JQL query selecting the issues instead of `keys`; it must match 1 to
+    /// 1,000 issues.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// Wait for the task to finish and include its result.
+    #[serde(default)]
+    pub wait: bool,
+    /// Return the request that would be sent instead of sending it.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Parameters for the `jira_bulk_status` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BulkStatusParams {
-    /// The task ID a bulk move, transition or edit returned.
+    /// The task ID a bulk move, transition, edit, delete, watch or unwatch
+    /// returned.
     pub task_id: String,
 }
 
@@ -423,6 +472,75 @@ pub(crate) async fn bulk_edit_yaml(
         wait,
     )
     .await
+}
+
+/// The dry run of a bulk delete: the request, with how many issues the
+/// selection matched, so the caller sees what `confirm: true` would delete.
+#[derive(Debug, Serialize)]
+struct BulkDeleteDryRun {
+    /// Always `true`.
+    dry_run: bool,
+    /// What the call would do, naming up to ten of the issues.
+    outcome: String,
+    /// How many issues the selection matched.
+    issue_count: usize,
+    /// `POST`.
+    method: &'static str,
+    /// The API path.
+    path: &'static str,
+    /// The request body.
+    body: serde_json::Value,
+}
+
+pub(crate) async fn bulk_delete_yaml(
+    client: &AtlassianClient,
+    params: &BulkDeleteParams,
+    wait: Wait,
+) -> Result<String> {
+    require_delete_confirm(params.confirm, params.dry_run)?;
+    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+    let body = delete_request_body(&keys, params.send_notification.unwrap_or(true));
+    if params.dry_run {
+        let preview = BulkDeleteDryRun {
+            dry_run: true,
+            outcome: format!(
+                "{} would be deleted permanently: {}.",
+                issue_count(keys.len()),
+                describe_keys(&keys)
+            ),
+            issue_count: keys.len(),
+            method: "POST",
+            path: BulkOperation::Delete.path(),
+            body,
+        };
+        return serde_norway::to_string(&preview)
+            .context("Failed to serialize dry-run preview as YAML");
+    }
+    submit_yaml(client, BulkOperation::Delete, body, keys.len(), false, wait).await
+}
+
+/// Refuses a bulk delete without `confirm: true`, unless it is a dry run.
+fn require_delete_confirm(confirm: bool, dry_run: bool) -> Result<()> {
+    if confirm || dry_run {
+        return Ok(());
+    }
+    bail!(
+        "Refusing to delete issues: a bulk delete is permanent. Pass `dry_run: true` to see how \
+         many issues the selection matches, then `confirm: true` to delete them."
+    )
+}
+
+/// Adds (`Watch`) or removes (`Unwatch`) the caller's watch on the selected
+/// issues.
+pub(crate) async fn bulk_watch_yaml(
+    client: &AtlassianClient,
+    operation: BulkOperation,
+    params: &BulkWatchParams,
+    wait: Wait,
+) -> Result<String> {
+    let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
+    let body = watch_request_body(&keys);
+    submit_yaml(client, operation, body, keys.len(), params.dry_run, wait).await
 }
 
 pub(crate) async fn bulk_fields_yaml(
@@ -617,10 +735,113 @@ impl JiraiyaServer {
         ok_text(yaml)
     }
 
+    /// Tool: delete many issues at once, permanently.
+    #[tool(
+        description = "Delete many JIRA issues at once, permanently (Jira bulk delete); they \
+                       cannot be restored. Select issues with `keys` or `jql` (1 to 1,000). \
+                       Requires `confirm: true`; first call with `dry_run: true`, which returns \
+                       YAML {dry_run, outcome, issue_count, method, path, body}: how many issues \
+                       the selection matched, naming up to ten, and the request. Returns YAML \
+                       {operation, issue_count, task_id}, plus `progress` and any `failure` \
+                       when `wait: true` (it waits up to 60 s). `send_notification` defaults to \
+                       true. Mirrors `jiraiya jira bulk delete`.",
+        annotations(
+            title = "Bulk-delete Jira issues",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_bulk_delete(
+        &self,
+        Parameters(params): Parameters<BulkDeleteParams>,
+    ) -> Result<CallToolResult, McpError> {
+        require_delete_confirm(params.confirm, params.dry_run).map_err(tool_error)?;
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            bulk_delete_yaml(&client, &params, wait_policy(params.wait)).await
+        })
+        .await
+        .map_err(tool_error)?;
+        ok_text(yaml)
+    }
+
+    /// Tool: watch many issues at once.
+    #[tool(
+        description = "Watch many JIRA issues at once (Jira bulk watch): the caller becomes a \
+                       watcher of each. Select issues with `keys` or `jql` (1 to 1,000). Sends \
+                       no notification and needs no `confirm`; `dry_run: true` returns the \
+                       request instead. Returns YAML {operation, issue_count, task_id}, plus \
+                       `progress` and any `failure` when `wait: true` (it waits up to 60 s). \
+                       Mirrors `jiraiya jira bulk watch`.",
+        annotations(
+            title = "Bulk-watch Jira issues",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_bulk_watch(
+        &self,
+        Parameters(params): Parameters<BulkWatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            bulk_watch_yaml(
+                &client,
+                BulkOperation::Watch,
+                &params,
+                wait_policy(params.wait),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        ok_text(yaml)
+    }
+
+    /// Tool: stop watching many issues at once.
+    #[tool(
+        description = "Stop watching many JIRA issues at once (Jira bulk unwatch): the caller \
+                       is removed as a watcher of each. Select issues with `keys` or `jql` (1 \
+                       to 1,000). Sends no notification and needs no `confirm`; `dry_run: \
+                       true` returns the request instead. Returns YAML {operation, \
+                       issue_count, task_id}, plus `progress` and any `failure` when `wait: \
+                       true` (it waits up to 60 s). Mirrors `jiraiya jira bulk unwatch`.",
+        annotations(
+            title = "Bulk-unwatch Jira issues",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_bulk_unwatch(
+        &self,
+        Parameters(params): Parameters<BulkWatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            bulk_watch_yaml(
+                &client,
+                BulkOperation::Unwatch,
+                &params,
+                wait_policy(params.wait),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        ok_text(yaml)
+    }
+
     /// Tool: show a bulk task's progress or result.
     #[tool(
         description = "Show the progress or result of a JIRA bulk task (from `jira_move`, \
-                       `jira_bulk_transition` or `jira_bulk_edit`): YAML {task_id, status \
+                       `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`, \
+                       `jira_bulk_watch` or `jira_bulk_unwatch`): YAML {task_id, status \
                        (ENQUEUED, RUNNING, COMPLETE, FAILED, CANCELLED, ...), \
                        progress_percent, total_issue_count, processed_issue_ids, \
                        failed_issues, invalid_or_inaccessible_issue_count, created, started, \
@@ -1120,6 +1341,207 @@ mod tests {
         );
     }
 
+    // ── delete, watch and unwatch ──────────────────────────────────────────
+
+    fn delete_params(confirm: bool, dry_run: bool) -> BulkDeleteParams {
+        BulkDeleteParams {
+            keys: keys(&["P-1", "P-2"]),
+            jql: None,
+            send_notification: Some(false),
+            wait: false,
+            dry_run,
+            confirm,
+        }
+    }
+
+    fn watch_params(dry_run: bool, wait: bool) -> BulkWatchParams {
+        BulkWatchParams {
+            keys: keys(&["P-1", "P-2"]),
+            jql: None,
+            wait,
+            dry_run,
+        }
+    }
+
+    /// Fails the test if any bulk delete request is sent.
+    async fn refuse_deletes(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_without_confirm_before_any_request() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = bulk_delete_yaml(&client, &delete_params(false, false), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Refusing to delete issues"), "{err}");
+        assert!(err.contains("`confirm: true`"), "{err}");
+        assert!(err.contains("`dry_run: true`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_counts_the_issues_the_query_matched() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"key": "P-1", "fields": {"summary": "a"}},
+                    {"key": "P-2", "fields": {"summary": "b"}},
+                    {"key": "P-3", "fields": {"summary": "c"}},
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_deletes(&server).await;
+        let client = mock_client(&server.uri());
+        let mut params = delete_params(false, true);
+        params.keys = vec![];
+        params.jql = Some("project = P".to_string());
+        params.send_notification = None;
+        let yaml = bulk_delete_yaml(&client, &params, None).await.unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\n\
+             outcome: '3 issues would be deleted permanently: P-1, P-2, P-3.'\n\
+             issue_count: 3\n\
+             method: POST\n\
+             path: /rest/api/3/bulk/issues/delete\n\
+             body:\n  \
+               selectedIssueIdsOrKeys:\n  - P-1\n  - P-2\n  - P-3\n  \
+               sendBulkNotification: true\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_an_empty_selection_even_when_confirmed() {
+        let server = MockServer::start().await;
+        refuse_deletes(&server).await;
+        let client = mock_client(&server.uri());
+        let mut params = delete_params(true, false);
+        params.keys = keys(&[" ", ""]);
+        let err = bulk_delete_yaml(&client, &params, None).await.unwrap_err();
+        assert!(err.to_string().contains("Name the issues"), "{err}");
+        params.keys = keys(&["P-1"]);
+        params.jql = Some("project = P".to_string());
+        let err = bulk_delete_yaml(&client, &params, None).await.unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_submits_the_keys_and_waits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1", "P-2"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_queue(&server, false).await;
+        let client = mock_client(&server.uri());
+        let mut params = delete_params(true, false);
+        params.wait = true;
+        let yaml = bulk_delete_yaml(&client, &params, FAST).await.unwrap();
+        assert!(
+            yaml.starts_with("operation: delete\nissue_count: 2\ntask_id: '77'\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("status: COMPLETE"), "{yaml}");
+        assert!(!yaml.contains("failure"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn watch_and_unwatch_submit_the_keys() {
+        let server = MockServer::start().await;
+        for op in ["watch", "unwatch"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/rest/api/3/bulk/issues/{op}")))
+                .and(body_json(
+                    serde_json::json!({"selectedIssueIdsOrKeys": ["P-1", "P-2"]}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mount_queue(&server, true).await;
+        let client = mock_client(&server.uri());
+        let yaml = bulk_watch_yaml(
+            &client,
+            BulkOperation::Watch,
+            &watch_params(false, false),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(yaml, "operation: watch\nissue_count: 2\ntask_id: '77'\n");
+        let yaml = bulk_watch_yaml(
+            &client,
+            BulkOperation::Unwatch,
+            &watch_params(false, true),
+            FAST,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.starts_with("operation: unwatch\n"), "{yaml}");
+        assert!(
+            yaml.contains("failure: Bulk task 77 completed, but failed"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_dry_run_returns_the_request() {
+        let client = mock_client("http://127.0.0.1:1");
+        let yaml = bulk_watch_yaml(
+            &client,
+            BulkOperation::Unwatch,
+            &watch_params(true, false),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            yaml,
+            "dry_run: true\nmethod: POST\npath: /rest/api/3/bulk/issues/unwatch\nbody:\n  \
+             selectedIssueIdsOrKeys:\n  - P-1\n  - P-2\n"
+        );
+    }
+
+    #[test]
+    fn delete_watch_and_unwatch_are_annotated() {
+        let server = JiraiyaServer::new();
+        let hints = |name: &str| {
+            let tool = server.tool_router.get(name).unwrap();
+            let a = tool.annotations.clone().unwrap();
+            (
+                a.read_only_hint,
+                a.destructive_hint,
+                a.idempotent_hint,
+                a.open_world_hint,
+            )
+        };
+        let (f, t) = (Some(false), Some(true));
+        assert_eq!(hints("jira_bulk_delete"), (f, t, f, t));
+        assert_eq!(hints("jira_bulk_watch"), (f, f, t, t));
+        assert_eq!(hints("jira_bulk_unwatch"), (f, t, t, t));
+    }
+
     #[test]
     fn wait_policy_maps_the_flag() {
         assert_eq!(wait_policy(false), None);
@@ -1164,6 +1586,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("Refusing to edit"), "{err:?}");
+        let err = server
+            .jira_bulk_delete(Parameters(delete_params(false, false)))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Refusing to delete"), "{err:?}");
     }
 
     #[tokio::test]
@@ -1238,6 +1665,18 @@ mod tests {
             .jira_bulk_status(Parameters(BulkStatusParams {
                 task_id: "77".to_string(),
             }))
+            .await
+            .unwrap();
+        server
+            .jira_bulk_delete(Parameters(delete_params(false, true)))
+            .await
+            .unwrap();
+        server
+            .jira_bulk_watch(Parameters(watch_params(true, false)))
+            .await
+            .unwrap();
+        server
+            .jira_bulk_unwatch(Parameters(watch_params(true, false)))
             .await
             .unwrap();
     }
