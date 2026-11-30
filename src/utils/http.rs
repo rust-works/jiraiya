@@ -180,7 +180,8 @@ pub(crate) enum AttemptError<'a> {
     /// The request could not be built, so it was not sent: a multipart form
     /// whose file cannot be read, for example.
     Build(&'a anyhow::Error),
-    /// Sending the request, or reading its response, failed.
+    /// reqwest could not make the request (an invalid URL), send it, or read
+    /// its response.
     Send(&'a reqwest::Error),
 }
 
@@ -1407,9 +1408,14 @@ mod tests {
         assert_eq!(requests(&server).await, 1);
     }
 
-    #[test]
-    fn a_send_error_reads_as_reqwest_wrote_it() {
-        let error = reqwest::Client::new().get("not a url").build().unwrap_err();
+    #[tokio::test]
+    async fn a_send_error_reads_as_reqwest_wrote_it() {
+        // A port that was just free, so nothing is listening on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        drop(listener);
+        let error = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        assert!(error.is_connect(), "{error:?}");
         assert_eq!(AttemptError::Send(&error).to_string(), error.to_string());
     }
 }

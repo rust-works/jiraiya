@@ -15,9 +15,10 @@ types:
   values redacted), exit code, duration, any top-level error, and a snapshot
   of the `JIRAIYA_*` environment variables.
 - **`kind: "http"`**: one per outbound request, recorded inside the client's
-  retry loop so retries and transport failures appear too, as does a request
-  that could not be built, such as an upload whose file cannot be read (it was
-  never sent, so it has an error and no status). It holds the
+  retry loop so retries and transport failures appear too. So does a request
+  the client could not build, such as a `jira attachment add` upload whose file
+  cannot be read: it was never sent, so its record has an error and no status,
+  and its elapsed time is the time spent building it. It holds the
   service (`jira` or `confluence`), method, URL (secret-bearing query values
   redacted; see [Redaction](#redaction)), status, elapsed time, any error, and
   `auth_principal`: who the request was sent as, which is the account email
