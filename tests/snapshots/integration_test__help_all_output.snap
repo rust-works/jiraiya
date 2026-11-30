@@ -118,6 +118,7 @@ Commands:
   copy         Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
+  folder       Creates, reads and deletes Confluence folders
   download     Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
   history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
@@ -719,7 +720,7 @@ Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`, as with `--format adf`
       --title <TITLE>    Page title. Overrides frontmatter; required when the input has no `title`, as with `--format adf`
-      --parent <PARENT>  Parent page ID for nesting under an existing page
+      --parent <PARENT>  ID of the page or folder to create the page under (e.g., 12345678)
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent
   -h, --help             Print help (see more with '--help')
 
@@ -780,6 +781,73 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence folder - Creates, reads and deletes Confluence folders
+
+Creates, reads and deletes Confluence folders
+
+Usage: folder <COMMAND>
+
+Commands:
+  create  Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool)
+  get     Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool)
+  delete  Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence folder create - Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool)
+
+Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool)
+
+Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
+
+Options:
+      --space <SPACE>    Space key (e.g., "ENG")
+      --title <TITLE>    Folder title. Must not be blank; no other folder of the space may have it
+      --parent <PARENT>  ID of the page or folder to create the folder under (e.g., 12345678)
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence folder delete - Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
+
+Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
+
+Usage: delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Folder ID (e.g., 12345678)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what the delete would do without doing it. Reads the folder to name it and check its status
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence folder get - Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool)
+
+Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool)
+
+Usage: get [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Folder ID (e.g., 12345678)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -915,7 +983,7 @@ Arguments:
   <ID>  Confluence page ID to move
 
 Options:
-      --target <TARGET>      Target page ID — new parent for `append`, or sibling reference for `before`/`after`
+      --target <TARGET>      Target page or folder ID — new parent for `append`, or sibling reference for `before`/`after`
       --position <POSITION>  Position relative to the target [default: append] [possible values: append, before, after]
       --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions, URL and search scope
   -h, --help                 Print help (see more with '--help')

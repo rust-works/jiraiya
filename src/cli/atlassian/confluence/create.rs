@@ -37,7 +37,7 @@ pub struct CreateCommand {
     #[arg(long)]
     pub title: Option<String>,
 
-    /// Parent page ID for nesting under an existing page.
+    /// ID of the page or folder to create the page under (e.g., 12345678).
     #[arg(long)]
     pub parent: Option<String>,
 

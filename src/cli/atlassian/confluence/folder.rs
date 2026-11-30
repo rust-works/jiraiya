@@ -1,0 +1,599 @@
+//! CLI commands for Confluence folders: create, get and delete.
+//!
+//! A folder holds pages and other folders. Deleting one moves only the folder
+//! to the trash: Confluence moves its pages and folders up to its parent.
+
+use std::io::{self, BufRead, Write};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::{ConfluenceFolder, NewFolder};
+use crate::cli::atlassian::format::{format_columns, OutputFormat};
+use crate::cli::atlassian::helpers::create_client;
+use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
+
+/// Creates, reads and deletes Confluence folders.
+#[derive(Parser)]
+pub struct FolderCommand {
+    /// The folder subcommand to execute.
+    #[command(subcommand)]
+    pub command: FolderSubcommands,
+}
+
+/// Folder subcommands.
+#[derive(Subcommand)]
+pub enum FolderSubcommands {
+    /// Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool).
+    ///
+    /// Without `--parent`, Confluence puts the folder under the space's home
+    /// page. A folder can hold pages (`confluence create --parent`,
+    /// `confluence move --target`) and other folders.
+    Create(CreateFolderCommand),
+    /// Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool).
+    Get(GetFolderCommand),
+    /// Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool).
+    ///
+    /// Only the folder is deleted: Confluence moves its pages and folders up
+    /// to its parent. A folder already in the trash is refused, as jiraiya
+    /// does not purge folders.
+    Delete(DeleteFolderCommand),
+}
+
+impl FolderCommand {
+    /// Executes the folder command.
+    pub async fn execute(self) -> Result<()> {
+        let (client, instance_url) = create_client()?;
+        let api = ConfluenceApi::new(client);
+        let mut reader = io::BufReader::new(io::stdin());
+        let mut writer = io::stdout();
+        match self.command {
+            FolderSubcommands::Create(cmd) => cmd.run(&api, &mut writer).await,
+            FolderSubcommands::Get(cmd) => cmd.run(&api, &mut writer).await,
+            FolderSubcommands::Delete(cmd) => {
+                cmd.run(&api, &instance_url, &mut reader, &mut writer).await
+            }
+        }
+    }
+}
+
+/// Creates a Confluence folder.
+#[derive(Parser)]
+pub struct CreateFolderCommand {
+    /// Space key (e.g., "ENG").
+    #[arg(long)]
+    pub space: String,
+
+    /// Folder title. Must not be blank; no other folder of the space may
+    /// have it.
+    #[arg(long)]
+    pub title: String,
+
+    /// ID of the page or folder to create the folder under (e.g., 12345678).
+    #[arg(long)]
+    pub parent: Option<String>,
+
+    /// Shows what would be sent without creating. Makes the create's checks:
+    /// reads the space and the parent.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl CreateFolderCommand {
+    /// Creates the folder, or with `--dry-run` shows the request.
+    async fn run(self, api: &ConfluenceApi, writer: &mut (dyn Write + Send)) -> Result<()> {
+        let new = api
+            .check_new_folder(&self.space, &self.title, self.parent.as_deref())
+            .await?;
+        if self.dry_run {
+            return write_create_dry_run(&new, writer);
+        }
+        let folder = api.create_folder(&new).await?;
+        writeln!(writer, "{}", folder.id)?;
+        Ok(())
+    }
+}
+
+/// Writes what a folder create would send.
+fn write_create_dry_run(new: &NewFolder, writer: &mut (dyn Write + Send)) -> Result<()> {
+    writeln!(writer, "Dry run — would create folder:")?;
+    writeln!(
+        writer,
+        "  Space:      {} (ID {})",
+        new.space_key, new.space_id
+    )?;
+    writeln!(writer, "  Title:      {}", new.title)?;
+    match &new.parent_id {
+        Some(parent) => writeln!(writer, "  Parent ID:  {parent}")?,
+        None => writeln!(writer, "  Parent:     the space's home page")?,
+    }
+    writeln!(writer, "\nPOST {}", NewFolder::PATH)?;
+    writeln!(writer, "{}", serde_json::to_string_pretty(&new.body())?)?;
+    Ok(())
+}
+
+/// Shows a Confluence folder.
+#[derive(Parser)]
+pub struct GetFolderCommand {
+    /// Folder ID (e.g., 12345678).
+    pub id: String,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl GetFolderCommand {
+    /// Reads the folder and writes it in the chosen format.
+    async fn run(self, api: &ConfluenceApi, writer: &mut (dyn Write + Send)) -> Result<()> {
+        let folder = api.get_folder(&self.id).await?;
+        if write_output(&folder, &self.output, writer)? {
+            return Ok(());
+        }
+        write!(writer, "{}", folder_table(&folder))?;
+        Ok(())
+    }
+}
+
+/// A folder as a two-column table of its fields.
+fn folder_table(folder: &ConfluenceFolder) -> String {
+    let space = match &folder.space_key {
+        Some(key) => format!("{key} (ID {})", folder.space_id),
+        None => folder.space_id.clone(),
+    };
+    let ancestors = if folder.ancestors.is_empty() {
+        "-".to_string()
+    } else {
+        folder
+            .ancestors
+            .iter()
+            .map(|a| format!("{} {}", a.content_type, a.id))
+            .collect::<Vec<_>>()
+            .join(" > ")
+    };
+    let rows = [
+        ("ID", folder.id.clone()),
+        ("TITLE", folder.title.clone()),
+        ("STATUS", folder.status.clone()),
+        ("SPACE", space),
+        ("PARENT", folder.parent().unwrap_or_else(|| "-".to_string())),
+        ("ANCESTORS", ancestors),
+        ("URL", folder.url.clone().unwrap_or_else(|| "-".to_string())),
+    ];
+    let rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|(field, value)| vec![field.to_string(), value])
+        .collect();
+    format_columns(&["FIELD", "VALUE"], &rows)
+}
+
+/// Moves a Confluence folder to the trash.
+#[derive(Parser)]
+pub struct DeleteFolderCommand {
+    /// Folder ID (e.g., 12345678).
+    pub id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Prints what the delete would do without doing it. Reads the folder to
+    /// name it and check its status.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl DeleteFolderCommand {
+    /// Asks first (unless `--force`), then moves the folder to the trash.
+    async fn run(
+        self,
+        api: &ConfluenceApi,
+        instance_url: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let id = &self.id;
+        if !self.force || self.dry_run {
+            let folder = api.plan_folder_delete(id).await.map_err(|e| {
+                if self.dry_run {
+                    e.context(format!("Deleting folder {id} would be refused"))
+                } else {
+                    e
+                }
+            })?;
+            let title = &folder.title;
+            let to = folder.children_destination();
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &format!(
+                        "Move folder {id} ({title}) to the trash? Its pages and folders are not \
+                         deleted: they move up to {to}. [y/N] "
+                    ),
+                    dry_run_message: &format!(
+                        "Would move folder {id} ({title}) to the trash. Its pages and folders \
+                         would move up to {to}, not be deleted."
+                    ),
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            if outcome != GuardOutcome::Proceed {
+                return Ok(());
+            }
+        }
+
+        // The folder is read again just before the delete, so one trashed
+        // while the question waited is not sent a second delete.
+        let folder = api.delete_folder(id).await?;
+        writeln!(
+            writer,
+            "Moved folder {id} ({}) to the trash on {instance_url}. Its pages and folders moved \
+             up to {}.",
+            folder.title,
+            folder.children_destination()
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::atlassian::client::AtlassianClient;
+    use crate::atlassian::confluence_types::FolderAncestor;
+    use crate::test_support::{folder_json, mount_folder, mount_folder_space, mount_parent};
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn api(server: &MockServer) -> ConfluenceApi {
+        ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap())
+    }
+
+    fn create_command(parent: Option<&str>, dry_run: bool) -> CreateFolderCommand {
+        CreateFolderCommand {
+            space: "ENG".to_string(),
+            title: "Plans".to_string(),
+            parent: parent.map(String::from),
+            dry_run,
+        }
+    }
+
+    /// The `POST`s the server received.
+    async fn posts(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn create_prints_the_new_folders_id() {
+        let server = MockServer::start().await;
+        mount_folder_space(&server).await;
+        mount_parent(&server, "100", "current", 98765, "ENG").await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/api/v2/folders"))
+            .and(body_json(
+                serde_json::json!({"spaceId": "98765", "title": "Plans", "parentId": "100"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(folder_json("555", "current")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut out = Vec::new();
+        create_command(Some("100"), false)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "555\n");
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_shows_the_request_and_sends_nothing() {
+        for (parent, expected) in [
+            (Some("100"), "  Parent ID:  100\n"),
+            (None, "  Parent:     the space's home page\n"),
+        ] {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            mount_parent(&server, "100", "current", 98765, "ENG").await;
+
+            let mut out = Vec::new();
+            create_command(parent, true)
+                .run(&api(&server), &mut out)
+                .await
+                .unwrap();
+
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("Dry run — would create folder:\n"), "{out}");
+            assert!(out.contains("  Space:      ENG (ID 98765)\n"), "{out}");
+            assert!(out.contains("  Title:      Plans\n"), "{out}");
+            assert!(out.contains(expected), "{out}");
+            assert!(out.contains("POST /wiki/api/v2/folders\n"), "{out}");
+            assert!(out.contains("\"spaceId\": \"98765\""), "{out}");
+            assert_eq!(posts(&server).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_fails_where_the_create_would() {
+        let server = MockServer::start().await;
+        mount_folder_space(&server).await;
+        mount_parent(&server, "100", "trashed", 98765, "ENG").await;
+
+        let mut out = Vec::new();
+        let err = create_command(Some("100"), true)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("is trashed"), "{err}");
+        assert!(out.is_empty());
+    }
+
+    fn get_command(output: OutputFormat) -> GetFolderCommand {
+        GetFolderCommand {
+            id: "555".to_string(),
+            output,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_writes_a_table_of_the_folder() {
+        let server = MockServer::start().await;
+        mount_folder(&server, "555", "current").await;
+
+        let mut out = Vec::new();
+        get_command(OutputFormat::Table)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "FIELD      VALUE");
+        assert!(lines.contains(&"ID         555"), "{out}");
+        assert!(lines.contains(&"TITLE      Plans"), "{out}");
+        assert!(lines.contains(&"STATUS     current"), "{out}");
+        assert!(lines.contains(&"SPACE      ENG (ID 98765)"), "{out}");
+        assert!(lines.contains(&"PARENT     page 100"), "{out}");
+        assert!(lines.contains(&"ANCESTORS  page 100"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "URL        {}/wiki/spaces/ENG/folder/555",
+                server.uri()
+            )),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_writes_yaml() {
+        let server = MockServer::start().await;
+        mount_folder(&server, "555", "current").await;
+
+        let mut out = Vec::new();
+        get_command(OutputFormat::Yaml)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("id: '555'"), "{out}");
+        assert!(out.contains("space_key: ENG"), "{out}");
+        assert!(
+            out.contains("ancestors:\n- id: '100'\n  type: page"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_folder_table_marks_what_is_missing() {
+        let folder = ConfluenceFolder {
+            id: "555".to_string(),
+            title: "Plans".to_string(),
+            status: "trashed".to_string(),
+            space_key: None,
+            space_id: "98765".to_string(),
+            parent_id: None,
+            parent_type: None,
+            ancestors: Vec::new(),
+            url: None,
+        };
+        let table = folder_table(&folder);
+        assert!(table.contains("SPACE      98765\n"), "{table}");
+        assert!(table.contains("PARENT     -\n"), "{table}");
+        assert!(table.contains("ANCESTORS  -\n"), "{table}");
+        assert!(table.contains("URL        -\n"), "{table}");
+
+        let nested = ConfluenceFolder {
+            parent_id: Some("200".to_string()),
+            ancestors: vec![
+                FolderAncestor {
+                    id: "100".to_string(),
+                    content_type: "page".to_string(),
+                },
+                FolderAncestor {
+                    id: "200".to_string(),
+                    content_type: "folder".to_string(),
+                },
+            ],
+            ..folder
+        };
+        let table = folder_table(&nested);
+        assert!(table.contains("PARENT     200\n"), "{table}");
+        assert!(
+            table.contains("ANCESTORS  page 100 > folder 200\n"),
+            "{table}"
+        );
+        assert_eq!(nested.children_destination(), "200");
+    }
+
+    fn delete_command(force: bool, dry_run: bool) -> DeleteFolderCommand {
+        DeleteFolderCommand {
+            id: "555".to_string(),
+            force,
+            dry_run,
+        }
+    }
+
+    /// Runs `command` against a site holding folder 555 in `status`, with
+    /// `input` on standard input; returns its result, its output and the
+    /// number of deletes sent.
+    async fn run_delete(
+        command: DeleteFolderCommand,
+        status: &str,
+        input: &[u8],
+    ) -> (Result<()>, String, usize) {
+        let server = MockServer::start().await;
+        mount_folder(&server, "555", status).await;
+        Mock::given(method("DELETE"))
+            .and(path("/wiki/api/v2/folders/555"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::new();
+        let result = command
+            .run(
+                &api(&server),
+                "https://example.atlassian.net",
+                &mut reader,
+                &mut out,
+            )
+            .await;
+        let deletes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .count();
+        (result, String::from_utf8(out).unwrap(), deletes)
+    }
+
+    #[tokio::test]
+    async fn delete_asks_says_where_the_children_go_and_trashes_on_yes() {
+        let (result, out, deletes) =
+            run_delete(delete_command(false, false), "current", b"y\n").await;
+
+        result.unwrap();
+        assert!(
+            out.contains(
+                "Move folder 555 (Plans) to the trash? Its pages and folders are not deleted: \
+                 they move up to page 100. [y/N] "
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Moved folder 555 (Plans) to the trash on https://example.atlassian.net. Its \
+                 pages and folders moved up to page 100."
+            ),
+            "{out}"
+        );
+        assert_eq!(deletes, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_answered_no_deletes_nothing() {
+        let (result, out, deletes) =
+            run_delete(delete_command(false, false), "current", b"n\n").await;
+
+        result.unwrap();
+        assert!(!out.contains("Moved folder"), "{out}");
+        assert_eq!(deletes, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_with_force_does_not_ask() {
+        let (result, out, deletes) = run_delete(delete_command(true, false), "current", b"").await;
+
+        result.unwrap();
+        assert!(!out.contains("[y/N]"), "{out}");
+        assert!(out.starts_with("Moved folder 555 (Plans)"), "{out}");
+        assert_eq!(deletes, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_says_what_it_would_do() {
+        for force in [false, true] {
+            let (result, out, deletes) =
+                run_delete(delete_command(force, true), "current", b"").await;
+
+            result.unwrap();
+            assert!(
+                out.contains(
+                    "Would move folder 555 (Plans) to the trash. Its pages and folders would \
+                     move up to page 100, not be deleted."
+                ),
+                "{out}"
+            );
+            assert_eq!(deletes, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_of_a_trashed_folder_is_refused_and_its_dry_run_says_so() {
+        for (dry_run, force) in [(true, false), (false, false), (false, true)] {
+            let (result, _, deletes) =
+                run_delete(delete_command(force, dry_run), "trashed", b"y\n").await;
+
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("already in the trash"), "{err}");
+            assert_eq!(
+                err.contains("Deleting folder 555 would be refused"),
+                dry_run,
+                "{err}"
+            );
+            assert_eq!(deletes, 0);
+        }
+    }
+
+    #[test]
+    fn folder_subcommands_parse() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            folder: FolderSubcommands,
+        }
+
+        let create = Cli::try_parse_from([
+            "x",
+            "create",
+            "--space",
+            "ENG",
+            "--title",
+            "Plans",
+            "--parent",
+            "100",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            create.folder,
+            FolderSubcommands::Create(CreateFolderCommand { dry_run: true, .. })
+        ));
+        let get = Cli::try_parse_from(["x", "get", "555", "-o", "json"]).unwrap();
+        assert!(matches!(get.folder, FolderSubcommands::Get(_)));
+        let delete = Cli::try_parse_from(["x", "delete", "555", "--force"]).unwrap();
+        assert!(matches!(
+            delete.folder,
+            FolderSubcommands::Delete(DeleteFolderCommand { force: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["x", "create", "--space", "ENG"]).is_err());
+    }
+}

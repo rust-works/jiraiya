@@ -10,6 +10,7 @@ pub(crate) mod create;
 pub(crate) mod delete;
 pub(crate) mod download;
 pub(crate) mod edit;
+pub(crate) mod folder;
 pub(crate) mod group;
 pub(crate) mod history;
 pub(crate) mod label;
@@ -81,6 +82,8 @@ pub enum ConfluenceSubcommands {
     Label(label::LabelCommand),
     /// Manages attachments on Confluence pages.
     Attachment(attachment::AttachmentCommand),
+    /// Creates, reads and deletes Confluence folders.
+    Folder(folder::FolderCommand),
     /// Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool).
     Download(download::DownloadCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).
@@ -123,6 +126,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Restore(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Move(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Copy(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Folder(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,
             ConfluenceSubcommands::History(cmd) => cmd.execute().await,

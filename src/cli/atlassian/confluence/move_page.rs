@@ -46,7 +46,8 @@ pub struct MoveCommand {
     /// Confluence page ID to move.
     pub id: String,
 
-    /// Target page ID — new parent for `append`, or sibling reference for `before`/`after`.
+    /// Target page or folder ID — new parent for `append`, or sibling reference for
+    /// `before`/`after`.
     #[arg(long)]
     pub target: String,
 
