@@ -28,6 +28,8 @@ pub enum ServerDcGap {
     RichText,
     /// Only Jira Cloud serves the endpoint.
     CloudOnly,
+    /// The endpoint is served, but only Jira Cloud lets it change the field.
+    CloudOnlyField,
     /// Server/Data Center serve the endpoint but answer in another shape.
     ResponseShape,
     /// Users are named by Cloud account ID, which Server/Data Center do not
@@ -44,6 +46,9 @@ impl ServerDcGap {
                  markup instead"
             }
             Self::CloudOnly => "it uses an endpoint that only Jira Cloud serves",
+            Self::CloudOnlyField => {
+                "it changes a field that only Jira Cloud lets an issue edit set"
+            }
             Self::ResponseShape => {
                 "Server and Data Center answer it in a shape jiraiya does not read yet"
             }
@@ -257,6 +262,10 @@ mod tests {
             (ServerDcGap::RichText, "rich text as ADF"),
             (ServerDcGap::CloudOnly, "only Jira Cloud serves"),
             (
+                ServerDcGap::CloudOnlyField,
+                "only Jira Cloud lets an issue edit set",
+            ),
+            (
                 ServerDcGap::ResponseShape,
                 "in a shape jiraiya does not read",
             ),
@@ -343,18 +352,6 @@ mod tests {
         routes!(
             s,
             |c| c.modify_issue_labels("PROJ-1", &["a".to_string()], &[]),
-            "PUT",
-            "issue/PROJ-1"
-        );
-        routes!(
-            s,
-            |c| c.set_issue_parent("PROJ-1", "PROJ-2"),
-            "PUT",
-            "issue/PROJ-1"
-        );
-        routes!(
-            s,
-            |c| c.remove_issue_parent("PROJ-1"),
             "PUT",
             "issue/PROJ-1"
         );
@@ -566,6 +563,48 @@ mod tests {
         );
     }
 
+    /// Server and Data Center answer a worklog write with its comment as wiki
+    /// markup, which is left out rather than reported as unreadable ADF.
+    #[tokio::test]
+    async fn a_worklog_written_with_a_pat_reports_no_wiki_comment() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let s = MockServer::start().await;
+        let entry = serde_json::json!({
+            "id": "20",
+            "timeSpent": "1h",
+            "timeSpentSeconds": 3600,
+            "started": "2026-11-29T09:00:00.000+0000",
+            "comment": "did *stuff*"
+        });
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/worklog"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&entry))
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/worklog/20"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&entry))
+            .mount(&s)
+            .await;
+        let client = pat(&s);
+        let options = WorklogWriteOptions::default();
+        for worklog in [
+            client
+                .add_worklog("PROJ-1", "1h", None, None, &options)
+                .await
+                .unwrap(),
+            client
+                .update_worklog("PROJ-1", "20", Some("1h"), None, None, &options)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(worklog.id, "20");
+            assert_eq!(worklog.comment, None);
+            assert_eq!(worklog.comment_unrendered, None);
+        }
+    }
+
     #[tokio::test]
     async fn version_delete_keeps_each_deployment_form_on_its_api_version() {
         let s = MockServer::start().await;
@@ -727,6 +766,10 @@ mod tests {
             gap
         );
 
+        let gap = ServerDcGap::CloudOnlyField;
+        refused!(s, |c| c.set_issue_parent("PROJ-1", "PROJ-2"), gap);
+        refused!(s, |c| c.remove_issue_parent("PROJ-1"), gap);
+
         let gap = ServerDcGap::ResponseShape;
         refused!(s, |c| c.get_project_issue_types("PROJ"), gap);
         refused!(s, |c| c.get_project_create_meta("PROJ", "Task"), gap);
@@ -815,17 +858,23 @@ mod tests {
                         .unwrap(),
                     "issue/PROJ-1/remotelink/30",
                 ),
-                (
-                    link_parent_yaml(&client, Some("PROJ-2"), "PROJ-1", false, true)
-                        .await
-                        .unwrap(),
-                    "issue/PROJ-1",
-                ),
             ];
             for (yaml, path) in previews {
                 assert!(yaml.contains(&format!("{api}{path}\n")), "{yaml}");
             }
         }
+        // Server and Data Center do not let an issue edit set the parent.
+        let yaml = link_parent_yaml(&cloud(&s), Some("PROJ-2"), "PROJ-1", false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("path: /rest/api/3/issue/PROJ-1\n"), "{yaml}");
+        let err = link_parent_yaml(&pat(&s), Some("PROJ-2"), "PROJ-1", false, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
+            Some(ServerDcGap::CloudOnlyField)
+        );
         assert!(sent(&s).await.is_empty());
     }
 

@@ -29,6 +29,7 @@ use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::{board_types, AtlassianClient};
 use crate::atlassian::error::with_subtask_delete_hint;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
@@ -1611,6 +1612,7 @@ pub(crate) async fn link_parent_yaml(
         }
         (parent, _) => parent,
     };
+    client.require_jira_cloud("Setting a Jira issue's parent", ServerDcGap::CloudOnlyField)?;
     if dry_run {
         let value = parent.map_or(
             serde_json::Value::Null,

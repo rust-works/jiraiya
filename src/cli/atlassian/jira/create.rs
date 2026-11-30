@@ -13,6 +13,7 @@ use crate::atlassian::create::{
     DocumentSite, ResolvedJiraCreate,
 };
 use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     create_client, print_create_dry_run, read_input, FieldPreview,
@@ -239,6 +240,7 @@ where
     let names_site = !params.site.instance.is_empty();
     let client = match (lookup || names_site).then(make_client) {
         Some(Ok(client)) => {
+            client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
             params.site.check(client.instance_url())?;
             Some(client)
         }
@@ -322,6 +324,8 @@ fn unchecked_summary(params: &ResolvedJiraCreate) -> String {
 
 /// Resolves the fields that depend on the site, then creates the issue.
 async fn run_create(client: &AtlassianClient, params: &ResolvedJiraCreate) -> Result<()> {
+    // Refused first, so the reason is the create, not a lookup it needs.
+    client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
     let plan = plan_create_fields(client, params).await?;
     print_warnings(&plan.warnings);
     let result = create_planned_jira_issue(client, params, &plan.fields).await?;
@@ -1762,5 +1766,37 @@ mod tests {
             .dispatch(move || Ok(client))
             .await
             .unwrap();
+    }
+
+    fn pat_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            base_url,
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// With a Server or Data Center token the create is refused as a create,
+    /// before any of the lookups it needs, and a dry run that reaches the
+    /// site is refused the same way.
+    #[tokio::test]
+    async fn a_create_is_refused_first_with_a_pat() {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        let server = wiremock::MockServer::start().await;
+        let mut params = sample_params();
+        params.priority = Some("High".to_string());
+        let what = |err: anyhow::Error| err.downcast_ref::<ServerDcUnsupported>().map(|e| e.what);
+
+        let err = run_create(&pat_client(&server.uri()), &params)
+            .await
+            .unwrap_err();
+        assert_eq!(what(err), Some("Creating a Jira issue"));
+        let err = dry_run(&params, || Ok(pat_client(&server.uri())))
+            .await
+            .unwrap_err();
+        assert_eq!(what(err), Some("Creating a Jira issue"));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
