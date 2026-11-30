@@ -106,7 +106,11 @@ impl ServerHandler for JiraiyaServer {
             "jiraiya-mcp",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_protocol_version(ProtocolVersion::V_2024_11_05)
+        // A preference, not a ceiling: rmcp answers `initialize` with the
+        // version the client asked for when it can, and otherwise with this
+        // one. `LATEST` has no `initialize` handshake, so rmcp falls back to
+        // the newest supported version that has one, rather than the oldest.
+        .with_protocol_version(ProtocolVersion::LATEST)
         .with_instructions(
             "jiraiya MCP server. Provides tools to read, search and write Jira \
              issues and Confluence pages as JFM (JIRA-Flavoured Markdown), \
@@ -167,6 +171,15 @@ mod tests {
         assert!(instructions.contains("Confluence"), "{instructions}");
         assert!(!instructions.contains("git"), "{instructions}");
         assert!(!instructions.contains("commit"), "{instructions}");
+    }
+
+    /// Issue #221: the server pinned 2024-11-05, which rmcp also uses as the
+    /// `initialize` fallback, so a client asking for a newer revision with no
+    /// handshake was answered with the oldest one.
+    #[test]
+    fn server_info_prefers_the_latest_protocol_version() {
+        let info = JiraiyaServer::new().get_info();
+        assert_eq!(info.protocol_version, ProtocolVersion::LATEST);
     }
 
     /// Every tool that deletes, removes or revokes takes a `confirm` boolean
