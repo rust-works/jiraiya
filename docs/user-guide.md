@@ -389,7 +389,8 @@ jiraiya jira filter share default --set private                     # or authent
   `view` and `edit` for each (the table marks a share that lets edit). `--edit` lists
   the shares that let edit, `share add --edit` adds a share that lets edit,
   and `share remove --edit` deletes that share, so the target can no longer
-  see the filter either: share with them again to let them see it. `--user`
+  see the filter either: share with them again to let them see it. Likewise
+  `share remove` of a share that lets edit takes the edit with it. `--user`
   takes a user name, which is looked up for the key Jira needs; `--group-id`
   is refused (groups have only names there). `create` and `update` cannot set
   shares or editors there: Jira sets them one at a time.

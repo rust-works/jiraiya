@@ -396,8 +396,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Remove one share permission (`permission_id`, from \
                        `jira_filter_share_list`) from a saved JIRA filter (`filter_id`), or one \
-                       edit permission with `edit: true` (on Server/Data Center that removes \
-                       the target's whole share, view included). Only the owner can. Pass `confirm: true` to authorise — without it the tool \
+                       edit permission with `edit: true`. On Server/Data Center a share holds \
+                       both, so removing an edit permission removes the target's view too, and \
+                       removing a share that lets edit takes the edit with it. Only the owner \
+                       can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
                        YAML `{status: ok, shared_with (or editable_by), removed}`. Mirrors \

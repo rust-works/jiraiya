@@ -29,7 +29,7 @@ pub enum ShareSubcommands {
     List(ShareListCommand),
     /// Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool).
     Add(ShareAddCommand),
-    /// Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool).
+    /// Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool).
     Remove(ShareRemoveCommand),
     /// Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool).
     Default(ShareDefaultCommand),
@@ -132,7 +132,7 @@ pub struct ShareAddCommand {
     pub group_id: Option<String>,
 
     /// Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`).
-    #[arg(long, value_name = "ACCOUNT_ID")]
+    #[arg(long, value_name = "USER")]
     pub user: Option<String>,
 
     /// Shares with every logged-in user.

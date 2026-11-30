@@ -8658,7 +8658,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!([{"id": "3", "name": "Major"}])),
             )
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let client = AtlassianClient::with_auth(

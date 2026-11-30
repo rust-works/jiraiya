@@ -2575,7 +2575,7 @@ Usage: share <COMMAND>
 Commands:
   list     Lists who a filter is shared with, or with `--edit` who else can edit it (mirrors the `jira_filter_share_list` MCP tool)
   add      Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
-  remove   Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
+  remove   Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool)
   default  Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool)
   help     Print this message or the help of the given subcommand(s)
 
@@ -2589,22 +2589,22 @@ jiraiya jira filter share add - Shares a filter with a project, project role, gr
 
 Shares a filter with a project, project role, group, user, every logged-in user or everyone, or with `--edit` lets one edit it (mirrors the `jira_filter_share_add` MCP tool)
 
-Usage: add [OPTIONS] <--project <KEY>|--group <NAME>|--group-id <ID>|--user <ACCOUNT_ID>|--authenticated|--global> <FILTER_ID>
+Usage: add [OPTIONS] <--project <KEY>|--group <NAME>|--group-id <ID>|--user <USER>|--authenticated|--global> <FILTER_ID>
 
 Arguments:
   <FILTER_ID>  Filter ID (from `filter list`)
 
 Options:
-      --project <KEY>      Shares with this project (key or ID), or with one role in it with `--role`
-      --role <ROLE>        Shares with this role (name or ID) of `--project` instead of the whole project
-      --group <NAME>       Shares with this group, by name
-      --group-id <ID>      Shares with this group, by ID
-      --user <ACCOUNT_ID>  Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`)
-      --authenticated      Shares with every logged-in user
-      --global             Shares with everyone, including anonymous users (most sites refuse it)
-      --edit               Lets the target edit the filter (and so see it) instead of only see it
-  -o, --output <OUTPUT>    Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl]
-  -h, --help               Print help (see more with '--help')
+      --project <KEY>    Shares with this project (key or ID), or with one role in it with `--role`
+      --role <ROLE>      Shares with this role (name or ID) of `--project` instead of the whole project
+      --group <NAME>     Shares with this group, by name
+      --group-id <ID>    Shares with this group, by ID
+      --user <USER>      Shares with this user (an account ID, or on Server/Data Center a user name, from `jira user search`)
+      --authenticated    Shares with every logged-in user
+      --global           Shares with everyone, including anonymous users (most sites refuse it)
+      --edit             Lets the target edit the filter (and so see it) instead of only see it
+  -o, --output <OUTPUT>  Output format of the filter's share (or edit) permissions afterwards [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -2640,9 +2640,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter share remove - Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
+jiraiya jira filter share remove - Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool)
 
-Removes one of a filter's share or edit permissions (mirrors the `jira_filter_share_remove` MCP tool)
+Removes one of a filter's share or edit permissions; on Server/Data Center a share that lets edit takes the edit with it (mirrors the `jira_filter_share_remove` MCP tool)
 
 Usage: remove [OPTIONS] <FILTER_ID> <PERMISSION_ID>
 
