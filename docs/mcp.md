@@ -159,10 +159,11 @@ corresponding CLI subcommand's `--help` names its tool, following
 
 `jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
 an ID) lists the boards relevant to the project, which Jira decides: those whose
-filter references it, including boards located in another project. That call goes
-to Jira each time; calls without a project are served from the cached board list
-([ADR-0024](adrs/adr-0024.md)). `board_type` takes one type or a comma-separated
-list, such as `scrum,kanban`.
+filter references it, including boards located in another project; a project Jira
+cannot find is an error. That call goes to Jira each time; calls without a project
+are served from the cached board list ([ADR-0024](adrs/adr-0024.md)). `board_type`
+takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such as
+`scrum,kanban`; any other type is an error, as it is from Jira.
 
 ### Confluence (52 tools)
 
