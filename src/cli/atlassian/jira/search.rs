@@ -3,8 +3,10 @@
 use anyhow::Result;
 use clap::Parser;
 
+use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::JiraSearchResult;
+use crate::atlassian::convert::adf_to_plain_text;
+use crate::atlassian::jira_types::{JiraIssue, JiraSearchResult};
 use crate::atlassian::query_literal::jql_literal;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
@@ -33,6 +35,18 @@ pub struct SearchCommand {
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
 
+    /// Fields to show for each issue (comma-separated), each a field ID
+    /// (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`).
+    /// The table adds a column per field; JSON and YAML list them under
+    /// `custom_fields`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "count")]
+    pub fields: Vec<String>,
+
+    /// Prints an estimate of how many issues match instead of listing them.
+    /// Jira refuses a query with no restriction here.
+    #[arg(long)]
+    pub count: bool,
+
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
@@ -43,7 +57,10 @@ impl SearchCommand {
     pub async fn execute(self) -> Result<()> {
         let jql = self.build_jql()?;
         let (client, _instance_url) = create_client()?;
-        run_search(&client, &jql, self.limit, &self.output).await
+        if self.count {
+            return run_count(&client, &jql, &self.output).await;
+        }
+        run_search(&client, &jql, self.limit, &self.fields, &self.output).await
     }
 
     /// Builds a JQL query from the provided flags, or returns the raw `--jql` value.
@@ -108,67 +125,230 @@ async fn run_search(
     client: &AtlassianClient,
     jql: &str,
     limit: u32,
+    fields: &[String],
     output: &OutputFormat,
 ) -> Result<()> {
-    let result = client.search_issues(jql, limit).await?;
+    let fields = resolve_selected_fields(client, fields).await?;
+    let result = client
+        .search_issues(jql, limit, &selected_ids(&fields))
+        .await?;
     if output_as(&result, output)? {
         return Ok(());
     }
-    print_search_results(&result);
+    print_issue_table(&result, &fields);
     Ok(())
 }
 
-/// Prints search results: empty message, table, or table with pagination note.
-fn print_search_results(result: &JiraSearchResult) {
+/// Counts the issues a query matches and displays the estimate.
+async fn run_count(client: &AtlassianClient, jql: &str, output: &OutputFormat) -> Result<()> {
+    let count = client.count_issues(jql).await?;
+    if output_as(&count, output)? {
+        return Ok(());
+    }
+    println!("{}", count.count);
+    Ok(())
+}
+
+/// A field picked with `--fields`: its ID, and the entry it was given as,
+/// which heads its table column when no result names the field.
+pub(crate) struct SelectedField {
+    /// Field ID (e.g. `duedate`, `customfield_10016`).
+    pub(crate) id: String,
+    /// The `--fields` entry it was resolved from (e.g. `Story Points`).
+    pub(crate) entry: String,
+}
+
+/// Resolves `--fields` entries (IDs or names) to field IDs; see
+/// [`AtlassianClient::resolve_field_ids`].
+pub(crate) async fn resolve_selected_fields(
+    client: &AtlassianClient,
+    entries: &[String],
+) -> Result<Vec<SelectedField>> {
+    let entries: Vec<String> = entries
+        .iter()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let ids = client.resolve_field_ids(&entries).await?;
+    // One ID per entry, in order; should that ever change, fall back to IDs.
+    let entries = if entries.len() == ids.len() {
+        entries
+    } else {
+        ids.clone()
+    };
+    Ok(ids
+        .into_iter()
+        .zip(entries)
+        .map(|(id, entry)| SelectedField { id, entry })
+        .collect())
+}
+
+/// The IDs of the selected fields, for the listing request.
+pub(crate) fn selected_ids(fields: &[SelectedField]) -> Vec<String> {
+    fields.iter().map(|f| f.id.clone()).collect()
+}
+
+/// Fields a listing table always shows, so a selected one adds no column.
+const TABLE_FIELDS: [&str; 3] = ["summary", "status", "assignee"];
+
+/// One extra column of an issue table: a selected field, with its header.
+struct FieldColumn<'a> {
+    id: &'a str,
+    header: String,
+}
+
+/// The extra columns for the selected fields: wildcards (`*all`),
+/// exclusions (`-labels`) and fields the table already shows are skipped. A
+/// header is the field's name from the results, else the entry it was
+/// selected by, in capitals.
+fn field_columns<'a>(
+    result: &JiraSearchResult,
+    fields: &'a [SelectedField],
+) -> Vec<FieldColumn<'a>> {
+    let mut columns: Vec<FieldColumn<'a>> = Vec::new();
+    for field in fields {
+        let id = field.id.as_str();
+        if id.starts_with(['*', '-'])
+            || TABLE_FIELDS.contains(&id)
+            || columns.iter().any(|c| c.id == id)
+        {
+            continue;
+        }
+        let name = match id {
+            "issuetype" => "Type",
+            "priority" => "Priority",
+            "labels" => "Labels",
+            "description" => "Description",
+            _ => result
+                .issues
+                .iter()
+                .flat_map(|issue| &issue.custom_fields)
+                .find(|custom| custom.id == id)
+                .map_or(field.entry.as_str(), |custom| custom.name.as_str()),
+        };
+        columns.push(FieldColumn {
+            id,
+            header: name.to_uppercase(),
+        });
+    }
+    columns
+}
+
+/// The table cell for field `id` of `issue`: standard fields come from their
+/// own slots, the rest from `custom_fields`.
+fn field_cell(issue: &JiraIssue, id: &str) -> String {
+    let text = match id {
+        "issuetype" => issue.issue_type.clone(),
+        "priority" => issue.priority.clone(),
+        "labels" => (!issue.labels.is_empty()).then(|| issue.labels.join(", ")),
+        "description" if issue.description_adf.is_some() => {
+            issue.description_adf.as_ref().map(display_field_value)
+        }
+        _ => issue
+            .custom_fields
+            .iter()
+            .find(|field| field.id == id)
+            .map(|field| display_field_value(&field.value)),
+    };
+    text.filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Shows a raw field value on one line: strings and numbers as they are,
+/// objects by their `displayName`, `name`, `value` or `key`, ADF documents as
+/// plain text, lists joined with `, `, and anything else as compact JSON.
+pub(crate) fn display_field_value(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_f64() {
+            // Jira sends story points and other numbers as floats: `5.0`.
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{f:.0}"),
+            _ => n.to_string(),
+        },
+        Value::Bool(_) => value.to_string(),
+        Value::Array(items) => items
+            .iter()
+            .map(display_field_value)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("doc") {
+                if let Ok(doc) = serde_json::from_value::<AdfDocument>(value.clone()) {
+                    return one_line(&adf_to_plain_text(&doc));
+                }
+            }
+            ["displayName", "name", "value", "key"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+                .map_or_else(|| value.to_string(), str::to_string)
+        }
+    };
+    one_line(&text)
+}
+
+/// Joins the lines of `text` with spaces so a table row stays one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Prints the issues of a search, board or sprint listing as a table: key,
+/// status, assignee, one column per selected field in `fields`, and summary,
+/// followed by a note when the listing does not show every match.
+pub(crate) fn print_issue_table(result: &JiraSearchResult, fields: &[SelectedField]) {
     if result.issues.is_empty() {
         println!("No issues found.");
         return;
     }
 
-    // Calculate column widths
-    let key_width = result
+    let columns = field_columns(result, fields);
+    let mut header = vec![
+        "KEY".to_string(),
+        "STATUS".to_string(),
+        "ASSIGNEE".to_string(),
+    ];
+    header.extend(columns.iter().map(|c| c.header.clone()));
+    let rows: Vec<Vec<String>> = result
         .issues
         .iter()
-        .map(|i| i.key.len())
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let status_width = result
-        .issues
-        .iter()
-        .filter_map(|i| i.status.as_ref().map(String::len))
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let assignee_width = result
-        .issues
-        .iter()
-        .filter_map(|i| i.assignee.as_ref().map(String::len))
-        .max()
-        .unwrap_or(8)
-        .max(8);
+        .map(|issue| {
+            let mut row = vec![
+                issue.key.clone(),
+                issue.status.clone().unwrap_or_else(|| "-".to_string()),
+                issue.assignee.clone().unwrap_or_else(|| "-".to_string()),
+            ];
+            row.extend(columns.iter().map(|c| field_cell(issue, c.id)));
+            row
+        })
+        .collect();
 
-    // Header
-    let summary_sep = "-".repeat(7);
-    println!(
-        "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  SUMMARY",
-        "KEY", "STATUS", "ASSIGNEE"
-    );
-    println!(
-        "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  {summary_sep}",
-        "-".repeat(key_width),
-        "-".repeat(status_width),
-        "-".repeat(assignee_width),
-    );
+    let widths: Vec<usize> = header
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            rows.iter()
+                .map(|row| row[i].chars().count())
+                .chain(std::iter::once(h.chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
 
-    // Rows
-    for issue in &result.issues {
-        let status = issue.status.as_deref().unwrap_or("-");
-        let assignee = issue.assignee.as_deref().unwrap_or("-");
-        println!(
-            "{:<key_width$}  {:<status_width$}  {:<assignee_width$}  {}",
-            issue.key, status, assignee, issue.summary
-        );
+    let print_row = |cells: &[String], last: &str| {
+        let mut line = String::new();
+        for (cell, width) in cells.iter().zip(&widths) {
+            line.push_str(&format!("{cell:<width$}  "));
+        }
+        line.push_str(last);
+        println!("{line}");
+    };
+    let separators: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    print_row(&header, "SUMMARY");
+    print_row(&separators, &"-".repeat(7));
+    for (row, issue) in rows.iter().zip(&result.issues) {
+        print_row(row, &issue.summary);
     }
 
     if let Some(note) = result.truncation_note() {
@@ -211,6 +391,8 @@ mod tests {
             assignee: None,
             status: None,
             limit: 50,
+            fields: vec![],
+            count: false,
             output: OutputFormat::Table,
         };
         assert_eq!(cmd.build_jql().unwrap(), "project = PROJ ORDER BY created");
@@ -224,6 +406,8 @@ mod tests {
             assignee: None,
             status: None,
             limit: 50,
+            fields: vec![],
+            count: false,
             output: OutputFormat::Table,
         };
         assert_eq!(cmd.build_jql().unwrap(), "project = \"PROJ\"");
@@ -237,6 +421,8 @@ mod tests {
             assignee: Some("alice".to_string()),
             status: Some("Open".to_string()),
             limit: 25,
+            fields: vec![],
+            count: false,
             output: OutputFormat::Table,
         };
         let jql = cmd.build_jql().unwrap();
@@ -282,6 +468,8 @@ mod tests {
             assignee: None,
             status: None,
             limit: 50,
+            fields: vec![],
+            count: false,
             output: OutputFormat::Table,
         };
         assert!(cmd.build_jql().is_err());
@@ -295,6 +483,8 @@ mod tests {
             assignee: Some("alice".to_string()),
             status: None,
             limit: 50,
+            fields: vec![],
+            count: false,
             output: OutputFormat::Table,
         };
         assert!(cmd.build_jql().is_err());
@@ -310,7 +500,7 @@ mod tests {
             has_more: false,
         };
         // Should print "No issues found." and not panic
-        print_search_results(&result);
+        print_issue_table(&result, &[]);
     }
 
     #[test]
@@ -324,7 +514,7 @@ mod tests {
             has_more: false,
         };
         // Should print table without pagination note
-        print_search_results(&result);
+        print_issue_table(&result, &[]);
     }
 
     #[test]
@@ -340,7 +530,7 @@ mod tests {
             has_more: false,
         };
         // Should print table plus "Showing 1 of 100 results."
-        print_search_results(&result);
+        print_issue_table(&result, &[]);
     }
 
     #[test]
@@ -351,7 +541,7 @@ mod tests {
             has_more: false,
         };
         // Should use "-" for missing status/assignee
-        print_search_results(&result);
+        print_issue_table(&result, &[]);
     }
 
     // ── run_search ─────────────────────────────────────────────────
@@ -379,7 +569,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         assert!(
-            run_search(&client, "project = PROJ", 50, &OutputFormat::Table)
+            run_search(&client, "project = PROJ", 50, &[], &OutputFormat::Table)
                 .await
                 .is_ok()
         );
@@ -399,7 +589,7 @@ mod tests {
 
         let client = mock_client(&server.uri());
         assert!(
-            run_search(&client, "project = PROJ", 50, &OutputFormat::Json)
+            run_search(&client, "project = PROJ", 50, &[], &OutputFormat::Json)
                 .await
                 .is_ok()
         );
@@ -415,9 +605,255 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_search(&client, "invalid", 50, &OutputFormat::Table)
+        let err = run_search(&client, "invalid", 50, &[], &OutputFormat::Table)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
+    }
+
+    // ── field selection ────────────────────────────────────────────
+
+    fn issue_with_fields(key: &str, fields: &[(&str, &str, serde_json::Value)]) -> JiraIssue {
+        let mut issue = sample_issue(key, "Summary", Some("Open"), None);
+        issue.priority = Some("High".to_string());
+        issue.custom_fields = fields
+            .iter()
+            .map(
+                |(id, name, value)| crate::atlassian::jira_types::JiraCustomField {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    value: value.clone(),
+                },
+            )
+            .collect();
+        issue
+    }
+
+    #[test]
+    fn display_field_value_shows_values_on_one_line() {
+        use serde_json::json;
+        assert_eq!(display_field_value(&json!(null)), "");
+        assert_eq!(display_field_value(&json!("2027-01-31")), "2027-01-31");
+        assert_eq!(display_field_value(&json!(5)), "5");
+        assert_eq!(display_field_value(&json!(13.0)), "13");
+        assert_eq!(display_field_value(&json!(2.5)), "2.5");
+        assert_eq!(display_field_value(&json!(true)), "true");
+        assert_eq!(
+            display_field_value(&json!({"displayName": "Alice", "name": "alice"})),
+            "Alice"
+        );
+        assert_eq!(display_field_value(&json!({"name": "Done"})), "Done");
+        assert_eq!(
+            display_field_value(&json!({"value": "Unplanned"})),
+            "Unplanned"
+        );
+        assert_eq!(
+            display_field_value(&json!({"key": "PROJ-1", "fields": {}})),
+            "PROJ-1"
+        );
+        assert_eq!(
+            display_field_value(&json!([{"name": "1.0"}, {"name": "2.0"}, null])),
+            "1.0, 2.0"
+        );
+        assert_eq!(display_field_value(&json!("two\nlines")), "two lines");
+        assert_eq!(display_field_value(&json!({"id": 1})), r#"{"id":1}"#);
+        let doc = json!({
+            "version": 1,
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "First"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Second"}]}
+            ]
+        });
+        assert_eq!(display_field_value(&doc), "First Second");
+    }
+
+    #[test]
+    fn field_columns_skip_wildcards_and_shown_fields() {
+        let result = JiraSearchResult {
+            issues: vec![issue_with_fields(
+                "P-1",
+                &[("customfield_10016", "Story Points", serde_json::json!(3))],
+            )],
+            total: 1,
+            has_more: false,
+        };
+        let fields = [
+            ("*navigable", "*navigable"),
+            ("-labels", "-labels"),
+            ("status", "Status"),
+            ("customfield_10016", "customfield_10016"),
+            ("priority", "priority"),
+            ("duedate", "Due date"),
+            ("customfield_10016", "Story Points"),
+            ("customfield_10006", "customfield_10006"),
+        ]
+        .map(|(id, entry)| SelectedField {
+            id: id.to_string(),
+            entry: entry.to_string(),
+        });
+        let headers: Vec<(&str, String)> = field_columns(&result, &fields)
+            .into_iter()
+            .map(|c| (c.id, c.header))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("customfield_10016", "STORY POINTS".to_string()),
+                ("priority", "PRIORITY".to_string()),
+                ("duedate", "DUE DATE".to_string()),
+                ("customfield_10006", "CUSTOMFIELD_10006".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn field_cell_reads_slots_and_custom_fields() {
+        let mut issue = issue_with_fields(
+            "P-1",
+            &[("duedate", "Due date", serde_json::json!("2027-01-31"))],
+        );
+        issue.labels = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(field_cell(&issue, "duedate"), "2027-01-31");
+        assert_eq!(field_cell(&issue, "priority"), "High");
+        assert_eq!(field_cell(&issue, "labels"), "a, b");
+        assert_eq!(field_cell(&issue, "issuetype"), "-");
+        assert_eq!(field_cell(&issue, "description"), "-");
+        assert_eq!(field_cell(&issue, "parent"), "-");
+    }
+
+    #[test]
+    fn print_issue_table_with_field_columns() {
+        let result = JiraSearchResult {
+            issues: vec![
+                issue_with_fields(
+                    "P-1",
+                    &[("duedate", "Due date", serde_json::json!("2027-01-31"))],
+                ),
+                issue_with_fields("P-2", &[]),
+            ],
+            total: 3,
+            has_more: false,
+        };
+        // Should print a DUE DATE column, "-" for P-2, and a pagination note.
+        let fields = [SelectedField {
+            id: "duedate".to_string(),
+            entry: "Due date".to_string(),
+        }];
+        print_issue_table(&result, &fields);
+    }
+
+    #[tokio::test]
+    async fn run_search_resolves_field_names_before_searching() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "duedate", "name": "Due date", "custom": false},
+                    {"id": "customfield_10016", "name": "Story Points", "custom": true}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": [
+                    "summary", "status", "issuetype", "assignee", "priority", "labels",
+                    "duedate", "customfield_10016"
+                ],
+                "expand": "names"
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{
+                        "key": "PROJ-1",
+                        "fields": {"summary": "Test issue", "duedate": "2027-01-31"}
+                    }],
+                    "names": {"duedate": "Due date"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let fields = ["Due date".to_string(), "story points".to_string()];
+        run_search(&client, "project = PROJ", 50, &fields, &OutputFormat::Table)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_search_rejects_an_unknown_field_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/field"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_search(
+            &client,
+            "project = PROJ",
+            50,
+            &["Nope".to_string()],
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown field `Nope`"), "{err}");
+    }
+
+    async fn mount_count(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"jql": "project = PROJ"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"count": 7})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn run_count_table_output() {
+        let server = wiremock::MockServer::start().await;
+        mount_count(&server).await;
+        let client = mock_client(&server.uri());
+        run_count(&client, "project = PROJ", &OutputFormat::Table)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_count_json_output() {
+        let server = wiremock::MockServer::start().await;
+        mount_count(&server).await;
+        let client = mock_client(&server.uri());
+        run_count(&client, "project = PROJ", &OutputFormat::Json)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn count_conflicts_with_fields() {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            search: SearchCommand,
+        }
+        let parsed = Cli::try_parse_from(["x", "--project", "P", "--count", "--fields", "duedate"]);
+        assert!(parsed.is_err());
+        let parsed = Cli::try_parse_from(["x", "--project", "P", "--count"]).unwrap();
+        assert!(parsed.search.count);
     }
 }

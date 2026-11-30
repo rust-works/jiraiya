@@ -232,6 +232,8 @@ the editor variables and what happens to the file when a change fails.
 jiraiya jira search --jql 'project = PROJ AND status = "In Progress" ORDER BY created DESC'
 jiraiya jira search --project PROJ --status "In Progress"
 jiraiya jira search --assignee "Alice Smith" --limit 0 -o json
+jiraiya jira search --project PROJ --fields "Due date,parent,Story Points"
+jiraiya jira search --project PROJ --count            # an estimate, nothing fetched
 ```
 
 `--project`, `--assignee` and `--status` are combined with `AND` and sent as
@@ -243,6 +245,16 @@ key, status, assignee and summary. When the limit cuts the results short,
 the table says how many it shows of how many; otherwise `total` is the number of
 issues returned. For board and sprint listings `total` is the count Jira
 reports.
+
+`--fields` adds fields to every issue, without reading each one: the table gets
+a column per field, and YAML or JSON lists them under each issue's
+`custom_fields` with their ID, name and raw value. It takes field IDs or names,
+like `jira read --fields`, and also works on `jira board issues` and
+`jira sprint issues`. A name that matches no field, or several, is an error.
+
+`--count` prints Jira's estimate of how many issues match instead of listing
+them. Jira refuses a query with no restriction here, such as a bare
+`ORDER BY created`.
 
 ### Creating issues
 
@@ -382,6 +394,7 @@ jiraiya jira write PROJ-123 --set-field "Severity=High"        # 3. set it
 ```bash
 jiraiya jira board list --project PROJ --type scrum
 jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
+jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
 
 jiraiya jira sprint list --board-id 1 --state active
 jiraiya jira sprint issues --sprint-id 10
@@ -465,12 +478,16 @@ jiraiya jira worklog delete PROJ-123 10010
 ### Attachments
 
 ```bash
+jiraiya jira attachment list PROJ-123                            # ID, size, type, name
 jiraiya jira attachment upload PROJ-123 build.log screenshot.png
 jiraiya jira attachment download PROJ-123 --output-dir ./files
 jiraiya jira attachment download PROJ-123 --filter screenshot    # part of a file name
 jiraiya jira attachment images PROJ-123 --output-dir ./images    # PNG, JPEG, GIF, SVG, WebP
 jiraiya jira attachment delete 10042
 ```
+
+`list` shows the attachment IDs that `delete` takes, without downloading
+anything.
 
 `download` and `images` write to the current directory unless `--output-dir` is
 given. They never replace a file: if any destination exists, nothing is

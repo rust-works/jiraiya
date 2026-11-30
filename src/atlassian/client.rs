@@ -28,16 +28,16 @@ use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
     DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse,
-    EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraApproximateCount,
-    JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry,
-    JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse,
-    JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
+    EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraAttachment,
+    JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry, JiraChangelogItem,
+    JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
+    JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
     JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
-    JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository,
-    JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
+    JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
+    JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
     JiraEditMetaResponse, JiraField, JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption,
-    JiraFieldOptionEntry, JiraIssue, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink,
-    JiraIssueLinksResponse, JiraIssueResponse, JiraIssueType, JiraIssueTypeEntry,
+    JiraFieldOptionEntry, JiraIssue, JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse,
+    JiraIssueLink, JiraIssueLinksResponse, JiraIssueType, JiraIssueTypeEntry,
     JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
     JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject, JiraProjectDetails,
     JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
@@ -150,21 +150,62 @@ const LISTED_ISSUE_FIELDS: [&str; 6] = [
     "labels",
 ];
 
-/// Converts one issue of a listing. Listings carry no description; anything
-/// that is not an ADF document is kept out of `description_adf`.
-fn listed_issue(issue: JiraIssueResponse) -> JiraIssue {
-    let JiraIssueResponse { key, fields } = issue;
-    JiraIssue {
-        key,
-        summary: fields.summary.unwrap_or_default(),
-        description_adf: fields.description.filter(serde_json::Value::is_object),
-        status: fields.status.and_then(|s| s.name),
-        issue_type: fields.issuetype.and_then(|t| t.name),
-        assignee: fields.assignee.and_then(|a| a.display_name),
-        priority: fields.priority.and_then(|p| p.name),
-        labels: fields.labels,
-        custom_fields: Vec::new(),
+/// The `fields` a listing requests: [`LISTED_ISSUE_FIELDS`] followed by
+/// `extra` (field IDs, as [`AtlassianClient::resolve_field_ids`] returns
+/// them), each once. A standard field excluded with `-<id>` is not requested.
+fn listing_fields(extra: &[String]) -> Vec<String> {
+    let mut fields: Vec<String> = LISTED_ISSUE_FIELDS
+        .iter()
+        .filter(|f| !extra.iter().any(|e| e.strip_prefix('-') == Some(**f)))
+        .map(ToString::to_string)
+        .collect();
+    for id in extra {
+        if !fields.contains(id) {
+            fields.push(id.clone());
+        }
     }
+    fields
+}
+
+/// Converts one issue of a listing.
+///
+/// Anything that is not an ADF document is kept out of `description_adf`;
+/// when `description` was asked for and is not ADF (the agile listings send
+/// wiki markup), it goes into `custom_fields` instead. When `extra` fields
+/// were requested, every other field with a value goes into `custom_fields`,
+/// named from the response's `names` and in the order `extra` gives.
+fn listed_issue(
+    issue: JiraIssueEnvelope,
+    names: &std::collections::BTreeMap<String, String>,
+    extra: &[String],
+) -> JiraIssue {
+    let selection = if extra.is_empty() {
+        FieldSelection::Standard
+    } else {
+        FieldSelection::All
+    };
+    let mut listed = issue.into_issue_named(&selection, names);
+    if let Some(description) = listed
+        .description_adf
+        .take_if(|d| !d.is_object())
+        .filter(|_| extra.iter().any(|id| id == "description"))
+    {
+        listed.custom_fields.push(JiraCustomField {
+            id: "description".to_string(),
+            name: names
+                .get("description")
+                .cloned()
+                .unwrap_or_else(|| "Description".to_string()),
+            value: description,
+        });
+    }
+    listed.custom_fields.sort_by_key(|field| {
+        extra
+            .iter()
+            .position(|id| *id == field.id)
+            .unwrap_or(usize::MAX)
+    });
+    listed
 }
 
 /// JIRA's standard error envelope returned by REST API v3 on validation
@@ -400,7 +441,7 @@ fn user_lookup_error(status: u16, body: &str) -> String {
 )]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::{DevStatusAuthor, JiraIssueResponse, JiraVisibilityType};
+    use crate::atlassian::jira_types::{DevStatusAuthor, JiraVisibilityType};
 
     #[test]
     fn new_client_strips_trailing_slash() {
@@ -483,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn jira_issue_response_deserialization() {
+    fn listed_issue_reads_the_standard_fields() {
         let json = r#"{
             "key": "PROJ-42",
             "fields": {
@@ -496,14 +537,20 @@ mod tests {
                 "labels": ["frontend"]
             }
         }"#;
-        let response: JiraIssueResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.key, "PROJ-42");
-        assert_eq!(response.fields.summary.as_deref(), Some("Test"));
-        assert_eq!(response.fields.labels, vec!["frontend"]);
+        let envelope: JiraIssueEnvelope = serde_json::from_str(json).unwrap();
+        let issue = listed_issue(envelope, &std::collections::BTreeMap::new(), &[]);
+        assert_eq!(issue.key, "PROJ-42");
+        assert_eq!(issue.summary, "Test");
+        assert_eq!(issue.status.as_deref(), Some("Open"));
+        assert_eq!(issue.issue_type.as_deref(), Some("Bug"));
+        assert_eq!(issue.assignee.as_deref(), Some("Bob"));
+        assert_eq!(issue.priority.as_deref(), Some("Medium"));
+        assert_eq!(issue.labels, vec!["frontend"]);
+        assert!(issue.custom_fields.is_empty());
     }
 
     #[test]
-    fn jira_issue_response_minimal_fields() {
+    fn listed_issue_minimal_fields() {
         let json = r#"{
             "key": "PROJ-1",
             "fields": {
@@ -516,9 +563,107 @@ mod tests {
                 "labels": []
             }
         }"#;
-        let response: JiraIssueResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.key, "PROJ-1");
-        assert!(response.fields.summary.is_none());
+        let envelope: JiraIssueEnvelope = serde_json::from_str(json).unwrap();
+        let issue = listed_issue(envelope, &std::collections::BTreeMap::new(), &[]);
+        assert_eq!(issue.key, "PROJ-1");
+        assert!(issue.summary.is_empty());
+        assert!(issue.status.is_none());
+    }
+
+    #[test]
+    fn listed_issue_orders_selected_fields_as_requested() {
+        let json = r#"{
+            "key": "PROJ-7",
+            "fields": {
+                "summary": "S",
+                "duedate": "2027-01-31",
+                "customfield_10016": 5.0,
+                "parent": {"key": "PROJ-1"},
+                "resolution": null,
+                "updated": "2027-01-02T03:04:05.000+0000"
+            }
+        }"#;
+        let names: std::collections::BTreeMap<String, String> = [
+            ("duedate", "Due date"),
+            ("customfield_10016", "Story Points"),
+            ("parent", "Parent"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let extra = ["parent", "customfield_10016", "duedate", "resolution"].map(String::from);
+        let envelope: JiraIssueEnvelope = serde_json::from_str(json).unwrap();
+        let issue = listed_issue(envelope, &names, &extra);
+        let fields: Vec<(&str, &str)> = issue
+            .custom_fields
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str()))
+            .collect();
+        // Requested order first, a null value dropped, and a field nobody
+        // asked for by ID (from a wildcard) last, named by its ID.
+        assert_eq!(
+            fields,
+            [
+                ("parent", "Parent"),
+                ("customfield_10016", "Story Points"),
+                ("duedate", "Due date"),
+                ("updated", "updated"),
+            ]
+        );
+        assert_eq!(issue.custom_fields[1].value, serde_json::json!(5.0));
+    }
+
+    #[test]
+    fn listed_issue_keeps_a_requested_wiki_description_as_a_field() {
+        let json = r#"{"key": "P-1", "fields": {"summary": "S", "description": "h1. Wiki"}}"#;
+        let names = std::collections::BTreeMap::new();
+        let envelope: JiraIssueEnvelope = serde_json::from_str(json).unwrap();
+        let issue = listed_issue(envelope, &names, &["description".to_string()]);
+        assert!(issue.description_adf.is_none());
+        assert_eq!(issue.custom_fields[0].id, "description");
+        assert_eq!(issue.custom_fields[0].name, "Description");
+        assert_eq!(issue.custom_fields[0].value, "h1. Wiki");
+
+        // Not asked for: dropped, as before.
+        let envelope: JiraIssueEnvelope = serde_json::from_str(json).unwrap();
+        let issue = listed_issue(envelope, &names, &[]);
+        assert!(issue.description_adf.is_none());
+        assert!(issue.custom_fields.is_empty());
+    }
+
+    #[test]
+    fn listing_fields_drops_an_excluded_standard_field() {
+        assert_eq!(
+            listing_fields(&["-labels".to_string()]),
+            [
+                "summary",
+                "status",
+                "issuetype",
+                "assignee",
+                "priority",
+                "-labels"
+            ]
+        );
+    }
+
+    #[test]
+    fn listing_fields_appends_extra_fields_once() {
+        assert_eq!(
+            listing_fields(&[
+                "duedate".to_string(),
+                "status".to_string(),
+                "duedate".to_string()
+            ]),
+            [
+                "summary",
+                "status",
+                "issuetype",
+                "assignee",
+                "priority",
+                "labels",
+                "duedate"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1583,7 +1728,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = PROJ", 50).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 50, &[])
+            .await
+            .unwrap();
 
         assert_eq!(result.total, 2);
         assert_eq!(result.issues.len(), 2);
@@ -1621,7 +1769,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = PROJ", 50).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 50, &[])
+            .await
+            .unwrap();
 
         assert_eq!(result.issues.len(), 1);
         // total falls back to issues count when not in response
@@ -1643,7 +1794,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = NOPE", 50).await.unwrap();
+        let result = client
+            .search_issues("project = NOPE", 50, &[])
+            .await
+            .unwrap();
 
         assert_eq!(result.total, 0);
         assert!(result.issues.is_empty());
@@ -1662,7 +1816,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let err = client
-            .search_issues("invalid jql !!!", 50)
+            .search_issues("invalid jql !!!", 50, &[])
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"));
@@ -3388,9 +3542,9 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         for result in [
-            client.search_issues("project = A", 10).await.unwrap(),
-            client.get_board_issues(1, None, 10).await.unwrap(),
-            client.get_sprint_issues(1, None, 10).await.unwrap(),
+            client.search_issues("project = A", 10, &[]).await.unwrap(),
+            client.get_board_issues(1, None, 10, &[]).await.unwrap(),
+            client.get_sprint_issues(1, None, 10, &[]).await.unwrap(),
         ] {
             let issue = &result.issues[0];
             assert_eq!(issue.labels, ["x"]);
@@ -3398,6 +3552,166 @@ mod tests {
             let json = serde_json::to_value(issue).unwrap();
             assert!(json.get("description_adf").is_none(), "{json}");
         }
+    }
+
+    #[tokio::test]
+    async fn search_issues_requests_selected_fields_and_names() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "jql": "project = A",
+                "maxResults": 10,
+                "fields": [
+                    "summary", "status", "issuetype", "assignee", "priority", "labels",
+                    "duedate", "customfield_10016"
+                ],
+                "expand": "names"
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{
+                        "key": "A-1",
+                        "fields": {
+                            "summary": "S",
+                            "customfield_10016": 3,
+                            "duedate": "2027-01-31"
+                        }
+                    }],
+                    "names": {"duedate": "Due date", "customfield_10016": "Story Points"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let fields = ["duedate".to_string(), "customfield_10016".to_string()];
+        let result = client
+            .search_issues("project = A", 10, &fields)
+            .await
+            .unwrap();
+        let custom = &result.issues[0].custom_fields;
+        assert_eq!(custom.len(), 2);
+        assert_eq!(
+            (custom[0].id.as_str(), custom[0].name.as_str()),
+            ("duedate", "Due date")
+        );
+        assert_eq!(custom[0].value, "2027-01-31");
+        assert_eq!(custom[1].name, "Story Points");
+        assert_eq!(custom[1].value, 3);
+    }
+
+    #[tokio::test]
+    async fn agile_issue_listings_send_fields_and_page_by_start_at() {
+        let server = wiremock::MockServer::start().await;
+        for listing in ["board", "sprint"] {
+            let issue_path = format!("/rest/agile/1.0/{listing}/4/issue");
+            for (start_at, body) in [
+                (
+                    "0",
+                    serde_json::json!({
+                        "issues": [{
+                            "key": "A-1",
+                            "fields": {"summary": "One", "parent": {"key": "A-0"}}
+                        }],
+                        "names": {"parent": "Parent"},
+                        "total": 2,
+                        "isLast": false
+                    }),
+                ),
+                (
+                    "1",
+                    serde_json::json!({
+                        "issues": [{"key": "A-2", "fields": {"summary": "Two"}}],
+                        "total": 2,
+                        "isLast": true
+                    }),
+                ),
+            ] {
+                wiremock::Mock::given(wiremock::matchers::method("GET"))
+                    .and(wiremock::matchers::path(issue_path.clone()))
+                    .and(wiremock::matchers::query_param("startAt", start_at))
+                    .and(wiremock::matchers::query_param(
+                        "fields",
+                        "summary,status,issuetype,assignee,priority,labels,parent",
+                    ))
+                    .and(wiremock::matchers::query_param("expand", "names"))
+                    .and(wiremock::matchers::query_param("jql", "status = Open"))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let fields = ["parent".to_string()];
+        for result in [
+            client
+                .get_board_issues(4, Some("status = Open"), 5, &fields)
+                .await
+                .unwrap(),
+            client
+                .get_sprint_issues(4, Some("status = Open"), 5, &fields)
+                .await
+                .unwrap(),
+        ] {
+            let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+            assert_eq!(keys, ["A-1", "A-2"]);
+            assert_eq!(result.total, 2);
+            let parent = &result.issues[0].custom_fields[0];
+            assert_eq!(
+                (parent.id.as_str(), parent.name.as_str()),
+                ("parent", "Parent")
+            );
+            assert_eq!(parent.value["key"], "A-0");
+        }
+    }
+
+    #[tokio::test]
+    async fn count_issues_posts_the_jql_and_reads_the_count() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"jql": "project = A"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"count": 42})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert_eq!(client.count_issues("project = A").await.unwrap().count, 42);
+    }
+
+    #[tokio::test]
+    async fn count_issues_reports_jiras_refusal() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/search/approximate-count",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "errorMessages": ["Unbounded JQL queries are not allowed here."],
+                    "errors": {}
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.count_issues("order by key").await.unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("Unbounded JQL"), "{message}");
     }
 
     #[tokio::test]
@@ -4187,7 +4501,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = PROJ", 0).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 0, &[])
+            .await
+            .unwrap();
 
         assert_eq!(result.issues.len(), 2);
         assert_eq!(result.issues[0].key, "PROJ-1");
@@ -4231,7 +4548,10 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         // Limit to 2 — should not fetch second page
-        let result = client.search_issues("project = PROJ", 2).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 2, &[])
+            .await
+            .unwrap();
         assert_eq!(result.issues.len(), 2);
         assert!(result.has_more);
         assert_eq!(result.total, 40);
@@ -4256,7 +4576,10 @@ mod tests {
             .await;
         // The count endpoint is not mounted, so it answers 404.
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = PROJ", 1).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 1, &[])
+            .await
+            .unwrap();
         assert!(result.has_more);
         assert_eq!(result.total, 1);
         assert!(result.truncation_note().unwrap().contains("more match"));
@@ -4277,7 +4600,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.search_issues("project = PROJ", 1).await.unwrap();
+        let result = client
+            .search_issues("project = PROJ", 1, &[])
+            .await
+            .unwrap();
         assert!(!result.has_more);
         assert!(result.truncation_note().is_none());
     }
@@ -4316,8 +4642,8 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         for result in [
-            client.get_board_issues(4, None, 1).await.unwrap(),
-            client.get_sprint_issues(4, None, 1).await.unwrap(),
+            client.get_board_issues(4, None, 1, &[]).await.unwrap(),
+            client.get_sprint_issues(4, None, 1, &[]).await.unwrap(),
         ] {
             assert!(result.has_more);
             assert_eq!(result.total, 9);
@@ -4327,8 +4653,8 @@ mod tests {
                 .contains("Showing 1 of 9 issues"));
         }
         for result in [
-            client.get_board_issues(5, None, 1).await.unwrap(),
-            client.get_sprint_issues(5, None, 1).await.unwrap(),
+            client.get_board_issues(5, None, 1, &[]).await.unwrap(),
+            client.get_sprint_issues(5, None, 1, &[]).await.unwrap(),
         ] {
             // A listing that ends on the limit, without `isLast`, has no more.
             assert!(!result.has_more);
@@ -4439,7 +4765,7 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.get_board_issues(1, None, 50).await.unwrap();
+        let result = client.get_board_issues(1, None, 50, &[]).await.unwrap();
 
         assert_eq!(result.total, 1);
         assert_eq!(result.issues[0].key, "PROJ-1");
@@ -4458,7 +4784,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.get_board_issues(999, None, 50).await.unwrap_err();
+        let err = client
+            .get_board_issues(999, None, 50, &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
@@ -4560,7 +4889,7 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.get_sprint_issues(10, None, 50).await.unwrap();
+        let result = client.get_sprint_issues(10, None, 50, &[]).await.unwrap();
 
         assert_eq!(result.total, 1);
         assert_eq!(result.issues[0].key, "PROJ-1");
@@ -4579,7 +4908,10 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let err = client.get_sprint_issues(999, None, 50).await.unwrap_err();
+        let err = client
+            .get_sprint_issues(999, None, 50, &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
@@ -8150,7 +8482,7 @@ impl AtlassianClient {
         let fields_param = match &selection {
             FieldSelection::Standard => STANDARD_FIELDS.to_string(),
             FieldSelection::Named(names) => {
-                let ids = self.resolve_field_selection(names).await?;
+                let ids = self.resolve_field_ids(names).await?;
                 let mut parts: Vec<&str> = STANDARD_FIELDS.split(',').collect();
                 parts.extend(ids.iter().map(String::as_str));
                 parts.join(",")
@@ -8189,7 +8521,7 @@ impl AtlassianClient {
     /// anything that matches neither is an error. `*all`-style wildcards and
     /// `-field` exclusions pass through. The list is not fetched when every
     /// entry is already a `customfield_<digits>` ID.
-    async fn resolve_field_selection(&self, entries: &[String]) -> Result<Vec<String>> {
+    pub async fn resolve_field_ids(&self, entries: &[String]) -> Result<Vec<String>> {
         let entries: Vec<&str> = entries
             .iter()
             .map(|e| e.trim())
@@ -9131,10 +9463,18 @@ impl AtlassianClient {
 
     /// Searches JIRA issues using JQL with auto-pagination.
     ///
-    /// `limit` controls total results: 0 means unlimited.
-    pub async fn search_issues(&self, jql: &str, limit: u32) -> Result<JiraSearchResult> {
+    /// `limit` controls total results: 0 means unlimited. `fields` are field
+    /// IDs (see [`Self::resolve_field_ids`]) requested on top of the standard
+    /// listing fields; they come back in each issue's `custom_fields`.
+    pub async fn search_issues(
+        &self,
+        jql: &str,
+        limit: u32,
+        fields: &[String],
+    ) -> Result<JiraSearchResult> {
         let url = format!("{}/rest/api/3/search/jql", self.instance_url);
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let requested = listing_fields(fields);
         let mut all_issues = Vec::new();
         let mut next_token: Option<String> = None;
 
@@ -9148,8 +9488,11 @@ impl AtlassianClient {
             let mut body = serde_json::json!({
                 "jql": jql,
                 "maxResults": page_size,
-                "fields": LISTED_ISSUE_FIELDS
+                "fields": requested
             });
+            if !fields.is_empty() {
+                body["expand"] = serde_json::Value::String("names".to_string());
+            }
             if let Some(ref token) = next_token {
                 body["nextPageToken"] = serde_json::Value::String(token.clone());
             }
@@ -9165,10 +9508,19 @@ impl AtlassianClient {
             )
             .await?;
 
-            let page_count = page.issues.len();
-            all_issues.extend(page.issues.into_iter().map(listed_issue));
+            let JiraSearchResponse {
+                issues,
+                names,
+                next_page_token,
+            } = page;
+            let page_count = issues.len();
+            all_issues.extend(
+                issues
+                    .into_iter()
+                    .map(|issue| listed_issue(issue, &names, fields)),
+            );
 
-            next_token = page.next_page_token.filter(|_| page_count > 0);
+            next_token = next_page_token.filter(|_| page_count > 0);
             if next_token.is_none() {
                 break;
             }
@@ -9179,8 +9531,10 @@ impl AtlassianClient {
         let returned = all_issues.len() as u32;
         let has_more = next_token.is_some();
         let total = if has_more {
-            match self.approximate_issue_count(jql).await {
-                Ok(count) => count.max(returned),
+            match self.count_issues(jql).await {
+                Ok(counted) => u32::try_from(counted.count)
+                    .unwrap_or(u32::MAX)
+                    .max(returned),
                 Err(err) => {
                     tracing::debug!("Could not count the matching issues: {err:#}");
                     returned
@@ -9196,22 +9550,22 @@ impl AtlassianClient {
         })
     }
 
-    /// Jira's estimate of how many issues match `jql`.
+    /// Estimates how many issues a JQL query matches, without fetching them.
     ///
-    /// `POST /rest/api/3/search/approximate-count`. The count is approximate,
-    /// and the endpoint needs bounded JQL.
-    pub async fn approximate_issue_count(&self, jql: &str) -> Result<u32> {
+    /// `POST /rest/api/3/search/approximate-count`. Jira answers with an
+    /// approximate count and refuses unbounded JQL (a query with no
+    /// restriction, such as a bare `ORDER BY`).
+    pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
         let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
         let response = self
             .post_json(&url, &serde_json::json!({ "jql": jql }))
             .await
-            .context("Failed to send issue count request to JIRA API")?;
-        let counted: JiraApproximateCount = Self::parse_json(
+            .context("Failed to send count request to JIRA API")?;
+        Self::parse_json(
             Self::ensure_success(response).await?,
-            "Failed to parse JIRA issue count response",
+            "Failed to parse JIRA count response",
         )
-        .await?;
-        Ok(counted.count)
+        .await
     }
 
     /// Searches Confluence pages using CQL with auto-pagination.
@@ -9664,13 +10018,49 @@ impl AtlassianClient {
     }
 
     /// Lists issues on an agile board with auto-pagination.
+    ///
+    /// `fields` are field IDs requested on top of the standard listing
+    /// fields, as for [`Self::search_issues`].
     pub async fn get_board_issues(
         &self,
         board_id: u64,
         jql: Option<&str>,
         limit: u32,
+        fields: &[String],
+    ) -> Result<JiraSearchResult> {
+        let base = format!(
+            "{}/rest/agile/1.0/board/{}/issue",
+            self.instance_url, board_id
+        );
+        self.list_agile_issues(
+            &base,
+            jql,
+            limit,
+            fields,
+            "Failed to build board issues URL",
+            "Failed to parse board issues response",
+        )
+        .await
+    }
+
+    /// Pages through an agile issue listing
+    /// (`GET /rest/agile/1.0/{board,sprint}/{id}/issue`) by `startAt`.
+    ///
+    /// Naming the fields keeps `description` out of the response unless it
+    /// is asked for: this API renders it as wiki markup, not ADF. Jira Cloud
+    /// marks these listings deprecated in favour of `/rest/software/1.0`,
+    /// which Server and Data Center do not have.
+    async fn list_agile_issues(
+        &self,
+        base: &str,
+        jql: Option<&str>,
+        limit: u32,
+        fields: &[String],
+        url_context: &'static str,
+        parse_context: &'static str,
     ) -> Result<JiraSearchResult> {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let requested = listing_fields(fields).join(",");
         let mut all_issues = Vec::new();
         let mut start_at: u32 = 0;
         // Set when the limit is reached before the last page.
@@ -9683,43 +10073,44 @@ impl AtlassianClient {
                 has_more = true;
                 break;
             }
-            let page_size = remaining.min(PAGE_SIZE);
+            let page_size = remaining.min(PAGE_SIZE).to_string();
+            let start = start_at.to_string();
 
-            let base = format!(
-                "{}/rest/agile/1.0/board/{}/issue",
-                self.instance_url, board_id
-            );
-            // Naming the fields keeps `description` out of the response: the
-            // agile API renders it as wiki markup, not ADF.
-            let mut params: Vec<(&str, String)> = vec![
-                ("maxResults", page_size.to_string()),
-                ("startAt", start_at.to_string()),
-                ("fields", LISTED_ISSUE_FIELDS.join(",")),
+            let mut params: Vec<(&str, &str)> = vec![
+                ("maxResults", &page_size),
+                ("startAt", &start),
+                ("fields", &requested),
             ];
-            if let Some(jql_str) = jql {
-                params.push(("jql", jql_str.to_string()));
+            if !fields.is_empty() {
+                params.push(("expand", "names"));
             }
-            let url = reqwest::Url::parse_with_params(
-                &base,
-                params.iter().map(|(k, v)| (*k, v.as_str())),
-            )
-            .context("Failed to build board issues URL")?;
+            if let Some(jql_str) = jql {
+                params.push(("jql", jql_str));
+            }
+            let url = reqwest::Url::parse_with_params(base, &params).context(url_context)?;
 
             let response = self.get_json(url.as_str()).await?;
 
-            let resp: AgileIssueListResponse = Self::parse_json(
-                Self::ensure_success(response).await?,
-                "Failed to parse board issues response",
-            )
-            .await?;
+            let page: AgileIssueListResponse =
+                Self::parse_json(Self::ensure_success(response).await?, parse_context).await?;
 
-            let page_count = resp.issues.len() as u32;
-            all_issues.extend(resp.issues.into_iter().map(listed_issue));
+            let AgileIssueListResponse {
+                issues,
+                names,
+                total: page_total,
+                is_last,
+            } = page;
+            let page_count = issues.len() as u32;
+            all_issues.extend(
+                issues
+                    .into_iter()
+                    .map(|issue| listed_issue(issue, &names, fields)),
+            );
             start_at += page_count;
-            total = total.max(resp.total);
+            total = total.max(page_total);
 
             // The agile listings report `total` but not always `isLast`.
-            if resp.is_last || page_count == 0 || start_at >= resp.total {
+            if is_last || page_count == 0 || start_at >= page_total {
                 break;
             }
         }
@@ -9791,71 +10182,29 @@ impl AtlassianClient {
     }
 
     /// Lists issues in an agile sprint with auto-pagination.
+    ///
+    /// `fields` are field IDs requested on top of the standard listing
+    /// fields, as for [`Self::search_issues`].
     pub async fn get_sprint_issues(
         &self,
         sprint_id: u64,
         jql: Option<&str>,
         limit: u32,
+        fields: &[String],
     ) -> Result<JiraSearchResult> {
-        let effective_limit = if limit == 0 { u32::MAX } else { limit };
-        let mut all_issues = Vec::new();
-        let mut start_at: u32 = 0;
-        // Set when the limit is reached before the last page.
-        let mut has_more = false;
-        let mut total: u32 = 0;
-
-        loop {
-            let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
-            if remaining == 0 {
-                has_more = true;
-                break;
-            }
-            let page_size = remaining.min(PAGE_SIZE);
-
-            let base = format!(
-                "{}/rest/agile/1.0/sprint/{}/issue",
-                self.instance_url, sprint_id
-            );
-            // Naming the fields keeps `description` out of the response: the
-            // agile API renders it as wiki markup, not ADF.
-            let mut params: Vec<(&str, String)> = vec![
-                ("maxResults", page_size.to_string()),
-                ("startAt", start_at.to_string()),
-                ("fields", LISTED_ISSUE_FIELDS.join(",")),
-            ];
-            if let Some(jql_str) = jql {
-                params.push(("jql", jql_str.to_string()));
-            }
-            let url = reqwest::Url::parse_with_params(
-                &base,
-                params.iter().map(|(k, v)| (*k, v.as_str())),
-            )
-            .context("Failed to build sprint issues URL")?;
-
-            let response = self.get_json(url.as_str()).await?;
-
-            let resp: AgileIssueListResponse = Self::parse_json(
-                Self::ensure_success(response).await?,
-                "Failed to parse sprint issues response",
-            )
-            .await?;
-
-            let page_count = resp.issues.len() as u32;
-            all_issues.extend(resp.issues.into_iter().map(listed_issue));
-            start_at += page_count;
-            total = total.max(resp.total);
-
-            // The agile listings report `total` but not always `isLast`.
-            if resp.is_last || page_count == 0 || start_at >= resp.total {
-                break;
-            }
-        }
-
-        Ok(JiraSearchResult {
-            total: total.max(all_issues.len() as u32),
-            issues: all_issues,
-            has_more,
-        })
+        let base = format!(
+            "{}/rest/agile/1.0/sprint/{}/issue",
+            self.instance_url, sprint_id
+        );
+        self.list_agile_issues(
+            &base,
+            jql,
+            limit,
+            fields,
+            "Failed to build sprint issues URL",
+            "Failed to parse sprint issues response",
+        )
+        .await
     }
 
     /// Adds issues to an agile sprint.

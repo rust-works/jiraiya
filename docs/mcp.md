@@ -116,24 +116,24 @@ corresponding CLI subcommand's `--help` names its tool, following
 
 ### Jira: core (14 tools)
 
-| Tool                   | Purpose                                                                                                                                                                 |
-|------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file` and custom fields.                                                                                                 |
-| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both. `has_more` says the limit cut the results.                             |
-| `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                  |
-| `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                         |
-| `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                              |
-| `jira_edit`            | Set fields by display name or id (labels, selects, story points, rich-text fields, parent), coercing values to the API shape. Mirrors `jiraiya jira write --set-field`. |
-| `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` for screens that need input. `list: true` lists transitions instead.                    |
-| `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                         |
-| `jira_comment`         | List or add comments (`action: list` / `add`).                                                                                                                          |
-| `jira_comment_edit`    | Edit a comment.                                                                                                                                                         |
-| `jira_comment_delete`  | Delete a comment. Requires `confirm: true`.                                                                                                                             |
-| `jira_dev`             | Development information (pull requests, branches, repositories) linked to an issue.                                                                                     |
-| `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                      |
-| `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                   |
+| Tool                   | Purpose                                                                                                                                                                                                            |
+|------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file`, and `fields` (IDs or names) or `all_fields` for custom and other fields.                                                                                     |
+| `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns an estimate. |
+| `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                             |
+| `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                    |
+| `jira_write`           | Update an issue's description, `assignee`, `reporter`, or raw-id `fields`; a JFM document also applies edited frontmatter.                                                                                         |
+| `jira_edit`            | Set fields by display name or id (labels, selects, story points, rich-text fields, parent), coercing values to the API shape. Mirrors `jiraiya jira write --set-field`.                                            |
+| `jira_transition`      | Execute a transition, with optional `resolution`, `custom_fields` and `comment` for screens that need input. `list: true` lists transitions instead.                                                               |
+| `jira_transition_list` | List the transitions available from the issue's current status.                                                                                                                                                    |
+| `jira_comment`         | List or add comments (`action: list` / `add`).                                                                                                                                                                     |
+| `jira_comment_edit`    | Edit a comment.                                                                                                                                                                                                    |
+| `jira_comment_delete`  | Delete a comment. Requires `confirm: true`.                                                                                                                                                                        |
+| `jira_dev`             | Development information (pull requests, branches, repositories) linked to an issue.                                                                                                                                |
+| `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                 |
+| `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                              |
 
-### Jira: everything else (50 tools)
+### Jira: everything else (51 tools)
 
 | Family      | Tools                                                                                                                                                                                                                           |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -142,12 +142,12 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                  |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                          |
 | Fields      | `jira_field_list`, `jira_field_options`                                                                                                                                                                                         |
-| Boards      | `jira_board_list`, `jira_board_issues`                                                                                                                                                                                          |
-| Sprints     | `jira_sprint_list`, `jira_sprint_issues`, `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                                                   |
+| Boards      | `jira_board_list`, `jira_board_issues` (`fields` adds fields to each issue)                                                                                                                                                     |
+| Sprints     | `jira_sprint_list`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                                          |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                  |
 | Labels      | `jira_label_add`, `jira_label_remove` (incremental; other labels are left alone)                                                                                                                                                |
 | History     | `jira_changelog`                                                                                                                                                                                                                |
-| Attachments | `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                                        |
+| Attachments | `jira_attachment_list`, `jira_attachment_upload`, `jira_attachment_download`, `jira_attachment_images`, `jira_attachment_delete`                                                                                                |
 | Watchers    | `jira_watcher_list`, `jira_watcher_add`, `jira_watcher_remove`                                                                                                                                                                  |
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete`                                                                                                                                           |
 | Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                        |

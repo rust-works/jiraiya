@@ -299,6 +299,14 @@ impl JiraSearchResult {
     }
 }
 
+/// The answer of `POST /rest/api/3/search/approximate-count`: an estimate of
+/// how many issues a JQL query matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JiraIssueCount {
+    /// Approximate number of matching issues.
+    pub count: u64,
+}
+
 /// A single user hit from `GET /rest/api/3/user/search`.
 ///
 /// See [`JiraUserSearchResults`] for the wrapper. JIRA's
@@ -1037,12 +1045,6 @@ pub struct JiraWorklogList {
 
 // ── Internal API response structs ───────────────────────────────────
 
-#[derive(Deserialize)]
-pub(crate) struct JiraIssueResponse {
-    pub(crate) key: String,
-    pub(crate) fields: JiraIssueFields,
-}
-
 /// Flexible deserialization target for `GET /rest/api/3/issue/{key}` that
 /// retains every field value as raw JSON so custom fields can be extracted.
 #[derive(Deserialize)]
@@ -1055,11 +1057,20 @@ pub(crate) struct JiraIssueEnvelope {
 }
 
 impl JiraIssueEnvelope {
-    pub(crate) fn into_issue(self, selection: &FieldSelection) -> JiraIssue {
+    pub(crate) fn into_issue(mut self, selection: &FieldSelection) -> JiraIssue {
+        let names = std::mem::take(&mut self.names);
+        self.into_issue_named(selection, &names)
+    }
+
+    /// As [`Self::into_issue`], naming custom fields from `names` (a listing's
+    /// page-level map) instead of the issue's own.
+    pub(crate) fn into_issue_named(
+        self,
+        selection: &FieldSelection,
+        names: &std::collections::BTreeMap<String, String>,
+    ) -> JiraIssue {
         let Self {
-            key,
-            mut fields,
-            names,
+            key, mut fields, ..
         } = self;
 
         let description_adf = fields.remove("description").filter(|v| !v.is_null());
@@ -1283,37 +1294,30 @@ impl JiraAllowedValueRaw {
     }
 }
 
+/// One page of `POST /rest/api/3/search/jql`. `names` maps field IDs to
+/// display names and is present only when the request asked for
+/// `expand=names`.
 #[derive(Deserialize)]
-pub(crate) struct JiraIssueFields {
-    pub(crate) summary: Option<String>,
-    pub(crate) description: Option<serde_json::Value>,
-    pub(crate) status: Option<JiraNameField>,
-    pub(crate) issuetype: Option<JiraNameField>,
-    pub(crate) assignee: Option<JiraAssigneeField>,
-    pub(crate) priority: Option<JiraNameField>,
-    #[serde(default)]
-    pub(crate) labels: Vec<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct JiraNameField {
-    pub(crate) name: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct JiraAssigneeField {
-    #[serde(rename = "displayName")]
-    pub(crate) display_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[allow(dead_code)]
 pub(crate) struct JiraSearchResponse {
-    pub(crate) issues: Vec<JiraIssueResponse>,
+    pub(crate) issues: Vec<JiraIssueEnvelope>,
     #[serde(default)]
-    pub(crate) total: u32,
+    pub(crate) names: std::collections::BTreeMap<String, String>,
     #[serde(rename = "nextPageToken", default)]
     pub(crate) next_page_token: Option<String>,
+}
+
+/// One page of `GET /rest/agile/1.0/{board,sprint}/{id}/issue`. `names` is
+/// present only when the request asked for `expand=names`.
+#[derive(Deserialize)]
+pub(crate) struct AgileIssueListResponse {
+    #[serde(default)]
+    pub(crate) issues: Vec<JiraIssueEnvelope>,
+    #[serde(default)]
+    pub(crate) names: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) total: u32,
+    #[serde(rename = "isLast", default)]
+    pub(crate) is_last: bool,
 }
 
 #[derive(Deserialize)]
@@ -1440,22 +1444,6 @@ pub(crate) struct AgileBoardEntry {
 pub(crate) struct AgileBoardLocation {
     #[serde(rename = "projectKey")]
     pub(crate) project_key: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[allow(dead_code)]
-pub(crate) struct AgileIssueListResponse {
-    pub(crate) issues: Vec<JiraIssueResponse>,
-    #[serde(default)]
-    pub(crate) total: u32,
-    #[serde(rename = "isLast", default)]
-    pub(crate) is_last: bool,
-}
-
-/// Response of `POST /rest/api/3/search/approximate-count`.
-#[derive(Deserialize)]
-pub(crate) struct JiraApproximateCount {
-    pub(crate) count: u32,
 }
 
 #[derive(Deserialize)]

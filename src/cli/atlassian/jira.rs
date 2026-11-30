@@ -203,6 +203,8 @@ mod tests {
                 assignee: None,
                 status: None,
                 limit: 50,
+                fields: vec![],
+                count: false,
                 output: OutputFormat::Table,
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
