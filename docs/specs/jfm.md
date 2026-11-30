@@ -735,28 +735,28 @@ ADF v1.
 
 ### Supported Block Nodes
 
-| ADF Node Type     | Markdown Equivalent                                      |
-|-------------------|----------------------------------------------------------|
-| `heading`         | `# H1` through `###### H6`                               |
-| `paragraph`       | Plain text                                               |
-| `codeBlock`       | Fenced code blocks (see [Code Blocks](#code-blocks))     |
-| `bulletList`      | `- item` or `* item`                                     |
-| `orderedList`     | `1. item`                                                |
-| `taskList`        | `- [ ] todo` / `- [x] done`                              |
-| `blockquote`      | `> text`                                                 |
-| `rule`            | `---`, `***`, or `___`                                   |
-| `table`           | Pipe tables or `::::table` directive (see below)         |
-| `mediaSingle`     | `![alt](url){attrs}` with optional `:::caption` block    |
-| `mediaInline`     | `:media-inline[]{attrs}` inline directive                |
-| `blockCard`       | `::card[url]{attrs}` leaf directive                      |
-| `embedCard`       | `::embed[url]{attrs}` leaf directive                     |
-| `panel`           | `:::panel{type=info}` container directive                |
-| `expand`          | `:::expand{title=...}` container directive               |
-| `nestedExpand`    | `:::nested-expand{title=...}` container directive        |
-| `layoutSection`   | `::::layout` with `:::column` children                   |
-| `decisionList`    | `:::decisions` with `- <> item` children                 |
-| `extension`       | `::extension{attrs}` leaf directive                      |
-| `bodiedExtension` | `:::extension{attrs}` container directive                |
+| ADF Node Type     | Markdown Equivalent                                          |
+|-------------------|--------------------------------------------------------------|
+| `heading`         | `# H1` through `###### H6`                                   |
+| `paragraph`       | Plain text, or `::paragraph` (see [Paragraphs](#paragraphs)) |
+| `codeBlock`       | Fenced code blocks (see [Code Blocks](#code-blocks))         |
+| `bulletList`      | `- item`, `* item` or `+ item`                               |
+| `orderedList`     | `1. item` (not `1) item`)                                    |
+| `taskList`        | `- [ ] todo` / `- [x] done`                                  |
+| `blockquote`      | `> text`                                                     |
+| `rule`            | `---`, `***`, or `___`                                       |
+| `table`           | Pipe tables or `::::table` directive (see below)             |
+| `mediaSingle`     | `![alt](url){attrs}` with optional `:::caption` block        |
+| `mediaInline`     | `:media-inline[]{attrs}` inline directive                    |
+| `blockCard`       | `::card[url]{attrs}` leaf directive                          |
+| `embedCard`       | `::embed[url]{attrs}` leaf directive                         |
+| `panel`           | `:::panel{type=info}` container directive                    |
+| `expand`          | `:::expand{title=...}` container directive                   |
+| `nestedExpand`    | `:::nested-expand{title=...}` container directive            |
+| `layoutSection`   | `::::layout` with `:::column` children                       |
+| `decisionList`    | `:::decisions` with `- <> item` children                     |
+| `extension`       | `::extension{attrs}` leaf directive                          |
+| `bodiedExtension` | `:::extension{attrs}` container directive                    |
 
 ### Supported Inline Nodes
 
@@ -1019,6 +1019,13 @@ with a link, border or data mark, and a line break with a comment on it or a
 `localId`. Attributes whose names start `__`, which Atlassian's editors add for
 their own use, are not carried.
 
+A block node not listed under [Supported Block Nodes](#supported-block-nodes)
+is always written this way, whatever it holds. The one readers meet most is
+`mediaGroup`, a row of files shown as cards, which Confluence stores for a
+`view-file` macro and for a link to an attached file; `multiBodiedExtension` is
+another. The JSON block writes back unchanged, so a page holding one can still
+be edited around it.
+
 Jira stores the `title`, `id`, `collection` and `occurrenceKey` of a link, so
 text with one of these is written as JSON, including a title written as
 `[text](url "title")` or `[text](url (title))`. Confluence discards a link's title, and a page write,
@@ -1216,7 +1223,8 @@ When the desired nesting is rejected, common rewrites are:
 
 ### Coverage and limits
 
-As of `SCHEMA_VERSION 57.6.19-2026-10-01`, the validator covers:
+For the pinned schema (the version in `SCHEMA_VERSION`, see
+[Source of truth](#source-of-truth)), the validator covers:
 
 - Allowed-children sets for every container node type.
 - Per-term quantifiers and content-term sequences (e.g. empty `bulletList`,
@@ -1401,6 +1409,20 @@ Used for standalone block-level elements:
   bracket in a code span does not end it
 - Must occupy its own line
 
+#### Paragraphs
+
+`::paragraph` is a paragraph that a plain line cannot write:
+
+- `::paragraph` alone is an empty paragraph, such as an empty line in the
+  Confluence editor. With a `localId` it is `::paragraph{localId=...}`.
+- `::paragraph[ text]` holds text that starts with a space or a tab, or is only
+  whitespace (such as a lone no-break space), which a plain line would lose. Its
+  content is markdown.
+
+ADF to JFM conversion writes these forms, including for an empty paragraph in a
+`:::td` or `:::th` cell. In a pipe table, an empty paragraph is an empty cell.
+`\::paragraph` at the start of a line is the text `::paragraph`.
+
 ### Container Directives
 
 Syntax: `:::name{attrs}` ... `:::`
@@ -1463,7 +1485,7 @@ The converter uses a line-oriented parser that processes blocks in order:
 4. Fenced code blocks (`` ``` `` or `~~~`)
 5. Tables (pipe-delimited with separator row)
 6. Blockquotes (`> `)
-7. Lists (`- `, `* `, `1. `, `- [ ] `, `- [x] `)
+7. Lists (`- `, `* `, `+ `, `1. `, `- [ ] `, `- [x] `; see [List markers](#list-markers))
 8. Leaf directives (`::name[content]{attrs}`)
 9. Images (`![alt](url)`)
 10. Paragraphs (default fallback)
@@ -1474,6 +1496,23 @@ table (a line starting `|` with a separator row such as `|---|` under it), or th
 opening line of `:::panel`, `:::expand`, `:::nested-expand`, `:::layout`,
 `:::decisions`, `:::table` or `:::extension`. A line indented two spaces after a
 hard break is still the paragraph's text.
+
+### List markers
+
+A bullet item starts `- `, `* ` or `+ `, and an ordered item a number followed
+by `. ` (`3. `). Two things differ from CommonMark:
+
+- `1) ` is not a list marker, so `1) a` is a paragraph holding the text `1) a`.
+  Write `1. a` for an ordered list.
+- Bullets written with different markers are one list: `- a`, `+ b` and `* c`
+  on consecutive lines are three items of one `bulletList`, where CommonMark
+  would start a new list at each change of marker. Separate lists with an
+  attributes line, such as `{list=separate}` (see [`list=separate`](#listseparate)).
+
+A task item is a bullet with any of the three markers followed by `[ ] `
+(`TODO`), or `[x] ` or `[X] ` (`DONE`). ADF to JFM conversion writes every
+bullet as `- `, every task as `- [ ] ` or `- [x] `, and an ordered list from
+the number it starts at.
 
 ### Conversion warnings
 
@@ -1486,10 +1525,12 @@ conversion:
 - a link on an inline node that cannot carry one, such as a mention;
 - a `:::tr` row with no cells, which Confluence refuses.
 
-The CLI prints each on stderr as a `warning: …` line, and the MCP tools return
-them with their result (see [Warnings](../mcp.md#warnings)), so that a caller
-that cannot see the server's stderr still learns what was lost. This includes
-dry runs and `atlassian_convert`. A Confluence create's or comment's warnings
+The CLI prints each on stderr as a `warning: …` line. The MCP tools return
+them with their result, so that a caller that cannot see the server's stderr
+still learns what was lost: as one more text content block after the tool's
+output, a YAML list under `warnings:` of double-quoted strings, which also
+follows the error text of a failed call (see [Warnings](../mcp.md#warnings)).
+This includes dry runs and `atlassian_convert`. A Confluence create's or comment's warnings
 about link titles and `href`s (see [Links](#links)) are given the same way; a
 page write gives them with its other warnings, which an MCP write tool lists
 under `warnings` in a dry run's YAML and puts at the start of a write's result
@@ -1533,7 +1574,10 @@ Inline content within paragraphs is parsed for:
 - Bold, italic, code, strikethrough
 - Links and bare URLs
 - Inline directives (status, date, mention, emoji)
-- Bracketed spans with attributes (`[text]{underline}`, `[text]{annotation-id=...}`)
+- Bracketed spans for underline and inline comments (`[text]{underline}`,
+  `[text]{annotation-id=...}`), and `:span` for colour, background and
+  sub/superscript (`:span[text]{color=#rrggbb}`); see
+  [Inline Attribute Marks](#inline-attribute-marks)
 
 ### ADF to Markdown
 
@@ -1629,8 +1673,26 @@ the item to `3`, discarding the authored number.
 
 ### Inline Attribute Marks
 
-Bracketed spans `[text]{attrs}` represent inline marks that have no native
-markdown syntax. Multiple attributes can be combined in a single span.
+Two kinds of span carry the text marks that have no markdown syntax, and each
+reads its own attributes:
+
+| Span                 | Attributes it reads                             | Marks                                    |
+|----------------------|-------------------------------------------------|------------------------------------------|
+| `[text]{attrs}`      | `underline`, `annotation-id`, `annotation-type` | `underline`, `annotation`                |
+| `:span[text]{attrs}` | `color=#rrggbb`, `bg=#rrggbb`, `sub`, `sup`     | `textColor`, `backgroundColor`, `subsup` |
+
+- The attributes a span reads can be combined in it:
+  `:span[x]{color=#ff0000 bg=#ffff00}`, or `[x]{underline annotation-id=...}`.
+- A span ignores any other attribute, so `[x]{underline color=#ff0000}` is
+  underlined and has no colour.
+- A span with none of its own attributes is not a span, and stays as written:
+  `[x]{color=#ff0000}`, `[x]{sub}` and `:span[x]{}` are text. In
+  `:span[x]{underline}` only the bracketed part `[x]{underline}` is a span, so
+  it reads as the text `:span` followed by an underlined `x`.
+- To give text marks from both, put one span inside the other:
+  `[:span[x]{color=#ff0000}]{underline}` is underlined red `x`, and is how ADF
+  to JFM conversion writes it.
+- The text of either span is markdown: `[**bold**]{underline}`.
 
 #### Underline
 
@@ -1717,9 +1779,10 @@ Tables use one of two rendering modes depending on cell complexity:
 
 ### Pipe Tables (GFM)
 
-Used when all cells contain simple inline content (single paragraph, no hard
-breaks, no cell-level marks, no paragraph localIds) and the first row has at
-least one `tableHeader`:
+Used when every cell holds one paragraph of inline content (no hard breaks, no
+cell marks such as `border`, no paragraph `localId`), every cell of the first
+row is a `tableHeader` and no other cell is, and the table has no caption and
+no row `localId`:
 
 ```markdown
 | Header 1 | Header 2 |
@@ -1727,10 +1790,30 @@ least one `tableHeader`:
 | cell | cell |
 ```
 
+A pipe-table cell can still carry attributes. They go in braces at the start of
+the cell, and are the same as a directive cell's (`colspan`, `rowspan`, `bg`,
+`colwidth`, `valign`, `localId`):
+
+```markdown
+| {colspan=1 rowspan=1} Header | Other |
+| --- | --- |
+| {bg=#ff0000 colwidth=120} red cell | {valign=top} cell |
+```
+
+- Confluence adds `colspan=1 rowspan=1` to a table's cells when an inline
+  comment is placed in it, so most commented tables are read this way.
+- `{}` is a cell whose `attrs` is an empty object, kept so that it writes back
+  as it was read.
+- A cell whose text starts with `{` is written `\{` (`| \{x} |`), since a `{`
+  at the start of a cell always opens its attributes. An attribute the cell
+  does not have is ignored.
+- An empty paragraph is an empty cell (`|  |`).
+
 ### Directive Tables
 
-Used when any cell contains complex content (multiple paragraphs, hard breaks,
-code blocks, nested lists, border marks, or paragraph-level localIds):
+Used for any other table: when a cell holds more than one paragraph, a hard
+break, a code block, a list or a `border` mark, a paragraph has a `localId`, a
+row has a `localId`, or the table has a caption:
 
 ```markdown
 ::::table{layout=default}
@@ -1966,7 +2049,8 @@ Only the first line of a paragraph can start a heading, quote, list or table, so
 the lines after a `hardBreak` are escaped only for what can interrupt them. A
 `{localId=…}` that is text at the end of a list item is written `\{localId=…}`.
 A paragraph of one line that starts with a space is written
-`::paragraph[ text]` instead.
+`::paragraph[ text]` instead, and an empty paragraph `::paragraph` (see
+[Paragraphs](#paragraphs)).
 
 A text node that ends in a carriage return, or inline code that holds a line
 break, has no text form and is preserved as `:adf-unsupported[]{json="…"}`.
@@ -1998,8 +2082,15 @@ reference.
   the site: the email and token still come from the sources below.
   `JIRAIYA_INSTANCE` is read from the process environment only, not from
   `settings.json`; for the MCP server, set it in the client's `env` block. The
-  URL is checked before any credential is sent to it; see
-  [The instance URL](../configuration.md#the-instance-url). A document's
+  URL is checked before any credential is sent to it, wherever it comes from:
+  it needs a scheme (`https://example.atlassian.net`, not
+  `example.atlassian.net`), an Atlassian Cloud host (`*.atlassian.net`, or the
+  legacy `*.jira.com`) takes no path, and a query, a fragment or a user name or password is refused. A
+  trailing slash is removed. `http://` is refused unless the host is
+  `localhost`, `127.0.0.1` or `[::1]`, or `JIRAIYA_ALLOW_INSECURE_HTTP=1` is
+  set for a Server/Data Center site on a private network; a Cloud site never
+  takes `http://`. See [The instance URL](../configuration.md#the-instance-url).
+  A document's
   frontmatter `instance` does not choose the site; see the note on `instance`
   under [Confluence Frontmatter Fields](#confluence-frontmatter-fields).
 - **Sources** (checked in order):
@@ -2023,13 +2114,34 @@ reference.
 
 ## Error Types
 
-| Error                 | Cause                                                                                                |
-|-----------------------|------------------------------------------------------------------------------------------------------|
-| `CredentialsNotFound` | Credentials missing or incomplete                                                                    |
-| `CredentialsRejected` | The site reported a failed login in `X-Seraph-LoginReason` (JIRA, Confluence Server and Data Center) |
-| `ApiRequestFailed`    | HTTP error from API (includes status + body); Confluence Cloud rejects credentials this way          |
-| `InvalidDocument`     | JFM parse error (bad YAML, missing delimiters)                                                       |
-| `ConversionError`     | ADF conversion failure                                                                               |
+A caller sees an error's message, not its type: an MCP tool returns it as the
+text of an error result (`isError: true`) and the CLI prints it after `Error: `.
+The message holds the text shown below. What the command was doing may come
+first, with the error on a `Caused by:` line after it.
+
+| Error                           | Cause                                                                                                                                                                | Message text                                                                         |
+|---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
+| `CredentialsNotFound`           | Credentials missing or incomplete. The message names each missing variable and where it looked                                                                       | `Atlassian credentials not configured`, or `Atlassian credentials are incomplete`    |
+| `CredentialsRejected`           | The site reported a failed login in `X-Seraph-LoginReason` (JIRA, Confluence Server and Data Center)                                                                 | `Atlassian authentication failed:`                                                   |
+| `ApiRequestFailed`              | HTTP error from API (includes status + body); Confluence Cloud rejects credentials this way                                                                          | `Atlassian API request failed: HTTP <status>:`                                       |
+| `ApiRequestFailedWithDiagnosis` | A Confluence write answered HTTP 500 and the ADF it sent breaks the schema. The message names the first violation on a `Diagnosis:` line, and may add a `Hint:` line | `Confluence API returned HTTP 500`                                                   |
+| `VersionConflict`               | A Confluence page or blog post changed after the version the write is based on. Nothing was written (see [Version Conflicts](#version-conflicts))                    | `Version conflict:`                                                                  |
+| `PageNotWritable`               | A Confluence write to a page or blog post that is trashed or archived. Nothing was written (see [Drafts and Trashed Pages](#drafts-and-trashed-pages))               | `Page <id> is <status>`, or `Blog post <id> is <status>`                             |
+| `JiraAdfFieldRequired`          | A Jira write answered HTTP 400 because a field takes rich text (ADF) and was given a plain string. Give it JFM or an ADF document                                    | ``Field `<id>` requires rich-text content in ADF format`` (``Fields …`` for several) |
+| `JiraReporterRefused`           | A Jira write or create could not set the reporter: the caller lacks the Modify Reporter permission, or the Reporter field is not on the issue's screen               | `Jira refused to set the reporter:`                                                  |
+| `InvalidDocument`               | A JFM document whose `---` frontmatter delimiters are missing                                                                                                        | `Invalid JFM document:`                                                              |
+
+A document that breaks the ADF schema (see [Content Model
+Constraints](#content-model-constraints)) is refused before any request, with
+one paragraph per violation. Each starts `invalid ADF nesting —`,
+`invalid ADF attribute —`, `invalid ADF mark —` or
+`invalid ADF mark combination —`, and is followed by a `hint:` line and, for
+JFM input, where the offending text is (`at line 3, column 1`).
+
+Frontmatter that is not valid YAML fails with
+`Failed to parse JFM frontmatter YAML`, and JFM that cannot be converted (past
+the [nesting depth limit](#nesting-depth-limit), a `:date` that is not a date, or
+a container directive JFM does not have) with a message naming the problem.
 
 A configuration that cannot be used, such as both an API token and a PAT or
 an unknown profile, fails with a message naming the problem rather than one
