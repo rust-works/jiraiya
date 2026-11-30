@@ -330,6 +330,19 @@ mod tests {
         );
     }
 
+    /// Every write of the summary, the table and the hidden-voters note
+    /// reports its failure.
+    #[test]
+    fn print_votes_propagates_every_failed_write() {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        let votes = JiraVotes {
+            votes: 3,
+            has_voted: true,
+            voters: vec![voter("Alice", "abc123")],
+        };
+        assert_every_write_failure_propagates(|writer| print_votes(&votes, writer));
+    }
+
     #[test]
     fn print_votes_propagates_a_failed_write() {
         let votes = JiraVotes {

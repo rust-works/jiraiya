@@ -510,6 +510,37 @@ mod tests {
         assert!(cmd.execute().await.is_ok());
     }
 
+    /// The `Vote` arm, through `VoteCommand`'s own dispatch.
+    #[tokio::test]
+    async fn jira_command_execute_vote_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/votes"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"votes": 0, "hasVoted": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+
+        let cmd = JiraCommand {
+            command: JiraSubcommands::Vote(vote::VoteCommand {
+                command: vote::VoteSubcommands::List(vote::ListCommand {
+                    key: "PROJ-1".to_string(),
+                    output: OutputFormat::Yaml,
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        assert!(cmd.execute().await.is_ok());
+    }
+
     /// The `Label` arm — also drives `LabelCommand`'s own dispatch and
     /// `AddCommand::execute` (create_client, the label read and the
     /// `update`-verb PUT).
