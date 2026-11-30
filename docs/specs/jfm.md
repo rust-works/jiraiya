@@ -887,6 +887,11 @@ locally with a clear diagnosis instead of producing an opaque HTTP 500:
   client re-runs `validate_document` against the submitted body and attaches
   the first violation (with a hint from `adf_hints::hint_for`) to the error
   via `AtlassianError::ApiRequestFailedWithDiagnosis`.
+- A `taskList`, `taskItem`, `decisionList` or `decisionItem` may lack a
+  `localId`, or carry `null`: Confluence returns a task written in storage
+  format without a task id that way, and assigns an id to one it is sent
+  without. Jira refuses such a node, so `ValidatedAdfDocument::try_new` gives
+  each one `""`, the placeholder JFM writes, which both accept.
 
 ### Common pitfalls
 

@@ -488,6 +488,37 @@ pub fn body_to_validated_adf(input: &str) -> anyhow::Result<ValidatedAdfDocument
     markdown_to_validated_adf(&markdown_body(input)?)
 }
 
+/// The node types whose `localId` Jira requires and Confluence does not.
+const LOCAL_ID_NODES: [&str; 4] = ["taskList", "taskItem", "decisionList", "decisionItem"];
+
+/// Gives every task or decision list or item in `nodes` (at any depth) whose
+/// `localId` is missing or null the id `""`, the placeholder the JFM converter
+/// writes.
+///
+/// Confluence stores a task written in storage format without a task id as
+/// `"localId": null` and returns it so; it accepts any of these nodes without
+/// an id and assigns one. Jira refuses such a node, but takes `""`, and so
+/// does Confluence (issue rust-works/jiraiya#312). An id already present is
+/// left as it is.
+fn fill_missing_local_ids(nodes: &mut [AdfNode]) {
+    for node in nodes {
+        if LOCAL_ID_NODES.contains(&node.node_type.as_str()) {
+            if matches!(node.attrs, None | Some(serde_json::Value::Null)) {
+                node.attrs = Some(serde_json::json!({}));
+            }
+            if let Some(serde_json::Value::Object(attrs)) = &mut node.attrs {
+                let id = attrs.entry("localId").or_insert(serde_json::Value::Null);
+                if id.is_null() {
+                    *id = serde_json::Value::String(String::new());
+                }
+            }
+        }
+        if let Some(content) = &mut node.content {
+            fill_missing_local_ids(content);
+        }
+    }
+}
+
 /// An [`AdfDocument`] that has passed nesting validation against the
 /// upstream content model.
 ///
@@ -504,7 +535,8 @@ pub struct ValidatedAdfDocument(AdfDocument);
 
 impl ValidatedAdfDocument {
     /// Validates `doc` against the upstream ADF content model and wraps it
-    /// on success.
+    /// on success, filling in any missing task or decision `localId` first
+    /// (see [`Self::try_new_with_source`]).
     ///
     /// # Errors
     ///
@@ -519,14 +551,19 @@ impl ValidatedAdfDocument {
     /// offending run's 1-based `line:column`. Pass `None` when there is no JFM
     /// source (e.g. ADF-format input). See issue #1087.
     ///
+    /// Before validating, a task or decision list or item whose `localId` is
+    /// missing or null is given `""`: Confluence assigns an id to such a node,
+    /// but Jira refuses one without (issue rust-works/jiraiya#312).
+    ///
     /// # Errors
     ///
     /// Returns [`AdfValidationError`] if `doc` contains any disallowed nesting
     /// per the schema in [`crate::atlassian::adf_schema`].
     pub fn try_new_with_source(
-        doc: AdfDocument,
+        mut doc: AdfDocument,
         source: Option<&str>,
     ) -> Result<Self, AdfValidationError> {
+        fill_missing_local_ids(&mut doc.content);
         let violations = validate_document(&doc);
         if violations.is_empty() {
             Ok(Self(doc))
@@ -999,5 +1036,91 @@ mod tests {
                 .unwrap_or_else(|e| panic!("expected {src:?} to validate, got: {e}"));
             assert!(!v.content.is_empty());
         }
+    }
+
+    /// The ADF Confluence returns for a task list written in storage format
+    /// without task ids, as a document.
+    fn stored_task_list() -> AdfDocument {
+        AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[
+                {"type":"taskList","attrs":{"localId":""},"content":[
+                    {"type":"taskItem","attrs":{"state":"TODO","localId":null},
+                     "content":[{"type":"text","text":"one"}]},
+                    {"type":"taskItem","attrs":{"state":"DONE","localId":null},
+                     "content":[{"type":"text","text":"two"}]}]}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn try_new_accepts_task_items_confluence_stores_without_an_id() {
+        // Issue rust-works/jiraiya#312: the validator refused these, so the
+        // page could not be written back as ADF.
+        let v = ValidatedAdfDocument::try_new(stored_task_list()).unwrap();
+        let json = serde_json::to_value(&v).unwrap();
+        let items = json["content"][0]["content"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item["attrs"]["localId"], "", "{item}");
+        }
+        assert_eq!(items[1]["attrs"]["state"], "DONE");
+    }
+
+    #[test]
+    fn try_new_fills_a_missing_local_id_at_any_depth() {
+        let d = AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[
+                {"type":"decisionList","content":[
+                    {"type":"decisionItem","attrs":{"state":"DECIDED"},
+                     "content":[{"type":"text","text":"d"}]}]},
+                {"type":"bulletList","content":[{"type":"listItem","content":[
+                    {"type":"paragraph","content":[{"type":"text","text":"p"}]},
+                    {"type":"taskList","attrs":null,"content":[
+                        {"type":"taskItem","attrs":{"state":"TODO","localId":"kept"},
+                         "content":[{"type":"text","text":"t"}]}]}]}]}]}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(ValidatedAdfDocument::try_new(d).unwrap()).unwrap();
+        let decisions = &json["content"][0];
+        assert_eq!(decisions["attrs"], serde_json::json!({"localId": ""}));
+        assert_eq!(
+            decisions["content"][0]["attrs"],
+            serde_json::json!({"state": "DECIDED", "localId": ""})
+        );
+        let item = &json["content"][1]["content"][0];
+        assert!(
+            item.get("attrs").is_none(),
+            "a listItem is left alone: {item}"
+        );
+        assert!(item["content"][0].get("attrs").is_none());
+        let tasks = &item["content"][1];
+        assert_eq!(tasks["attrs"], serde_json::json!({"localId": ""}));
+        assert_eq!(tasks["content"][0]["attrs"]["localId"], "kept");
+    }
+
+    #[test]
+    fn try_new_still_refuses_a_task_item_without_a_state() {
+        let d = AdfDocument::from_json_str(
+            r#"{"version":1,"type":"doc","content":[{"type":"taskList","content":[
+                {"type":"taskItem","content":[{"type":"text","text":"t"}]}]}]}"#,
+        )
+        .unwrap();
+        let err = ValidatedAdfDocument::try_new(d).unwrap_err();
+        assert!(
+            matches!(err.violations.as_slice(), [AdfSchemaViolation::MissingAttr { attr_name, .. }]
+                if attr_name == "state"),
+            "{:?}",
+            err.violations
+        );
+    }
+
+    #[test]
+    fn fill_missing_local_ids_leaves_attrs_that_are_not_an_object() {
+        let mut nodes: Vec<AdfNode> = serde_json::from_value(serde_json::json!([
+            {"type": "taskList", "attrs": ["odd"]}
+        ]))
+        .unwrap();
+        fill_missing_local_ids(&mut nodes);
+        assert_eq!(nodes[0].attrs, Some(serde_json::json!(["odd"])));
     }
 }
