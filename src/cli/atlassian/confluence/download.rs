@@ -1483,6 +1483,7 @@ mod tests {
             assignee: None,
             priority: None,
             labels: Vec::new(),
+            parent: None,
         };
         assert!(metadata_parent_id(&meta).is_none());
     }

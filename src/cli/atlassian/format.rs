@@ -298,6 +298,7 @@ mod tests {
 
     fn sample_issue(key: &str) -> JiraIssue {
         JiraIssue {
+            parent: None,
             key: key.to_string(),
             summary: "s".to_string(),
             description_adf: None,

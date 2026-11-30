@@ -42,6 +42,12 @@ pub struct JiraIssue {
     /// Labels.
     pub labels: Vec<String>,
 
+    /// Key of the parent issue (the epic of a story, the story of a
+    /// sub-task). Absent when the issue has none or it was not fetched, as in
+    /// listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+
     /// Custom fields populated on the issue. Non-empty only when the fetch
     /// was made with [`FieldSelection::Named`] or [`FieldSelection::All`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -57,7 +63,7 @@ pub struct JiraIssue {
 #[derive(Debug, Clone, Default)]
 pub enum FieldSelection {
     /// Only the standard fields jiraiya tracks (summary, description,
-    /// status, issuetype, assignee, priority, labels).
+    /// status, issuetype, assignee, priority, labels, parent).
     #[default]
     Standard,
 
@@ -1086,6 +1092,11 @@ impl JiraIssueEnvelope {
             .remove("labels")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .unwrap_or_default();
+        // Taken out before the custom fields are collected, so that a read
+        // naming it (`--fields Parent`) does not list it twice.
+        let parent = fields
+            .remove("parent")
+            .and_then(|v| v.get("key").and_then(|k| k.as_str().map(str::to_string)));
 
         let collect_customs = !matches!(selection, FieldSelection::Standard);
         let custom_fields = if collect_customs {
@@ -1110,6 +1121,7 @@ impl JiraIssueEnvelope {
             assignee,
             priority,
             labels,
+            parent,
             custom_fields,
         }
     }

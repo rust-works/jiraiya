@@ -27,7 +27,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 
 /// Frontmatter keys a `type: jira` document may carry.
-pub(crate) const FRONTMATTER_KEYS: [&str; 11] = [
+pub(crate) const FRONTMATTER_KEYS: [&str; 12] = [
     "type",
     "instance",
     "key",
@@ -35,6 +35,7 @@ pub(crate) const FRONTMATTER_KEYS: [&str; 11] = [
     "summary",
     "status",
     "issue_type",
+    "parent",
     "assignee",
     "priority",
     "labels",
@@ -342,6 +343,10 @@ async fn plan_standard_fields(
         );
     }
 
+    if document.has("parent") {
+        plan_parent(wanted.parent.as_deref(), current, explicit, plan);
+    }
+
     if document.has("assignee") {
         let requested = wanted.assignee.as_deref().unwrap_or_default().trim();
         let existing = current.assignee.as_deref().unwrap_or_default();
@@ -414,6 +419,37 @@ async fn plan_standard_fields(
     }
 
     Ok(())
+}
+
+/// Plans the document's `parent`, the key of the issue's parent. It is sent as
+/// `jira link parent` sends it; an empty value cannot remove the parent.
+fn plan_parent(
+    requested: Option<&str>,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    plan: &mut FieldPlan,
+) {
+    let requested = requested.unwrap_or_default().trim();
+    let existing = current.parent.as_deref().unwrap_or_default();
+    if requested.eq_ignore_ascii_case(existing) {
+        return;
+    }
+    if explicit.contains_key("parent") {
+        plan.overridden("parent");
+    } else if requested.is_empty() {
+        plan.warnings.push(format!(
+            "`parent` cannot be removed from a document; kept {}",
+            preview_str(existing)
+        ));
+    } else {
+        plan.set(
+            "parent",
+            "parent",
+            serde_json::json!({ "key": requested }),
+            preview_optional(existing),
+            preview_str(requested),
+        );
+    }
 }
 
 /// Finds the one active user a frontmatter `assignee` names. `otherwise` tells
@@ -661,6 +697,7 @@ fn standard_value(issue: &JiraIssue, name: &str) -> Option<serde_json::Value> {
         "assignee" => named(&issue.assignee),
         "status" => named(&issue.status),
         "issuetype" | "issue type" => named(&issue.issue_type),
+        "parent" => named(&issue.parent),
         "description" => issue.description_adf.clone(),
         _ => None,
     }
@@ -770,6 +807,7 @@ mod tests {
 
     fn issue() -> JiraIssue {
         JiraIssue {
+            parent: None,
             key: "PROJ-1".to_string(),
             summary: "Old summary".to_string(),
             description_adf: Some(adf("Body")),
@@ -1249,6 +1287,130 @@ mod tests {
         .unwrap();
         assert_eq!(plan.fields, explicit);
         assert_eq!(plan.warnings.len(), 3, "{:?}", plan.warnings);
+    }
+
+    // ── the parent (issues #182 and #142) ─────────────────────────────
+
+    /// Plans `doc` against an issue whose parent is `PROJ-37`.
+    async fn plan_under_parent(
+        server: &MockServer,
+        doc: &JiraDocument,
+        explicit: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<FieldPlan> {
+        let mut current = issue();
+        current.parent = Some("PROJ-37".to_string());
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(doc, server),
+            &current,
+            explicit,
+            &mut None,
+        )
+        .await
+    }
+
+    /// Mounts an edit screen that has the parent field.
+    async fn mount_parent_editmeta(server: &MockServer) {
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]["parent"] = serde_json::json!({
+            "name": "Parent",
+            "schema": {"type": "issuelink", "system": "parent"}
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_parent_is_sent_as_its_key() {
+        let server = MockServer::start().await;
+        let doc = document("summary: Old summary\nparent: PROJ-38\n", "Body\n");
+        let moved = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&moved.fields).unwrap(),
+            serde_json::json!({"parent": {"key": "PROJ-38"}})
+        );
+        assert_eq!(
+            moved.changes["parent"].to_string(),
+            r#"parent: "PROJ-37" -> "PROJ-38""#
+        );
+        assert!(moved.warnings.is_empty(), "{:?}", moved.warnings);
+        // Nothing has to be looked up.
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // An issue without a parent gets one.
+        let orphan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            orphan.changes["parent"].to_string(),
+            r#"parent: (none) -> "PROJ-38""#
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_or_removed_parent_is_left_alone() {
+        let server = MockServer::start().await;
+        for frontmatter in [
+            "summary: Old summary\nparent: PROJ-37\n",
+            "summary: Old summary\nparent: proj-37\n",
+            "summary: Old summary\n",
+        ] {
+            let doc = document(frontmatter, "Body\n");
+            let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(plan.fields.is_empty(), "{frontmatter}: {:?}", plan.fields);
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_emptied_parent_is_reported_not_sent() {
+        let server = MockServer::start().await;
+        for parent in ["parent: ''\n", "parent:\n"] {
+            let doc = document(&format!("summary: Old summary\n{parent}"), "Body\n");
+            let plan = plan_under_parent(&server, &doc, &BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+            assert_eq!(
+                plan.warnings,
+                [r#"`parent` cannot be removed from a document; kept "PROJ-37""#]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_parent_overrides_the_document() {
+        let server = MockServer::start().await;
+        let doc = document("summary: Old summary\nparent: PROJ-38\n", "Body\n");
+        let explicit =
+            BTreeMap::from([("parent".to_string(), serde_json::json!({"key": "PROJ-39"}))]);
+        let plan = plan_under_parent(&server, &doc, &explicit).await.unwrap();
+        assert_eq!(plan.fields, explicit);
+        assert_eq!(
+            plan.changes["parent"].to_string(),
+            r#"parent: "PROJ-37" -> {"key":"PROJ-39"}"#
+        );
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_parent_and_a_parent_custom_field_cannot_both_change_it() {
+        let server = MockServer::start().await;
+        mount_parent_editmeta(&server).await;
+        let doc = document(
+            "summary: Old summary\nparent: PROJ-38\ncustom_fields:\n  Parent: PROJ-39\n",
+            "Body\n",
+        );
+        let err = plan_under_parent(&server, &doc, &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("keep one"), "{err}");
     }
 
     #[test]

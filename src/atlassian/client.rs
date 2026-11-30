@@ -508,6 +508,7 @@ mod tests {
     #[test]
     fn jira_issue_struct_fields() {
         let issue = JiraIssue {
+            parent: None,
             key: "TEST-1".to_string(),
             summary: "Test issue".to_string(),
             description_adf: None,
@@ -1185,12 +1186,22 @@ mod tests {
                 "issuetype": {"name": "Bug"},
                 "assignee": {"displayName": "Alice"},
                 "priority": {"name": "High"},
-                "labels": ["backend", "urgent"]
+                "labels": ["backend", "urgent"],
+                "parent": {
+                    "id": "10040",
+                    "key": "PROJ-40",
+                    "self": "https://example.atlassian.net/rest/api/3/issue/10040",
+                    "fields": {"summary": "The epic"}
+                }
             }
         });
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42"))
+            .and(wiremock::matchers::query_param(
+                "fields",
+                "summary,description,status,issuetype,assignee,priority,labels,parent",
+            ))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&issue_json))
             .expect(1)
             .mount(&server)
@@ -1206,6 +1217,7 @@ mod tests {
         assert_eq!(issue.assignee.as_deref(), Some("Alice"));
         assert_eq!(issue.priority.as_deref(), Some("High"));
         assert_eq!(issue.labels, vec!["backend", "urgent"]);
+        assert_eq!(issue.parent.as_deref(), Some("PROJ-40"));
         assert!(issue.description_adf.is_some());
     }
 
@@ -1308,7 +1320,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
             .and(wiremock::matchers::query_param(
                 "fields",
-                "summary,description,status,issuetype,assignee,priority,labels,\
+                "summary,description,status,issuetype,assignee,priority,labels,parent,\
                  duedate,customfield_1,duedate,customfield_3,*navigable,-comment",
             ))
             .respond_with(
@@ -1420,10 +1432,12 @@ mod tests {
                 "assignee": null,
                 "priority": null,
                 "labels": [],
+                "parent": {"id": "10040", "key": "ACME-0", "fields": {"summary": "Epic"}},
                 "customfield_10001": {"value": "Unplanned"},
                 "customfield_10002": 42
             },
             "names": {
+                "parent": "Parent",
                 "customfield_10001": "Planned / Unplanned Work",
                 "customfield_10002": "Story points"
             }
@@ -1443,6 +1457,8 @@ mod tests {
             .await
             .unwrap();
 
+        // Issue #182: the parent is a standard field, not a custom one.
+        assert_eq!(issue.parent.as_deref(), Some("ACME-0"));
         assert_eq!(issue.custom_fields.len(), 2);
         let names: Vec<&str> = issue
             .custom_fields
@@ -8525,7 +8541,7 @@ impl AtlassianClient {
         selection: FieldSelection,
     ) -> Result<JiraIssue> {
         const STANDARD_FIELDS: &str =
-            "summary,description,status,issuetype,assignee,priority,labels";
+            "summary,description,status,issuetype,assignee,priority,labels,parent";
 
         let fields_param = match &selection {
             FieldSelection::Standard => STANDARD_FIELDS.to_string(),

@@ -114,8 +114,8 @@ pub struct JiraSearchParams {
 pub struct JiraCreateParams {
     /// Full JFM document (YAML frontmatter + markdown body), e.g. the output
     /// of `jira_read` with the frontmatter edited. When provided, `project`,
-    /// `summary`, `issue_type`, `assignee`, `priority`, labels and custom
-    /// fields are taken from the frontmatter (the project derives from `key:`
+    /// `summary`, `issue_type`, `parent`, `assignee`, `priority`, labels and
+    /// custom fields are taken from the frontmatter (the project derives from `key:`
     /// when no `project:` is set) and the body becomes the description — so the
     /// read → edit → create round-trip works without re-specifying fields.
     /// `key`, `status` and custom fields the create cannot set are skipped
@@ -1500,7 +1500,7 @@ impl JiraiyaServer {
                        see resource `jiraiya://specs/jfm` for syntax. JFM content that opens with \
                        a `---` line is a document with YAML frontmatter (e.g. edited `jira_read` \
                        output), and the writable fields that differ from the issue are applied too: `summary`, `labels`, `priority`, \
-                       `issue_type`, `assignee` (a display name matching exactly one active user), \
+                       `issue_type`, `parent` (an issue key), `assignee` (a display name matching exactly one active user), \
                        `custom_fields` and custom field body sections. The result lists the \
                        `changes`, with `warnings` for requested changes that were not applied \
                        (e.g. `status`); unknown frontmatter keys, or a `key` naming another \
@@ -1918,6 +1918,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_read_names_the_parent() {
+        // Issue #182: `jira_read` has no field selection, so the parent has to
+        // be part of every read.
+        let server = MockServer::start().await;
+        let mut body = sample_issue_body();
+        body["fields"]["parent"] = serde_json::json!({
+            "id": "10048", "key": "PROJ-48", "fields": {"summary": "The story"}
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param(
+                "fields",
+                "summary,description,status,issuetype,assignee,priority,labels,parent",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let rendered = run_jira_read(&client, &server.uri(), "PROJ-1", ReadFormat::Jfm, None)
+            .await
+            .unwrap();
+        assert!(rendered.contains("\nparent: PROJ-48\n"), "{rendered}");
+        assert!(!rendered.contains("custom_fields"), "{rendered}");
+    }
+
+    #[tokio::test]
     async fn run_jira_read_adf_returns_raw_json() {
         let server = MockServer::start().await;
         mount_issue_response(&server, "PROJ-1", sample_issue_body()).await;
@@ -2077,6 +2105,7 @@ mod tests {
         adf: Option<serde_json::Value>,
     ) -> crate::atlassian::jira_types::JiraIssue {
         crate::atlassian::jira_types::JiraIssue {
+            parent: None,
             key: "PROJ-1".to_string(),
             summary: "S".to_string(),
             description_adf: adf,
@@ -2817,6 +2846,36 @@ mod tests {
         };
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_from_a_sub_task_document_sends_its_parent() {
+        // Issue #182: a document read from a sub-task names its parent.
+        let doc = "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-51\n\
+                   summary: A sub-task\nissue_type: Sub-task\nparent: PROJ-48\n---\n\nBody\n";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "fields": {"issuetype": {"name": "Sub-task"}, "parent": {"key": "PROJ-48"}}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100", "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+
+        let mut params = jira_create_doc_params(doc, None);
+        params.dry_run = true;
+        let preview = run_jira_create(&client, &params).await.unwrap();
+        assert!(preview.contains("key: PROJ-48"), "{preview}");
+
+        params.dry_run = false;
+        let yaml = run_jira_create(&client, &params).await.unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
     }
 
     #[tokio::test]

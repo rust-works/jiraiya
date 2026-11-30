@@ -232,6 +232,7 @@ mod tests {
         assignee: Option<&str>,
     ) -> JiraIssue {
         JiraIssue {
+            parent: None,
             key: key.to_string(),
             summary: summary.to_string(),
             description_adf: None,

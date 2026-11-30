@@ -74,6 +74,11 @@ pub struct JiraFrontmatter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_type: Option<String>,
 
+    /// Key of the parent issue: the epic of a story, or the issue a sub-task
+    /// belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+
     /// Assignee display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
@@ -122,6 +127,9 @@ pub struct JiraCreateFrontmatter {
 
     /// Issue type name (Bug, Story, Task, etc.).
     pub issue_type: Option<String>,
+
+    /// Key of the parent issue.
+    pub parent: Option<String>,
 
     /// Status name, which a create cannot set.
     pub status: Option<String>,
@@ -257,6 +265,7 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
             summary: issue.summary.clone(),
             status: issue.status.clone(),
             issue_type: issue.issue_type.clone(),
+            parent: issue.parent.clone(),
             assignee: issue.assignee.clone(),
             priority: issue.priority.clone(),
             labels: issue.labels.clone(),
@@ -517,6 +526,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             assignee,
             priority,
             labels,
+            parent,
         } => JfmFrontmatter::Jira(JiraFrontmatter {
             instance: instance_url.to_string(),
             key: item.id.clone(),
@@ -524,6 +534,7 @@ pub fn content_item_to_document(item: &ContentItem, instance_url: &str) -> Resul
             summary: item.title.clone(),
             status: status.clone(),
             issue_type: issue_type.clone(),
+            parent: parent.clone(),
             assignee: assignee.clone(),
             priority: priority.clone(),
             labels: labels.clone(),
@@ -910,6 +921,7 @@ mod tests {
                 summary: "Fix the bug".to_string(),
                 status: None,
                 issue_type: None,
+                parent: None,
                 assignee: None,
                 priority: None,
                 labels: vec![],
@@ -935,6 +947,7 @@ mod tests {
                 summary: "Round trip test".to_string(),
                 status: Some("Open".to_string()),
                 issue_type: Some("Bug".to_string()),
+                parent: None,
                 assignee: None,
                 priority: None,
                 labels: vec!["test".to_string()],
@@ -980,6 +993,7 @@ mod tests {
 
     fn sample_issue() -> JiraIssue {
         JiraIssue {
+            parent: None,
             key: "TEST-42".to_string(),
             summary: "Fix the widget".to_string(),
             description_adf: Some(serde_json::json!({
@@ -1026,6 +1040,7 @@ mod tests {
     #[test]
     fn issue_to_jfm_minimal_fields() {
         let issue = JiraIssue {
+            parent: None,
             key: "MIN-1".to_string(),
             summary: "Minimal".to_string(),
             description_adf: None,
@@ -1067,6 +1082,7 @@ mod tests {
                 summary: "Minimal".to_string(),
                 status: None,
                 issue_type: None,
+                parent: None,
                 assignee: None,
                 priority: None,
                 labels: vec![],
@@ -1147,6 +1163,7 @@ mod tests {
             summary: "s".to_string(),
             status: None,
             issue_type: None,
+            parent: None,
             assignee: None,
             priority: None,
             labels: vec![],
@@ -1240,6 +1257,29 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_is_rendered_as_its_key_and_parsed_back() {
+        // Issue #182: the parent is part of the document.
+        let mut issue = sample_issue();
+        issue.parent = Some("TEST-40".to_string());
+        let rendered = issue_to_jfm_document(&issue, "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(rendered.contains("\nparent: TEST-40\n"), "{rendered}");
+        let JfmFrontmatter::Jira(fm) = JfmDocument::parse(&rendered).unwrap().frontmatter else {
+            panic!("Expected Jira frontmatter");
+        };
+        assert_eq!(fm.parent.as_deref(), Some("TEST-40"));
+
+        // No parent, no line.
+        let rendered = issue_to_jfm_document(&sample_issue(), "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(!rendered.contains("parent:"), "{rendered}");
+    }
+
+    #[test]
     fn extract_scalar_empty_array_returns_none() {
         let value = serde_json::json!([null, null]);
         assert_eq!(extract_custom_field_scalar(&value), None);
@@ -1248,6 +1288,7 @@ mod tests {
     #[test]
     fn issue_with_scalar_custom_field_goes_to_frontmatter() {
         let issue = JiraIssue {
+            parent: None,
             key: "ACME-1".to_string(),
             summary: "S".to_string(),
             description_adf: None,
@@ -1281,6 +1322,7 @@ mod tests {
             }]
         });
         let issue = JiraIssue {
+            parent: None,
             key: "ACME-1".to_string(),
             summary: "S".to_string(),
             description_adf: None,
@@ -1310,6 +1352,7 @@ mod tests {
             "content": [{"type": "paragraph", "content": [{"type": "text", "text": "AC body"}]}]
         });
         let issue = JiraIssue {
+            parent: None,
             key: "ACME-1".to_string(),
             summary: "S".to_string(),
             description_adf: Some(serde_json::json!({
@@ -1457,6 +1500,7 @@ mod tests {
     #[test]
     fn split_custom_sections_roundtrips_through_render() {
         let issue = JiraIssue {
+            parent: None,
             key: "TEST-1".to_string(),
             summary: "S".to_string(),
             description_adf: Some(serde_json::json!({
@@ -1513,6 +1557,7 @@ mod tests {
     #[test]
     fn issue_with_null_custom_field_is_omitted() {
         let issue = JiraIssue {
+            parent: None,
             key: "ACME-1".to_string(),
             summary: "S".to_string(),
             description_adf: None,
@@ -1625,12 +1670,15 @@ mod tests {
                 assignee: None,
                 priority: None,
                 labels: vec![],
+                parent: Some("PROJ-40".to_string()),
             },
         };
         let doc = content_item_to_document(&item, "https://org.atlassian.net").unwrap();
         assert_eq!(doc.frontmatter.doc_type(), "jira");
         assert_eq!(doc.frontmatter.id(), "PROJ-42");
         assert!(doc.body.contains("Content"));
+        // Issue #182: plain `jira read` and the resource go this way.
+        assert!(doc.render().unwrap().contains("\nparent: PROJ-40\n"));
     }
 
     #[test]
