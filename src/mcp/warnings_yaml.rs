@@ -112,6 +112,14 @@ mod tests {
         assert!(!warnings_block(&exact).contains("more warnings"));
     }
 
+    /// The shape before issue #340, two `warning:` lines in front of the YAML,
+    /// is not one YAML document, which the tests' parser reports.
+    #[test]
+    #[should_panic(expected = "not one YAML document")]
+    fn warning_lines_in_front_of_yaml_do_not_parse() {
+        parse_with_warnings("warning: a\nwarning: b\ndry_run: true\n");
+    }
+
     #[test]
     fn a_tools_own_warnings_are_all_listed() {
         let many: Vec<String> = (0..MAX_WARNINGS + 7).map(|i| format!("w{i}")).collect();
