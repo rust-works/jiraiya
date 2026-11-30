@@ -4231,7 +4231,9 @@ impl JiraiyaServer {
                        them back with `confluence_move`). A folder that is not in the trash \
                        is refused, and so is one whose title another current folder of the \
                        space has taken since: Confluence would restore it regardless, leaving \
-                       two folders with one title. Returns the restored folder as YAML (`id`, \
+                       two folders with one title. That check searches with CQL, which misses \
+                       a folder created or restored in the last half-minute or so. Returns \
+                       the restored folder as YAML (`id`, \
                        `title`, `status`, `parent_id`, `parent_type`, `url`). Set `dry_run: \
                        true` to make the checks and return the request that would be sent \
                        (method, path, body) without restoring anything. Use \

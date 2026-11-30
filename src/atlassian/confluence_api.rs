@@ -4909,28 +4909,38 @@ impl ConfluenceApi {
 
     /// [`Self::read_folder`], as Confluence returned the folder.
     async fn read_folder_response(&self, folder_id: &str) -> Result<ConfluenceFolderResponse> {
+        match self.find_folder_response(folder_id).await? {
+            Ok(folder) => Ok(folder),
+            Err(body) => anyhow::bail!(
+                "Folder {folder_id} not found, or you may not view it (HTTP 404). A page's ID \
+                 is not a folder's: `confluence children` (MCP: `confluence_children`) gives \
+                 the type of each item. Confluence response: {}",
+                summarize_body(&body)
+            ),
+        }
+    }
+
+    /// Reads a folder as Confluence returns it, or, when it answers 404, the
+    /// body of that answer.
+    async fn find_folder_response(
+        &self,
+        folder_id: &str,
+    ) -> Result<std::result::Result<ConfluenceFolderResponse, String>> {
         let url = self.folder_url(folder_id)?;
         let response = self
             .client
             .get_json(&url)
             .await
             .context("Failed to fetch Confluence folder")?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "Folder {folder_id} not found, or you may not view it (HTTP 404). A page's ID \
-                 is not a folder's: `confluence children` (MCP: `confluence_children`) gives \
-                 the type of each item. \
-                 Confluence response: {}",
-                summarize_body(&body)
-            );
+        if response.status().as_u16() == 404 {
+            return Ok(Err(response.text().await.unwrap_or_default()));
         }
         AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
             "Failed to parse Confluence folder response",
         )
         .await
+        .map(Ok)
     }
 
     /// A folder as Confluence returned it, with no space key or ancestors.
@@ -5117,7 +5127,9 @@ impl ConfluenceApi {
     /// hold none, and a page's title does not count. The v2 API cannot list
     /// folders by title, so this searches with CQL, whose title match ignores
     /// case, and compares the titles found again, so that a looser CQL match
-    /// is not taken for a clash.
+    /// is not taken for a clash. A folder found is read once more before it
+    /// is named, so one trashed, renamed or purged since the index last saw
+    /// it holds nothing.
     ///
     /// The search index lags a folder created or restored in the last
     /// half-minute or so (15 to 25 seconds when tried), and the search misses
@@ -5146,11 +5158,20 @@ impl ConfluenceApi {
         let found: Vec<ConfluenceContainerEntry> =
             self.drain_listing(url, "folders with the title").await?;
         let wanted = title.to_lowercase();
-        Ok(found
-            .into_iter()
-            .filter(|entry| is_current(entry.status.as_deref()))
-            .filter(|entry| Some(entry.id.as_str()) != except)
-            .find(|entry| entry.title.trim().to_lowercase() == wanted))
+        let holds = |status: Option<&str>, held: &str| {
+            is_current(status) && held.trim().to_lowercase() == wanted
+        };
+        for entry in found {
+            if Some(entry.id.as_str()) == except || !holds(entry.status.as_deref(), &entry.title) {
+                continue;
+            }
+            if let Ok(folder) = self.find_folder_response(&entry.id).await? {
+                if holds(folder.status.as_deref(), &folder.title) {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -17507,10 +17528,8 @@ mod tests {
 
             let paths = requested_paths(&server).await;
             assert!(
-                !paths
-                    .iter()
-                    .any(|p| p.starts_with("/wiki/rest/api/content/")
-                        && p != "/wiki/rest/api/content/search"),
+                !paths.iter().any(|p| p.starts_with("/wiki/rest/api/content")
+                    && p != "/wiki/rest/api/content/search"),
                 "{paths:?}"
             );
         }
@@ -18023,6 +18042,68 @@ mod tests {
                 .unwrap();
 
             assert_eq!(new.title, "Plans");
+        }
+
+        #[tokio::test]
+        async fn a_folder_the_search_index_still_lists_holds_no_title_once_gone() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            // The index still lists both as current: 777 has since been
+            // trashed, and 778 purged.
+            mount_folder_titles(
+                &server,
+                serde_json::json!([
+                    title_holder("777", "Plans", "current"),
+                    title_holder("778", "Plans", "current"),
+                ]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/777"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(folder_json("777", "trashed")),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/778"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+
+            let new = folder_api(&server)
+                .check_new_folder("ENG", "Plans", None)
+                .await
+                .unwrap();
+
+            assert_eq!(new.title, "Plans");
+            let paths = requested_paths(&server).await;
+            for read in ["/wiki/api/v2/folders/777", "/wiki/api/v2/folders/778"] {
+                assert!(paths.iter().any(|p| p == read), "{paths:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_read_of_a_folder_found_fails_the_check() {
+            let server = MockServer::start().await;
+            mount_folder_space(&server).await;
+            mount_folder_titles(
+                &server,
+                serde_json::json!([title_holder("777", "Plans", "current")]),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/folders/777"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&server)
+                .await;
+
+            let err = folder_api(&server)
+                .check_new_folder("ENG", "Plans", None)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains("500"), "{err:#}");
         }
 
         #[tokio::test]

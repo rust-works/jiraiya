@@ -192,9 +192,28 @@ pub(crate) const FOLDER_TITLE_SEARCH: (&str, &str) = ("cql", "type=folder and sp
 
 /// Mocks the CQL search for the folders of a space that hold a title, to
 /// answer with `results` (v1 content entries: `id`, `type`, `title`,
-/// `status`). It takes precedence over the empty answer of
-/// [`mount_folder_space`].
+/// `status`), and the v2 read of each folder found, which agrees with the
+/// search unless a test mounts its own. It takes precedence over the empty
+/// answer of [`mount_folder_space`].
 pub(crate) async fn mount_folder_titles(server: &wiremock::MockServer, results: serde_json::Value) {
+    for entry in results.as_array().unwrap() {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/wiki/api/v2/folders/{}",
+                entry["id"].as_str().unwrap()
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": entry["id"],
+                    "title": entry["title"],
+                    "status": entry["status"],
+                    "spaceId": FOLDER_SPACE_ID,
+                })),
+            )
+            .with_priority(10)
+            .mount(server)
+            .await;
+    }
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
         .and(wiremock::matchers::query_param_contains(
