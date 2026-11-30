@@ -684,10 +684,10 @@ needs Jira's global bulk change permission.
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
   restored. Sub-tasks of the selected issues go with them: Jira deletes a
-  parent that has sub-tasks without refusing it, and the sub-tasks do not count
-  toward the 1,000-issue limit, which counts only the issues selected (a live
-  delete of two parents and two sub-tasks reported a task of 2 issues). The
-  tool finds them with a `parent in (…) AND issuetype in subTaskIssueTypes()`
+  parent that has sub-tasks without refusing it. Jira's task counts only the
+  selected issues (a live delete of two parents and two sub-tasks reported 2),
+  so the 1,000-issue limit is applied to the selection alone; a selection whose
+  sub-tasks take it past 1,000 has not been tried. The tool finds them with a `parent in (…) AND issuetype in subTaskIssueTypes()`
   search: one the caller cannot browse is not counted,
   and one the selection names itself is counted once. Its dry run returns an
   `outcome` sentence naming up to ten of the selected issues and of their
