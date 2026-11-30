@@ -224,18 +224,33 @@ mention the title, so jiraiya checks both first:
   uncertain: the site's time zone cannot be read or is not known, or it is
   within 5 minutes of midnight there. Its dry run then says the title was not
   checked, and why.
+  Publishing a draft blog post (`confluence blog publish`, MCP
+  `confluence_blog_publish`) dates it the same way, on the day it is
+  published, and looks the title up among the blog posts of that date, with
+  the same rule for an uncertain date; Confluence refuses to publish a draft
+  whose title is taken on that date. A trashed blog post keeps its date, so
+  restoring it (`confluence blog restore`, MCP `confluence_blog_restore`)
+  looks the title up among the blog posts of its own date, and so does
+  `--restore-title` (MCP `restore_title: true`) when the version's title
+  differs from the current one. Confluence does not refuse either restore: it
+  leaves two blog posts with one title on a date, a state a create refuses to
+  reach, so jiraiya refuses them first, dry run included, naming the blog
+  post that holds the title. A blog post whose link carries no date is
+  restored without the check, with a warning.
 
 #### Drafts and Trashed Pages
 
 A draft is updated as a draft: a write never publishes it. Publish it with
-`confluence publish` (`confluence_publish` over MCP). A draft has only
+`confluence publish` (`confluence_publish` over MCP), or a draft blog post
+with `confluence blog publish` (`confluence_blog_publish`). A draft has only
 version 1 until it is published, so a change someone else made to a draft
 cannot be detected, and the write replaces it.
 
 A trashed or archived page is not written, and the command fails. Confluence
 would answer an update of a trashed page by restoring it and discarding the new
 title and body. Restore a trashed page with `confluence restore`
-(`confluence_restore` over MCP) first, then read it again.
+(`confluence_restore` over MCP) first, or a trashed blog post with
+`confluence blog restore` (`confluence_blog_restore`), then read it again.
 
 #### Older Versions
 
