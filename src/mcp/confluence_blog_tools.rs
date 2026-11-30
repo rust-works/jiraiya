@@ -90,6 +90,8 @@ pub struct ConfluenceBlogCreateParams {
     pub document: Option<String>,
     /// Filesystem path the server reads the JFM `document` from, instead of
     /// `document`. Mutually exclusive with `document`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub document_path: Option<String>,
     /// Target Confluence space key (e.g., `"ENG"`). Required unless `document`
@@ -110,6 +112,8 @@ pub struct ConfluenceBlogCreateParams {
     pub content: Option<String>,
     /// Filesystem path the server reads the body from, instead of `content`.
     /// Mutually exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
@@ -137,6 +141,8 @@ pub struct ConfluenceBlogWriteParams {
     pub content: Option<String>,
     /// Filesystem path the server reads the body from, instead of `content`.
     /// Mutually exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
