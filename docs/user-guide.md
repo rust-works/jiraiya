@@ -669,6 +669,7 @@ jiraiya jira board list --project PROJ --type scrum
 jiraiya jira board issues --board-id 1 --jql 'status = "To Do"'
 jiraiya jira board issues --board-id 1 --fields "Story Points,Sprint"
 jiraiya jira board config --board-id 1          # columns, filter, estimation, rank field
+jiraiya jira board epics --board-id 1 --done false  # epics not yet done
 
 jiraiya jira sprint list --board-id 1 --state active
 jiraiya jira sprint read --sprint-id 10
@@ -685,6 +686,14 @@ On Jira Cloud, `board issues` and `sprint issues` read the Jira Software API
 Server or Data Center personal access token they read the agile 1.0 listings,
 as only those exist there. The Cloud listings come from Jira's search index, so
 a change made a moment ago can take a few seconds to show.
+
+`board config` names each column's statuses, as `To Do (10010)`, from Jira's
+status list; JSON and YAML give each as `{id, name, category}`, where `category`
+is `new`, `indeterminate` or `done`. A status the list does not hold, or every
+status if the list cannot be read, shows its ID alone. `board epics` lists the
+epics on a board, with whether each is done; `--done true` or `--done false`
+keeps only those that are or are not. A team-managed project's epics have no
+name, so the table shows their summary.
 
 `sprint add` moves the issues into the sprint, out of any other active or
 future sprint. Like the backlog commands below, it sends at most 50 issues per

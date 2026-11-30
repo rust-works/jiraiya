@@ -135,7 +135,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 | `jira_user_assignable` | List the users who can be assigned an issue (`key`) or new issues in `projects`; `query` narrows it, `account_id` checks one.                                                                                                                                  |
 
-### Jira: everything else (83 tools)
+### Jira: everything else (84 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -144,7 +144,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Priorities  | `jira_priority_list` (all, or one `project`'s)                                                                                                                                                                                                        |
 | Resolutions | `jira_resolution_list`                                                                                                                                                                                                                                |
 | Fields      | `jira_field_list`, `jira_field_options` (each option's `disabled`, and a cascading child's `parent_id`/`parent_value`)                                                                                                                                |
-| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds fields to each issue), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_add` (backlog to board)              |
+| Boards      | `jira_board_list` (`total`, `has_more`), `jira_board_issues` (`fields` adds issue fields), `jira_board_backlog` (rank order), `jira_board_config` (columns, filter, estimation, rank field), `jira_board_epics`, `jira_board_add` (backlog to board)  |
 | Sprints     | `jira_sprint_list` (`total`, `has_more`), `jira_sprint_read`, `jira_sprint_issues` (`fields` as for boards), `jira_sprint_add`, `jira_sprint_create`, `jira_sprint_update`, `jira_sprint_delete`                                                      |
 | Backlog     | `jira_backlog_add` (out of sprints, or to a board's backlog), `jira_issue_rank` (before or after an issue)                                                                                                                                            |
 | Links       | `jira_link_list`, `jira_link_types`, `jira_link_create`, `jira_link_parent`, `jira_link_remove`, `jira_link_remote_list`, `jira_link_remote_create`, `jira_link_remote_delete`                                                                        |
@@ -167,6 +167,13 @@ cannot find is an error. That call goes to Jira each time; calls without a proje
 are served from the cached board list ([ADR-0024](adrs/adr-0024.md)). `board_type`
 takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such as
 `scrum,kanban`; any other type is an error, as it is from Jira.
+
+`jira_board_config` gives each column's statuses as `{id, name, category}`,
+naming them from Jira's status list (`GET /rest/api/3/status`); a status that
+list does not hold, or every status if the list cannot be read, has its `id`
+alone. `jira_board_epics` lists a board's epics with `done` on each, and takes
+`done: true` or `false` to keep only those; a team-managed project's epics have
+no `name`, so their title is the `summary`.
 
 `jira_board_issues`, `jira_sprint_issues` and `jira_board_backlog` read the Jira
 Software API on Jira Cloud, which reports no count: there `total` is the number
