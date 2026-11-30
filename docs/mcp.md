@@ -133,7 +133,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                             |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 
-### Jira: everything else (69 tools)
+### Jira: everything else (73 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -155,6 +155,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                                                                   |
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create`, `jira_filter_update`, `jira_filter_delete`, `jira_filter_favourite` (saved filters; `favourite: false` removes)                                                                          |
+| Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`                                        |
 
 ### Confluence (52 tools)
 
@@ -348,8 +349,9 @@ caller passes `confirm: true`:
 
 - Jira: `jira_delete`, `jira_comment_delete`, `jira_attachment_delete`,
   `jira_sprint_delete`, `jira_version_delete`, `jira_component_delete`,
-  `jira_filter_delete`, `jira_watcher_remove`, `jira_label_remove`,
-  `jira_link_remove`, `jira_link_remote_delete`, `jira_worklog_delete`
+  `jira_filter_delete`, `jira_filter_share_remove`, `jira_watcher_remove`,
+  `jira_label_remove`, `jira_link_remove`, `jira_link_remote_delete`,
+  `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
   `confluence_comment_delete`, `confluence_attachment_delete`,
   `confluence_label_remove`, `confluence_watcher_remove`,

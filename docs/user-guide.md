@@ -58,25 +58,26 @@ back with `--cursor` for the next page, or use `--limit 0` for all of them.
 
 These commands ask for confirmation:
 
-| Jira                      | Confluence                      |
-|---------------------------|---------------------------------|
-| `jira write`              | `confluence write`              |
-| `jira delete`             | `confluence delete`             |
-| `jira comment delete`     | `confluence comment delete`     |
-| `jira worklog delete`     | `confluence comment reanchor`   |
-| `jira version delete`     | `confluence label remove`       |
-| `jira component delete`   | `confluence attachment delete`  |
-| `jira sprint delete`      | `confluence watcher remove`     |
-| `jira link remove`        | `confluence restriction revoke` |
-| `jira link remote delete` |                                 |
-| `jira label remove`       |                                 |
-| `jira watcher remove`     |                                 |
-| `jira attachment delete`  |                                 |
-| `jira move`               |                                 |
-| `jira bulk transition`    |                                 |
-| `jira bulk edit`          |                                 |
-| `jira bulk create`        |                                 |
-| `jira filter delete`      |                                 |
+| Jira                       | Confluence                      |
+|----------------------------|---------------------------------|
+| `jira write`               | `confluence write`              |
+| `jira delete`              | `confluence delete`             |
+| `jira comment delete`      | `confluence comment delete`     |
+| `jira worklog delete`      | `confluence comment reanchor`   |
+| `jira version delete`      | `confluence label remove`       |
+| `jira component delete`    | `confluence attachment delete`  |
+| `jira sprint delete`       | `confluence watcher remove`     |
+| `jira link remove`         | `confluence restriction revoke` |
+| `jira link remote delete`  |                                 |
+| `jira label remove`        |                                 |
+| `jira watcher remove`      |                                 |
+| `jira attachment delete`   |                                 |
+| `jira move`                |                                 |
+| `jira bulk transition`     |                                 |
+| `jira bulk edit`           |                                 |
+| `jira bulk create`         |                                 |
+| `jira filter delete`       |                                 |
+| `jira filter share remove` |                                 |
 
 ```text
 Delete PROJ-123 (Fix login)? [y/N]
@@ -289,7 +290,7 @@ them. Jira refuses a query with no restriction here, such as a bare
 jiraiya jira filter list                         # every filter you can see
 jiraiya jira filter list --name bugs             # names containing "bugs"; also --owner ACCOUNT_ID
 jiraiya jira filter list --mine                  # or --favourite
-jiraiya jira filter show 10000                   # name, owner, description, JQL and URL
+jiraiya jira filter show 10000                   # name, owner, description, JQL, URL and shares
 jiraiya jira filter create --name "Open bugs" --jql 'project = PROJ AND type = Bug' --favourite
 jiraiya jira filter update 10000 --jql 'project = PROJ AND type = Bug ORDER BY priority'
 jiraiya jira filter favourite 10000              # or unfavourite
@@ -297,12 +298,38 @@ jiraiya jira filter delete 10000
 jiraiya jira search --filter 10000
 ```
 
+Sharing:
+
+```bash
+jiraiya jira filter share list 10000                                # share IDs and who they share with
+jiraiya jira filter share add 10000 --project PROJ                  # the whole project
+jiraiya jira filter share add 10000 --project PROJ --role Developers
+jiraiya jira filter share add 10000 --group-id GROUP_ID             # or --group NAME, --user ACCOUNT_ID
+jiraiya jira filter share add 10000 --authenticated                 # every logged-in user; also --global
+jiraiya jira filter share remove 10000 20002
+jiraiya jira filter share default                                   # your default for new filters
+jiraiya jira filter share default --set private                     # or authenticated, global
+```
+
 - `list` shows ID, name, owner, a `*` for your favourites, and JQL. `--mine`,
   `--favourite` and `--name`/`--owner` choose different lists and cannot be
   combined. `--owner` takes an account ID, which
   [`jira user search`](#users) finds.
 - A filter name must be unique among your filters. A new filter gets your
-  account's default sharing; jiraiya does not change who a filter is shared with.
+  default share scope (`filter share default`); `filter share` changes who it
+  is shared with afterwards.
+- `share add` takes exactly one target. `--project` takes a key or ID, and
+  `--role` a role name (in any case) or ID of that project. Only the owner can
+  change a filter's shares, sharing with a role needs you to be in that role,
+  and a site can turn off group or public sharing; Jira's refusal is shown as
+  it comes. `share add` prints the filter's shares afterwards.
+- Jira renumbers all of a filter's share IDs whenever one is added or
+  removed, and answers a removal of an ID the filter does not have as if it
+  worked. So `share remove` reads the current shares first, refuses an ID that
+  is not among them, and names the share in its question. Run `share list`
+  again for the current IDs.
+- `show` lists the shares with their IDs, and who else can edit the filter.
+  jiraiya does not grant or remove edit permissions.
 - `update` changes only the fields given and keeps the others;
   `--description ""` clears the description. Only the owner can update a
   filter, and only the owner or a Jira administrator can delete one.
