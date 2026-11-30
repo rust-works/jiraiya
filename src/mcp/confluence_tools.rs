@@ -1406,13 +1406,13 @@ pub async fn fetch_compare_yaml(
     use crate::cli::atlassian::confluence::compare::{
         run_compare, CompareCommand, DetailArg, VersionSelectors,
     };
+    use crate::cli::atlassian::format::OutputFormat;
 
     // The tool's parameters, which its errors name.
     const COMPARE_PARAMS: VersionSelectors = VersionSelectors {
         from: "`from`",
         to: "`to`",
     };
-    use crate::cli::atlassian::format::OutputFormat;
 
     let detail = match params.detail.as_deref() {
         None | Some("outline") => DetailArg::Outline,
@@ -5185,7 +5185,7 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
     let download_params = DownloadParams {
         id: params.id,
         blog: params.blog,
-        blog_flag: BLOG_FLAG_MCP,
+        content_type_hint: BLOG_FLAG_MCP,
         space: params.space,
         output_dir: output_dir.clone(),
         format,
