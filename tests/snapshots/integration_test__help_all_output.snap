@@ -744,7 +744,7 @@ Arguments:
 Options:
       --target <TARGET>      Target page ID — new parent for `append`, or sibling reference for `before`/`after`
       --position <POSITION>  Position relative to the target [default: append] [possible values: append, before, after]
-      --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions and URL
+      --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions, URL and search scope
   -h, --help                 Print help (see more with '--help')
 
 

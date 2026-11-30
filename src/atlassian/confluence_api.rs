@@ -649,12 +649,12 @@ impl ConfluenceApi {
     /// Uses the v1 move endpoint (`PUT /wiki/rest/api/content/{id}/move/{position}/{target}`),
     /// which puts the page in the target's space whatever the position. A
     /// move into another space changes the page's permissions, URL and search
-    /// scope, so the spaces of the page and the target are read first, and
-    /// one in another space is refused unless `cross_space` is
-    /// [`CrossSpaceMove::Allow`]. After the move the page, its ancestors and
-    /// its space are read back to populate the returned [`MovedPage`]. Once
-    /// the move has succeeded this does not fail: what cannot be read back is
-    /// named in [`MovedPage::warning`].
+    /// scope, so unless `cross_space` is [`CrossSpaceMove::Allow`] the spaces
+    /// of the page and the target are read first and a target in another
+    /// space is refused. After the move the page, its ancestors and its space
+    /// are read back to populate the returned [`MovedPage`]. Once the move has
+    /// succeeded this does not fail: what cannot be read is named in
+    /// [`MovedPage::warning`].
     pub async fn move_page(
         &self,
         page_id: &str,
@@ -669,27 +669,26 @@ impl ConfluenceApi {
             path_segment("target page ID", target_id)?
         );
 
-        let from_space = self.get_content_space_key(page_id).await.with_context(|| {
-            format!("Failed to read the space of page {page_id}; nothing was moved")
-        })?;
-        let to_space = self
-            .get_content_space_key(target_id)
-            .await
-            .with_context(|| {
-                format!("Failed to read the space of target {target_id}; nothing was moved")
-            })?;
-        if let CrossSpaceMove::Refuse(hint) = cross_space {
-            if from_space != to_space {
-                let hint = hint
-                    .map(|hint| format!(" To move it, {hint}."))
-                    .unwrap_or_default();
-                anyhow::bail!(
-                    "Refusing to move page {page_id} from space {from_space} to space \
-                     {to_space}, the space of target {target_id}: that changes its \
-                     permissions, URL and search scope. Nothing was moved.{hint}"
-                );
+        // Refused, the move needs both spaces, and fails without them.
+        // Allowed, it needs only the page's, to report the change.
+        let from_space = match cross_space {
+            CrossSpaceMove::Refuse(hint) => {
+                let from_space = self.get_move_space(page_id, "page").await?;
+                let to_space = self.get_move_space(target_id, "target").await?;
+                if from_space != to_space {
+                    let hint = hint
+                        .map(|hint| format!(" To move it, {hint}."))
+                        .unwrap_or_default();
+                    anyhow::bail!(
+                        "Refusing to move page {page_id} from space {from_space} to space \
+                         {to_space}, the space of target {target_id}: that changes its \
+                         permissions, URL and search scope. Nothing was moved.{hint}"
+                    );
+                }
+                Ok(from_space)
             }
-        }
+            CrossSpaceMove::Allow => self.get_content_space_key(page_id).await,
+        };
 
         let response = self
             .client
@@ -731,18 +730,26 @@ impl ConfluenceApi {
         .flatten()
         .map(|error| format!("{error:#}"))
         .collect();
-        let warning = (!unread.is_empty()).then(|| {
-            format!(
+        let mut warnings = Vec::new();
+        if let Err(error) = &from_space {
+            warnings.push(format!(
+                "Page {page_id} was moved, but the space it was in could not be read \
+                 beforehand: {error:#}"
+            ));
+        }
+        if !unread.is_empty() {
+            warnings.push(format!(
                 "Page {page_id} was moved, but its new position could not be read back: {}",
                 unread.join("; ")
-            )
-        });
+            ));
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         let page = page.ok();
         let space_key = space_key.ok();
-        // Without a read-back, the space the move was sent to is the one the
-        // page left if they differ.
-        let landed_in = space_key.as_deref().unwrap_or(&to_space);
-        let previous_space_key = (landed_in != from_space).then_some(from_space);
+        let previous_space_key = match (from_space, &space_key) {
+            (Ok(from_space), Some(space_key)) if from_space != *space_key => Some(from_space),
+            _ => None,
+        };
         Ok(MovedPage {
             id: page_id.to_string(),
             title: page.as_ref().map(|page| page.title.clone()),
@@ -754,12 +761,34 @@ impl ConfluenceApi {
         })
     }
 
+    /// Reads the space of the page (`role` "page") or target (`role`
+    /// "target") of a move, before moving: a failure means nothing was moved.
+    async fn get_move_space(&self, id: &str, role: &str) -> Result<String> {
+        self.get_content_space_key(id).await.map_err(|error| {
+            match error.downcast_ref::<AtlassianError>() {
+                Some(AtlassianError::ApiRequestFailed {
+                    status: status @ (403 | 404),
+                    body,
+                }) => anyhow::anyhow!(
+                    "Move failed: {role} {id} not found, or insufficient permissions to \
+                     view it (HTTP {status}). Nothing was moved. Confluence response: {}",
+                    summarize_body(body)
+                ),
+                _ => error.context(format!(
+                    "Failed to read the space of {role} {id}; nothing was moved"
+                )),
+            }
+        })
+    }
+
     /// Reads the key of the space a page, folder or other content item is in.
     ///
     /// Uses the v1 content resource because the v2 page endpoint does not
     /// return folders, which can be move targets.
     async fn get_content_space_key(&self, content_id: &str) -> Result<String> {
-        let url = format!("{}?expand=space", self.content_url(content_id)?);
+        // Without a status, v1 finds only current and archived content, and
+        // a draft can be moved too.
+        let url = format!("{}?expand=space&status=any", self.content_url(content_id)?);
         let response = self
             .client
             .get_json(&url)
@@ -5412,6 +5441,7 @@ mod tests {
                 "/wiki/rest/api/content/{id}"
             )))
             .and(wiremock::matchers::query_param("expand", "space"))
+            .and(wiremock::matchers::query_param("status", "any"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id": id, "type": "page", "status": "current",
@@ -5576,7 +5606,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         // The page is in ENG until it has moved, then in OPS.
         mount_content_space(&server, "12345", "ENG", Some(1)).await;
-        mount_spaces(&server, &[("12345", "OPS"), ("456", "OPS")]).await;
+        // Allowed, the target's space is not read.
+        mount_spaces(&server, &[("12345", "OPS")]).await;
         mount_move(&server, 1).await;
         mount_ancestor_fetch(&server, "12345", "456").await;
 
@@ -5623,14 +5654,20 @@ mod tests {
 
             let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
             let err = ConfluenceApi::new(client)
-                .move_page("12345", "456", MovePosition::Append, CrossSpaceMove::Allow)
+                .move_page(
+                    "12345",
+                    "456",
+                    MovePosition::Append,
+                    CrossSpaceMove::Refuse(None),
+                )
                 .await
                 .unwrap_err();
 
             let msg = format!("{err:#}");
             assert!(
                 msg.starts_with(&format!(
-                    "Failed to read the space of {named}; nothing was moved"
+                    "Move failed: {named} not found, or insufficient permissions to view \
+                     it (HTTP 404). Nothing was moved."
                 )),
                 "{msg}"
             );
@@ -5638,11 +5675,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_space_that_cannot_be_read_back_is_a_warning() {
+    async fn move_page_does_not_move_when_a_space_read_fails_otherwise() {
         let server = wiremock::MockServer::start().await;
-        // Both spaces are read before the move; the read after it fails.
-        mount_content_space(&server, "12345", "ENG", Some(1)).await;
-        mount_spaces(&server, &[("456", "OPS")]).await;
+        mount_spaces(&server, &[("12345", "ENG")]).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/456"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        mount_move(&server, 0).await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = ConfluenceApi::new(client)
+            .move_page(
+                "12345",
+                "456",
+                MovePosition::Append,
+                CrossSpaceMove::Refuse(None),
+            )
+            .await
+            .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with("Failed to read the space of target 456; nothing was moved"),
+            "{msg}"
+        );
+        assert!(msg.contains("500"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_move_goes_ahead_when_the_page_space_cannot_be_read_first() {
+        let server = wiremock::MockServer::start().await;
+        // The read before the move fails; the one after it succeeds.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/12345"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("boom"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_spaces(&server, &[("12345", "OPS")]).await;
         mount_move(&server, 1).await;
         mount_ancestor_fetch(&server, "12345", "456").await;
 
@@ -5652,9 +5724,34 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(moved.space_key.as_deref(), Some("OPS"));
+        assert_eq!(moved.previous_space_key, None);
+        let warning = moved.warning.unwrap();
+        assert!(
+            warning.starts_with(
+                "Page 12345 was moved, but the space it was in could not be read beforehand"
+            ),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_space_that_cannot_be_read_back_is_a_warning() {
+        let server = wiremock::MockServer::start().await;
+        // The page's space is read before the move; the read after it fails.
+        mount_content_space(&server, "12345", "ENG", Some(1)).await;
+        mount_move(&server, 1).await;
+        mount_ancestor_fetch(&server, "12345", "456").await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let moved = ConfluenceApi::new(client)
+            .move_page("12345", "456", MovePosition::Append, CrossSpaceMove::Allow)
+            .await
+            .unwrap();
+
+        // Where it went was not read, so no change of space is claimed.
         assert_eq!(moved.space_key, None);
-        // The space it was sent to is not the one it left.
-        assert_eq!(moved.previous_space_key.as_deref(), Some("ENG"));
+        assert_eq!(moved.previous_space_key, None);
         let warning = moved.warning.unwrap();
         assert!(warning.starts_with("Page 12345 was moved"), "{warning}");
         assert!(warning.contains("404"), "{warning}");
