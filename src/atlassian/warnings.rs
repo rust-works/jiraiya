@@ -11,7 +11,9 @@
 //!   that never sees the server's stderr. It is logged as well;
 //! - inside [`print_to_stderr`] (each CLI command), it is printed, once, on
 //!   stderr as a `warning: …` line, like the CLI's other warnings;
-//! - outside both, it is logged with [`tracing::warn!`].
+//! - inside [`discard`] (a parse that only probes whether text would read as
+//!   syntax), it is dropped;
+//! - outside all of these, it is logged with [`tracing::warn!`].
 //!
 //! The scope is task-local, like [`crate::request_log::CTX`], so concurrent
 //! MCP calls each keep their own warnings. It does not cross
@@ -28,6 +30,8 @@ enum Sink {
     /// Prints each distinct warning on stderr as it is first reported, and
     /// keeps it so as not to print it again.
     Print(Vec<String>),
+    /// Drops every warning.
+    Discard,
 }
 
 tokio::task_local! {
@@ -51,6 +55,7 @@ pub fn report(message: impl Into<String>) {
                 printed.push(message.clone());
             }
         }
+        Sink::Discard => {}
     });
     if handled.is_err() {
         tracing::warn!("{message}");
@@ -75,6 +80,15 @@ pub fn collect_sync<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     })
 }
 
+/// Runs `f` with every warning it reports dropped.
+///
+/// It is for work whose result says only whether text would read as syntax,
+/// such as the checks that decide what ADF to JFM conversion escapes: the
+/// text is not being converted, so nothing it says is lost.
+pub fn discard<T>(f: impl FnOnce() -> T) -> T {
+    SINK.sync_scope(RefCell::new(Sink::Discard), f)
+}
+
 /// Runs `future` with each warning it reports printed on stderr as a
 /// `warning: …` line.
 pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
@@ -86,7 +100,7 @@ pub async fn print_to_stderr<F: Future>(future: F) -> F::Output {
 fn take_collected() -> Vec<String> {
     SINK.with(|sink| match &mut *sink.borrow_mut() {
         Sink::Collect(warnings) => std::mem::take(warnings),
-        Sink::Print(_) => Vec::new(),
+        Sink::Print(_) | Sink::Discard => Vec::new(),
     })
 }
 
@@ -105,6 +119,20 @@ mod tests {
         });
         assert_eq!(output, 7);
         assert_eq!(warnings, ["b", "a"]);
+    }
+
+    #[test]
+    fn discarding_drops_the_warnings_of_its_own_work_only() {
+        let ((), warnings) = collect_sync(|| {
+            report("before");
+            let output = discard(|| {
+                report("probed");
+                7
+            });
+            assert_eq!(output, 7);
+            report("after");
+        });
+        assert_eq!(warnings, ["before", "after"]);
     }
 
     #[test]

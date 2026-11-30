@@ -21,6 +21,7 @@ use crate::atlassian::attrs::parse_attrs;
 use crate::atlassian::directive::{
     find_closing_bracket, is_container_close, try_parse_container_open, try_parse_leaf_directive,
 };
+use crate::atlassian::warnings;
 
 /// The attribute keys that make a `{…}` line apply to the block above it.
 const BLOCK_ATTR_KEYS: [&str; 11] = [
@@ -100,19 +101,25 @@ impl InlineBuf {
                 None
             };
             if literal[i] {
+                // The parsers below only probe whether document text would
+                // read as syntax, so a warning they give is dropped.
                 let escape = match byte {
                     b':' => {
                         run.is_some_and(|(run_end, named)| {
                             shortcode_reads_as_emoji(&text, i, run_end, named)
-                        }) || try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
+                        }) || warnings::discard(|| {
+                            try_dispatch_inline_directive(&text, i, MAX_NESTING_DEPTH).is_some()
+                        })
                     }
                     b']' => in_brackets,
                     b'[' => {
                         in_brackets
                             || (closer_follows
                                 && (try_parse_link(&text, i).is_some()
-                                    || try_parse_bracketed_span(&text, i, MAX_NESTING_DEPTH)
-                                        .is_some()))
+                                    || warnings::discard(|| {
+                                        try_parse_bracketed_span(&text, i, MAX_NESTING_DEPTH)
+                                            .is_some()
+                                    })))
                     }
                     // Read as the attributes of the syntax that ends just
                     // before: if they do not parse, neither does it.
