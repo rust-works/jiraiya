@@ -92,7 +92,7 @@ fn auth_check_failure(service: AuthService, status: u16, body: &str) -> String {
         ),
         503 if is_site_unavailable_page(body) => format!(
             "Could not check authentication: HTTP 503: the {product} site was not found or is \
-             not available. Check the instance URL"
+             not available. Check the instance URL, or try again later"
         ),
         502..=504 => format!(
             "Could not check authentication: HTTP {status}: {product} is temporarily \
@@ -316,9 +316,10 @@ fn jira_write_error(status: u16, body: String) -> anyhow::Error {
 /// Authenticates every request with the selected Basic or Bearer header.
 /// The precomputed, sensitive Authorization header is attached to all
 /// outbound calls. Every attempt is written to the request log, a connection or
-/// a stalled read times out, and an HTTP 429 (or a 502, 503 or 504 carrying
-/// `Retry-After`, for an idempotent method) is retried up to three times,
-/// honoring `Retry-After` and `X-RateLimit-Reset` up to a limit.
+/// a stalled read times out, and an HTTP 429 (or a 503 carrying `Retry-After`
+/// for an idempotent method, or a 502 or 504 carrying it for a read) is
+/// retried up to three times, honoring `Retry-After` and `X-RateLimit-Reset`
+/// up to a limit.
 ///
 /// Requests go out only through the transport methods (`get_json`, `post_json`,
 /// `put_json`, `delete`, `post_multipart` and `get_bytes`), which do all of
@@ -11729,7 +11730,7 @@ mod pat_tests {
         assert_eq!(
             err,
             "Could not check authentication: HTTP 503: the Confluence site was not found or is \
-             not available. Check the instance URL"
+             not available. Check the instance URL, or try again later"
         );
     }
 
@@ -12063,11 +12064,17 @@ mod transport_tests {
 
     /// A server asking for a longer wait than the limit gets an error naming
     /// the wait, not a hang, whichever transport method sent the request.
+    /// The limit can be overridden in `settings.json`, so the server asks for
+    /// one second more than whatever it is.
     #[tokio::test]
     async fn a_wait_beyond_the_limit_is_an_error_naming_it() {
+        let limit = crate::utils::http::max_retry_wait().as_secs();
+        let asked = limit + 1;
         let server = MockServer::start().await;
         Mock::given(path("/x"))
-            .respond_with(ResponseTemplate::new(429).append_header("Retry-After", "86400"))
+            .respond_with(
+                ResponseTemplate::new(429).append_header("Retry-After", asked.to_string()),
+            )
             .mount(&server)
             .await;
         let url = format!("{}/x", server.uri());
@@ -12085,8 +12092,10 @@ mod transport_tests {
         for error in errors {
             assert_eq!(
                 error.to_string(),
-                "HTTP 429: the server asked to wait 86400s before retrying, longer than the 60s \
-                 limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS"
+                format!(
+                    "HTTP 429: the server asked to wait {asked}s before retrying, longer than the \
+                     {limit}s limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS"
+                )
             );
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 5);
