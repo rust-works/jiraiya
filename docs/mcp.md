@@ -212,6 +212,16 @@ comment, and a `comment` sent to `jira_worklog_update` replaces it.
 
 ## Common parameters
 
+### Errors
+
+A tool that fails answers with a normal result marked `isError: true`, whose
+text is the error with its causes, so the assistant can read it and correct
+the call. That covers an Atlassian API error, missing or rejected credentials,
+a refused `confirm`, invalid content and an invalid or missing argument. A
+call to a tool that does not exist is a JSON-RPC error (`-32602`, `tool not
+found`), as is a malformed request. The [request log](log.md) records every
+failed call with exit code 1 and the error.
+
 ### Unknown parameters
 
 Every tool refuses an argument it does not take, before it does anything, and
@@ -507,8 +517,8 @@ warnings:
 ```
 
 Each warning is a double-quoted string. A result without warnings has no such
-block. When the call fails, the same `warnings:` list ends the error message.
-Dry runs report them too.
+block. When the call fails, the same block follows the error text in its
+`isError` result. Dry runs report them too.
 
 Some tools also start their text with `warning:` lines of their own: a create
 whose frontmatter an argument overrides, a dry run that could not read the
