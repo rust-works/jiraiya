@@ -9579,6 +9579,37 @@ mod tests {
         assert_eq!(space.operations[2].target_type, "attachment");
     }
 
+    #[test]
+    fn long_task_failure_gives_the_errors_or_else_the_messages() {
+        let mut task = ConfluenceLongTask {
+            id: "7".to_string(),
+            name: None,
+            status: None,
+            finished: false,
+            successful: false,
+            percentage_complete: 50,
+            elapsed_ms: None,
+            destination_id: None,
+            pages_to_copy: None,
+            messages: vec!["copy stopped".to_string()],
+            errors: vec![],
+        };
+        assert_eq!(task.failure(), None, "a running task has not failed");
+        task.finished = true;
+        assert_eq!(
+            task.failure().as_deref(),
+            Some("Confluence task 7 failed: copy stopped")
+        );
+        task.messages.clear();
+        assert_eq!(task.failure().as_deref(), Some("Confluence task 7 failed"));
+        task.status = Some("STATUS_FAILED".to_string());
+        task.errors = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            task.failure().as_deref(),
+            Some("Confluence task 7 failed (status STATUS_FAILED): a; b")
+        );
+    }
+
     #[tokio::test]
     async fn get_space_without_embedded_lists_reads_them_separately() {
         let server = wiremock::MockServer::start().await;

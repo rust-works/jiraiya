@@ -173,6 +173,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_task_reports_a_failed_write() {
+        let task = ConfluenceLongTask {
+            id: "777".to_string(),
+            name: None,
+            status: Some("STATUS_COPIED_PAGES".to_string()),
+            finished: true,
+            successful: true,
+            percentage_complete: 100,
+            elapsed_ms: None,
+            destination_id: None,
+            pages_to_copy: None,
+            messages: vec![],
+            errors: vec![],
+        };
+        let error =
+            write_task(&task, &mut crate::test_support::failing_io::FailingWriter).unwrap_err();
+        assert!(error.to_string().contains("simulated"), "{error}");
+    }
+
     #[tokio::test]
     async fn status_writes_structured_output() {
         let body = serde_json::json!({

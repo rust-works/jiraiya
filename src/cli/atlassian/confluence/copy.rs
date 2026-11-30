@@ -137,12 +137,6 @@ impl Default for WaitPolicy {
 
 /// The copy options `--include` asks for.
 fn copy_options(include: &[IncludeItem]) -> Result<CopyOptions> {
-    if include.contains(&IncludeItem::None) {
-        if include.len() > 1 {
-            bail!("`--include none` cannot be combined with other items. Nothing was copied.");
-        }
-        return Ok(CopyOptions::from_items(&[]));
-    }
     let items: Vec<CopyItem> = include
         .iter()
         .filter_map(|item| match item {
@@ -153,6 +147,9 @@ fn copy_options(include: &[IncludeItem]) -> Result<CopyOptions> {
             IncludeItem::None => None,
         })
         .collect();
+    if include.contains(&IncludeItem::None) && include.len() > 1 {
+        bail!("`--include none` cannot be combined with other items. Nothing was copied.");
+    }
     Ok(CopyOptions::from_items(&items))
 }
 
@@ -591,6 +588,36 @@ mod tests {
         );
         // Only the copy request: no poll.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hierarchy_copy_reports_a_failed_write() {
+        let (server, api) = mock_api().await;
+        let args = [
+            "12345",
+            "--recursive",
+            "--parent",
+            "456",
+            "--title-prefix",
+            "Copy ",
+            "--include",
+            "permissions,attachments",
+        ];
+        for no_wait in [true, false] {
+            server.reset().await;
+            mount_hierarchy_copy(&server, serde_json::json!({"prefix": "Copy "})).await;
+            let mut command = parse(&args).unwrap();
+            command.no_wait = no_wait;
+            let error = command
+                .run_with_io(
+                    &api,
+                    FAST,
+                    &mut crate::test_support::failing_io::FailingWriter,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("simulated"), "{error}");
+        }
     }
 
     #[tokio::test]
