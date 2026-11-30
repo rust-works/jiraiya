@@ -376,7 +376,14 @@ async fn run_audit(
     id: &str,
     output: &OutputFormat,
 ) -> Result<()> {
-    let drifts = audit_inline_comments(api, content_type, id).await?;
+    let drifts = api
+        .hint_blog_post(
+            audit_inline_comments(api, content_type, id).await,
+            content_type,
+            id,
+            BLOG_FLAG_CLI,
+        )
+        .await?;
     if output_as(&drifts, output)? {
         return Ok(());
     }
@@ -458,7 +465,10 @@ impl ReanchorCommand {
                 self.match_index,
                 true,
             )
-            .await?;
+            .await;
+            let preview = api
+                .hint_blog_post(preview, content_type, &self.id, BLOG_FLAG_CLI)
+                .await?;
             describe_reanchor_preview(content_type, &self.id, &preview)
         } else {
             String::new()
@@ -487,7 +497,10 @@ impl ReanchorCommand {
             self.match_index,
             false,
         )
-        .await?;
+        .await;
+        let outcome = api
+            .hint_blog_post(outcome, content_type, &self.id, BLOG_FLAG_CLI)
+            .await?;
         writeln!(
             writer,
             "Re-anchored inline comment {} to {:?}.",
@@ -3396,5 +3409,43 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "Added inline comment 300 to page 12345, anchored to \"phrase\" (occurrence 2 of 2).\n"
         );
+    }
+
+    #[tokio::test]
+    async fn audit_and_reanchor_of_a_blog_post_id_without_the_flag_say_to_pass_it() {
+        use crate::test_support::{
+            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+        };
+        let hint = blog_post_hint("777", "`--blog`");
+
+        let server = wiremock::MockServer::start().await;
+        mount_blog_post_read_as_page(&server, "777").await;
+        let err = run_audit(
+            &mock_api(&server),
+            ConfluenceContentType::Page,
+            "777",
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), hint);
+        assert_blog_post_probed(&server, "777").await;
+
+        // A dry run, and a forced re-anchor.
+        for (force, dry_run) in [(false, true), (true, false)] {
+            let server = wiremock::MockServer::start().await;
+            mount_blog_post_read_as_page(&server, "777").await;
+            let mut cmd = reanchor_command(force, dry_run);
+            cmd.id = "777".to_string();
+            let mut reader = io::Cursor::new(Vec::new());
+            let mut writer = Vec::new();
+            let err = cmd
+                .execute_with_io(&mock_api(&server), &mut reader, &mut writer)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), hint);
+            assert!(writer.is_empty());
+            assert_blog_post_probed(&server, "777").await;
+        }
     }
 }

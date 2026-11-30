@@ -1370,8 +1370,8 @@ came from a blog post. `label add` and `label remove` send the same request for
 a page or a blog post, so for them `--blog` only changes what the output calls
 the content. A blog post is restored with `blog restore`.
 
-Without `--blog`, these commands ask for a page, and Confluence answers a blog
-post's ID as it would a page that does not exist. When that happens, jiraiya
+Without `--blog`, the other commands ask for a page, and Confluence answers a
+blog post's ID as it would a page that does not exist. When that happens, jiraiya
 asks once whether a blog post has the ID, and if one does, the error says to
 pass `--blog`:
 

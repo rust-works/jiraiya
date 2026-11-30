@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::ContentMetadata;
-use crate::atlassian::confluence_api::{resolve_version, ConfluenceApi};
+use crate::atlassian::confluence_api::{resolve_version, ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageVersion};
 use crate::atlassian::diff::{diff_documents, DiffOptions};
 use crate::atlassian::diff_format::{
@@ -177,7 +177,14 @@ impl CompareCommand {
 
     async fn run(self, api: &ConfluenceApi, instance_url: &str) -> Result<()> {
         let output = self.output.clone();
-        let compare = run_compare(api, instance_url, &self).await?;
+        let compare = api
+            .hint_blog_post(
+                run_compare(api, instance_url, &self).await,
+                ConfluenceContentType::from_blog_flag(self.blog),
+                &self.id,
+                BLOG_FLAG_CLI,
+            )
+            .await?;
         if output_as(&compare, &output)? {
             return Ok(());
         }
@@ -1567,5 +1574,17 @@ mod tests {
         let s = String::from_utf8(buf).unwrap();
         assert_eq!(s.lines().count(), 1);
         assert!(s.contains("\"id\":\"1\""));
+    }
+
+    #[tokio::test]
+    async fn run_of_a_blog_post_id_without_the_flag_says_to_pass_it() {
+        let (server, api) = setup_api().await;
+        crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
+        let err = cmd("777").run(&api, &server.uri()).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            crate::test_support::blog_post_hint("777", "`--blog`")
+        );
+        crate::test_support::assert_blog_post_probed(&server, "777").await;
     }
 }
