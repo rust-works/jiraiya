@@ -14,7 +14,7 @@ use reqwest::{header::HeaderValue, Client, Method, RequestBuilder};
 
 use tokio_util::io::ReaderStream;
 
-use crate::atlassian::account_id::{is_account_id, require_account_id, NOT_AN_ACCOUNT_ID};
+use crate::atlassian::account_id::NOT_AN_ACCOUNT_ID;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::auth::{AtlassianAuth, AuthMode};
@@ -16434,10 +16434,8 @@ impl AtlassianClient {
     /// becomes a stub that says so. Results preserve request order.
     pub async fn get_jira_users(&self, account_ids: &[String]) -> Result<JiraUserGetResults> {
         // A value that cannot be an account ID is not sent; its stub says why.
-        // Server and Data Center name users by user name instead.
-        let by_account_id = self.jira_user_id() == JiraUserId::AccountId;
         let lookups = account_ids.iter().map(|id| async move {
-            if !by_account_id || is_account_id(id) {
+            if self.could_name_a_user(id) {
                 return self.get_jira_user(id).await;
             }
             Ok(JiraUserRecord {
@@ -16522,7 +16520,7 @@ impl AtlassianClient {
         )?;
         // A value that cannot be an account ID is not sent; its stub says why.
         let lookups = account_ids.iter().map(|id| async move {
-            if is_account_id(id) {
+            if self.could_name_a_user(id) {
                 return self.get_confluence_user(id).await;
             }
             Ok(ConfluenceUserRecord {
@@ -18868,9 +18866,7 @@ impl AtlassianClient {
     /// again to tell whether it changed anything.
     pub async fn add_watcher_if_absent(&self, key: &str, account_id: &str) -> Result<bool> {
         let kind = self.jira_user_id();
-        if kind == JiraUserId::AccountId {
-            require_account_id("The watcher", account_id)?;
-        }
+        self.require_account_id("The watcher", account_id)?;
         let before = self.get_watchers(key).await?;
         if before
             .watchers
@@ -18900,9 +18896,7 @@ impl AtlassianClient {
     /// whether it changed anything.
     pub async fn remove_watcher_if_present(&self, key: &str, account_id: &str) -> Result<bool> {
         let kind = self.jira_user_id();
-        if kind == JiraUserId::AccountId {
-            require_account_id("The watcher", account_id)?;
-        }
+        self.require_account_id("The watcher", account_id)?;
         let before = self.get_watchers(key).await?;
         let listed = before
             .watchers

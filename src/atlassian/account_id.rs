@@ -75,25 +75,26 @@ fn is_hex(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Fails unless `id` has the shape of an account ID (see [`is_account_id`]).
-/// `what` names the value in the error, such as ``--user`` or `account_id`.
-pub(crate) fn require_account_id(what: &str, id: &str) -> anyhow::Result<()> {
-    if is_account_id(id) {
-        Ok(())
-    } else {
-        Err(not_an_account_id(what, id))
-    }
-}
-
 impl AtlassianClient {
-    /// [`require_account_id`] for an account ID given to a call that checks
-    /// it only after its own Server/Data Center refusal. With a personal
-    /// access token there are no account IDs, so the check is left out and
-    /// the call's refusal says why.
-    pub(crate) fn require_account_id(&self, what: &str, id: &str) -> anyhow::Result<()> {
+    /// Whether `id`, given to name a user, can name one on this site: on
+    /// Cloud only an account ID can. With a personal access token (Server or
+    /// Data Center) there are no account IDs, so anything passes, and the
+    /// call itself refuses or takes a user name. Every account-ID input is
+    /// checked through here, so this is the one place that decides.
+    pub(crate) fn could_name_a_user(&self, id: &str) -> bool {
         match self.auth_mode() {
-            AuthMode::Bearer => Ok(()),
-            AuthMode::Basic => require_account_id(what, id),
+            AuthMode::Bearer => true,
+            AuthMode::Basic => is_account_id(id),
+        }
+    }
+
+    /// Fails unless `id`, given as `what` (such as `--user` or
+    /// `` `account_id` ``), [can name a user](Self::could_name_a_user) here.
+    pub(crate) fn require_account_id(&self, what: &str, id: &str) -> anyhow::Result<()> {
+        if self.could_name_a_user(id) {
+            Ok(())
+        } else {
+            Err(not_an_account_id(what, id))
         }
     }
 }
@@ -308,11 +309,8 @@ mod tests {
     }
 
     #[test]
-    fn require_account_id_names_the_value_and_the_forms() {
-        require_account_id("--user", "0123456789abcdef01234567").unwrap();
-        let err = require_account_id("--user", "Alice")
-            .unwrap_err()
-            .to_string();
+    fn not_an_account_id_names_the_value_and_the_forms() {
+        let err = not_an_account_id("--user", "Alice").to_string();
         assert!(
             err.starts_with("--user \"Alice\" is not an account ID: "),
             "{err}"

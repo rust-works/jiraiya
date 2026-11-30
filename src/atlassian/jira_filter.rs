@@ -9,7 +9,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::auth::AuthMode;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::ServerDcGap;
@@ -243,7 +242,7 @@ impl AtlassianClient {
     ) -> Result<Vec<FilterEntry>> {
         self.require_jira_cloud("Searching Jira filters", ServerDcGap::CloudOnly)?;
         if let Some(account_id) = owner_account_id {
-            require_account_id("The filter owner", account_id)?;
+            self.require_account_id("The filter owner", account_id)?;
         }
         let mut filters = Vec::new();
         let mut start_at: u32 = 0;
