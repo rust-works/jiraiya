@@ -1546,6 +1546,45 @@ mod tests {
         assert!(resp.status().is_success());
     }
 
+    /// A redirect to another site does not carry the credentials there: an
+    /// MCP tool call can choose the site (issue #176), and the site can
+    /// choose where it redirects.
+    #[tokio::test]
+    async fn a_redirect_to_another_site_does_not_carry_the_credentials() {
+        let site = wiremock::MockServer::start().await;
+        let elsewhere = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/landed", elsewhere.uri())),
+            )
+            .mount(&site)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+            )
+            .expect(1)
+            .mount(&elsewhere)
+            .await;
+
+        let client = AtlassianClient::new(&site.uri(), "user@test.com", "token").unwrap();
+        let resp = client
+            .get_json(&format!("{}/test", site.uri()))
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let site_requests = site.received_requests().await.unwrap();
+        assert!(site_requests[0].headers.contains_key("authorization"));
+        let landed = elsewhere.received_requests().await.unwrap();
+        assert_eq!(landed[0].url.path(), "/landed");
+        assert!(
+            !landed[0].headers.contains_key("authorization"),
+            "{:?}",
+            landed[0].headers
+        );
+    }
+
     #[tokio::test]
     async fn put_json_sends_body_and_auth() {
         let server = wiremock::MockServer::start().await;

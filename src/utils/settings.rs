@@ -239,6 +239,18 @@ impl EnvSource for SettingsEnv {
 pub struct SettingsEnvRef<'a> {
     settings: &'a Settings,
     active_profile: Option<String>,
+    /// Whether the process environment is left out, so only the settings
+    /// layer answers (see [`Settings::profile_env_source`]).
+    settings_only: bool,
+}
+
+/// The empty raw layer of a [`SettingsEnvRef`] that reads settings only.
+struct NoProcessEnv;
+
+impl EnvSource for NoProcessEnv {
+    fn var(&self, _key: &str) -> Option<String> {
+        None
+    }
 }
 
 impl SettingsEnvRef<'_> {
@@ -252,18 +264,23 @@ impl SettingsEnvRef<'_> {
 
 impl EnvSource for SettingsEnvRef<'_> {
     fn var(&self, key: &str) -> Option<String> {
-        self.settings
-            .resolve_with(&SystemEnv, self.active_profile.as_deref(), key)
+        let profile = self.active_profile.as_deref();
+        if self.settings_only {
+            self.settings.resolve_with(&NoProcessEnv, profile, key)
+        } else {
+            self.settings.resolve_with(&SystemEnv, profile, key)
+        }
     }
 
     fn var_triple(&self, key: &str, file_key: &str, command_key: &str) -> SecretTriple {
-        self.settings.resolve_triple_with(
-            &SystemEnv,
-            self.active_profile.as_deref(),
-            key,
-            file_key,
-            command_key,
-        )
+        let profile = self.active_profile.as_deref();
+        if self.settings_only {
+            self.settings
+                .resolve_triple_with(&NoProcessEnv, profile, key, file_key, command_key)
+        } else {
+            self.settings
+                .resolve_triple_with(&SystemEnv, profile, key, file_key, command_key)
+        }
     }
 }
 
@@ -487,7 +504,48 @@ impl Settings {
         SettingsEnvRef {
             settings: self,
             active_profile: active_profile_from(&SystemEnv),
+            settings_only: false,
         }
+    }
+
+    /// An [`EnvSource`] over `profile`'s `env` map **alone**: neither the
+    /// process environment nor the base `env` is consulted.
+    ///
+    /// For a profile an MCP tool call selects (issue #176): the server's own
+    /// environment configures its default site, and letting it win, as it
+    /// does for `--profile`, would pair that site's credentials or instance
+    /// with the selected profile's. Secrets still resolve through
+    /// [`secret_env`], so the profile's `_FILE` and `_COMMAND` forms work.
+    #[must_use]
+    pub fn profile_env_source(&self, profile: &str) -> SettingsEnvRef<'_> {
+        SettingsEnvRef {
+            settings: self,
+            active_profile: Some(profile.to_string()),
+            settings_only: true,
+        }
+    }
+
+    /// The profile names, sorted.
+    #[must_use]
+    pub fn profile_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Every value `key` has in this file: the base `env`, then each profile
+    /// in name order. Blank values are skipped.
+    #[must_use]
+    pub fn values_of(&self, key: &str) -> Vec<&str> {
+        let profiles = self
+            .profile_names()
+            .into_iter()
+            .map(|name| &self.profiles[name].env);
+        std::iter::once(&self.env)
+            .chain(profiles)
+            .filter_map(|env| env.get(key).map(String::as_str))
+            .filter(|value| !value.trim().is_empty())
+            .collect()
     }
 
     /// Like [`Settings::resolve_with`], but also reports which layer supplied
@@ -679,9 +737,7 @@ impl Settings {
         let known = if self.profiles.is_empty() {
             "(none)".to_string()
         } else {
-            let mut names: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
-            names.sort_unstable();
-            names.join(", ")
+            self.profile_names().join(", ")
         };
         Err(anyhow::anyhow!(
             "unknown profile '{name}'; known profiles: {known}"
