@@ -971,6 +971,18 @@ mod builder_tests {
                 "GET /wiki/api/v2/spaces?limit=1&keys={ENC},B%2CC&type={ENC}&status={ENC}&cursor={ENC}"
             )
         );
+        // A key is looked up in the query; only an all-digit ID, or the ID
+        // the lookup returns, goes in the path.
+        sends!(
+            s,
+            api.get_space(RAW),
+            format!("GET /wiki/api/v2/spaces?limit=1&keys={ENC}")
+        );
+        sends!(
+            s,
+            api.get_space("123"),
+            "GET /wiki/api/v2/spaces/123?description-format=plain&include-labels=true&include-operations=true"
+        );
         sends!(
             s,
             api.list_space_pages(RAW, Some(RAW), Some(RAW), Some(RAW), 1),

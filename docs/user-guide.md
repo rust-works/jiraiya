@@ -1226,7 +1226,7 @@ labels, when it was created and by whom (an account ID), and the operations you
 may perform there, grouped by what they act on (for example `create` for
 `page` and `attachment`, `administer` for `space`). Check those before creating
 content in a space you have not used. An all-digit value is read as a space ID,
-anything else as a key.
+or as a key when no space has that ID; anything else is a key.
 
 ### Folders
 
@@ -1418,7 +1418,7 @@ names and IDs, and `restriction get` shows each group's `id` next to its
 `name`.
 
 The `watcher` commands take a page ID, `--space KEY` or `--label NAME`, one of
-the three. There is no command that lists all of a page's watchers; `watcher
+the three. Confluence watches a space by its key, not its ID. There is no command that lists all of a page's watchers; `watcher
 status` answers for one user. Confluence refuses a watch on a label no content
 has yet.
 
