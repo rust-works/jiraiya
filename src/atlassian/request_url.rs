@@ -580,11 +580,12 @@ mod builder_tests {
             c.get_field_options(RAW, Some(RAW)),
             format!("GET /rest/api/3/field/{ENC}/context/{ENC}/option?startAt=0&maxResults=100")
         );
+        // The board type is one of a closed set, so only the project is free.
         sends!(
             s,
-            c.get_boards(Some(RAW), Some(RAW), 1),
+            c.get_boards(Some(RAW), Some("scrum, kanban"), 1),
             format!(
-                "GET /rest/agile/1.0/board?maxResults=1&startAt=0&projectKeyOrId={ENC}&type={ENC}"
+                "GET /rest/agile/1.0/board?maxResults=1&startAt=0&projectKeyOrId={ENC}&type=scrum,kanban"
             )
         );
         sends!(

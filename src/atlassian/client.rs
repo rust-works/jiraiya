@@ -114,6 +114,29 @@ fn auth_check_failure(service: AuthService, status: u16, body: &str) -> String {
     }
 }
 
+/// The board types Jira's board list accepts; it rejects any other value
+/// with "Illegal value … for param type".
+const BOARD_TYPES: [&str; 3] = ["scrum", "kanban", "simple"];
+
+/// Splits a board type filter on commas, for `jira board list --type` and the
+/// MCP `jira_board_list`: each item trimmed, empty ones dropped and the rest
+/// lowercased (Jira matches types case-insensitively). A type Jira would
+/// reject is an error here too, so a call the MCP server answers from its
+/// cached catalogue treats it as Jira does.
+pub(crate) fn board_types(board_type: Option<&str>) -> Result<Vec<String>> {
+    let types: Vec<String> = list_items(board_type.into_iter().flat_map(|t| t.split(',')))
+        .into_iter()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if let Some(bad) = types.iter().find(|t| !BOARD_TYPES.contains(&t.as_str())) {
+        anyhow::bail!(
+            "Unknown board type `{bad}`: expected {} (or a comma-separated list)",
+            BOARD_TYPES.map(|t| format!("`{t}`")).join(", ")
+        );
+    }
+    Ok(types)
+}
+
 /// The login failure Jira reports in `X-Seraph-LoginReason` when it did not
 /// accept the credentials. The response then describes what an anonymous user
 /// would see.
@@ -5784,6 +5807,31 @@ mod tests {
         assert_eq!(result.sprints[0].state, "active");
     }
 
+    #[test]
+    fn board_types_split_on_commas_trimmed_and_lowercased() {
+        assert!(board_types(None).unwrap().is_empty());
+        assert_eq!(board_types(Some("scrum")).unwrap(), ["scrum"]);
+        assert_eq!(
+            board_types(Some("scrum,kanban")).unwrap(),
+            ["scrum", "kanban"]
+        );
+        assert_eq!(
+            board_types(Some(" Scrum , KANBAN,simple ")).unwrap(),
+            ["scrum", "kanban", "simple"]
+        );
+        assert!(board_types(Some(" , ,")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn board_types_reject_a_type_jira_would() {
+        let err = board_types(Some("scrum,kanbn")).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Unknown board type `kanbn`: expected `scrum`, `kanban`, `simple` \
+             (or a comma-separated list)"
+        );
+    }
+
     #[tokio::test]
     async fn get_boards_and_sprints_trim_their_comma_separated_filters() {
         let server = wiremock::MockServer::start().await;
@@ -5810,13 +5858,25 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         client
-            .get_boards(None, Some(" scrum, kanban,"), 50)
+            .get_boards(None, Some(" Scrum, kanban,"), 50)
             .await
             .unwrap();
         client
             .get_sprints(1, Some("active, ,future "), 50)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_boards_rejects_an_unknown_type_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .get_boards(None, Some("scrum, kanbn"), 50)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Unknown board type `kanbn`"));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -13233,15 +13293,16 @@ impl AtlassianClient {
 
     /// Lists agile boards with auto-pagination.
     ///
-    /// `board_type` is one type or a comma-separated list (`scrum, kanban`);
-    /// each item is trimmed and empty ones dropped, and a list that names no
-    /// type filters nothing.
+    /// `board_type` is one type or a comma-separated list (`scrum, kanban`),
+    /// read by [`board_types`]: a list that names no type filters nothing,
+    /// and an unknown type is an error before any request.
     pub async fn get_boards(
         &self,
         project: Option<&str>,
         board_type: Option<&str>,
         limit: u32,
     ) -> Result<AgileBoardList> {
+        let types = board_types(board_type)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_boards = Vec::new();
         let mut start_at: u32 = 0;
@@ -13263,9 +13324,11 @@ impl AtlassianClient {
             if let Some(proj) = project {
                 url.push_str(&format!("&projectKeyOrId={}", query_value(proj)));
             }
-            let types = list_items(board_type.into_iter().flat_map(|t| t.split(',')));
             if !types.is_empty() {
-                url.push_str(&format!("&type={}", query_list(types)));
+                url.push_str(&format!(
+                    "&type={}",
+                    query_list(types.iter().map(String::as_str))
+                ));
             }
 
             let response = self.get_json(&url).await?;

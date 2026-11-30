@@ -27,7 +27,7 @@ use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::body_to_validated_adf;
-use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::client::{board_types, AtlassianClient};
 use crate::atlassian::error::with_subtask_delete_hint;
 use crate::atlassian::jira_label::{
     add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
@@ -332,31 +332,6 @@ pub struct BoardIssuesParams {
     /// with their ID, name and raw value.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
-}
-
-/// The board types Jira's board list accepts; it rejects any other value
-/// with "Illegal value … for param type".
-const BOARD_TYPES: [&str; 3] = ["scrum", "kanban", "simple"];
-
-/// Splits a `board_type` filter on commas, as `jira board list --type` does,
-/// trimming each item, dropping empty ones and lowercasing the rest (Jira
-/// matches types case-insensitively). A type Jira would reject is an error
-/// here too, so a call served from the cache treats it as Jira does.
-fn board_types(board_type: Option<&str>) -> Result<Vec<String>> {
-    let types: Vec<String> = board_type
-        .into_iter()
-        .flat_map(|t| t.split(','))
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if let Some(bad) = types.iter().find(|t| !BOARD_TYPES.contains(&t.as_str())) {
-        anyhow::bail!(
-            "Unknown board type `{bad}`: expected {} (or a comma-separated list)",
-            BOARD_TYPES.map(|t| format!("`{t}`")).join(", ")
-        );
-    }
-    Ok(types)
 }
 
 /// Lists boards as `jira board list` does.
@@ -4177,31 +4152,6 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("scrum"));
         assert!(yaml.contains("projectKey: PROJ") || yaml.contains("project_key: PROJ"));
-    }
-
-    #[test]
-    fn board_types_split_on_commas_trimmed_and_lowercased() {
-        assert!(board_types(None).unwrap().is_empty());
-        assert_eq!(board_types(Some("scrum")).unwrap(), ["scrum"]);
-        assert_eq!(
-            board_types(Some("scrum,kanban")).unwrap(),
-            ["scrum", "kanban"]
-        );
-        assert_eq!(
-            board_types(Some(" Scrum , KANBAN,simple ")).unwrap(),
-            ["scrum", "kanban", "simple"]
-        );
-        assert!(board_types(Some(" , ,")).unwrap().is_empty());
-    }
-
-    #[test]
-    fn board_types_reject_a_type_jira_would() {
-        let err = board_types(Some("scrum,kanbn")).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "Unknown board type `kanbn`: expected `scrum`, `kanban`, `simple` \
-             (or a comma-separated list)"
-        );
     }
 
     #[tokio::test]
