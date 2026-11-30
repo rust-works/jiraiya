@@ -511,7 +511,9 @@ pub struct JiraDevParams {
 /// Parameters for the `jira_user_search` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraUserSearchParams {
-    /// Search text — matched against display name and email substrings.
+    /// Search text. Jira matches it against the start of each word of a display
+    /// name (`al` finds "Alice Smith", `lic` does not) and against email
+    /// addresses; it is not a general substring search.
     pub query: String,
     /// Maximum number of results (`0` = unlimited). Defaults to 25.
     #[serde(default)]
@@ -1324,8 +1326,8 @@ async fn run_jira_dev(client: &AtlassianClient, key: &str) -> Result<String> {
     yaml_result(&status)
 }
 
-/// Searches JIRA users by name/email substring and returns the result as
-/// YAML.
+/// Searches JIRA users by display-name word prefix or email and returns the
+/// result as YAML.
 async fn run_jira_user_search(client: &AtlassianClient, query: &str, limit: u32) -> Result<String> {
     let result = client.search_jira_users(query, limit).await?;
     yaml_result(&result)
@@ -1366,9 +1368,9 @@ impl JiraiyaServer {
                        `jiraiya://specs/jfm`) or the raw ADF description JSON when \
                        `format = \"adf\"`. The whole document is returned inline; for an issue \
                        too large for that, `jira_read_to_file` writes it to a file instead. \
-                       Assignee/reporter and \
-                       other people fields are Atlassian account IDs — resolve them to \
-                       display names with `jira_user_get`. `fields` adds fields by ID or name \
+                       People fields \
+                       (`assignee` and user-valued `fields`) are display names, not account \
+                       IDs; find a person's account ID with `jira_user_search`. `fields` adds fields by ID or name \
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
@@ -1735,8 +1737,8 @@ impl JiraiyaServer {
                        `identifier: <group id>` instead of `value`) restricts the new comment to \
                        that group or project role; listed comments carry their `visibility`. \
                        Listed comment authors \
-                       are Atlassian account IDs — resolve them to display names with \
-                       `jira_user_get`. To change the text of an existing comment use \
+                       are display names, not account IDs; find a person's account ID with \
+                       `jira_user_search`. To change the text of an existing comment use \
                        `jira_comment_edit` (it needs the comment id from the `list` output).",
         annotations(
             title = "List or add Jira comments",
@@ -1863,15 +1865,17 @@ impl JiraiyaServer {
         ok_text(text)
     }
 
-    /// Tool: search JIRA users by name or email substring.
+    /// Tool: search JIRA users by display-name word prefix or email.
     #[tool(
-        description = "Search JIRA users by display-name or email substring. Returns matches as \
+        description = "Search JIRA users by display name or email. Returns matches as \
                        YAML — each entry includes `account_id`, `display_name`, `email_address` \
                        (often redacted by GDPR), `active`, and `account_type`. Use the returned \
                        `account_id` as input to `jira_write`'s `assignee` or `reporter` \
-                       parameter. `limit` defaults to 25; pass `0` for unlimited. Atlassian \
-                       matches substrings on display name and email — try a shorter or alternate \
-                       spelling if the first attempt returns nothing.",
+                       parameter. `limit` defaults to 25; pass `0` for unlimited. Jira matches \
+                       `query` against the start of each word of a display name (`al` finds \
+                       \"Alice Smith\", `lic` does not) and against email addresses — it is not \
+                       a substring search, so give the start of a first or last name, or try \
+                       another spelling, if the first attempt returns nothing.",
         annotations(
             title = "Search Jira users",
             read_only_hint = true,
@@ -1894,12 +1898,12 @@ impl JiraiyaServer {
 
     /// Tool: resolve JIRA account IDs to user records.
     #[tool(
-        description = "Resolve one or more Atlassian `account_id`s (as emitted by author \
-                       fields in `jira_comment`, `jira_read`, `jira_changelog`, etc.) to user \
+        description = "Resolve one or more Atlassian `account_id`s (for example from \
+                       `jira_watcher_list` or a filter's `owner_account_id`) to user \
                        records — the reverse of `jira_user_search`. Returns YAML with one entry \
                        per requested ID: `account_id`, `display_name`, `email_address` (often \
-                       redacted by GDPR), `active`, and `account_type`. Pass every distinct \
-                       author ID from a batch in one call. Unknown, anonymised, or \
+                       redacted by GDPR), `active`, and `account_type`. Pass every ID you need \
+                       in one call. Unknown, anonymised, or \
                        permission-denied IDs come back as a stub record with an `error` field \
                        (the batch never fails); deactivated accounts resolve normally with \
                        `active: false`. Mirrors `jiraiya jira user get`.",

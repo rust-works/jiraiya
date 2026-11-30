@@ -19,7 +19,7 @@ pub struct UserCommand {
 /// JIRA user subcommands.
 #[derive(Subcommand)]
 pub enum UserSubcommands {
-    /// Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool).
+    /// Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool).
     Search(UserSearchCommand),
     /// Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool).
     Get(UserGetCommand),
@@ -35,10 +35,13 @@ impl UserCommand {
     }
 }
 
-/// Searches JIRA users by display name or email substring.
+/// Searches JIRA users by the start of a word in their display name, or by
+/// email.
 #[derive(Parser)]
 pub struct UserSearchCommand {
-    /// Search text (matches display name or email substring).
+    /// Search text. Jira matches it against the start of each word of a display
+    /// name (`al` finds "Alice Smith", `lic` does not) and against email
+    /// addresses; it is not a general substring search.
     #[arg(long)]
     pub query: String,
 

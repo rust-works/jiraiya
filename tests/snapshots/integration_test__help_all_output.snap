@@ -1459,7 +1459,7 @@ Commands:
   link        Manages JIRA issue links
   label       Adds or removes labels on a JIRA issue incrementally
   changelog   Shows change history for JIRA issues (mirrors the `jira_changelog` MCP tool, which reads one issue per call)
-  attachment  Downloads JIRA issue attachments
+  attachment  Lists, uploads, downloads and deletes JIRA issue attachments
   watcher     Manages watchers on a JIRA issue
   worklog     Manages worklogs (time tracking) on a JIRA issue
   user        JIRA user operations (search by name or email)
@@ -1475,9 +1475,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira attachment - Downloads JIRA issue attachments
+jiraiya jira attachment - Lists, uploads, downloads and deletes JIRA issue attachments
 
-Downloads JIRA issue attachments
+Lists, uploads, downloads and deletes JIRA issue attachments
 
 Usage: attachment <COMMAND>
 
@@ -3078,7 +3078,7 @@ JIRA user operations (search by name or email)
 Usage: user <COMMAND>
 
 Commands:
-  search  Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
+  search  Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
   get     Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
@@ -3102,14 +3102,14 @@ Options:
 
 ================================================================================
 
-jiraiya jira user search - Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
+jiraiya jira user search - Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
 
-Searches JIRA users by display name or email substring (mirrors the `jira_user_search` MCP tool)
+Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
 
 Usage: search [OPTIONS] --query <QUERY>
 
 Options:
-      --query <QUERY>    Search text (matches display name or email substring)
+      --query <QUERY>    Search text. Jira matches it against the start of each word of a display name (`al` finds "Alice Smith", `lic` does not) and against email addresses; it is not a general substring search
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
@@ -3347,7 +3347,7 @@ Options:
       --time-spent <TIME_SPENT>
           Time spent in JIRA duration format (e.g., "2h 30m", "1d", "45m")
       --started <STARTED>
-          When the work was started (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
+          When the work was started, in the one form Jira accepts: `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000"). Jira rejects a bare date or a time without milliseconds and offset
       --comment <COMMENT>
           Comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form)
       --adjust-estimate <ADJUST_ESTIMATE>
@@ -3413,7 +3413,7 @@ Options:
       --time-spent <TIME_SPENT>
           New time spent in JIRA duration format (e.g., "2h 30m")
       --started <STARTED>
-          New start time (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000")
+          New start time, in the one form Jira accepts: `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000"). Jira rejects a bare date or a time without milliseconds and offset
       --comment <COMMENT>
           New comment describing the work performed, in JFM markdown (as `comment add` takes; `worklog list` shows it in the same form). An empty string clears the comment
       --adjust-estimate <ADJUST_ESTIMATE>
