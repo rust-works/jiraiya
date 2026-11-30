@@ -48,16 +48,17 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        // The sub-task count, when the issue was read; `--force` alone skips
-        // the read (ADR-0027).
-        let mut subtasks = None;
-        if !self.force || self.dry_run {
+        // What goes with the issue, for the closing line: its sub-tasks when
+        // the issue was read, or "any sub-tasks" when `--force` skipped the
+        // read (ADR-0027) and they were asked for.
+        let deleted_with = if !self.force || self.dry_run {
             let issue = client.get_issue_subtasks(&self.key).await?;
             let target = format!("{} ({})", self.key, issue.summary);
             if !issue.subtasks.is_empty() && !self.delete_subtasks {
                 bail!(
-                    "Jira refuses to delete {target}: it has {}: {}. Pass --delete-subtasks \
-                     to delete them with it",
+                    "Not deleting {target}: it has {}: {}. Jira refuses to delete an issue \
+                     with sub-tasks unless they are deleted with it; pass --delete-subtasks to \
+                     do that",
                     issue.subtask_count(),
                     issue.subtask_list()
                 );
@@ -70,7 +71,7 @@ impl DeleteCommand {
             } else {
                 (
                     format!(
-                        "Delete {target} and its {} {}? [y/N] ",
+                        "Delete {target} and its {}: {}? [y/N] ",
                         issue.subtask_count(),
                         issue.subtask_list()
                     ),
@@ -97,10 +98,10 @@ impl DeleteCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
-            if !issue.subtasks.is_empty() {
-                subtasks = Some(issue.subtask_count());
-            }
-        }
+            (!issue.subtasks.is_empty()).then(|| format!("its {}", issue.subtask_count()))
+        } else {
+            self.delete_subtasks.then(|| "any sub-tasks".to_string())
+        };
 
         client
             .delete_issue(&self.key, self.delete_subtasks)
@@ -112,8 +113,8 @@ impl DeleteCommand {
                     with_subtask_delete_hint(e, &self.key, "--delete-subtasks")
                 }
             })?;
-        match subtasks {
-            Some(count) => writeln!(writer, "Deleted {} and its {count}.", self.key)?,
+        match deleted_with {
+            Some(with) => writeln!(writer, "Deleted {} and {with}.", self.key)?,
             None => writeln!(writer, "Deleted {}.", self.key)?,
         }
 
@@ -199,8 +200,9 @@ mod tests {
         let msg = result.unwrap_err().to_string();
         assert_eq!(
             msg,
-            "Jira refuses to delete PROJ-1 (Parent): it has 2 sub-tasks: PROJ-2 (First), \
-             PROJ-3 (Second). Pass --delete-subtasks to delete them with it"
+            "Not deleting PROJ-1 (Parent): it has 2 sub-tasks: PROJ-2 (First), \
+             PROJ-3 (Second). Jira refuses to delete an issue with sub-tasks unless they are \
+             deleted with it; pass --delete-subtasks to do that"
         );
         assert!(out.is_empty());
     }
@@ -215,7 +217,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Pass --delete-subtasks"));
+            .contains("pass --delete-subtasks"));
         assert!(!out.contains("[y/N]"));
     }
 
@@ -259,7 +261,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Delete PROJ-1 (Parent) and its 1 sub-task PROJ-2 (Only)? [y/N] \
+            "Delete PROJ-1 (Parent) and its 1 sub-task: PROJ-2 (Only)? [y/N] \
              Deleted PROJ-1 and its 1 sub-task.\n"
         );
     }
@@ -299,6 +301,22 @@ mod tests {
             "Jira refused to delete PROJ-1. If it has sub-tasks, pass --delete-subtasks"
         ));
         assert!(msg.contains("HTTP 400"));
+    }
+
+    #[tokio::test]
+    async fn force_with_flag_says_sub_tasks_may_have_gone_too() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(query_param("deleteSubtasks", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (result, out) = run(cmd(true, false, true), &server, b"").await;
+        result.unwrap();
+        assert_eq!(out, "Deleted PROJ-1 and any sub-tasks.\n");
     }
 
     #[tokio::test]

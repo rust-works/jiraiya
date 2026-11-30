@@ -1730,21 +1730,25 @@ pub struct DeleteParams {
 
 /// The refusal returned when `confirm` is not `true`.
 ///
-/// `client`, when credentials are configured, is used to read the issue and
-/// name the sub-tasks a delete would remove (or that make Jira refuse it). A
-/// failed read leaves the plain refusal: the guard needs no API access.
-pub(crate) async fn delete_refusal(client: Option<&AtlassianClient>, key: &str) -> anyhow::Error {
+/// When the caller asked for the sub-tasks to be deleted too and credentials
+/// are configured (`client`), the issue is read so the refusal names the
+/// sub-tasks that would be deleted with it. Otherwise, or when the read fails,
+/// the refusal needs no API access, so an exploratory call stays offline.
+pub(crate) async fn delete_refusal(
+    client: Option<&AtlassianClient>,
+    key: &str,
+    delete_subtasks: bool,
+) -> anyhow::Error {
     let plain = format!(
         "Refusing to delete {key}: pass `confirm: true` to authorise this irreversible operation."
     );
     let issue = match client {
-        Some(client) => client.get_issue_subtasks(key).await.ok(),
-        None => None,
+        Some(client) if delete_subtasks => client.get_issue_subtasks(key).await.ok(),
+        _ => None,
     };
     match issue {
         Some(issue) if !issue.subtasks.is_empty() => anyhow!(
-            "{plain} {key} has {}: {}. They are deleted with it only when `delete_subtasks: \
-             true` is also passed; without it Jira refuses the delete.",
+            "{plain} Its {} would be deleted with it: {}.",
             issue.subtask_count(),
             issue.subtask_list()
         ),
@@ -1759,7 +1763,7 @@ pub(crate) async fn delete_yaml(
     delete_subtasks: bool,
 ) -> Result<String> {
     if !confirm {
-        return Err(delete_refusal(Some(client), key).await);
+        return Err(delete_refusal(Some(client), key, delete_subtasks).await);
     }
     client
         .delete_issue(key, delete_subtasks)
@@ -3131,8 +3135,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a JIRA issue. **DESTRUCTIVE AND IRREVERSIBLE.** You must \
                        explicitly pass `confirm: true` for the deletion to proceed; otherwise \
-                       the tool deletes nothing and returns an error, which names the issue's \
-                       sub-tasks when it can read them. Jira refuses to delete an issue that \
+                       the tool deletes nothing and returns an error (which, with \
+                       `delete_subtasks: true`, names the sub-tasks that would go too). Jira refuses to delete an issue that \
                        has sub-tasks unless `delete_subtasks: true` is also passed, which \
                        deletes them with it. Returns YAML `{status: ok}` on success. Mirrors \
                        `jiraiya jira delete`."
@@ -3143,10 +3147,13 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             // Without `confirm` the guard refuses even when no credentials
-            // are configured; with them it names the sub-tasks.
+            // are configured; with them and `delete_subtasks` it names the
+            // sub-tasks.
             let client = match create_client() {
                 Ok((client, _)) => client,
-                Err(_) if !params.confirm => return Err(delete_refusal(None, &params.key).await),
+                Err(_) if !params.confirm => {
+                    return Err(delete_refusal(None, &params.key, params.delete_subtasks).await)
+                }
                 Err(e) => return Err(e),
             };
             delete_yaml(&client, &params.key, params.confirm, params.delete_subtasks).await
@@ -5783,15 +5790,8 @@ mod tests {
 
     #[tokio::test]
     async fn delete_yaml_requires_confirm_true() {
-        let server = MockServer::start().await;
-        mount_refusal_read(
-            &server,
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "key": "PROJ-1", "fields": {"summary": "Alone", "subtasks": []},
-            })),
-        )
-        .await;
-        let client = mock_client(&server.uri());
+        // Without `delete_subtasks` the refusal reads nothing.
+        let client = mock_client("http://nowhere.invalid");
         let err = delete_yaml(&client, "PROJ-1", false, false)
             .await
             .unwrap_err();
@@ -5803,7 +5803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_refusal_names_the_subtasks() {
+    async fn delete_refusal_names_the_subtasks_that_would_go_too() {
         let server = MockServer::start().await;
         mount_refusal_read(
             &server,
@@ -5814,12 +5814,29 @@ mod tests {
         let err = delete_yaml(&client, "PROJ-1", false, true)
             .await
             .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.starts_with("Refusing to delete PROJ-1: pass `confirm: true`"));
-        assert!(msg.contains(
-            "PROJ-1 has 2 sub-tasks: PROJ-2 (First), PROJ-3 (Second). They are deleted with \
-             it only when `delete_subtasks: true` is also passed"
-        ));
+        assert_eq!(
+            err.to_string(),
+            "Refusing to delete PROJ-1: pass `confirm: true` to authorise this irreversible \
+             operation. Its 2 sub-tasks would be deleted with it: PROJ-2 (First), PROJ-3 \
+             (Second)."
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_refusal_for_an_issue_without_subtasks_is_plain() {
+        let server = MockServer::start().await;
+        mount_refusal_read(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": "PROJ-1", "fields": {"summary": "Alone", "subtasks": []},
+            })),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let err = delete_yaml(&client, "PROJ-1", false, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().ends_with("irreversible operation."));
     }
 
     #[tokio::test]
@@ -5827,7 +5844,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_refusal_read(&server, ResponseTemplate::new(404)).await;
         let client = mock_client(&server.uri());
-        let err = delete_yaml(&client, "PROJ-1", false, false)
+        let err = delete_yaml(&client, "PROJ-1", false, true)
             .await
             .unwrap_err();
         assert!(err.to_string().ends_with("irreversible operation."));
@@ -5835,8 +5852,8 @@ mod tests {
 
     #[tokio::test]
     async fn delete_refusal_without_a_client_reads_nothing() {
-        let err = delete_refusal(None, "PROJ-1").await;
-        assert!(err.to_string().starts_with("Refusing to delete PROJ-1"));
+        let err = delete_refusal(None, "PROJ-1", true).await;
+        assert!(err.to_string().ends_with("irreversible operation."));
     }
 
     #[tokio::test]
@@ -5974,7 +5991,7 @@ mod tests {
             .jira_delete(Parameters(DeleteParams {
                 key: "PROJ-1".to_string(),
                 confirm: false,
-                delete_subtasks: false,
+                delete_subtasks: true,
             }))
             .await
             .unwrap_err();

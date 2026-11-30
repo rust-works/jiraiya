@@ -399,12 +399,9 @@ async fn jira_extension_tools_route_through_mcp() -> Result<()> {
     Ok(())
 }
 
-/// `jira_delete` without `confirm: true` must refuse without deleting, so
-/// this exercises the destructive-tool guard end-to-end through the MCP
-/// transport without requiring real credentials. With credentials the guard
-/// reads the issue to name its sub-tasks; the key here is one that cannot be
-/// put in a URL, so even on a machine with credentials configured nothing is
-/// sent.
+/// `jira_delete` without `confirm: true` must reject before contacting JIRA,
+/// so this exercises the destructive-tool guard end-to-end through the MCP
+/// transport without requiring real credentials.
 #[tokio::test]
 async fn jira_delete_without_confirm_returns_error() -> Result<()> {
     let (client, server_handle) = spawn_server().await;
@@ -412,7 +409,7 @@ async fn jira_delete_without_confirm_returns_error() -> Result<()> {
         .call_tool(
             CallToolRequestParams::new("jira_delete").with_arguments(
                 serde_json::json!({
-                    "key": "..",
+                    "key": "PROJ-1",
                     "confirm": false,
                 })
                 .as_object()
