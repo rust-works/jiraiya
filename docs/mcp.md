@@ -259,6 +259,14 @@ before replacing it, `skip` leaves it and `overwrite` replaces it. Without an
 output path, these tools write to a new temporary directory, which is left in
 place.
 
+The output path (`output_dir`, or `output_path` for
+`confluence_attachment_download`) resolves as `output_file` does: a relative
+path against the MCP server's working directory and a leading `~` against the
+home directory, so `output_dir: "~/dl"` writes to `dl` in the home directory
+rather than to a directory named `~`. The result reports the absolute directory
+and the absolute path of each file written, and an error names the absolute
+path it refers to.
+
 ### Page trees
 
 `confluence_children` lists folders, whiteboards, databases and embeds along
@@ -296,7 +304,9 @@ A file that cannot be read is reported by its resolved, absolute path.
 | `jira_comment_edit`             | `body`                     | `body_path`                          |
 
 Attachment uploads (`jira_attachment_upload`, `confluence_attachment_upload`,
-`confluence_attachment_update`) always read from disk.
+`confluence_attachment_update`) always read from disk. Their `file_paths` and
+`file_path` resolve as the `*_path` parameters do, and a file that cannot be
+read is reported by its resolved, absolute path.
 
 `confluence_attachment_upload` only creates attachments. Confluence matches
 names without regard to case, so a name the page already has, in any case, is
