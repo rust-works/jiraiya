@@ -308,7 +308,8 @@ pub struct JiraCreatedIssue {
     pub self_url: String,
 }
 
-/// Issues listed by a JQL search (`POST /rest/api/3/search/jql`) or a board
+/// Issues listed by a JQL search (`POST /rest/api/3/search/jql`, or
+/// `GET /rest/api/2/search` on Server and Data Center) or a board
 /// or sprint listing, auto-paginated up to the caller's limit.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraSearchResult {
@@ -316,10 +317,10 @@ pub struct JiraSearchResult {
     pub issues: Vec<JiraIssue>,
 
     /// How many issues match. For a search the limit cut short this is
-    /// Jira's approximate count of every match, and for a board, sprint or
-    /// backlog listing on Server or Data Center the count Jira reports;
-    /// otherwise (including those listings on Jira Cloud, whose API reports
-    /// no count) it is the number returned.
+    /// Jira's count of every match (approximate on Jira Cloud), and for a
+    /// board, sprint or backlog listing on Server or Data Center the count
+    /// Jira reports; otherwise (including those listings on Jira Cloud, whose
+    /// API reports no count) it is the number returned.
     pub total: u32,
 
     /// Whether more issues match than were returned: the limit cut the
@@ -356,11 +357,12 @@ fn listing_note(shown: usize, total: u32, has_more: bool, noun: &str) -> Option<
     }
 }
 
-/// The answer of `POST /rest/api/3/search/approximate-count`: an estimate of
-/// how many issues a JQL query matches.
+/// How many issues a JQL query matches: Jira Cloud's estimate
+/// (`POST /rest/api/3/search/approximate-count`), or on Server and Data
+/// Center the exact `total` of `GET /rest/api/2/search`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JiraIssueCount {
-    /// Approximate number of matching issues.
+    /// Number of matching issues, approximate on Jira Cloud.
     pub count: u64,
 }
 
@@ -819,7 +821,8 @@ pub struct JiraStatus {
     pub category: Option<String>,
 }
 
-/// An issue priority, from `GET /rest/api/3/priority/search`.
+/// An issue priority, from `GET /rest/api/3/priority/search` (Cloud) or
+/// `GET /rest/api/2/priority` (Server and Data Center).
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraPriority {
     /// Priority ID.
@@ -829,11 +832,14 @@ pub struct JiraPriority {
     /// Priority description, when it is not empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Whether this is the default priority.
-    pub is_default: bool,
+    /// Whether this is the default priority, or `None` when Jira does not
+    /// say (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
 }
 
-/// An issue resolution, from `GET /rest/api/3/resolution/search`.
+/// An issue resolution, from `GET /rest/api/3/resolution/search` (Cloud) or
+/// `GET /rest/api/2/resolution` (Server and Data Center).
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraResolution {
     /// Resolution ID.
@@ -843,8 +849,10 @@ pub struct JiraResolution {
     /// Resolution description, when it is not empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Whether this is the default resolution.
-    pub is_default: bool,
+    /// Whether this is the default resolution, or `None` when Jira does not
+    /// say (Server and Data Center).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
 }
 
 /// Plugin type URI for the rich-text "textarea" custom field. Used to
@@ -2174,6 +2182,19 @@ pub(crate) struct JiraSearchResponse {
     pub(crate) next_page_token: Option<String>,
 }
 
+/// One page of `GET /rest/api/2/search` (Server and Data Center), which pages
+/// by `startAt` and reports the exact `total`. `names` is present only when
+/// the request asked for `expand=names`.
+#[derive(Deserialize)]
+pub(crate) struct JiraOffsetSearchResponse {
+    #[serde(default)]
+    pub(crate) issues: Vec<JiraIssueEnvelope>,
+    #[serde(default)]
+    pub(crate) names: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
+}
+
 /// One page of an agile 1.0 issue listing
 /// (`GET /rest/agile/1.0/board/{id}/{issue,backlog}` or
 /// `GET /rest/agile/1.0/sprint/{id}/issue`), as Server and Data Center serve
@@ -2802,7 +2823,8 @@ pub(crate) struct JiraListValuesPage {
     pub(crate) max_results: Option<u32>,
 }
 
-/// A priority or a resolution: both have the same shape.
+/// A priority or a resolution: both have the same shape. Server and Data
+/// Center send no `isDefault`.
 #[derive(Deserialize)]
 pub(crate) struct JiraListValueEntry {
     pub(crate) id: String,
@@ -2810,7 +2832,7 @@ pub(crate) struct JiraListValueEntry {
     #[serde(default)]
     pub(crate) description: Option<String>,
     #[serde(rename = "isDefault", default)]
-    pub(crate) is_default: bool,
+    pub(crate) is_default: Option<bool>,
 }
 
 #[derive(Deserialize)]

@@ -8598,6 +8598,48 @@ mod tests {
         assert!(yaml.contains("is_default: true"), "{yaml}");
     }
 
+    #[tokio::test]
+    async fn priority_and_resolution_lists_leave_out_the_default_with_a_pat() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "3", "name": "Major"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/resolution"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "1", "name": "Fixed"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        let yaml = priority_list_yaml(&client, None).await.unwrap();
+        assert_eq!(yaml, "- id: '3'\n  name: Major\n");
+        let yaml = resolution_list_yaml(&client).await.unwrap();
+        assert_eq!(yaml, "- id: '1'\n  name: Fixed\n");
+
+        let err = priority_list_yaml(&client, Some("PROJ")).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Listing one project's Jira priorities is not supported"),
+            "{err}"
+        );
+    }
+
     /// Drives the five discovery tool handlers end-to-end — `create_client()`
     /// reading credentials from env, then the YAML helper — against a mock.
     #[tokio::test(flavor = "current_thread")]

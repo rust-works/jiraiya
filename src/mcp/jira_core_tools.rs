@@ -127,9 +127,10 @@ pub struct JiraSearchParams {
     /// and raw value.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
-    /// When true, returns only `count:`, Jira's estimate of how many issues
-    /// match, without fetching them; `limit` and `fields` are ignored. Jira
-    /// rejects a query with no restriction (e.g. a bare `ORDER BY`) here.
+    /// When true, returns only `count:`, how many issues match, without
+    /// fetching them; `limit` and `fields` are ignored. Jira Cloud gives an
+    /// estimate and rejects a query with no restriction (e.g. a bare
+    /// `ORDER BY`) here; Server and Data Center give the exact count.
     #[serde(default)]
     pub count: Option<bool>,
 }
@@ -1531,8 +1532,8 @@ impl JiraiyaServer {
                        required. `limit` defaults to 20; pass `0` for unlimited. `fields` adds \
                        fields to each issue by ID or name (e.g. `[\"duedate\", \"parent\", \
                        \"Story Points\"]`), returned under its `custom_fields`. `count: true` \
-                       returns only Jira's estimate of the number of matches (`count:`), which \
-                       needs a restricted query. To list issues on a board or sprint instead, use \
+                       returns only the number of matches (`count:`): on Jira Cloud an estimate, \
+                       which needs a restricted query. To list issues on a board or sprint instead, use \
                        `jira_board_issues` / `jira_sprint_issues`. Mirrors `jiraiya jira search`.",
         annotations(
             title = "Search Jira issues",
@@ -2696,6 +2697,47 @@ mod tests {
         let client = mock_client(&server.uri());
         let yaml = run_jira_count(&client, "project = PROJ").await.unwrap();
         assert_eq!(yaml, "count: 40\n");
+    }
+
+    #[tokio::test]
+    async fn run_jira_search_and_count_use_the_v2_search_with_a_pat() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "project = PROJ"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 20,
+                "total": 1,
+                "issues": [{"key": "PROJ-1", "fields": {"summary": "On Server"}}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "project = PROJ"))
+            .and(query_param("maxResults", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 0,
+                "total": 12,
+                "issues": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = pat_client(&server.uri());
+        let yaml = run_jira_search(&client, "project = PROJ", 20, &[])
+            .await
+            .unwrap();
+        assert!(yaml.contains("key: PROJ-1"), "{yaml}");
+        assert!(yaml.contains("total: 1"), "{yaml}");
+        assert!(yaml.contains("has_more: false"), "{yaml}");
+        let yaml = run_jira_count(&client, "project = PROJ").await.unwrap();
+        assert_eq!(yaml, "count: 12\n");
     }
 
     // ── jira_read field selection ──────────────────────────────────────────

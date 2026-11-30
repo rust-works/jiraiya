@@ -71,12 +71,25 @@ fn format_priorities(priorities: &[JiraPriority]) -> String {
     if priorities.is_empty() {
         return "No priorities found.\n".to_string();
     }
+    // Server and Data Center do not say which is the default.
+    if priorities.iter().all(|p| p.is_default.is_none()) {
+        let rows: Vec<Vec<String>> = priorities
+            .iter()
+            .map(|p| vec![p.id.clone(), p.name.clone()])
+            .collect();
+        return format_columns(&["ID", "NAME"], &rows);
+    }
     let rows: Vec<Vec<String>> = priorities
         .iter()
         .map(|p| {
             vec![
                 p.id.clone(),
-                if p.is_default { "yes" } else { "-" }.to_string(),
+                if p.is_default == Some(true) {
+                    "yes"
+                } else {
+                    "-"
+                }
+                .to_string(),
                 p.name.clone(),
             ]
         })
@@ -98,7 +111,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             description: None,
-            is_default,
+            is_default: Some(is_default),
         }
     }
 
@@ -114,6 +127,18 @@ mod tests {
              --  -------  -------\n\
              1   -        Highest\n\
              3   yes      Medium\n"
+        );
+    }
+
+    #[test]
+    fn format_priorities_without_defaults_drops_the_column() {
+        let mut major = priority("3", "Major", false);
+        major.is_default = None;
+        assert_eq!(
+            format_priorities(&[major]),
+            "ID  NAME\n\
+             --  -----\n\
+             3   Major\n"
         );
     }
 

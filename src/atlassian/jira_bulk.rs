@@ -69,6 +69,9 @@ pub async fn resolve_issue_selection(
     keys: &[String],
     jql: Option<&str>,
 ) -> Result<Vec<String>> {
+    // The JQL search below works on Server and Data Center, but every bulk
+    // operation calls a `/rest/api/3/bulk` endpoint they do not serve. Refusing
+    // here, before the search, also refuses a dry run.
     client.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
     let keys = dedup_keys(keys);
     let jql = jql.map(str::trim).filter(|q| !q.is_empty());

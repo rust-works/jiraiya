@@ -63,12 +63,25 @@ fn format_resolutions(resolutions: &[JiraResolution]) -> String {
     if resolutions.is_empty() {
         return "No resolutions found.\n".to_string();
     }
+    // Server and Data Center do not say which is the default.
+    if resolutions.iter().all(|r| r.is_default.is_none()) {
+        let rows: Vec<Vec<String>> = resolutions
+            .iter()
+            .map(|r| vec![r.id.clone(), r.name.clone()])
+            .collect();
+        return format_columns(&["ID", "NAME"], &rows);
+    }
     let rows: Vec<Vec<String>> = resolutions
         .iter()
         .map(|r| {
             vec![
                 r.id.clone(),
-                if r.is_default { "yes" } else { "-" }.to_string(),
+                if r.is_default == Some(true) {
+                    "yes"
+                } else {
+                    "-"
+                }
+                .to_string(),
                 r.name.clone(),
             ]
         })
@@ -86,19 +99,35 @@ mod tests {
     }
 
     #[test]
+    fn format_resolutions_without_defaults_drops_the_column() {
+        let fixed = JiraResolution {
+            id: "1".to_string(),
+            name: "Fixed".to_string(),
+            description: None,
+            is_default: None,
+        };
+        assert_eq!(
+            format_resolutions(&[fixed]),
+            "ID  NAME\n\
+             --  -----\n\
+             1   Fixed\n"
+        );
+    }
+
+    #[test]
     fn format_resolutions_table() {
         let resolutions = [
             JiraResolution {
                 id: "1".to_string(),
                 name: "Fixed".to_string(),
                 description: None,
-                is_default: true,
+                is_default: Some(true),
             },
             JiraResolution {
                 id: "10000".to_string(),
                 name: "Won't Do".to_string(),
                 description: Some("Not doing it.".to_string()),
-                is_default: false,
+                is_default: Some(false),
             },
         ];
         assert_eq!(

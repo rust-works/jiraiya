@@ -46,8 +46,9 @@ pub struct SearchCommand {
     #[arg(long, value_delimiter = ',', conflicts_with = "count")]
     pub fields: Vec<String>,
 
-    /// Prints an estimate of how many issues match instead of listing them.
-    /// Jira refuses a query with no restriction here.
+    /// Prints how many issues match instead of listing them: an estimate on
+    /// Jira Cloud, which refuses a query with no restriction here, and the
+    /// exact count on Server and Data Center.
     #[arg(long)]
     pub count: bool,
 
@@ -849,6 +850,49 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("Unknown field `Nope`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_search_and_count_use_the_v2_search_with_a_pat() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("jql", "project = PROJ"))
+            .and(query_param("maxResults", "50"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total": 1,
+                    "issues": [{"key": "PROJ-1", "fields": {"summary": "On Server"}}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(query_param("maxResults", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total": 9, "issues": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+
+        run_search(&client, "project = PROJ", 50, &[], &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_count(&client, "project = PROJ", &OutputFormat::Table)
+            .await
+            .unwrap();
     }
 
     async fn mount_count(server: &wiremock::MockServer) {
