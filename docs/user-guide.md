@@ -1290,7 +1290,9 @@ for a page (see [drafts, the trash and old versions](#drafts-the-trash-and-old-v
 Their title checks compare the blog posts of one date: the day of publishing
 for a draft, the post's own date for a restore. Confluence would restore a
 blog post whose title another post of its date has taken since, leaving two;
-`blog restore` refuses it instead.
+`blog restore` refuses it instead. A blog post's draft in the Confluence editor
+goes out of date after a write or restore as a page's does (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
 The history, comment and label commands take `--blog` to work on a blog post
 instead of a page; `attachment list` finds a blog post's attachments by itself:
