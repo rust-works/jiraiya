@@ -71,7 +71,8 @@ pub struct ConfluenceReadParams {
     /// there, unless `overwrite` is true.
     #[serde(default)]
     pub output_file: Option<String>,
-    /// Replaces a file already at `output_file`. Defaults to false.
+    /// Replaces a file already at `output_file`; ignored without it.
+    /// Defaults to false.
     #[serde(default)]
     pub overwrite: Option<bool>,
     /// Read a specific historical version instead of the current head (e.g.
