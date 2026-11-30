@@ -4033,6 +4033,17 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("Beta") && !yaml.contains("Alpha"), "{yaml}");
 
+        // A board without a project shows neither, both as null.
+        let yaml = board_list_yaml(&client, &cache, None, None, 0)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains(
+                "name: Delta\n  board_type: scrum\n  project_key: null\n  project_id: null"
+            ),
+            "{yaml}"
+        );
+
         // An ID no board's project has matches nothing.
         let yaml = board_list_yaml(&client, &cache, Some("99999"), None, 0)
             .await

@@ -744,7 +744,6 @@ pub struct AgileBoard {
     /// Project key associated with the board, if available.
     pub project_key: Option<String>,
     /// ID of the project associated with the board, if available.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
 }
 
