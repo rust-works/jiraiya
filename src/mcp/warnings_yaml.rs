@@ -4,7 +4,7 @@
 //! [`crate::atlassian::warnings`] as a content block of their own
 //! ([`warnings_block`]). A tool whose result is a YAML document, such as a
 //! dry-run preview, carries its own warnings inside that document instead
-//! ([`with_warnings`]), so the result still parses as one YAML document
+//! ([`prepend_warnings_key`]), so the result still parses as one YAML document
 //! (issue #340).
 
 /// The most warnings a result lists; a last entry counts the rest.
@@ -13,27 +13,34 @@ const MAX_WARNINGS: usize = 50;
 /// `warnings` as a YAML document with one key, `warnings`, listing at most
 /// [`MAX_WARNINGS`] of them. Each is a double-quoted YAML string.
 pub(super) fn warnings_block(warnings: &[String]) -> String {
-    let mut block = String::from("warnings:\n");
-    for warning in warnings.iter().take(MAX_WARNINGS) {
-        block.push_str(&format!("- {}\n", yaml_quoted(warning)));
-    }
-    if warnings.len() > MAX_WARNINGS {
-        let more = format!("and {} more warnings", warnings.len() - MAX_WARNINGS);
-        block.push_str(&format!("- {}\n", yaml_quoted(&more)));
-    }
-    block
+    listed(warnings, MAX_WARNINGS)
 }
 
 /// Adds `warnings` to `yaml`, a YAML mapping without a `warnings` key, as a
-/// first key, `warnings`, listing them (see [`warnings_block`]). They come
-/// first so they are seen first, and so the response size cap, which cuts the
-/// end of a long result, leaves them. Without warnings, `yaml` is returned as
-/// it is.
-pub(super) fn with_warnings(warnings: &[String], yaml: String) -> String {
+/// first key, `warnings`, listing every one of them, each a double-quoted YAML
+/// string: a tool's own warnings are as many as the `warning:` lines of the
+/// call it previews, so none is cut. They come first so they are seen first,
+/// and so the response size cap, which cuts the end of a long result, leaves
+/// them. Without warnings, `yaml` is returned as it is.
+pub(super) fn prepend_warnings_key(warnings: &[String], yaml: String) -> String {
     if warnings.is_empty() {
         return yaml;
     }
-    warnings_block(warnings) + &yaml
+    listed(warnings, usize::MAX) + &yaml
+}
+
+/// A `warnings:` key listing at most `max` of `warnings`, and a last entry
+/// counting the rest.
+fn listed(warnings: &[String], max: usize) -> String {
+    let mut block = String::from("warnings:\n");
+    for warning in warnings.iter().take(max) {
+        block.push_str(&format!("- {}\n", yaml_quoted(warning)));
+    }
+    if warnings.len() > max {
+        let more = format!("and {} more warnings", warnings.len() - max);
+        block.push_str(&format!("- {}\n", yaml_quoted(&more)));
+    }
+    block
 }
 
 /// `text` as a double-quoted YAML scalar. A line break, a control character,
@@ -106,8 +113,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tools_own_warnings_are_all_listed() {
+        let many: Vec<String> = (0..MAX_WARNINGS + 7).map(|i| format!("w{i}")).collect();
+        let (parsed, listed) = parse_with_warnings(&prepend_warnings_key(&many, "a: 1\n".into()));
+        assert_eq!(listed, many);
+        assert_eq!(parsed["a"].as_u64(), Some(1));
+    }
+
+    #[test]
     fn without_warnings_the_yaml_is_unchanged() {
-        assert_eq!(with_warnings(&[], "a: 1\n".to_string()), "a: 1\n");
+        assert_eq!(prepend_warnings_key(&[], "a: 1\n".to_string()), "a: 1\n");
         let (parsed, warnings) = parse_with_warnings("a: 1\n");
         assert_eq!(parsed["a"].as_u64(), Some(1));
         assert!(warnings.is_empty());
@@ -129,7 +144,7 @@ mod tests {
         }))
         .unwrap();
 
-        let text = with_warnings(&warnings, yaml);
+        let text = prepend_warnings_key(&warnings, yaml);
 
         assert!(text.starts_with("warnings:\n"), "{text}");
         let (parsed, listed) = parse_with_warnings(&text);

@@ -27,7 +27,7 @@ pub mod runtime;
 pub mod server;
 pub mod truncate;
 pub mod validate;
-pub mod warnings_yaml;
+mod warnings_yaml;
 
 pub use cancel::{cancellable, cancelled_error, spawn_blocking_cancellable};
 pub use catalogue_cache::CatalogueCache;

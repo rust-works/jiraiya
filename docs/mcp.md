@@ -696,11 +696,16 @@ block. When the call fails, the same block follows the error text in its
 
 Some tools also give warnings of their own: a create whose frontmatter an
 argument overrides or that leaves part of a document out, a dry run that could
-not read the site, and a page or blog post write or version restore that leaves
+not read the site, a page or blog post write or version restore that leaves
 part of a document out, detaches inline comments or whose links Confluence will
-change. A result that is a YAML document (every dry-run preview, and the issue
-`jira_create` returns) lists them under a first `warnings` key of that
-document, quoted the same way, so it still parses as one document:
+change, and a blog post publish or restore whose title could not be checked. A
+result that is a YAML document (the dry-run previews of `confluence_create`,
+`confluence_blog_create`, `confluence_write`, `confluence_blog_write`,
+`confluence_restore`, `confluence_blog_publish` and `confluence_blog_restore`,
+and both the preview and the created issue of a `jira_create` from a
+`document`) lists every one of them
+under a first `warnings` key of that document, quoted the same way, so it still
+parses as one document:
 
 ```yaml
 warnings:
@@ -714,9 +719,11 @@ path: /wiki/api/v2/pages
 
 A result that is plain text instead starts with one `warning: …` line per
 warning: the ID `confluence_create` and `confluence_blog_create` return, the
-`Updated …` of `confluence_write` and `confluence_blog_write`, and the
-`Restored version …` of `confluence_restore`. The conversion warnings above
-still come in their own block after either.
+`Updated …` of `confluence_write` and `confluence_blog_write`, the
+`Published …` of `confluence_blog_publish`, and the `Restored …` of
+`confluence_restore` and `confluence_blog_restore`. `jira_write` lists what a
+document write leaves out under `warnings` after its `changes`. The conversion
+warnings above still come in their own block after any of these.
 
 ### Response size cap
 

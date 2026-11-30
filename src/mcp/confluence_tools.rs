@@ -66,7 +66,7 @@ use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
-use super::warnings_yaml::with_warnings;
+use super::warnings_yaml::prepend_warnings_key;
 
 // ── Parameter structs ───────────────────────────────────────────────
 
@@ -4376,7 +4376,7 @@ pub(super) async fn create_content(
             params.parent_id.as_deref(),
         )?;
         for shadowed in &resolved.shadowed {
-            tracing::warn!("{}", shadowed.warning_line());
+            tracing::warn!("{}", shadowed.message());
         }
         check_page_title(&resolved.title)?;
 
@@ -4523,7 +4523,7 @@ async fn confluence_create_dry_run(
     };
     let preview =
         confluence_create_dry_run_preview(content_type, space, title, parent_id, status, adf)?;
-    Ok(with_warnings(&warnings, preview))
+    Ok(prepend_warnings_key(&warnings, preview))
 }
 
 /// Builds the would-be `POST /wiki/api/v2/pages` (or `blogposts`) request for a
@@ -4631,7 +4631,7 @@ pub(super) async fn write_content(
                 "the {content_type} was not read ({err:#}); only the input was checked"
             )];
             warnings.extend(link_warnings(&content.adf, LinkWrite::Update));
-            return Ok(with_warnings(&warnings, preview));
+            return Ok(prepend_warnings_key(&warnings, preview));
         }
         Err(err) => return Err(err),
     };
@@ -4656,7 +4656,7 @@ pub(super) async fn write_content(
             plan.next_version(),
             &adf,
         )?;
-        return Ok(with_warnings(&plan.warnings, preview));
+        return Ok(prepend_warnings_key(&plan.warnings, preview));
     }
 
     let mut report = warning_lines(&plan.warnings);
@@ -4860,7 +4860,7 @@ pub(super) async fn publish_text(
             content_path(content_type, id)?,
             Some(update.request_json()),
         )
-        .map(|preview| with_warnings(warnings, preview));
+        .map(|preview| prepend_warnings_key(warnings, preview));
     }
     api.send_page_update(&update).await?;
     Ok(format!(
@@ -4905,7 +4905,7 @@ pub(super) async fn restore_text(
                 content_path(content_type, id)?,
                 Some(update.request_json()),
             )
-            .map(|preview| with_warnings(warnings, preview));
+            .map(|preview| prepend_warnings_key(warnings, preview));
         }
         api.send_page_update(&update).await?;
         return Ok(format!(
@@ -4944,7 +4944,7 @@ pub(super) async fn restore_text(
             version_restore_path(id)?,
             Some(restore.request_json()),
         )
-        .map(|preview| with_warnings(&warnings, preview + &note));
+        .map(|preview| prepend_warnings_key(&warnings, preview + &note));
     }
     let made = api.send_version_restore(&restore).await?;
     let title = restore
@@ -4959,7 +4959,7 @@ pub(super) async fn restore_text(
 }
 
 /// `warning:` lines for `warnings`, to start a plain-text result. A YAML result
-/// lists them under `warnings` instead (see [`with_warnings`]).
+/// lists them under `warnings` instead (see [`prepend_warnings_key`]).
 fn warning_lines(warnings: &[String]) -> String {
     let mut lines = String::new();
     for warning in warnings {
