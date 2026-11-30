@@ -188,7 +188,7 @@ refuses the release while any remain. `jira_version_delete` takes
 custom fields as well as fix and affected versions; that needs Jira Cloud.
 
 With a Server or Data Center personal access token, the Jira tools call REST
-API v2 where its request and response match Cloud's v3, and a tool that needs
+API v2 where it serves the same call as Cloud's v3, and a tool that needs
 rich text (ADF), a Cloud-only endpoint or account IDs fails with `... is not
 supported on Jira Server/Data Center yet` before sending anything. A
 `dry_run` preview shows the v2 path, and refuses as the call would.

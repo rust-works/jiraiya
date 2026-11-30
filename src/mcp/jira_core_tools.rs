@@ -2702,10 +2702,11 @@ mod tests {
     #[tokio::test]
     async fn run_jira_search_and_count_use_the_v2_search_with_a_pat() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(method("POST"))
             .and(path("/rest/api/2/search"))
-            .and(query_param("jql", "project = PROJ"))
-            .and(query_param("startAt", "0"))
+            .and(body_partial_json(
+                serde_json::json!({"jql": "project = PROJ", "startAt": 0, "maxResults": 20}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "startAt": 0,
                 "maxResults": 20,
@@ -2715,10 +2716,11 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
+        Mock::given(method("POST"))
             .and(path("/rest/api/2/search"))
-            .and(query_param("jql", "project = PROJ"))
-            .and(query_param("maxResults", "0"))
+            .and(body_json(
+                serde_json::json!({"jql": "project = PROJ", "maxResults": 0}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "startAt": 0,
                 "maxResults": 0,

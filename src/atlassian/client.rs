@@ -15531,10 +15531,13 @@ impl AtlassianClient {
         }
     }
 
-    /// [`Self::search_issues`] on Server and Data Center:
-    /// `GET /rest/api/2/search`, paged by `startAt`. Each page reports the
-    /// exact `total`, so no separate count is needed. The JQL goes in the
-    /// query string because only the GET form takes `expand=names`.
+    /// [`Self::search_issues`] on Server and Data Center: `/rest/api/2/search`,
+    /// paged by `startAt`. Each page reports the exact `total`, so no
+    /// separate count is needed.
+    ///
+    /// The search is POSTed, so a long JQL cannot outgrow the URL. The POST
+    /// body Jira documents takes no `expand`, though, so a search for extra
+    /// `fields`, which needs `expand=names` to name them, uses the GET form.
     async fn search_issues_by_offset(
         &self,
         jql: &str,
@@ -15543,7 +15546,8 @@ impl AtlassianClient {
     ) -> Result<JiraSearchResult> {
         let base = self.jira_api_url("search");
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
-        let requested = listing_fields(fields).join(",");
+        let requested = listing_fields(fields);
+        let joined = requested.join(",");
         let mut all_issues = Vec::new();
         let mut reported = None;
         let mut reached_limit = false;
@@ -15555,23 +15559,30 @@ impl AtlassianClient {
                 reached_limit = true;
                 break;
             }
-            let start = all_issues.len().to_string();
-            let page_size = remaining.min(PAGE_SIZE).to_string();
-            let mut params = vec![
-                ("jql", jql),
-                ("startAt", &start),
-                ("maxResults", &page_size),
-                ("fields", &requested),
-            ];
-            if !fields.is_empty() {
-                params.push(("expand", "names"));
+            let start = all_issues.len();
+            let page_size = remaining.min(PAGE_SIZE);
+            let response = if fields.is_empty() {
+                let body = serde_json::json!({
+                    "jql": jql,
+                    "startAt": start,
+                    "maxResults": page_size,
+                    "fields": requested,
+                });
+                self.post_json(&base, &body).await
+            } else {
+                let (start, page_size) = (start.to_string(), page_size.to_string());
+                let params = [
+                    ("jql", jql),
+                    ("startAt", &start),
+                    ("maxResults", &page_size),
+                    ("fields", &joined),
+                    ("expand", "names"),
+                ];
+                let url = reqwest::Url::parse_with_params(&base, &params)
+                    .context("Failed to build JIRA search URL")?;
+                self.get_json(url.as_str()).await
             }
-            let url = reqwest::Url::parse_with_params(&base, &params)
-                .context("Failed to build JIRA search URL")?;
-            let response = self
-                .get_json(url.as_str())
-                .await
-                .context("Failed to send search request to JIRA API")?;
+            .context("Failed to send search request to JIRA API")?;
             let page: JiraOffsetSearchResponse = Self::parse_json(
                 Self::ensure_success(response).await?,
                 "Failed to parse JIRA search response",
@@ -15688,22 +15699,21 @@ impl AtlassianClient {
         })
     }
 
-    /// Estimates how many issues a JQL query matches, without fetching them.
+    /// Counts how many issues a JQL query matches, without fetching them: an
+    /// estimate on Jira Cloud, the exact count on Server and Data Center.
     ///
     /// On Jira Cloud, `POST /rest/api/3/search/approximate-count`: Jira
     /// answers with an approximate count and refuses unbounded JQL (a query
     /// with no restriction, such as a bare `ORDER BY`). Server and Data
-    /// Center have no such endpoint; `GET /rest/api/2/search` with
-    /// `maxResults=0` returns no issues and the exact `total`.
+    /// Center have no such endpoint; `POST /rest/api/2/search` with
+    /// `maxResults: 0` returns no issues and the exact `total`.
     pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
         if self.auth_mode == AuthMode::Bearer {
-            let url = reqwest::Url::parse_with_params(
-                &self.jira_api_url("search"),
-                &[("jql", jql), ("maxResults", "0")],
-            )
-            .context("Failed to build JIRA count URL")?;
             let response = self
-                .get_json(url.as_str())
+                .post_json(
+                    &self.jira_api_url("search"),
+                    &serde_json::json!({ "jql": jql, "maxResults": 0 }),
+                )
                 .await
                 .context("Failed to send count request to JIRA API")?;
             let page: JiraOffsetSearchResponse = Self::parse_json(
@@ -19148,7 +19158,7 @@ mod pat_tests {
 #[allow(clippy::unwrap_used)]
 mod server_dc_tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn pat(server: &MockServer) -> AtlassianClient {
@@ -19177,11 +19187,32 @@ mod server_dc_tests {
         })
     }
 
-    fn search() -> wiremock::MockBuilder {
-        Mock::given(method("GET"))
+    /// The standard listing fields, as a search asks for them.
+    const LISTED: [&str; 6] = [
+        "summary",
+        "status",
+        "issuetype",
+        "assignee",
+        "priority",
+        "labels",
+    ];
+
+    /// `POST /rest/api/2/search` with exactly `body`.
+    fn search(body: serde_json::Value) -> wiremock::MockBuilder {
+        Mock::given(method("POST"))
             .and(path("/rest/api/2/search"))
             .and(header("authorization", "Bearer pat"))
-            .and(query_param("jql", "project = PROJ"))
+            .and(body_json(body))
+    }
+
+    /// A search page request for `project = PROJ`.
+    fn search_page(start_at: u32, max_results: u32) -> wiremock::MockBuilder {
+        search(serde_json::json!({
+            "jql": "project = PROJ",
+            "startAt": start_at,
+            "maxResults": max_results,
+            "fields": LISTED
+        }))
     }
 
     fn page(total: u32, issues: &[&str]) -> ResponseTemplate {
@@ -19199,21 +19230,12 @@ mod server_dc_tests {
         let server = MockServer::start().await;
         // The server returns fewer than asked (its `maxResults` cap), so the
         // second page starts after what came back.
-        search()
-            .and(query_param("startAt", "0"))
-            .and(query_param("maxResults", "100"))
-            .and(query_param(
-                "fields",
-                "summary,status,issuetype,assignee,priority,labels",
-            ))
-            .and(query_param_is_missing("expand"))
+        search_page(0, 100)
             .respond_with(page(3, &["PROJ-3", "PROJ-2"]))
             .expect(1)
             .mount(&server)
             .await;
-        search()
-            .and(query_param("startAt", "2"))
-            .and(query_param("maxResults", "100"))
+        search_page(2, 100)
             .respond_with(page(3, &["PROJ-1"]))
             .expect(1)
             .mount(&server)
@@ -19238,9 +19260,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn search_cut_short_by_the_limit_reports_jiras_total() {
         let server = MockServer::start().await;
-        search()
-            .and(query_param("startAt", "0"))
-            .and(query_param("maxResults", "2"))
+        search_page(0, 2)
             .respond_with(page(5, &["PROJ-5", "PROJ-4"]))
             .expect(1)
             .mount(&server)
@@ -19258,8 +19278,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn search_never_returns_more_than_the_limit() {
         let server = MockServer::start().await;
-        search()
-            .and(query_param("maxResults", "1"))
+        search_page(0, 1)
             .respond_with(page(1, &["PROJ-2", "PROJ-1"]))
             .expect(1)
             .mount(&server)
@@ -19277,7 +19296,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn search_with_no_match_sends_one_request() {
         let server = MockServer::start().await;
-        search()
+        search_page(0, 100)
             .respond_with(page(0, &[]))
             .expect(1)
             .mount(&server)
@@ -19295,7 +19314,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn search_stops_at_an_empty_page_without_a_total() {
         let server = MockServer::start().await;
-        search()
+        search_page(0, 100)
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": []
             })))
@@ -19312,9 +19331,15 @@ mod server_dc_tests {
     }
 
     #[tokio::test]
-    async fn search_with_fields_expands_names_and_keeps_wiki_markup() {
+    async fn search_with_fields_gets_with_names_and_keeps_wiki_markup() {
         let server = MockServer::start().await;
-        search()
+        // The documented POST body takes no `expand`, so this one is a GET.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(header("authorization", "Bearer pat"))
+            .and(query_param("jql", "project = PROJ"))
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
             .and(query_param(
                 "fields",
                 "summary,status,issuetype,assignee,priority,labels,description,customfield_10010",
@@ -19366,7 +19391,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn search_reports_jiras_refusal() {
         let server = MockServer::start().await;
-        search()
+        search_page(0, 100)
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
                 "errorMessages": ["The value 'NOPE' does not exist for the field 'project'."]
             })))
@@ -19384,9 +19409,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn count_reads_the_total_of_an_empty_page() {
         let server = MockServer::start().await;
-        search()
-            .and(query_param("maxResults", "0"))
-            .and(query_param_is_missing("startAt"))
+        search(serde_json::json!({"jql": "project = PROJ", "maxResults": 0}))
             .respond_with(page(42, &[]))
             .expect(1)
             .mount(&server)
@@ -19399,7 +19422,7 @@ mod server_dc_tests {
     #[tokio::test]
     async fn count_without_a_total_is_an_error() {
         let server = MockServer::start().await;
-        search()
+        search(serde_json::json!({"jql": "project = PROJ", "maxResults": 0}))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": []
             })))

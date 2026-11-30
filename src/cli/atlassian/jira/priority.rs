@@ -35,7 +35,8 @@ impl PriorityCommand {
 /// Lists JIRA issue priorities.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Only the priorities of this project (e.g., "PROJ").
+    /// Only the priorities of this project (e.g., "PROJ"). Jira Cloud only:
+    /// refused on Server and Data Center.
     #[arg(long)]
     pub project: Option<String>,
 

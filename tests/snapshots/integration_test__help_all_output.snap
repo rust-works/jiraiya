@@ -2978,7 +2978,7 @@ Lists priorities, or those of one project (mirrors the `jira_priority_list` MCP 
 Usage: list [OPTIONS]
 
 Options:
-      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ")
+      --project <PROJECT>  Only the priorities of this project (e.g., "PROJ"). Jira Cloud only: refused on Server and Data Center
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help               Print help (see more with '--help')
 

@@ -201,9 +201,10 @@ jiraiya --profile self-hosted auth status
   (no `/wiki` is added). An anonymous answer counts as a failure even with HTTP
   200.
 - **Limits.** With a PAT, Jira commands call REST API v2 (`/rest/api/2`)
-  where its request and response match Cloud's v3. Those that carry rich text
-  (ADF on Cloud, wiki markup there), use Cloud-only endpoints or name users by
-  account ID are refused before anything is sent. The user guide lists
+  where it serves the same call as Cloud's v3, in v2's own form where that
+  differs (search and the project, priority and resolution lists). Those that
+  carry rich text (ADF on Cloud, wiki markup there), use Cloud-only endpoints
+  or name users by account ID are refused before anything is sent. The user guide lists
   [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
   Confluence commands call the v1 REST API (`/rest/api`) where it matches
   Cloud's, and refuse the rest the same way: see
