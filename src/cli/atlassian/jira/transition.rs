@@ -1089,6 +1089,23 @@ mod tests {
         );
     }
 
+    /// A screenless transition that fails before its unrestricted comment is
+    /// posted, or with no comment at all, keeps the error as it is.
+    #[test]
+    fn a_failed_screenless_transition_without_a_posted_comment_keeps_the_error() {
+        let comment = comment("note", None);
+        for comment in [comment.as_ref(), None] {
+            let err = TransitionComment::transition_failed(
+                comment,
+                false,
+                &CommentBefore::Nothing,
+                "PROJ-1",
+                anyhow::anyhow!("HTTP 400"),
+            );
+            assert_eq!(format!("{err:#}"), "HTTP 400");
+        }
+    }
+
     /// An error that is not Jira's answer to the transition does not say
     /// that Jira refused it.
     #[test]
