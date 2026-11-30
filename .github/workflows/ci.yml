@@ -151,6 +151,12 @@ jobs:
     # runner gave the tests a real console to check against.
     - name: Test the secret prompt's console guard
       run: cargo test --lib --features mcp cli::atlassian::auth::hidden_input -- --show-output
+    # Linux clippy never compiles the Windows-only modules, and the console
+    # module holds the crate's only `unsafe` (ADR-0091), which
+    # `undocumented_unsafe_blocks` must see. Test code is left out: helpers
+    # used only by Unix-only tests are dead code here.
+    - name: Clippy (lib and binaries)
+      run: cargo clippy --all-features --lib --bins -- -D warnings
 
   fmt:
     name: Rustfmt
