@@ -11,6 +11,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_plain_text;
 use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::error::AtlassianError;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -355,6 +356,11 @@ impl TransitionComment {
         key: &str,
         on_screen: bool,
     ) -> Result<CommentBefore> {
+        // Refused before anything is sent: a screenless transition would
+        // otherwise run and only then fail to post its comment.
+        if comment.is_some() {
+            client.require_jira_cloud("A transition comment", ServerDcGap::RichText)?;
+        }
         let Some((comment, requested)) =
             comment.and_then(|c| c.visibility.as_ref().map(|v| (c, v)))
         else {

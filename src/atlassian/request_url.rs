@@ -546,7 +546,8 @@ mod builder_tests {
             c.delete_project_version(RAW, None, None, &[]),
             format!("POST /rest/api/3/version/{ENC}/removeAndSwap")
         );
-        // A personal access token (Server or Data Center) keeps the query form.
+        // A personal access token (Server or Data Center) keeps the query form,
+        // on REST API v2.
         let pat = AtlassianClient::with_auth(
             &s.uri(),
             &crate::atlassian::auth::AtlassianAuth::Bearer {
@@ -558,7 +559,7 @@ mod builder_tests {
             s,
             pat.delete_project_version(RAW, Some("10001"), Some("10002"), &[]),
             format!(
-                "DELETE /rest/api/3/version/{ENC}?moveFixIssuesTo=10001&moveAffectedIssuesTo=10002"
+                "DELETE /rest/api/2/version/{ENC}?moveFixIssuesTo=10001&moveAffectedIssuesTo=10002"
             )
         );
         sends!(

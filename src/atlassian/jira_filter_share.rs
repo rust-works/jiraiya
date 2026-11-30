@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::string_or_number;
 use crate::atlassian::request_url::path_segment;
 
@@ -503,6 +504,8 @@ impl<'a> ShareResolver<'a> {
 
     /// Resolves `spec`, reading its project the first time it is named.
     async fn resolve(&mut self, spec: &FilterShareSpec) -> Result<ResolvedShare> {
+        self.client
+            .require_jira_cloud("Sharing a Jira filter", ServerDcGap::AccountIds)?;
         Ok(match spec {
             FilterShareSpec::Project { project, role } => {
                 if !self.projects.contains_key(project) {
@@ -565,6 +568,7 @@ fn written_back(filter_id: &str, permissions: &[FilterSharePermission]) -> Resul
 impl AtlassianClient {
     /// `{instance}/rest/api/3/filter/{id}/permission`.
     fn filter_permission_url(&self, filter_id: &str) -> Result<String> {
+        self.require_jira_cloud("Sharing a Jira filter", ServerDcGap::AccountIds)?;
         Ok(format!(
             "{}/rest/api/3/filter/{}/permission",
             self.instance_url(),
@@ -675,6 +679,10 @@ impl AtlassianClient {
     /// out. Fails when the response has no `editPermissions` at all, since
     /// writing back a list that was never read would drop every editor.
     pub async fn get_filter_edit_permissions(&self, filter_id: &str) -> Result<FilterShareList> {
+        self.require_jira_cloud(
+            "Reading or changing who can edit a Jira filter",
+            ServerDcGap::AccountIds,
+        )?;
         let filter = self.get_filter(filter_id).await?;
         let permissions = filter.edit_permissions.ok_or_else(|| {
             anyhow!(
@@ -792,10 +800,7 @@ impl AtlassianClient {
     /// Reads the caller's default share scope for new filters
     /// (`GET /rest/api/3/filter/defaultShareScope`).
     pub async fn get_default_share_scope(&self) -> Result<DefaultShareScope> {
-        let url = format!(
-            "{}/rest/api/3/filter/defaultShareScope",
-            self.instance_url()
-        );
+        let url = self.jira_api_url("filter/defaultShareScope");
         let response = self.get_json(&url).await?;
         Self::parse_json(
             Self::ensure_success(response).await?,
@@ -807,10 +812,7 @@ impl AtlassianClient {
     /// Sets the caller's default share scope for new filters and dashboards
     /// (`PUT /rest/api/3/filter/defaultShareScope`).
     pub async fn set_default_share_scope(&self, scope: ShareScope) -> Result<DefaultShareScope> {
-        let url = format!(
-            "{}/rest/api/3/filter/defaultShareScope",
-            self.instance_url()
-        );
+        let url = self.jira_api_url("filter/defaultShareScope");
         let response = self
             .put_json(&url, &serde_json::json!({"scope": scope.as_api()}))
             .await?;

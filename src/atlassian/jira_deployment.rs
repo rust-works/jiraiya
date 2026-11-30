@@ -1,0 +1,880 @@
+//! Which Jira REST API a client speaks, and what it refuses on Server and
+//! Data Center.
+//!
+//! Jira Cloud serves REST API v3 (`/rest/api/3`), with rich text as ADF.
+//! Server and Data Center serve only v2 (`/rest/api/2`), with rich text as
+//! wiki markup, and identify users by user name rather than account ID. The
+//! authentication mode tells the two apart, as it does for `auth_identity` and
+//! the agile listings: an API token (Basic auth) is Cloud, a personal access
+//! token (Bearer) is Server or Data Center.
+//!
+//! A call whose request and response are the same in both versions builds its
+//! URL with `AtlassianClient::jira_api_url`. A call that has no Server/Data
+//! Center form in jiraiya yet starts with
+//! `AtlassianClient::require_jira_cloud`, which refuses it under a personal
+//! access token before anything is sent. `docs/user-guide.md` lists both.
+
+use anyhow::Result;
+use thiserror::Error;
+
+use crate::atlassian::auth::AuthMode;
+use crate::atlassian::client::AtlassianClient;
+
+/// Why a Jira call has no Server/Data Center form in jiraiya yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerDcGap {
+    /// The request or response carries rich text, which Cloud sends as ADF
+    /// and Server/Data Center as wiki markup.
+    RichText,
+    /// Only Jira Cloud serves the endpoint.
+    CloudOnly,
+    /// Server/Data Center serve the endpoint but answer in another shape.
+    ResponseShape,
+    /// Users are named by Cloud account ID, which Server/Data Center do not
+    /// have.
+    AccountIds,
+}
+
+impl ServerDcGap {
+    /// The reason, for the error message.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::RichText => {
+                "it reads or writes rich text as ADF, and Server and Data Center use wiki \
+                 markup instead"
+            }
+            Self::CloudOnly => "it uses an endpoint that only Jira Cloud serves",
+            Self::ResponseShape => {
+                "Server and Data Center answer it in a shape jiraiya does not read yet"
+            }
+            Self::AccountIds => {
+                "it names users by account ID, and Server and Data Center name them by user \
+                 name instead"
+            }
+        }
+    }
+}
+
+/// A Jira call refused because the client is signed in with a personal
+/// access token (Server or Data Center) and the call has no form there yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "{what} is not supported on Jira Server/Data Center yet: {}, so nothing was sent. See \
+     \"Jira Server and Data Center\" in the user guide for what works there",
+    gap.reason()
+)]
+pub struct ServerDcUnsupported {
+    /// What was refused, as the start of a sentence.
+    pub what: &'static str,
+    /// Why.
+    pub gap: ServerDcGap,
+}
+
+impl AtlassianClient {
+    /// `/rest/api/3/{path}` on Jira Cloud (an API token), `/rest/api/2/{path}`
+    /// on Server and Data Center (a personal access token). `path` has no
+    /// leading slash and is already encoded.
+    pub(crate) fn jira_api_path(&self, path: &str) -> String {
+        let version = match self.auth_mode() {
+            AuthMode::Basic => 3,
+            AuthMode::Bearer => 2,
+        };
+        format!("/rest/api/{version}/{path}")
+    }
+
+    /// The instance URL followed by [`Self::jira_api_path`].
+    pub(crate) fn jira_api_url(&self, path: &str) -> String {
+        format!("{}{}", self.instance_url(), self.jira_api_path(path))
+    }
+
+    /// Fails with [`ServerDcUnsupported`] when the client is signed in with a
+    /// personal access token, so a call with no Server/Data Center form is
+    /// refused before it sends anything. `what` names the call.
+    pub(crate) fn require_jira_cloud(&self, what: &'static str, gap: ServerDcGap) -> Result<()> {
+        match self.auth_mode() {
+            AuthMode::Basic => Ok(()),
+            AuthMode::Bearer => Err(ServerDcUnsupported { what, gap }.into()),
+        }
+    }
+}
+
+/// Whether `value` holds an ADF document (an object whose `type` is `doc`)
+/// at any depth, such as a textarea field value in a write.
+pub(crate) fn contains_adf(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("type").and_then(serde_json::Value::as_str) == Some("doc")
+                || map.values().any(contains_adf)
+        }
+        serde_json::Value::Array(items) => items.iter().any(contains_adf),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use wiremock::MockServer;
+
+    use super::*;
+    use crate::atlassian::adf_validated::{markdown_to_validated_adf, ValidatedAdfDocument};
+    use crate::atlassian::auth::AtlassianAuth;
+    use crate::atlassian::jira_bulk::BulkOperation;
+    use crate::atlassian::jira_filter::{FilterListScope, FilterUpdate};
+    use crate::atlassian::jira_filter_share::{FilterShareSpec, ShareScope};
+    use crate::atlassian::jira_types::{AssignableScope, WorklogWriteOptions};
+
+    fn cloud(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "user@example.com", "token").unwrap()
+    }
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn adf() -> ValidatedAdfDocument {
+        markdown_to_validated_adf("text").unwrap()
+    }
+
+    /// Every request `server` received, as `METHOD /path?query`.
+    async fn sent(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            })
+            .collect()
+    }
+
+    /// Runs `$call` with `$c` bound to a Cloud client and then to a PAT
+    /// client, against a server that answers 404 to everything. It must send
+    /// `$method /rest/api/3/$path` with the first and `$method
+    /// /rest/api/2/$path` with the second, and nothing to the other version.
+    macro_rules! routes {
+        ($server:ident, |$c:ident| $call:expr, $method:literal, $path:expr) => {{
+            for (client, version) in [(cloud(&$server), 3), (pat(&$server), 2)] {
+                $server.reset().await;
+                let $c = &client;
+                let _ = $call.await;
+                let sent = sent(&$server).await;
+                let expected = format!("{} /rest/api/{version}/{}", $method, $path);
+                assert!(
+                    sent.contains(&expected),
+                    "{}: wanted {expected}, sent {sent:?}",
+                    stringify!($call)
+                );
+                let other = format!("/rest/api/{}/", 5 - version);
+                assert!(
+                    !sent.iter().any(|r| r.contains(&other)),
+                    "{}: {sent:?}",
+                    stringify!($call)
+                );
+            }
+        }};
+    }
+
+    /// Runs `$call` with `$c` bound to a PAT client, which must refuse it for
+    /// `$gap` without sending anything, and then to a Cloud client, which
+    /// must send it.
+    macro_rules! refused {
+        ($server:ident, |$c:ident| $call:expr, $gap:expr) => {{
+            $server.reset().await;
+            let client = pat(&$server);
+            let $c = &client;
+            let Err(err) = $call.await else {
+                panic!("accepted with a PAT: {}", stringify!($call))
+            };
+            let refusal = err
+                .downcast_ref::<ServerDcUnsupported>()
+                .unwrap_or_else(|| panic!("{}: {err:#}", stringify!($call)));
+            assert_eq!(refusal.gap, $gap, "{}", stringify!($call));
+            assert!(
+                sent(&$server).await.is_empty(),
+                "{} sent a request with a PAT",
+                stringify!($call)
+            );
+
+            $server.reset().await;
+            let client = cloud(&$server);
+            let $c = &client;
+            let _ = $call.await;
+            assert!(
+                !sent(&$server).await.is_empty(),
+                "{} sent nothing on Cloud",
+                stringify!($call)
+            );
+        }};
+    }
+
+    #[test]
+    fn the_api_version_follows_the_auth_mode() {
+        let cloud = AtlassianClient::new("https://example.atlassian.net/", "a@b.c", "t").unwrap();
+        assert_eq!(cloud.jira_api_path("field"), "/rest/api/3/field");
+        assert_eq!(
+            cloud.jira_api_url("issue/PROJ-1"),
+            "https://example.atlassian.net/rest/api/3/issue/PROJ-1"
+        );
+        assert!(cloud
+            .require_jira_cloud("Anything", ServerDcGap::CloudOnly)
+            .is_ok());
+
+        let server = AtlassianClient::with_auth(
+            "https://jira.example.com",
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(server.jira_api_path("field"), "/rest/api/2/field");
+        assert_eq!(
+            server.jira_api_url("issue/PROJ-1"),
+            "https://jira.example.com/rest/api/2/issue/PROJ-1"
+        );
+    }
+
+    #[test]
+    fn the_refusal_names_the_call_and_the_reason() {
+        let server = AtlassianClient::with_auth(
+            "https://jira.example.com",
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        for (gap, reason) in [
+            (ServerDcGap::RichText, "rich text as ADF"),
+            (ServerDcGap::CloudOnly, "only Jira Cloud serves"),
+            (
+                ServerDcGap::ResponseShape,
+                "in a shape jiraiya does not read",
+            ),
+            (ServerDcGap::AccountIds, "by account ID"),
+        ] {
+            let err = server
+                .require_jira_cloud("Reading a Jira thing", gap)
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.starts_with(
+                    "Reading a Jira thing is not supported on Jira Server/Data Center yet: "
+                ),
+                "{message}"
+            );
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains("nothing was sent"), "{message}");
+            assert!(
+                message.contains("\"Jira Server and Data Center\""),
+                "{message}"
+            );
+            assert_eq!(
+                err.downcast_ref::<ServerDcUnsupported>(),
+                Some(&ServerDcUnsupported {
+                    what: "Reading a Jira thing",
+                    gap
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn contains_adf_finds_a_document_at_any_depth() {
+        let doc = serde_json::json!({"type": "doc", "version": 1, "content": []});
+        assert!(contains_adf(&doc));
+        assert!(contains_adf(&serde_json::json!({"value": &doc})));
+        assert!(contains_adf(&serde_json::json!([{"a": [doc]}])));
+        for plain in [
+            serde_json::json!("text"),
+            serde_json::json!({"name": "Fixed"}),
+            serde_json::json!([{"type": "paragraph"}]),
+            serde_json::json!(null),
+        ] {
+            assert!(!contains_adf(&plain), "{plain}");
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_calls_route_by_auth_mode() {
+        let s = MockServer::start().await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let files = [file.path().to_path_buf()];
+        let options = WorklogWriteOptions::default();
+        let mut resolution = BTreeMap::new();
+        resolution.insert(
+            "resolution".to_string(),
+            serde_json::json!({"name": "Fixed"}),
+        );
+
+        routes!(
+            s,
+            |c| c.get_editmeta("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/editmeta"
+        );
+        routes!(
+            s,
+            |c| c.get_issue_id("PROJ-1"),
+            "GET",
+            "issue/PROJ-1?fields="
+        );
+        routes!(
+            s,
+            |c| c.get_issue_subtasks("PROJ-1"),
+            "GET",
+            "issue/PROJ-1?fields=summary,subtasks"
+        );
+        routes!(
+            s,
+            |c| c.get_issue_labels("PROJ-1"),
+            "GET",
+            "issue/PROJ-1?fields=labels"
+        );
+        routes!(
+            s,
+            |c| c.modify_issue_labels("PROJ-1", &["a".to_string()], &[]),
+            "PUT",
+            "issue/PROJ-1"
+        );
+        routes!(
+            s,
+            |c| c.set_issue_parent("PROJ-1", "PROJ-2"),
+            "PUT",
+            "issue/PROJ-1"
+        );
+        routes!(
+            s,
+            |c| c.remove_issue_parent("PROJ-1"),
+            "PUT",
+            "issue/PROJ-1"
+        );
+        routes!(
+            s,
+            |c| c.delete_issue("PROJ-1", false),
+            "DELETE",
+            "issue/PROJ-1"
+        );
+        routes!(
+            s,
+            |c| c.delete_comment("PROJ-1", "10"),
+            "DELETE",
+            "issue/PROJ-1/comment/10"
+        );
+        routes!(
+            s,
+            |c| c.add_worklog("PROJ-1", "1h", None, None, &options),
+            "POST",
+            "issue/PROJ-1/worklog"
+        );
+        // An empty comment is no comment.
+        routes!(
+            s,
+            |c| c.add_worklog(
+                "PROJ-1",
+                "1h",
+                None,
+                Some(&markdown_to_validated_adf("").unwrap()),
+                &options
+            ),
+            "POST",
+            "issue/PROJ-1/worklog"
+        );
+        // A start time without an offset reads the profile's time zone.
+        routes!(
+            s,
+            |c| c.add_worklog("PROJ-1", "1h", Some("2026-11-29T09:00:00"), None, &options),
+            "GET",
+            "myself"
+        );
+        routes!(
+            s,
+            |c| c.update_worklog("PROJ-1", "20", Some("2h"), None, None, &options),
+            "PUT",
+            "issue/PROJ-1/worklog/20"
+        );
+        routes!(
+            s,
+            |c| c.delete_worklog("PROJ-1", "20", &options),
+            "DELETE",
+            "issue/PROJ-1/worklog/20"
+        );
+        routes!(
+            s,
+            |c| c.get_transitions("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/transitions"
+        );
+        routes!(
+            s,
+            |c| c.get_transitions_with_fields("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/transitions?expand=transitions.fields"
+        );
+        routes!(
+            s,
+            |c| c.do_transition_with_fields("PROJ-1", "31", &resolution, None, None),
+            "POST",
+            "issue/PROJ-1/transitions"
+        );
+        routes!(
+            s,
+            |c| c.get_issue_links("PROJ-1"),
+            "GET",
+            "issue/PROJ-1?fields=issuelinks"
+        );
+        routes!(
+            s,
+            |c| c.get_remote_issue_links("PROJ-1"),
+            "GET",
+            "issue/PROJ-1/remotelink"
+        );
+        routes!(
+            s,
+            |c| c.create_remote_issue_link("PROJ-1", "https://example.com", "t", None, None, None),
+            "POST",
+            "issue/PROJ-1/remotelink"
+        );
+        routes!(
+            s,
+            |c| c.delete_remote_issue_link("PROJ-1", "30"),
+            "DELETE",
+            "issue/PROJ-1/remotelink/30"
+        );
+        routes!(s, |c| c.get_link_types(), "GET", "issueLinkType");
+        routes!(
+            s,
+            |c| c.create_issue_link("Blocks", "PROJ-1", "PROJ-2"),
+            "POST",
+            "issueLink"
+        );
+        routes!(s, |c| c.remove_issue_link("40"), "DELETE", "issueLink/40");
+        routes!(
+            s,
+            |c| c.get_attachments("PROJ-1"),
+            "GET",
+            "issue/PROJ-1?fields=attachment"
+        );
+        routes!(
+            s,
+            |c| c.upload_attachments("PROJ-1", &files),
+            "POST",
+            "issue/PROJ-1/attachments"
+        );
+        routes!(s, |c| c.delete_attachment("50"), "DELETE", "attachment/50");
+        routes!(s, |c| c.get_votes("PROJ-1"), "GET", "issue/PROJ-1/votes");
+        routes!(s, |c| c.add_vote("PROJ-1"), "POST", "issue/PROJ-1/votes");
+        routes!(
+            s,
+            |c| c.remove_vote("PROJ-1"),
+            "DELETE",
+            "issue/PROJ-1/votes"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_field_version_and_component_calls_route_by_auth_mode() {
+        let s = MockServer::start().await;
+
+        routes!(
+            s,
+            |c| c.get_project("PROJ"),
+            "GET",
+            "project/PROJ?expand=description,lead,issueTypes"
+        );
+        routes!(
+            s,
+            |c| c.get_project_statuses("PROJ"),
+            "GET",
+            "project/PROJ/statuses"
+        );
+        routes!(
+            s,
+            |c| c.get_project_all_issue_types("PROJ"),
+            "GET",
+            "project/PROJ"
+        );
+        routes!(s, |c| c.get_fields(), "GET", "field");
+        routes!(
+            s,
+            |c| c.get_project_versions("PROJ", None, None),
+            "GET",
+            "project/PROJ/versions"
+        );
+        routes!(
+            s,
+            |c| c.create_project_version("PROJ", "1.0", None, None, None, false, false),
+            "POST",
+            "version"
+        );
+        routes!(
+            s,
+            |c| c.update_project_version("100", Some("1.1"), None, None, None, None, None),
+            "PUT",
+            "version/100"
+        );
+        routes!(
+            s,
+            |c| c.get_project_version_details("100"),
+            "GET",
+            "version/100"
+        );
+        routes!(
+            s,
+            |c| c.get_project_version_details("100"),
+            "GET",
+            "version/100/relatedIssueCounts"
+        );
+        routes!(
+            s,
+            |c| c.get_version_unresolved_count("100"),
+            "GET",
+            "version/100/unresolvedIssueCount"
+        );
+        routes!(
+            s,
+            |c| c.get_project_components("PROJ"),
+            "GET",
+            "project/PROJ/components"
+        );
+        routes!(
+            s,
+            |c| c.create_component("PROJ", "Backend", None),
+            "POST",
+            "component"
+        );
+        routes!(
+            s,
+            |c| c.update_component("200", Some("Frontend"), None),
+            "PUT",
+            "component/200"
+        );
+        routes!(
+            s,
+            |c| c.delete_component("200", Some("201")),
+            "DELETE",
+            "component/200?moveIssuesTo=201"
+        );
+    }
+
+    #[tokio::test]
+    async fn version_delete_keeps_each_deployment_form_on_its_api_version() {
+        let s = MockServer::start().await;
+        let _ = cloud(&s)
+            .delete_project_version("100", Some("101"), None, &[])
+            .await;
+        assert_eq!(
+            sent(&s).await,
+            ["POST /rest/api/3/version/100/removeAndSwap"]
+        );
+        s.reset().await;
+        let _ = pat(&s)
+            .delete_project_version("100", Some("101"), None, &[])
+            .await;
+        assert_eq!(
+            sent(&s).await,
+            ["DELETE /rest/api/2/version/100?moveFixIssuesTo=101"]
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_calls_route_by_auth_mode() {
+        let s = MockServer::start().await;
+        let rename = FilterUpdate {
+            name: Some("Renamed".to_string()),
+            ..FilterUpdate::default()
+        };
+
+        routes!(s, |c| c.get_filter("300"), "GET", "filter/300");
+        routes!(
+            s,
+            |c| c.get_filters(&FilterListScope::Favourite, 0),
+            "GET",
+            "filter/favourite"
+        );
+        routes!(
+            s,
+            |c| c.create_filter("F", "project = PROJ", None, true, &[], &[]),
+            "POST",
+            "filter"
+        );
+        routes!(s, |c| c.update_filter("300", &rename), "PUT", "filter/300");
+        routes!(s, |c| c.delete_filter("300"), "DELETE", "filter/300");
+        routes!(
+            s,
+            |c| c.get_default_share_scope(),
+            "GET",
+            "filter/defaultShareScope"
+        );
+        routes!(
+            s,
+            |c| c.set_default_share_scope(ShareScope::Private),
+            "PUT",
+            "filter/defaultShareScope"
+        );
+    }
+
+    #[tokio::test]
+    async fn rich_text_calls_are_refused_with_a_pat() {
+        let s = MockServer::start().await;
+        let body = adf();
+        let options = WorklogWriteOptions::default();
+        let none = BTreeMap::new();
+        let mut adf_field = BTreeMap::new();
+        adf_field.insert(
+            "customfield_10010".to_string(),
+            serde_json::to_value(adf()).unwrap(),
+        );
+        let gap = ServerDcGap::RichText;
+
+        refused!(s, |c| c.get_issue("PROJ-1"), gap);
+        refused!(s, |c| c.update_issue("PROJ-1", &body, None), gap);
+        refused!(
+            s,
+            |c| c.update_issue_with_custom_fields("PROJ-1", None, Some("S"), &none),
+            gap
+        );
+        refused!(
+            s,
+            |c| c.create_issue("PROJ", "Task", "S", Some(&body), &[]),
+            gap
+        );
+        refused!(s, |c| c.get_comments("PROJ-1", 1), gap);
+        refused!(s, |c| c.get_newest_comments("PROJ-1", 1), gap);
+        refused!(s, |c| c.add_comment("PROJ-1", &body, None), gap);
+        refused!(s, |c| c.update_comment("PROJ-1", "10", &body, None), gap);
+        refused!(s, |c| c.get_worklogs("PROJ-1", 1), gap);
+        refused!(
+            s,
+            |c| c.add_worklog("PROJ-1", "1h", None, Some(&body), &options),
+            gap
+        );
+        refused!(
+            s,
+            |c| c.update_worklog("PROJ-1", "20", None, None, Some(&body), &options),
+            gap
+        );
+        refused!(
+            s,
+            |c| c.do_transition_with_fields("PROJ-1", "31", &none, Some(&body), None),
+            gap
+        );
+        refused!(
+            s,
+            |c| c.do_transition_with_fields("PROJ-1", "31", &adf_field, None, None),
+            gap
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_only_and_differently_shaped_calls_are_refused_with_a_pat() {
+        let s = MockServer::start().await;
+        let gap = ServerDcGap::CloudOnly;
+        let keys = ["PROJ-1".to_string()];
+
+        refused!(s, |c| c.search_issues("project = PROJ", 1, &[]), gap);
+        refused!(s, |c| c.count_issues("project = PROJ"), gap);
+        refused!(s, |c| c.get_changelog("PROJ-1", 1), gap);
+        refused!(s, |c| c.get_priorities(None), gap);
+        refused!(s, |c| c.get_resolutions(), gap);
+        refused!(s, |c| c.get_projects(1), gap);
+        refused!(s, |c| c.get_field_contexts("customfield_10010"), gap);
+        refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
+        refused!(
+            s,
+            |c| c.get_field_options("customfield_10010", Some("1")),
+            gap
+        );
+        refused!(s, |c| c.get_filters(&FilterListScope::Mine, 0), gap);
+        refused!(
+            s,
+            |c| c.get_filters(
+                &FilterListScope::Search {
+                    name: None,
+                    owner_account_id: None
+                },
+                0
+            ),
+            gap
+        );
+        refused!(s, |c| c.set_filter_favourite("300", true), gap);
+        refused!(
+            s,
+            |c| c.submit_bulk_operation(BulkOperation::Watch, &serde_json::json!({})),
+            gap
+        );
+        refused!(s, |c| c.bulk_delete_subtasks(&keys), gap);
+        refused!(s, |c| c.bulk_task_progress("1"), gap);
+        refused!(s, |c| c.bulk_transitions(&keys), gap);
+        refused!(s, |c| c.bulk_editable_fields(&keys, None), gap);
+        refused!(s, |c| c.issue_statuses(&keys), gap);
+        refused!(
+            s,
+            |c| crate::atlassian::jira_bulk::resolve_issue_selection(
+                c,
+                &[],
+                Some("project = PROJ")
+            ),
+            gap
+        );
+
+        let gap = ServerDcGap::ResponseShape;
+        refused!(s, |c| c.get_project_issue_types("PROJ"), gap);
+        refused!(s, |c| c.get_project_create_meta("PROJ", "Task"), gap);
+        refused!(s, |c| c.get_createmeta("PROJ", "Task"), gap);
+    }
+
+    #[tokio::test]
+    async fn account_id_calls_are_refused_with_a_pat() {
+        let s = MockServer::start().await;
+        let gap = ServerDcGap::AccountIds;
+        let group = FilterShareSpec::Group("team".to_string());
+
+        refused!(s, |c| c.get_myself(), gap);
+        refused!(s, |c| c.search_jira_users("al", 1), gap);
+        refused!(
+            s,
+            |c| c.search_assignable_jira_users(
+                &AssignableScope::Issue("PROJ-1".to_string()),
+                None,
+                None,
+                1
+            ),
+            gap
+        );
+        refused!(s, |c| c.get_jira_user("abc"), gap);
+        refused!(s, |c| c.get_jira_users(&["abc".to_string()]), gap);
+        refused!(s, |c| c.get_watchers("PROJ-1"), gap);
+        refused!(s, |c| c.add_watcher("PROJ-1", "abc"), gap);
+        refused!(s, |c| c.remove_watcher("PROJ-1", "abc"), gap);
+        refused!(s, |c| c.get_filter_share_permissions("300"), gap);
+        refused!(s, |c| c.add_filter_share_permission("300", &group), gap);
+        refused!(s, |c| c.delete_filter_share_permission("300", "1"), gap);
+        refused!(s, |c| c.get_filter_edit_permissions("300"), gap);
+        refused!(
+            s,
+            |c| c.create_filter(
+                "F",
+                "project = PROJ",
+                None,
+                false,
+                std::slice::from_ref(&group),
+                &[]
+            ),
+            gap
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_link_previews_name_the_api_version_in_use() {
+        use crate::mcp::jira_tools::{
+            link_create_yaml, link_parent_yaml, link_remote_create_yaml, link_remote_delete_yaml,
+            link_remove_yaml,
+        };
+        let s = MockServer::start().await;
+        for (client, version) in [(cloud(&s), 3), (pat(&s), 2)] {
+            let api = format!("path: /rest/api/{version}/");
+            let previews = [
+                (
+                    link_remove_yaml(&client, "40", false, true).await.unwrap(),
+                    "issueLink/40",
+                ),
+                (
+                    link_create_yaml(&client, "Blocks", "PROJ-1", "PROJ-2", true)
+                        .await
+                        .unwrap(),
+                    "issueLink",
+                ),
+                (
+                    link_remote_create_yaml(
+                        &client,
+                        "PROJ-1",
+                        "https://example.com",
+                        "t",
+                        None,
+                        None,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap(),
+                    "issue/PROJ-1/remotelink",
+                ),
+                (
+                    link_remote_delete_yaml(&client, "PROJ-1", "30", false, true)
+                        .await
+                        .unwrap(),
+                    "issue/PROJ-1/remotelink/30",
+                ),
+                (
+                    link_parent_yaml(&client, Some("PROJ-2"), "PROJ-1", false, true)
+                        .await
+                        .unwrap(),
+                    "issue/PROJ-1",
+                ),
+            ];
+            for (yaml, path) in previews {
+                assert!(yaml.contains(&format!("{api}{path}\n")), "{yaml}");
+            }
+        }
+        assert!(sent(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_mcp_bulk_dry_run_is_refused_with_a_pat() {
+        use crate::mcp::jira_bulk_tools::{bulk_watch_yaml, BulkWatchParams};
+        let s = MockServer::start().await;
+        let params = BulkWatchParams {
+            keys: vec!["PROJ-1".to_string()],
+            jql: None,
+            wait: false,
+            dry_run: true,
+        };
+        let err = bulk_watch_yaml(&pat(&s), BulkOperation::Watch, &params, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
+            Some(ServerDcGap::CloudOnly)
+        );
+        let yaml = bulk_watch_yaml(&cloud(&s), BulkOperation::Watch, &params, None)
+            .await
+            .unwrap();
+        assert!(yaml.contains("/rest/api/3/bulk/issues/watch"), "{yaml}");
+        assert!(sent(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transition_comment_is_refused_before_the_transition_with_a_pat() {
+        use crate::cli::atlassian::jira::transition::TransitionComment;
+        use crate::cli::atlassian::jira::visibility::Caller;
+        let s = MockServer::start().await;
+        let comment = TransitionComment::new(Some("Done"), None, Caller::Cli).unwrap();
+        for on_screen in [false, true] {
+            let err = TransitionComment::before(comment.as_ref(), &pat(&s), "PROJ-1", on_screen)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ServerDcUnsupported>(),
+                Some(&ServerDcUnsupported {
+                    what: "A transition comment",
+                    gap: ServerDcGap::RichText
+                })
+            );
+        }
+        // Without a comment there is nothing to refuse.
+        assert!(TransitionComment::before(None, &pat(&s), "PROJ-1", false)
+            .await
+            .is_ok());
+        assert!(sent(&s).await.is_empty());
+    }
+}

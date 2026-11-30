@@ -29,6 +29,7 @@ use crate::atlassian::custom_fields::{
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -856,6 +857,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         )?;
     }
 
+    client.require_jira_cloud("Creating a Jira issue", ServerDcGap::RichText)?;
     let resolved =
         resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
     description_twice(resolved.keys().collect())?;
@@ -980,6 +982,7 @@ async fn run_jira_edit(
     if fields.is_empty() {
         anyhow::bail!("no fields supplied for {key}: pass at least one `fields` entry");
     }
+    client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
     let scalars = json_fields_to_yaml_scalars(fields);
     let editmeta = cache.editmeta(client, key).await?;
     let resolved = resolve_custom_fields(&scalars, &[], &editmeta).map_err(on_edit_screen)?;
@@ -1115,6 +1118,7 @@ async fn run_jira_write(
     };
 
     if dry_run {
+        client.require_jira_cloud("Editing a Jira issue", ServerDcGap::RichText)?;
         // Mirror the wire body built by `update_issue_with_custom_fields`.
         let mut fields = serde_json::Map::new();
         if let Some(adf) = &adf {
@@ -7890,5 +7894,65 @@ mod tests {
         assert!(yaml.contains("method: PUT"));
         assert!(yaml.contains("priority"));
         assert!(!yaml.contains("description"));
+    }
+
+    // ── Server/Data Center (#337) ──────────────────────────────────────────
+
+    fn pat_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            base_url,
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn assert_rich_text_refusal(err: &anyhow::Error) {
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>().map(|e| e.gap),
+            Some(ServerDcGap::RichText),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_writes_and_their_dry_runs_are_refused_with_a_pat() {
+        let server = MockServer::start().await;
+        let client = pat_client(&server.uri());
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "priority".to_string(),
+            serde_json::json!({ "name": "High" }),
+        );
+        for dry_run in [false, true] {
+            let params = JiraCreateParams {
+                dry_run,
+                ..jira_create_params(Some("PROJ"), Some("A task"), None, Some("Task"))
+            };
+            assert_rich_text_refusal(&run_jira_create(&client, &params).await.unwrap_err());
+            assert_rich_text_refusal(
+                &run_jira_edit(&client, &mock_cache(), "PROJ-1", &fields, dry_run)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert_rich_text_refusal(
+            &run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                None,
+                ReadFormat::Jfm,
+                None,
+                None,
+                Some(&fields),
+                true,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

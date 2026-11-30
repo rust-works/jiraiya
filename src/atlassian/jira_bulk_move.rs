@@ -23,6 +23,7 @@ use serde::Deserialize;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::custom_fields::{list_elements, rich_text_scalar_to_api_value};
 use crate::atlassian::jira_bulk::{describe_keys, MoveMappings, ProjectIssueType};
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
 use crate::atlassian::query_literal::jql_literal;
 
@@ -81,6 +82,7 @@ impl AtlassianClient {
     /// When a request fails, or an issue comes back without a status or not
     /// at all, since a status left out would escape the mapping checks.
     pub async fn issue_statuses(&self, keys: &[String]) -> Result<Vec<IssueStatus>> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let url = format!("{}/rest/api/3/search/jql", self.instance_url());
         let mut statuses = Vec::with_capacity(keys.len());
         let mut found: HashSet<String> = HashSet::new();

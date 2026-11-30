@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_types::JiraCreatedIssue;
 use crate::atlassian::query_literal::jql_literal;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
@@ -68,6 +69,7 @@ pub async fn resolve_issue_selection(
     keys: &[String],
     jql: Option<&str>,
 ) -> Result<Vec<String>> {
+    client.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
     let keys = dedup_keys(keys);
     let jql = jql.map(str::trim).filter(|q| !q.is_empty());
     let selected = match (keys.is_empty(), jql) {
@@ -946,11 +948,10 @@ impl AtlassianClient {
         &self,
         project: &str,
     ) -> Result<Vec<ProjectIssueType>> {
-        let url = format!(
-            "{}/rest/api/3/project/{}",
-            self.instance_url(),
+        let url = self.jira_api_url(&format!(
+            "project/{}",
             path_segment("project key", project)?
-        );
+        ));
         let response = self.get_json(&url).await?;
         let raw: ProjectIssueTypesRaw = Self::parse_json(
             Self::ensure_success(response).await?,
@@ -966,6 +967,7 @@ impl AtlassianClient {
         operation: BulkOperation,
         body: &serde_json::Value,
     ) -> Result<BulkTaskSubmitted> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let url = format!("{}{}", self.instance_url(), operation.path());
         let response = self
             .post_json(&url, body)
@@ -995,6 +997,7 @@ impl AtlassianClient {
     /// When a search request fails, or the results run past the page guard,
     /// since a count cut short would understate a permanent delete.
     pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<String>> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let url = format!("{}/rest/api/3/search/jql", self.instance_url());
         let named: HashSet<String> = selected.iter().map(|k| k.to_ascii_uppercase()).collect();
         let mut subtasks = Vec::new();
@@ -1053,6 +1056,7 @@ impl AtlassianClient {
 
     /// Fetches a bulk task's progress, `GET /rest/api/3/bulk/queue/{taskId}`.
     pub async fn bulk_task_progress(&self, task_id: &str) -> Result<BulkTaskProgress> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let url = format!(
             "{}/rest/api/3/bulk/queue/{}",
             self.instance_url(),
@@ -1083,6 +1087,7 @@ impl AtlassianClient {
     /// Lists the transitions `keys` can take in bulk, grouped by workflow,
     /// following the result's cursor.
     pub async fn bulk_transitions(&self, keys: &[String]) -> Result<Vec<BulkTransitionGroup>> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let base = format!(
             "{}{}?issueIdsOrKeys={}",
             self.instance_url(),
@@ -1135,6 +1140,7 @@ impl AtlassianClient {
         keys: &[String],
         search: Option<&str>,
     ) -> Result<Vec<BulkEditableField>> {
+        self.require_jira_cloud("A Jira bulk operation", ServerDcGap::CloudOnly)?;
         let mut base = format!(
             "{}{}?issueIdsOrKeys={}",
             self.instance_url(),

@@ -10,6 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_filter_share::{
     FilterSharePermission, FilterShareSpec, SharePermissionEntry, ShareResolver,
 };
@@ -179,11 +180,7 @@ impl AtlassianClient {
     /// `{instance}/rest/api/3/filter/{id}`, with the ID encoded as one path
     /// segment.
     fn filter_url(&self, filter_id: &str) -> Result<String> {
-        Ok(format!(
-            "{}/rest/api/3/filter/{}",
-            self.instance_url(),
-            path_segment("filter ID", filter_id)?
-        ))
+        Ok(self.jira_api_url(&format!("filter/{}", path_segment("filter ID", filter_id)?)))
     }
 
     /// Lists saved filters in `scope`, at most `limit` of them (`0` for all).
@@ -194,6 +191,7 @@ impl AtlassianClient {
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let entries = match scope {
             FilterListScope::Mine => {
+                self.require_jira_cloud("Listing your Jira filters", ServerDcGap::CloudOnly)?;
                 self.get_filter_array("my", "Failed to parse my filters response")
                     .await?
             }
@@ -228,7 +226,7 @@ impl AtlassianClient {
         list: &str,
         context: &'static str,
     ) -> Result<Vec<FilterEntry>> {
-        let url = format!("{}/rest/api/3/filter/{list}", self.instance_url());
+        let url = self.jira_api_url(&format!("filter/{list}"));
         let response = self.get_json(&url).await?;
         Self::parse_json(Self::ensure_success(response).await?, context).await
     }
@@ -241,6 +239,7 @@ impl AtlassianClient {
         owner_account_id: Option<&str>,
         limit: u32,
     ) -> Result<Vec<FilterEntry>> {
+        self.require_jira_cloud("Searching Jira filters", ServerDcGap::CloudOnly)?;
         let mut filters = Vec::new();
         let mut start_at: u32 = 0;
         loop {
@@ -303,7 +302,7 @@ impl AtlassianClient {
         shares: &[FilterShareSpec],
         editors: &[FilterShareSpec],
     ) -> Result<JiraFilter> {
-        let url = format!("{}/rest/api/3/filter", self.instance_url());
+        let url = self.jira_api_url("filter");
         let mut body = serde_json::json!({ "name": name, "jql": jql });
         if let Some(d) = description {
             body["description"] = serde_json::Value::String(d.to_string());
@@ -401,6 +400,10 @@ impl AtlassianClient {
         filter_id: &str,
         favourite: bool,
     ) -> Result<JiraFilter> {
+        self.require_jira_cloud(
+            "Adding or removing a favourite Jira filter",
+            ServerDcGap::CloudOnly,
+        )?;
         let url = format!("{}/favourite", self.filter_url(filter_id)?);
         let response = if favourite {
             self.put_json(&url, &serde_json::json!({})).await?
