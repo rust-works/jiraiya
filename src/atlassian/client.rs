@@ -38,14 +38,15 @@ use crate::atlassian::jira_types::{
     CreateMetaField, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
     DevStatusSummaryResponse, EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw,
     JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
-    JiraChangelogEntry, JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentAuthor,
-    JiraCommentEntry, JiraCommentsResponse, JiraComponent, JiraComponentEntry,
-    JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage,
-    JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch,
-    JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus,
-    JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
-    JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue,
-    JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
+    JiraChangelogEntry, JiraChangelogEntryResponse, JiraChangelogItem, JiraChangelogResponse,
+    JiraComment, JiraCommentAuthor, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
+    JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
+    JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
+    JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
+    JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
+    JiraEditMetaResponse, JiraExpandedChangelogIssue, JiraField, JiraFieldContextEntry,
+    JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue, JiraIssueCount,
+    JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
     JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
     JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
     JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
@@ -720,6 +721,26 @@ fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
         created: entry.created.unwrap_or_default(),
         updated: entry.updated,
         visibility: entry.visibility,
+    }
+}
+
+/// A changelog entry as the CLI and MCP report it, from Jira's history entry.
+fn changelog_entry(entry: JiraChangelogEntryResponse) -> JiraChangelogEntry {
+    let (author, author_account_id) = author_names(entry.author);
+    JiraChangelogEntry {
+        id: entry.id,
+        author,
+        author_account_id,
+        created: entry.created.unwrap_or_default(),
+        items: entry
+            .items
+            .into_iter()
+            .map(|i| JiraChangelogItem {
+                field: i.field,
+                from_string: i.from_string,
+                to_string: i.to_string,
+            })
+            .collect(),
     }
 }
 
@@ -14609,21 +14630,20 @@ impl AtlassianClient {
     ///
     /// Resolves the issue type name to its ID with
     /// [`find_create_issue_type`](Self::find_create_issue_type), then pages
-    /// `GET /rest/api/3/issue/createmeta/{project}/issuetypes/{issueTypeId}`.
-    /// These replace the deprecated `GET /rest/api/3/issue/createmeta`.
+    /// `GET /rest/api/3/issue/createmeta/{project}/issuetypes/{issueTypeId}`
+    /// (`/rest/api/2` on Server and Data Center, which list the fields under
+    /// `values`). These replace the deprecated `GET .../issue/createmeta`.
     async fn get_create_screen_fields<T: serde::de::DeserializeOwned>(
         &self,
         project_key: &str,
         issue_type: &str,
     ) -> Result<Vec<(String, T)>> {
-        self.require_jira_cloud("Reading a Jira create screen", ServerDcGap::ResponseShape)?;
         let issue_type = self.find_create_issue_type(project_key, issue_type).await?;
-        let base = format!(
-            "{}/rest/api/3/issue/createmeta/{}/issuetypes/{}",
-            self.instance_url,
+        let base = self.jira_api_url(&format!(
+            "issue/createmeta/{}/issuetypes/{}",
             path_segment("project key", project_key)?,
             path_segment("issue type ID", &issue_type.id)?
-        );
+        ));
 
         let mut fields = Vec::new();
         loop {
@@ -14639,7 +14659,9 @@ impl AtlassianClient {
             .await?;
             let page_count = page.fields.len();
             fields.extend(page.fields.into_iter().map(|e| (e.field_id, e.field)));
-            if is_last_counted_page(page_count, fields.len(), page.total, page.max_results) {
+            if page.is_last
+                || is_last_counted_page(page_count, fields.len(), page.total, page.max_results)
+            {
                 break;
             }
         }
@@ -14679,19 +14701,15 @@ impl AtlassianClient {
 
     /// Lists the issue types that can be created in a project.
     ///
-    /// Pages `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes`,
-    /// which needs the create issues permission: the result is the types the
-    /// caller may create.
+    /// Pages `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes`
+    /// (`/rest/api/2` on Server and Data Center, which list the types under
+    /// `values`). It needs the create issues permission: the result is the
+    /// types the caller may create.
     pub async fn get_project_issue_types(&self, project_key: &str) -> Result<Vec<JiraIssueType>> {
-        self.require_jira_cloud(
-            "Listing the issue types a Jira project can create",
-            ServerDcGap::ResponseShape,
-        )?;
-        let base = format!(
-            "{}/rest/api/3/issue/createmeta/{}/issuetypes",
-            self.instance_url,
+        let base = self.jira_api_url(&format!(
+            "issue/createmeta/{}/issuetypes",
             path_segment("project key", project_key)?
-        );
+        ));
 
         let mut types = Vec::new();
         loop {
@@ -14708,7 +14726,9 @@ impl AtlassianClient {
                     .into_iter()
                     .map(JiraIssueTypeEntry::into_issue_type),
             );
-            if is_last_counted_page(page_count, types.len(), page.total, page.max_results) {
+            if page.is_last
+                || is_last_counted_page(page_count, types.len(), page.total, page.max_results)
+            {
                 break;
             }
         }
@@ -18232,13 +18252,35 @@ impl AtlassianClient {
         Ok(())
     }
 
-    /// Gets the changelog for a JIRA issue with auto-pagination.
+    /// Gets the changelog of a JIRA issue, oldest first, at most `limit`
+    /// entries (`0` for all).
+    ///
+    /// On Jira Cloud this pages `GET /rest/api/3/issue/{key}/changelog`.
+    /// Server and Data Center have no changelog endpoint: they read the whole
+    /// history from `GET /rest/api/2/issue/{key}?expand=changelog` and cut it
+    /// to `limit`. Their authors have no account ID.
     pub async fn get_changelog(&self, key: &str, limit: u32) -> Result<Vec<JiraChangelogEntry>> {
-        self.require_jira_cloud("Reading a Jira issue changelog", ServerDcGap::CloudOnly)?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let issue_url = self.issue_url(key)?;
+        if self.auth_mode == AuthMode::Bearer {
+            let url = format!("{issue_url}?fields=summary&expand=changelog");
+            let response = self.get_json(&url).await?;
+            let issue: JiraExpandedChangelogIssue = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse changelog response",
+            )
+            .await?;
+            return Ok(issue
+                .changelog
+                .map(|c| c.histories)
+                .unwrap_or_default()
+                .into_iter()
+                .take(effective_limit as usize)
+                .map(changelog_entry)
+                .collect());
+        }
         let mut all_entries = Vec::new();
         let mut start_at: u32 = 0;
-        let issue_url = self.issue_url(key)?;
 
         loop {
             let remaining = effective_limit.saturating_sub(all_entries.len() as u32);
@@ -18258,24 +18300,7 @@ impl AtlassianClient {
             .await?;
 
             let page_count = resp.values.len() as u32;
-            for e in resp.values {
-                let (author, author_account_id) = author_names(e.author);
-                all_entries.push(JiraChangelogEntry {
-                    id: e.id,
-                    author,
-                    author_account_id,
-                    created: e.created.unwrap_or_default(),
-                    items: e
-                        .items
-                        .into_iter()
-                        .map(|i| JiraChangelogItem {
-                            field: i.field,
-                            from_string: i.from_string,
-                            to_string: i.to_string,
-                        })
-                        .collect(),
-                });
-            }
+            all_entries.extend(resp.values.into_iter().map(changelog_entry));
 
             if resp.is_last || page_count == 0 {
                 break;
@@ -19594,6 +19619,389 @@ mod server_dc_tests {
         assert_eq!(
             list.truncation_note().as_deref(),
             Some("Showing 2 of 3 projects. Raise --limit, or pass 0 for all, to see more.")
+        );
+    }
+
+    /// A user as Server/Data Center name them: by user name and key, with no
+    /// account ID.
+    fn server_user(name: &str, display: &str) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://jira.example.com/rest/api/2/user?username={name}"),
+            "name": name,
+            "key": format!("JIRAUSER-{name}"),
+            "displayName": display,
+            "active": true
+        })
+    }
+
+    /// `GET /rest/api/2/issue/PROJ-1?fields=summary&expand=changelog`.
+    fn changelog_request() -> wiremock::MockBuilder {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/issue/PROJ-1"))
+            .and(query_param("fields", "summary"))
+            .and(query_param("expand", "changelog"))
+            .and(header("authorization", "Bearer pat"))
+    }
+
+    /// An issue with three history entries, as the 9.12 reference shapes it.
+    fn changelog_issue() -> serde_json::Value {
+        serde_json::json!({
+            "expand": "renderedFields,names,schema,operations,editmeta,changelog",
+            "id": "10002",
+            "key": "PROJ-1",
+            "fields": {"summary": "A test issue"},
+            "changelog": {
+                "startAt": 0,
+                "maxResults": 3,
+                "total": 3,
+                "histories": [
+                    {
+                        "id": "10000",
+                        "author": server_user("fred", "Fred F. User"),
+                        "created": "2023-11-29T10:17:53.136+0000",
+                        "items": [{
+                            "field": "status",
+                            "fieldtype": "jira",
+                            "from": "1",
+                            "fromString": "Open",
+                            "to": "3",
+                            "toString": "In Progress"
+                        }]
+                    },
+                    {
+                        "id": "10001",
+                        "created": "2023-11-30T08:00:00.000+0000",
+                        "items": [{"field": "labels", "fieldtype": "jira", "toString": "triage"}]
+                    },
+                    {
+                        "id": "10002",
+                        "author": server_user("jane", "Jane Doe"),
+                        "created": "2023-12-01T09:30:00.000+0000",
+                        "items": [
+                            {"field": "assignee", "fromString": "Fred F. User", "toString": "Jane Doe"},
+                            {"field": "priority", "fromString": "Major", "toString": "Minor"}
+                        ]
+                    }
+                ]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn changelog_reads_the_expanded_history() {
+        let server = MockServer::start().await;
+        changelog_request()
+            .respond_with(ResponseTemplate::new(200).set_body_json(changelog_issue()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let entries = pat(&server).get_changelog("PROJ-1", 0).await.unwrap();
+        let got: Vec<(&str, &str, Option<&str>, &str, usize)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.id.as_str(),
+                    e.author.as_str(),
+                    e.author_account_id.as_deref(),
+                    e.created.as_str(),
+                    e.items.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "10000",
+                    "Fred F. User",
+                    None,
+                    "2023-11-29T10:17:53.136+0000",
+                    1
+                ),
+                ("10001", "", None, "2023-11-30T08:00:00.000+0000", 1),
+                ("10002", "Jane Doe", None, "2023-12-01T09:30:00.000+0000", 2),
+            ]
+        );
+        let status = &entries[0].items[0];
+        assert_eq!(status.field, "status");
+        assert_eq!(status.from_string.as_deref(), Some("Open"));
+        assert_eq!(status.to_string.as_deref(), Some("In Progress"));
+        assert_eq!(entries[1].items[0].from_string, None);
+    }
+
+    #[tokio::test]
+    async fn changelog_keeps_the_oldest_entries_up_to_the_limit() {
+        let server = MockServer::start().await;
+        changelog_request()
+            .respond_with(ResponseTemplate::new(200).set_body_json(changelog_issue()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let entries = pat(&server).get_changelog("PROJ-1", 2).await.unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["10000", "10001"]);
+    }
+
+    #[tokio::test]
+    async fn changelog_of_an_issue_without_history_is_empty() {
+        let server = MockServer::start().await;
+        changelog_request()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10002",
+                "key": "PROJ-1",
+                "fields": {"summary": "A test issue"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(pat(&server)
+            .get_changelog("PROJ-1", 50)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn changelog_reports_a_missing_issue() {
+        let server = MockServer::start().await;
+        changelog_request()
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errorMessages": ["Issue Does Not Exist"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server).get_changelog("PROJ-1", 50).await.unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    /// `GET /rest/api/2/issue/createmeta/PROJ/issuetypes{suffix}` from
+    /// `start_at`.
+    fn createmeta_request(suffix: &str, start_at: &str) -> wiremock::MockBuilder {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/rest/api/2/issue/createmeta/PROJ/issuetypes{suffix}"
+            )))
+            .and(query_param("startAt", start_at))
+            .and(query_param("maxResults", "100"))
+            .and(header("authorization", "Bearer pat"))
+    }
+
+    /// A page of the v2 createmeta endpoints: the items under `values`.
+    fn values_page(
+        start_at: u32,
+        total: u32,
+        is_last: bool,
+        values: serde_json::Value,
+    ) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "maxResults": 50,
+            "startAt": start_at,
+            "total": total,
+            "isLast": is_last,
+            "values": values
+        }))
+    }
+
+    fn server_issue_type(id: &str, name: &str, subtask: bool) -> serde_json::Value {
+        serde_json::json!({
+            "self": format!("https://jira.example.com/rest/api/2/issuetype/{id}"),
+            "id": id,
+            "description": format!("A {name}"),
+            "iconUrl": "https://jira.example.com/images/icons/issuetypes/task.png",
+            "name": name,
+            "subtask": subtask
+        })
+    }
+
+    #[tokio::test]
+    async fn issue_types_page_the_values_list() {
+        let server = MockServer::start().await;
+        createmeta_request("", "0")
+            .respond_with(values_page(
+                0,
+                3,
+                false,
+                serde_json::json!([
+                    server_issue_type("1", "Bug", false),
+                    server_issue_type("3", "Task", false)
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        createmeta_request("", "2")
+            .respond_with(values_page(
+                2,
+                3,
+                true,
+                serde_json::json!([server_issue_type("5", "Sub-task", true)]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let types = pat(&server).get_project_issue_types("PROJ").await.unwrap();
+        let got: Vec<(&str, &str, bool, Option<&str>)> = types
+            .iter()
+            .map(|t| {
+                (
+                    t.id.as_str(),
+                    t.name.as_str(),
+                    t.subtask,
+                    t.description.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("1", "Bug", false, Some("A Bug")),
+                ("3", "Task", false, Some("A Task")),
+                ("5", "Sub-task", true, Some("A Sub-task")),
+            ]
+        );
+        assert!(types.iter().all(|t| t.hierarchy_level.is_none()));
+    }
+
+    #[tokio::test]
+    async fn issue_types_stop_at_the_last_page() {
+        // `isLast` ends the paging even with no total and a full page.
+        let server = MockServer::start().await;
+        createmeta_request("", "0")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "maxResults": 1,
+                "startAt": 0,
+                "last": true,
+                "values": [server_issue_type("3", "Task", false)]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let types = pat(&server).get_project_issue_types("PROJ").await.unwrap();
+        assert_eq!(types.len(), 1);
+    }
+
+    /// The create screen of Task (ID 3) in PROJ, over two pages.
+    async fn create_screen_server() -> MockServer {
+        let server = MockServer::start().await;
+        createmeta_request("", "0")
+            .respond_with(values_page(
+                0,
+                2,
+                true,
+                serde_json::json!([
+                    server_issue_type("1", "Bug", false),
+                    server_issue_type("3", "Task", false)
+                ]),
+            ))
+            .mount(&server)
+            .await;
+        createmeta_request("/3", "0")
+            .respond_with(values_page(
+                0,
+                3,
+                false,
+                serde_json::json!([
+                    {
+                        "required": true,
+                        "schema": {"type": "string", "system": "summary"},
+                        "name": "Summary",
+                        "fieldId": "summary",
+                        "hasDefaultValue": false,
+                        "operations": ["set"]
+                    },
+                    {
+                        "required": false,
+                        "schema": {"type": "priority", "system": "priority"},
+                        "name": "Priority",
+                        "fieldId": "priority",
+                        "hasDefaultValue": true,
+                        "operations": ["set"],
+                        "allowedValues": [
+                            {"self": "https://jira.example.com/rest/api/2/priority/3", "name": "Major", "id": "3"},
+                            {"self": "https://jira.example.com/rest/api/2/priority/4", "name": "Minor", "id": "4"}
+                        ],
+                        "defaultValue": {"name": "Major", "id": "3"}
+                    }
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        createmeta_request("/3", "2")
+            .respond_with(values_page(
+                2,
+                3,
+                true,
+                serde_json::json!([{
+                    "required": false,
+                    "schema": {
+                        "type": "option",
+                        "custom": "com.atlassian.jira.plugin.system.customfieldtypes:select",
+                        "customId": 10100
+                    },
+                    "name": "Team",
+                    "fieldId": "customfield_10100",
+                    "hasDefaultValue": false,
+                    "operations": ["set"],
+                    "allowedValues": [{"value": "Red", "id": "10200"}, {"value": "Blue", "id": "10201"}]
+                }]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn create_meta_reads_the_fields_under_values() {
+        let server = create_screen_server().await;
+        let meta = pat(&server)
+            .get_project_create_meta("PROJ", "Task")
+            .await
+            .unwrap();
+        let got: Vec<(&str, &str, bool, &str, usize)> = meta
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.field_id.as_str(),
+                    f.name.as_str(),
+                    f.required,
+                    f.schema_type.as_str(),
+                    f.allowed_values.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("summary", "Summary", true, "string", 0),
+                ("priority", "Priority", false, "priority", 2),
+                ("customfield_10100", "Team", false, "option", 2),
+            ]
+        );
+        assert_eq!(
+            meta.fields[1].default_value,
+            Some(serde_json::json!({"name": "Major", "id": "3"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn createmeta_reads_the_same_screen_for_field_resolution() {
+        let server = create_screen_server().await;
+        let meta = pat(&server).get_createmeta("PROJ", "Task").await.unwrap();
+        let ids: Vec<&str> = meta.fields.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["customfield_10100", "priority", "summary"]);
+        assert_eq!(
+            meta.fields["customfield_10100"].allowed_values,
+            ["Red", "Blue"]
         );
     }
 }

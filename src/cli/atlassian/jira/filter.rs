@@ -1134,4 +1134,36 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
     }
+
+    #[tokio::test]
+    async fn favourite_commands_use_the_1_0_endpoint_on_server_dc() {
+        let server = MockServer::start().await;
+        for verb in ["PUT", "DELETE"] {
+            Mock::given(method(verb))
+                .and(path("/rest/api/1.0/filters/10000/favourite"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = || Ok((crate::test_support::pat_client(&server.uri()), server.uri()));
+        FavouriteCommand {
+            filter_id: "10000".to_string(),
+        }
+        .execute_with(client())
+        .await
+        .unwrap();
+        UnfavouriteCommand {
+            filter_id: "10000".to_string(),
+        }
+        .execute_with(client())
+        .await
+        .unwrap();
+    }
 }

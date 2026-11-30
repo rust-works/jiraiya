@@ -2054,17 +2054,21 @@ impl From<Option<JiraEditMetaSchemaRaw>> for EditMetaSchema {
     }
 }
 
-/// One page of `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes`.
+/// One page of `GET /rest/api/{3,2}/issue/createmeta/{projectIdOrKey}/issuetypes`.
 ///
-/// Paged by `startAt` and `total`; there is no `isLast`.
+/// Paged by `startAt` and `total`. Cloud lists the types under `issueTypes`
+/// and sends no `isLast`; Server and Data Center list them under `values`
+/// and add `isLast`.
 #[derive(Deserialize)]
 pub(crate) struct JiraCreateMetaIssueTypesPage {
-    #[serde(rename = "issueTypes", default)]
+    #[serde(rename = "issueTypes", alias = "values", default)]
     pub(crate) issue_types: Vec<JiraIssueTypeEntry>,
     #[serde(default)]
     pub(crate) total: Option<u32>,
     #[serde(rename = "maxResults", default)]
     pub(crate) max_results: Option<u32>,
+    #[serde(rename = "isLast", alias = "last", default)]
+    pub(crate) is_last: bool,
 }
 
 /// An issue type as the createmeta, project and status endpoints return it.
@@ -2093,17 +2097,21 @@ impl JiraIssueTypeEntry {
     }
 }
 
-/// One page of `GET /rest/api/3/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}`:
+/// One page of `GET /rest/api/{3,2}/issue/createmeta/{projectIdOrKey}/issuetypes/{issueTypeId}`:
 /// the create-screen fields, each carrying its own `fieldId`. `T` is the raw
-/// field shape the caller wants (lean or full). Paged by `startAt` and `total`.
+/// field shape the caller wants (lean or full). Paged by `startAt` and
+/// `total`. Cloud lists the fields under `fields`; Server and Data Center
+/// list them under `values` and add `isLast`.
 #[derive(Deserialize)]
 pub(crate) struct JiraCreateMetaFieldsPage<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(alias = "values", default = "Vec::new")]
     pub(crate) fields: Vec<JiraCreateMetaFieldEntry<T>>,
     #[serde(default)]
     pub(crate) total: Option<u32>,
     #[serde(rename = "maxResults", default)]
     pub(crate) max_results: Option<u32>,
+    #[serde(rename = "isLast", alias = "last", default)]
+    pub(crate) is_last: bool,
 }
 
 /// One create-screen field: its ID beside the rest of its metadata.
@@ -2692,6 +2700,22 @@ pub(crate) struct JiraChangelogResponse {
     pub(crate) total: u32,
     #[serde(rename = "isLast", default)]
     pub(crate) is_last: bool,
+}
+
+/// `GET /rest/api/2/issue/{key}?expand=changelog` on Server and Data
+/// Center: the issue's whole history under `changelog.histories`, each entry
+/// in the shape a Cloud changelog page lists.
+#[derive(Deserialize)]
+pub(crate) struct JiraExpandedChangelogIssue {
+    #[serde(default)]
+    pub(crate) changelog: Option<JiraExpandedChangelog>,
+}
+
+/// The `changelog` of an issue read with `expand=changelog`.
+#[derive(Deserialize)]
+pub(crate) struct JiraExpandedChangelog {
+    #[serde(default)]
+    pub(crate) histories: Vec<JiraChangelogEntryResponse>,
 }
 
 #[derive(Deserialize)]

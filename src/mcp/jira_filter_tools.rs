@@ -712,6 +712,32 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn filter_favourite_yaml_uses_the_1_0_endpoint_on_server_dc() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/1.0/filters/10000/favourite"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(filter_json("10000", "Bugs")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yaml = filter_favourite_yaml(
+            &crate::test_support::pat_client(&server.uri()),
+            "10000",
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("name: Bugs"), "{yaml}");
+        assert!(yaml.contains("favourite: true"), "{yaml}");
+    }
+
     #[test]
     fn favourite_params_default_to_adding() {
         let params: FilterFavouriteParams =

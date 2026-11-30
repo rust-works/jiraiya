@@ -5,6 +5,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// A client signed in with a personal access token, as for Jira Server or
+/// Data Center, against `base_url`.
+pub(crate) fn pat_client(base_url: &str) -> crate::atlassian::client::AtlassianClient {
+    crate::atlassian::client::AtlassianClient::with_auth(
+        base_url,
+        &crate::atlassian::auth::AtlassianAuth::Bearer {
+            token: "pat".into(),
+        },
+    )
+    .unwrap()
+}
+
 /// Mocks the search for folders and other non-page content at the top of a
 /// space, finding none.
 pub(crate) async fn mount_no_root_containers(server: &wiremock::MockServer) {
