@@ -5351,7 +5351,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({
                     "values": [
-                        {"id": 1, "name": "PROJ Board", "type": "scrum", "location": {"projectKey": "PROJ"}},
+                        {"id": 1, "name": "PROJ Board", "type": "scrum", "location": {"projectKey": "PROJ", "projectId": 10010}},
                         {"id": 2, "name": "Kanban", "type": "kanban"}
                     ],
                     "total": 2, "isLast": true
@@ -5370,7 +5370,9 @@ mod tests {
         assert_eq!(result.boards[0].name, "PROJ Board");
         assert_eq!(result.boards[0].board_type, "scrum");
         assert_eq!(result.boards[0].project_key.as_deref(), Some("PROJ"));
+        assert_eq!(result.boards[0].project_id.as_deref(), Some("10010"));
         assert!(result.boards[1].project_key.is_none());
+        assert!(result.boards[1].project_id.is_none());
     }
 
     #[tokio::test]
@@ -13185,11 +13187,15 @@ impl AtlassianClient {
             let page_count = resp.values.len() as u32;
             reported = resp.total.or(reported);
             for b in resp.values {
+                let (project_key, project_id) = b
+                    .location
+                    .map_or((None, None), |l| (l.project_key, l.project_id));
                 all_boards.push(AgileBoard {
                     id: b.id,
                     name: b.name,
                     board_type: b.board_type,
-                    project_key: b.location.and_then(|l| l.project_key),
+                    project_key,
+                    project_id,
                 });
             }
 

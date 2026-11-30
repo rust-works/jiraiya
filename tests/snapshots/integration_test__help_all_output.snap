@@ -1703,7 +1703,7 @@ Lists agile boards (mirrors the `jira_board_list` MCP tool)
 Usage: list [OPTIONS]
 
 Options:
-      --project <PROJECT>  Filter by project key
+      --project <PROJECT>  Filter by project key or ID
       --type <TYPE>        Filter by board type (scrum or kanban)
       --limit <LIMIT>      Maximum number of results, 0 for unlimited (default: 50) [default: 50]
   -o, --output <OUTPUT>    Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]

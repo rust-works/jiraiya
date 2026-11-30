@@ -743,6 +743,9 @@ pub struct AgileBoard {
     pub board_type: String,
     /// Project key associated with the board, if available.
     pub project_key: Option<String>,
+    /// ID of the project associated with the board, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Paginated wrapper around [`AgileBoard`] hits from
@@ -2032,6 +2035,9 @@ pub(crate) struct AgileBoardEntry {
 pub(crate) struct AgileBoardLocation {
     #[serde(rename = "projectKey")]
     pub(crate) project_key: Option<String>,
+    /// Jira sends it as a number.
+    #[serde(rename = "projectId", default, deserialize_with = "string_or_number")]
+    pub(crate) project_id: Option<String>,
 }
 
 #[derive(Deserialize)]

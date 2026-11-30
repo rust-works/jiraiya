@@ -292,7 +292,7 @@ pub(crate) async fn attachment_delete_yaml(
 /// Parameters for the `jira_board_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BoardListParams {
-    /// Filter by project key.
+    /// Filter by project key or numeric project ID (e.g. `PROJ` or `10000`).
     #[serde(default)]
     pub project: Option<String>,
     /// Filter by board type (e.g., `scrum`, `kanban`).
@@ -338,7 +338,11 @@ pub(crate) async fn board_list_yaml(
     let matching: Vec<&AgileBoard> = cached
         .boards
         .iter()
-        .filter(|b| project.is_none_or(|p| b.project_key.as_deref() == Some(p)))
+        .filter(|b| {
+            project.is_none_or(|p| {
+                b.project_key.as_deref() == Some(p) || b.project_id.as_deref() == Some(p)
+            })
+        })
         .filter(|b| board_type.is_none_or(|t| b.board_type == t))
         .collect();
     let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
@@ -2180,8 +2184,8 @@ impl JiraiyaServer {
 
     /// Tool: list agile boards.
     #[tool(
-        description = "List JIRA agile boards, optionally filtered by project key and/or board \
-                       type (`scrum`/`kanban`). Returns YAML: `boards`, `total` (how many \
+        description = "List JIRA agile boards, optionally filtered by project key or ID and/or \
+                       board type (`scrum`/`kanban`). Returns YAML: `boards`, `total` (how many \
                        boards match) and `has_more` (the limit cut the list). Mirrors \
                        `jiraiya jira board list`."
     )]
@@ -3979,6 +3983,64 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("total: 3\nhas_more: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_matches_a_project_id_like_a_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "Alpha", "type": "scrum",
+                     "location": {"projectKey": "PROJ", "projectId": 10010}},
+                    {"id": 2, "name": "Beta",  "type": "kanban",
+                     "location": {"projectKey": "PROJ", "projectId": 10010}},
+                    {"id": 3, "name": "Gamma", "type": "scrum",
+                     "location": {"projectKey": "OTHER", "projectId": 10020}},
+                    {"id": 4, "name": "Delta", "type": "scrum"}
+                ],
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        // The ID lists the project's boards, counted as for its key.
+        let by_id = board_list_yaml(&client, &cache, Some("10010"), None, 1)
+            .await
+            .unwrap();
+        assert!(
+            by_id.contains("Alpha") && !by_id.contains("Beta"),
+            "{by_id}"
+        );
+        assert!(
+            !by_id.contains("Gamma") && !by_id.contains("Delta"),
+            "{by_id}"
+        );
+        assert!(by_id.contains("project_id: '10010'"), "{by_id}");
+        assert!(by_id.contains("total: 2\nhas_more: true"), "{by_id}");
+        let by_key = board_list_yaml(&client, &cache, Some("PROJ"), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(by_id, by_key);
+
+        // The ID combines with the board type filter.
+        let yaml = board_list_yaml(&client, &cache, Some("10010"), Some("kanban"), 0)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Beta") && !yaml.contains("Alpha"), "{yaml}");
+
+        // An ID no board's project has matches nothing.
+        let yaml = board_list_yaml(&client, &cache, Some("99999"), None, 0)
+            .await
+            .unwrap();
+        assert!(
+            yaml.contains("boards: []\ntotal: 0\nhas_more: false"),
+            "{yaml}"
+        );
     }
 
     #[tokio::test]
