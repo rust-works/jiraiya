@@ -401,13 +401,16 @@ and a resolution must be one the screen allows (matched ignoring case).
 A transition without a screen (`has_screen: false` in `transition list -o yaml`)
 cannot set fields or a resolution: set them with `jira write --set-field` before
 or after the transition.
-`--comment` takes JFM Markdown. It travels with the transition when the screen
-accepts a comment, which satisfies a screen that requires one; otherwise it is
+`--comment` takes JFM Markdown. When the transition has a screen
+(`has_screen: true`), the comment travels in the transition request, whatever
+fields the screen shows, so Jira applies both or neither: if it refuses the
+transition, the issue keeps its status and gets no comment. A transition
+without a screen would drop a comment sent with it, so there the comment is
 added as a separate comment after the transition, and the output names it.
 The [comment visibility flags](#comments) (`--visibility-type` with
 `--visibility-value` or `--visibility-id`) restrict that comment on either path,
-and the output reports the restriction Jira applied. A restricted comment the
-screen does not accept is added just before the transition instead, so a
+and the output reports the restriction Jira applied. A restricted comment on a
+transition without a screen is added just before the transition instead, so a
 restriction Jira refuses (an unknown role, or one you are not in) fails before
 the issue changes. Jira's answer to a transition does not include its comment,
 so a restricted comment that travelled with the transition is looked up among
