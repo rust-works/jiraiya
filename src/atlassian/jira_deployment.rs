@@ -116,6 +116,10 @@ pub(crate) fn contains_adf(value: &serde_json::Value) -> bool {
     }
 }
 
+/// What a refused transition that sets a user field is, for
+/// [`AtlassianClient::require_jira_cloud`].
+pub(crate) const TRANSITION_USER_FIELD: &str = "A transition that sets a user field";
+
 /// Whether `value` names a user by account ID (an object with an `accountId`)
 /// at any depth, such as a user-valued custom field in a transition.
 pub(crate) fn names_account_id(value: &serde_json::Value) -> bool {

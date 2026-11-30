@@ -9,9 +9,9 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_plain_text;
-use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::custom_fields::{names_user_field, parse_set_field};
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -167,6 +167,10 @@ async fn run_execute_transition(
         .iter()
         .map(|s| parse_set_field(s))
         .collect::<Result<BTreeMap<_, _>>>()?;
+    // Server and Data Center name users by user name, not account ID.
+    if names_user_field(&scalars, metas.get(&matched_id)) {
+        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
+    }
     let resolved = resolve_transition_fields(
         &scalars,
         resolution,
@@ -999,6 +1003,49 @@ mod tests {
         run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_execute_transition_refuses_a_user_field_with_a_pat_before_resolving_it() {
+        // Server and Data Center name users by user name, which is no account
+        // ID: the refusal comes first, not an account ID error.
+        use crate::atlassian::jira_deployment::ServerDcUnsupported;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/2/issue/PROJ-1/transitions",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "transitions": [{"id": "21", "name": "Resolve", "hasScreen": true,
+                        "fields": {"customfield_20": {"name": "Reviewer", "schema": {
+                            "type": "user", "custom":
+                            "com.atlassian.jira.plugin.system.customfieldtypes:userpicker"}}}}]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let set_fields = vec!["Reviewer=jsmith".to_string()];
+        let err = run_execute_transition(&client, "PROJ-1", "Resolve", &set_fields, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ServerDcUnsupported>(),
+            Some(&ServerDcUnsupported {
+                what: TRANSITION_USER_FIELD,
+                gap: ServerDcGap::AccountIds
+            }),
+            "{err:#}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
 
     /// A comment on a transition with a screen rides in the transition, with

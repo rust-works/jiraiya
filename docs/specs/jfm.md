@@ -413,9 +413,11 @@ A name that matches several fields, or none, is an error; pass the ID instead.
 The document can be written back as it is: values that have not changed are not
 sent, including those of read-only fields such as comments. A user value with an
 `account_id` is compared by that ID alone, and its `name` is ignored, so a display
-name that changed in Jira since the read is not a change; one written by name only
-is compared by display name. Keep a read's quotes around an all-digit
-`account_id`. A user value that does change is set by its account ID; see below.
+name that changed in Jira since the read is not a change. Text alone (see
+[Setting User Fields](#setting-user-fields)) matches the account ID or the
+display name, and a mapping without an `account_id` is compared by display
+name. Keep a read's quotes around an all-digit `account_id`. A user value that
+does change is set by its account ID; see below.
 
 ### Setting User Fields
 
