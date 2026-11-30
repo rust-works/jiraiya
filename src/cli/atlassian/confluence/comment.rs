@@ -2616,6 +2616,41 @@ mod tests {
         assert_eq!(listed[0]["parent_comment_id"], "555");
     }
 
+    #[tokio::test]
+    async fn run_add_comments_report_a_failed_write() {
+        let server = wiremock::MockServer::start().await;
+        for path in [
+            "/wiki/api/v2/footer-comments",
+            "/wiki/api/v2/inline-comments",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "1"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let api = mock_api(&server);
+        let adf = ValidatedAdfDocument::empty();
+        let anchor = InlineAnchor {
+            text: "phrase".to_string(),
+            match_index: 0,
+            match_count: 1,
+        };
+
+        let mut writer = FailingWriter { fail_write: true };
+        let err = run_add_comment(&api, "12345", &adf, &mut writer)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("writer failed"), "{err}");
+        let err = run_add_inline_comment(&api, "12345", &adf, &anchor, &mut writer)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("writer failed"), "{err}");
+    }
+
     #[test]
     fn replies_left_out_says_the_total_is_unknown() {
         assert_eq!(replies_left_out(25), "Showing the first 25 replies");
