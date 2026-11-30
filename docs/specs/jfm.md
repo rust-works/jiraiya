@@ -27,6 +27,9 @@ summary: Issue title here
 status: In Progress
 issue_type: Story
 assignee: Alice Smith
+assignee_account_id: 123456:00000000-0000-0000-0000-00000000000a
+reporter: Bob Jones
+reporter_account_id: 123456:00000000-0000-0000-0000-00000000000b
 priority: High
 labels:
   - backend
@@ -75,24 +78,34 @@ Blog post body here.
 
 ### JIRA Frontmatter Fields
 
-| Field        | Required | Description                                                               |
-|--------------|----------|---------------------------------------------------------------------------|
-| `type`       | Yes      | Always `"jira"`                                                           |
-| `instance`   | Yes      | Atlassian Cloud instance URL (informational; see note below)              |
-| `key`        | No       | JIRA issue key (e.g., `PROJ-123`). Absent when creating a new issue.      |
-| `project`    | No       | Project key (e.g., `PROJ`). Used for issue creation when `key` is absent. |
-| `summary`    | Yes      | Issue title/summary                                                       |
-| `status`     | No       | Issue status (read-only; change it with a transition)                     |
-| `issue_type` | No       | Issue type (Bug, Story, Task, etc.)                                       |
-| `parent`     | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
-| `assignee`   | No       | Assigned user display name                                                |
-| `priority`   | No       | Issue priority level                                                      |
-| `labels`     | No       | List of issue labels                                                      |
+| Field                 | Required | Description                                                               |
+|-----------------------|----------|---------------------------------------------------------------------------|
+| `type`                | Yes      | Always `"jira"`                                                           |
+| `instance`            | Yes      | Atlassian Cloud instance URL (informational; see note below)              |
+| `key`                 | No       | JIRA issue key (e.g., `PROJ-123`). Absent when creating a new issue.      |
+| `project`             | No       | Project key (e.g., `PROJ`). Used for issue creation when `key` is absent. |
+| `summary`             | Yes      | Issue title/summary                                                       |
+| `status`              | No       | Issue status (read-only; change it with a transition)                     |
+| `issue_type`          | No       | Issue type (Bug, Story, Task, etc.)                                       |
+| `parent`              | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
+| `assignee`            | No       | Assigned user display name                                                |
+| `assignee_account_id` | No       | Assigned user's Atlassian account ID                                      |
+| `reporter`            | No       | Reporter display name (read-only)                                         |
+| `reporter_account_id` | No       | Reporter's Atlassian account ID (read-only)                               |
+| `priority`            | No       | Issue priority level                                                      |
+| `labels`              | No       | List of issue labels                                                      |
 
 Every field above but `type` and `instance`, and each label, reads as it is
 written, unquoted too, even where YAML would read a number or a boolean:
 `summary: 2024` is `2024`, `labels: [2024, 0x10]` is `2024` and `0x10`, and
 `priority: 1.10` is `1.10`.
+
+`jira read` writes each person as a display name followed by their account ID,
+which is what `jira write --assignee`, the watcher commands and `jira user get`
+take (`jira_write`'s `assignee`, the watcher tools and `jira_user_get` over
+MCP). A key is left out when there is no such person, as for an unassigned
+issue. A user-valued custom field under `custom_fields:` is shown by display
+name only; `--format adf` gives Jira's raw user object, with its `accountId`.
 
 ### Confluence Frontmatter Fields
 
@@ -349,25 +362,40 @@ sent, including those of read-only fields such as comments.
 not only its body. The issue is read, and each frontmatter value that differs
 from it is sent in the same request as the description.
 
-| Frontmatter                    | On write                                                                                 |
-|--------------------------------|------------------------------------------------------------------------------------------|
-| body                           | Becomes the description (`jira edit` sends it only when you changed it)                  |
-| `summary`                      | Applied. An empty summary is reported and the current one kept                           |
-| `labels`                       | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all                |
-| `priority`, `issue_type`       | Applied by name. They cannot be cleared; Jira may refuse an issue type                   |
-| `parent`                       | Applied by key when on the edit screen (moves the issue); `''` removes it                |
-| `assignee`                     | A display name or email matching exactly one user who can be assigned it; `''` unassigns |
-| `custom_fields`, body sections | Changed values are resolved against the edit screen; `null` clears a field               |
-| `status`, `project`            | Read-only: a changed value produces a warning                                            |
-| `key`                          | Must name the target issue, or be removed; another issue's key is rejected               |
-| `instance`                     | Must name the target site when the document has a `key`; otherwise a warning             |
-| `type`                         | Must be `jira`                                                                           |
-| any other key                  | Rejected; put other fields under `custom_fields:`                                        |
+| Frontmatter                       | On write                                                                                 |
+|-----------------------------------|------------------------------------------------------------------------------------------|
+| body                              | Becomes the description (`jira edit` sends it only when you changed it)                  |
+| `summary`                         | Applied. An empty summary is reported and the current one kept                           |
+| `labels`                          | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all                |
+| `priority`, `issue_type`          | Applied by name. They cannot be cleared; Jira may refuse an issue type                   |
+| `parent`                          | Applied by key when on the edit screen (moves the issue); `''` removes it                |
+| `assignee`                        | A display name or email matching exactly one user who can be assigned it; `''` unassigns |
+| `assignee_account_id`             | When changed, sent as the assignee with no lookup; `''` unassigns (below)                |
+| `reporter`, `reporter_account_id` | Read-only: a changed value produces a warning                                            |
+| `custom_fields`, body sections    | Changed values are resolved against the edit screen; `null` clears a field               |
+| `status`, `project`               | Read-only: a changed value produces a warning                                            |
+| `key`                             | Must name the target issue, or be removed; another issue's key is rejected               |
+| `instance`                        | Must name the target site when the document has a `key`; otherwise a warning             |
+| `type`                            | Must be `jira`                                                                           |
+| any other key                     | Rejected; put other fields under `custom_fields:`                                        |
 
 A key that is **omitted** leaves the field alone, so deleting a line never
-clears anything. An emptied `parent` (`parent: ''`, or a bare `parent:`) removes
-the parent, taking a story out of its epic, as `jira link parent --remove` does;
-the dry run lists it as `parent: "PROJ-37" -> (none)`. A sub-task must keep its
+clears anything.
+
+The assignee has two keys. When `assignee_account_id` differs from the issue's
+assignee, it decides: the issue is assigned to that account ID, without looking
+up `assignee`, and `''` (or a bare `assignee_account_id:`) unassigns it. A
+changed `assignee` alongside it is not applied, with a warning. When
+`assignee_account_id` is unchanged or omitted, a changed `assignee` is looked
+up by name as before, so editing only the name of a document `jira read` wrote
+still works. A value that cannot be an account ID (it has a space, or no
+digit, as a display name usually does) is rejected before anything is sent.
+The reporter cannot be changed from a document: use `jira write --reporter`
+(the `reporter` parameter of `jira_write`).
+
+An emptied `parent` (`parent: ''`, or a bare `parent:`) removes the parent,
+taking a story out of its epic, as `jira link parent --remove` does; the dry run
+lists it as `parent: "PROJ-37" -> (none)`. A sub-task must keep its
 parent: when the edit screen marks the field required, the removal is reported
 and the parent kept. `instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
@@ -421,20 +449,26 @@ body and/or frontmatter, and send the whole document back as a create.
 A JIRA create takes the same frontmatter keys as a write, and does with each
 what it can for a new issue:
 
-| Frontmatter                    | On create                                                                                   |
-|--------------------------------|---------------------------------------------------------------------------------------------|
-| body                           | Becomes the description                                                                     |
-| `project`, `summary`           | Applied. Without `project`, the prefix of `key` is used                                     |
-| `issue_type`                   | Applied; `Task` when absent                                                                 |
-| `parent`                       | Applied by key when on the create screen (a sub-task must have one)                         |
-| `priority`                     | Applied by name                                                                             |
-| `assignee`                     | A display name or email matching exactly one user who can be assigned issues in the project |
-| `labels`                       | Applied                                                                                     |
-| `custom_fields`, body sections | Resolved against the create screen (see below)                                              |
-| `key`, `status`                | Not applied, with a warning: a new issue has its own key and its first status               |
-| `instance`                     | Not sent. From another site, a `parent` is refused; otherwise a warning                     |
-| `type`                         | Not sent; when present, must be `jira`                                                      |
-| any other key                  | Rejected; put other fields under `custom_fields:`                                           |
+| Frontmatter                       | On create                                                                                   |
+|-----------------------------------|---------------------------------------------------------------------------------------------|
+| body                              | Becomes the description                                                                     |
+| `project`, `summary`              | Applied. Without `project`, the prefix of `key` is used                                     |
+| `issue_type`                      | Applied; `Task` when absent                                                                 |
+| `parent`                          | Applied by key when on the create screen (a sub-task must have one)                         |
+| `priority`                        | Applied by name                                                                             |
+| `assignee`                        | A display name or email matching exactly one user who can be assigned issues in the project |
+| `assignee_account_id`             | Sent as the assignee with no lookup; `assignee` is then ignored                             |
+| `reporter`, `reporter_account_id` | Not applied, with a warning: Jira gives the new issue its default reporter                  |
+| `labels`                          | Applied                                                                                     |
+| `custom_fields`, body sections    | Resolved against the create screen (see below)                                              |
+| `key`, `status`                   | Not applied, with a warning: a new issue has its own key and its first status               |
+| `instance`                        | Not sent. From another site, a `parent` is refused; otherwise a warning                     |
+| `type`                            | Not sent; when present, must be `jira`                                                      |
+| any other key                     | Rejected; put other fields under `custom_fields:`                                           |
+
+A document `jira read` wrote has both `assignee` and `assignee_account_id`;
+the create sends the account ID and ignores the name, without looking it up. A
+value that cannot be an account ID is rejected, as on a write.
 
 An empty value is the same as an absent one. A document read with
 `--all-fields` carries many fields a new issue cannot be given. A
