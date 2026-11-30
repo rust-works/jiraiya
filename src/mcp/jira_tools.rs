@@ -2385,8 +2385,8 @@ impl JiraiyaServer {
     #[tool(
         description = "List sprints on an agile board, optionally filtered by state \
                        (`active`/`future`/`closed`). Returns YAML: `sprints`, `total` (how \
-                       many sprints match, as Jira counts them) and `has_more` (the limit \
-                       cut the list). Mirrors `jiraiya jira sprint list`."
+                       many sprints match: Jira's count, or the number returned if Jira \
+                       gives none) and `has_more` (the limit cut the list). Mirrors `jiraiya jira sprint list`."
     )]
     pub async fn jira_sprint_list(
         &self,

@@ -238,11 +238,16 @@ fn listed_issue(
 /// it, and `reported` the `total` Jira last sent, if any.
 ///
 /// The listing has more when the limit stopped it, unless Jira's total shows
-/// nothing was left. `total` is Jira's count (never below `returned`), or
-/// `returned` when Jira sent none.
+/// nothing was left. Then `total` is Jira's count (never below `returned`),
+/// or `returned` when Jira sent none. A listing read to its last page
+/// returned everything there is, so its `total` is `returned` even if Jira
+/// counted more (items it then left out of the pages).
 fn listing_count(returned: usize, reached_limit: bool, reported: Option<u32>) -> (u32, bool) {
     let returned = u32::try_from(returned).unwrap_or(u32::MAX);
-    let has_more = reached_limit && reported.is_none_or(|total| returned < total);
+    if !reached_limit {
+        return (returned, false);
+    }
+    let has_more = reported.is_none_or(|total| returned < total);
     let total = reported.map_or(returned, |total| total.max(returned));
     (total, has_more)
 }
@@ -5746,11 +5751,14 @@ mod tests {
         assert_eq!(listing_count(2, true, Some(2)), (2, false));
         // Cut by the limit and Jira sent no total: the number returned.
         assert_eq!(listing_count(2, true, None), (2, true));
-        // Read to the end.
+        // Read to the end: what was returned is all there is, whatever
+        // Jira counted.
         assert_eq!(listing_count(3, false, Some(3)), (3, false));
         assert_eq!(listing_count(3, false, None), (3, false));
-        // A total below the number returned is not believed.
+        assert_eq!(listing_count(3, false, Some(5)), (3, false));
         assert_eq!(listing_count(4, false, Some(1)), (4, false));
+        // A total below the number returned is not believed.
+        assert_eq!(listing_count(4, true, Some(1)), (4, false));
     }
 
     /// Mounts one page of a listing at `route`, answered once.
