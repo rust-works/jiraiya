@@ -1132,7 +1132,11 @@ impl ConfluenceApi {
             [group] => Ok((*group).clone()),
             [] => {
                 let what = if id_shaped { "ID or name" } else { "name" };
-                anyhow::bail!("No Confluence group has the {what} {value:?}.")
+                anyhow::bail!(
+                    "No Confluence group has the {what} {value:?}. \
+                     List groups with `jiraiya confluence group search --query TEXT` \
+                     (MCP `confluence_group_search`)."
+                )
             }
             several => {
                 let listed: Vec<String> = several
@@ -6197,6 +6201,7 @@ mod tests {
                 .contains("No Confluence group has the name \"dev\""),
             "{err}"
         );
+        assert!(err.to_string().contains("group search"), "{err}");
         // Two that differ from it only in case.
         let err = api.resolve_group("DEVS").await.unwrap_err();
         assert!(

@@ -9,6 +9,7 @@ pub(crate) mod create;
 pub(crate) mod delete;
 pub(crate) mod download;
 pub(crate) mod edit;
+pub(crate) mod group;
 pub(crate) mod history;
 pub(crate) mod label;
 pub(crate) mod move_page;
@@ -90,6 +91,8 @@ pub enum ConfluenceSubcommands {
     Compare(compare::CompareCommandGroup),
     /// Confluence user operations.
     User(user::UserCommand),
+    /// Confluence group operations.
+    Group(group::GroupCommand),
     /// Confluence space operations.
     Space(space::SpaceCommand),
     /// Manages watchers on Confluence pages.
@@ -123,6 +126,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::History(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Compare(cmd) => cmd.execute().await,
             ConfluenceSubcommands::User(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Group(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Space(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
@@ -734,6 +738,30 @@ mod tests {
             command: ConfluenceSubcommands::Restriction(restriction::RestrictionCommand {
                 command: restriction::RestrictionSubcommands::Get(restriction::GetCommand {
                     id: "12345".to_string(),
+                }),
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let _ = cmd.execute().await;
+
+        clear_credentials_env();
+    }
+
+    /// Exercises the `Group` dispatch arm in `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_group_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::Group(group::GroupCommand {
+                command: group::GroupSubcommands::Search(group::GroupSearchCommand {
+                    query: Some("devs".to_string()),
+                    limit: 25,
+                    output: OutputFormat::Table,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

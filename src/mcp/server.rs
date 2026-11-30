@@ -262,6 +262,7 @@ mod tests {
             "confluence_label_remove",
             "confluence_user_search",
             "confluence_user_get",
+            "confluence_group_search",
             "confluence_watcher_status",
             "confluence_watcher_add",
             "confluence_watcher_remove",

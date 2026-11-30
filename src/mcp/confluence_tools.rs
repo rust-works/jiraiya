@@ -311,8 +311,9 @@ pub struct ConfluenceRestrictionSubjectParams {
     /// `group` must be set.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Group ID or name; a name is looked up to find the group's ID.
-    /// Exactly one of `account_id` / `group` must be set.
+    /// Group ID or name; a name is looked up to find the group's ID (see
+    /// `confluence_group_search`). Exactly one of `account_id` / `group` must
+    /// be set.
     #[serde(default)]
     pub group: Option<String>,
 }
@@ -328,8 +329,9 @@ pub struct ConfluenceRestrictionRevokeParams {
     /// `group` must be set.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Group ID or name; a name is looked up to find the group's ID.
-    /// Exactly one of `account_id` / `group` must be set.
+    /// Group ID or name; a name is looked up to find the group's ID (see
+    /// `confluence_group_search`). Exactly one of `account_id` / `group` must
+    /// be set.
     #[serde(default)]
     pub group: Option<String>,
     /// Must be set to `true` — destructive guard.
@@ -609,6 +611,18 @@ pub struct ConfluenceUserSearchParams {
     /// Search text; matches display names, not email addresses. Must not be
     /// empty.
     pub query: String,
+    /// Maximum number of results (0 = unlimited). Defaults to 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Parameters for the `confluence_group_search` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceGroupSearchParams {
+    /// Text to match anywhere in a group name, ignoring case. Omitted or
+    /// empty lists every group.
+    #[serde(default)]
+    pub query: Option<String>,
     /// Maximum number of results (0 = unlimited). Defaults to 25.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -1847,6 +1861,11 @@ pub async fn revoke_restriction_result(
     restriction_result(&subject)
 }
 
+/// Builds the YAML output for the `confluence_group_search` tool.
+pub async fn search_groups_yaml(api: &ConfluenceApi, query: &str, limit: u32) -> Result<String> {
+    to_yaml(&api.search_groups(query, limit).await?)
+}
+
 // ── Tool handlers ────────────────────────────────────────────────────
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `confluence_tool_router` fn.
@@ -2204,8 +2223,8 @@ impl JiraiyaServer {
         description = "Grant a user or group a read/update restriction on a Confluence page. \
                        `operation` is `\"read\"` or `\"update\"`; supply exactly one of \
                        `account_id` or `group`. `group` is a group ID or name; a name is \
-                       looked up, and must match exactly one group. Returns YAML \
-                       `{status: ok}`, plus \
+                       looked up, and must match exactly one group (find it with \
+                       `confluence_group_search`). Returns YAML `{status: ok}`, plus \
                        `group: {id, name}` for a group. Mirrors \
                        `jiraiya confluence restriction grant`."
     )]
@@ -2709,6 +2728,33 @@ impl JiraiyaServer {
         let yaml = search_users_yaml(&client, &params.query, params.limit.unwrap_or(25))
             .await
             .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Searches Confluence groups by name.
+    #[tool(
+        description = "Search Confluence groups by name: `query` matches anywhere in a name, \
+                       ignoring case; omit it to list every group. Returns YAML with `groups` \
+                       (`id`, `name`), `total` and `has_more`. A restriction's `group` takes \
+                       either the ID or the exact name. `limit` caps the results (0 = \
+                       unlimited); defaults to 25. Mirrors `jiraiya confluence group search`."
+    )]
+    pub async fn confluence_group_search(
+        &self,
+        Parameters(params): Parameters<ConfluenceGroupSearchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _url) = create_client()?;
+            let api = ConfluenceApi::new(client);
+            search_groups_yaml(
+                &api,
+                params.query.as_deref().unwrap_or(""),
+                params.limit.unwrap_or(25),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -8578,6 +8624,58 @@ mod tests {
         assert_eq!(
             text_content(&result),
             "---\ngroup:\n  id: g-1\n  name: devs\nstatus: ok"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_group_search_handler_lists_groups() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .and(wiremock::matchers::query_param("query", "dev"))
+            .and(wiremock::matchers::query_param("limit", "26"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "g-1", "name": "devs", "type": "group"}]
+                })),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/group/picker"))
+            .and(wiremock::matchers::query_param("query", ""))
+            .and(wiremock::matchers::query_param("limit", "200"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let _env = EnvGuard::set(&srv.uri());
+        let result = make_server()
+            .confluence_group_search(Parameters(ConfluenceGroupSearchParams {
+                query: Some("dev".to_string()),
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            text_content(&result),
+            "---\ngroups:\n  - id: g-1\n    name: devs\ntotal: 1\nhas_more: false"
+        );
+        let result = make_server()
+            .confluence_group_search(Parameters(ConfluenceGroupSearchParams {
+                query: None,
+                limit: Some(0),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            text_content(&result),
+            "---\ngroups: []\ntotal: 0\nhas_more: false"
         );
     }
 

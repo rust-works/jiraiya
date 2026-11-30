@@ -123,6 +123,7 @@ Commands:
   history      Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
   compare      Compares two versions of a Confluence page (structural diff)
   user         Confluence user operations
+  group        Confluence group operations
   space        Confluence space operations
   watcher      Manages watchers on Confluence pages
   restriction  Manages read/update restrictions on Confluence pages
@@ -646,6 +647,37 @@ Options:
 
 ================================================================================
 
+jiraiya confluence group - Confluence group operations
+
+Confluence group operations
+
+Usage: group <COMMAND>
+
+Commands:
+  search  Searches Confluence groups by name, listing each group's name and ID (mirrors the `confluence_group_search` MCP tool)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence group search - Searches Confluence groups by name, listing each group's name and ID (mirrors the `confluence_group_search` MCP tool)
+
+Searches Confluence groups by name, listing each group's name and ID (mirrors the `confluence_group_search` MCP tool)
+
+Usage: search [OPTIONS]
+
+Options:
+      --query <QUERY>    Text to match anywhere in a group name, ignoring case. Omit it to list every group
+      --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence history - Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
 
 Lists version history (metadata) for a Confluence page (mirrors the `confluence_history` MCP tool)
@@ -849,7 +881,7 @@ Arguments:
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
-      --group <GROUP>            Group ID or name; a name is looked up to find its ID. Mutually exclusive with `--account-id`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
   -h, --help                     Print help (see more with '--help')
 
 
@@ -867,7 +899,7 @@ Arguments:
 Options:
       --operation <OPERATION>    Operation the restriction applies to [possible values: read, update]
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Mutually exclusive with `--group`
-      --group <GROUP>            Group ID or name; a name is looked up to find its ID. Mutually exclusive with `--account-id`
+      --group <GROUP>            Group ID or name; a name is looked up to find its ID (see `confluence group search`). Mutually exclusive with `--account-id`
       --force                    Skips the confirmation prompt
       --dry-run                  Prints what would be revoked without revoking it. Reads the site to look up a group; for a user no API calls are made
   -h, --help                     Print help (see more with '--help')
