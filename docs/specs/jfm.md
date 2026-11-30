@@ -1424,7 +1424,7 @@ markdown parser would otherwise reinterpret the content.
 
 | Error                  | Cause                                          |
 |------------------------|------------------------------------------------|
-| `CredentialsNotFound`  | No credentials configured                      |
+| `CredentialsNotFound`  | Credentials missing or incomplete              |
 | `ApiRequestFailed`     | HTTP error from API (includes status + body)   |
 | `InvalidDocument`      | JFM parse error (bad YAML, missing delimiters) |
 | `ConversionError`      | ADF conversion failure                         |

@@ -16,12 +16,25 @@ jiraiya log --status 4xx,5xx --since 1h -o full
 ## Missing credentials
 
 ```text
-Error: Atlassian credentials not configured. Run `jiraiya auth login`
+Error: Atlassian credentials are incomplete. Missing: ATLASSIAN_API_TOKEN (or ATLASSIAN_API_TOKEN_FILE or ATLASSIAN_API_TOKEN_COMMAND). Looked in the process environment and the profile 'work' env map in $HOME/.jiraiya/settings.json (a profile does not read the base env map). Run `jiraiya --profile work auth login`
 ```
 
 A complete set is a site URL with either an email and an API token (Cloud) or a
-personal access token (Server and Data Center). To fix it, run
-`jiraiya auth login`, or set the variables:
+personal access token (Server and Data Center). The message has three parts:
+
+- **Missing** names each value that was not found, by the variables that supply
+  it, never by value: `ATLASSIAN_INSTANCE_URL`, `ATLASSIAN_EMAIL`,
+  `ATLASSIAN_API_TOKEN` (or its `_FILE` or `_COMMAND` form), or, when none of
+  the authentication values is set, either an email and API token or
+  `ATLASSIAN_PAT`. It starts `Atlassian credentials not configured` when
+  nothing at all was set.
+- **Looked in** is the process environment and the `env` map of
+  `settings.json` that was read: the base map, or the active profile's map,
+  which replaces it.
+- **Run** is the `auth login` command that writes to that map, with
+  `--profile` when a profile is active.
+
+To fix it, run the suggested command, or set the variables:
 
 ```bash
 export ATLASSIAN_INSTANCE_URL=https://example.atlassian.net
