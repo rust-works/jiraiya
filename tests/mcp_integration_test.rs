@@ -31,6 +31,11 @@ async fn spawn_server() -> (
     rmcp::service::RunningService<RoleClient, TestClient>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
+    // The server runs in this process, built without cfg(test), so its tool
+    // calls would append to the developer's real request log
+    // (rust-works/jiraiya#225). Nothing here reads the log, and no test
+    // unsets this, so setting it for the whole process is safe.
+    std::env::set_var("JIRAIYA_LOG_DISABLE", "1");
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let server = JiraiyaServer::new();
     let server_handle = tokio::spawn(async move {
