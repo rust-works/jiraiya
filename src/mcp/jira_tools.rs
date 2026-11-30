@@ -1397,6 +1397,8 @@ pub(crate) async fn link_parent_yaml(
     remove: bool,
     dry_run: bool,
 ) -> Result<String> {
+    // An empty key names no parent, rather than one Jira cannot find.
+    let parent = parent.map(str::trim).filter(|key| !key.is_empty());
     let parent = match (parent, remove) {
         (Some(_), true) => {
             return Err(anyhow!(
@@ -3090,7 +3092,8 @@ impl JiraiyaServer {
                        child's parent (a story out of its epic; a sub-task's parent cannot \
                        be removed). Returns YAML `{status: ok}`. Set `dry_run: true` to \
                        preview the request that would be sent (method, path, body) without \
-                       changing the parent. Mirrors `jiraiya jira link parent`."
+                       changing the parent; it does not check that the parent can be \
+                       removed. Mirrors `jiraiya jira link parent`."
     )]
     pub async fn jira_link_parent(
         &self,
@@ -5841,14 +5844,21 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(both.to_string().contains("not both"), "{both}");
-            let neither = link_parent_yaml(&client, None, "PROJ-2", false, dry_run)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                neither.to_string(),
-                "Give `parent` to set the parent, or `remove: true` to remove it."
-            );
+            for parent in [None, Some(""), Some(" ")] {
+                let neither = link_parent_yaml(&client, parent, "PROJ-2", false, dry_run)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    neither.to_string(),
+                    "Give `parent` to set the parent, or `remove: true` to remove it."
+                );
+            }
         }
+        // An empty `parent` beside `remove: true` is no parent.
+        let yaml = link_parent_yaml(&client, Some(""), "PROJ-2", true, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("parent: null"), "{yaml}");
     }
 
     #[tokio::test]

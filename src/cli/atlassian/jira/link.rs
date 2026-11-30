@@ -1,6 +1,6 @@
 //! CLI commands for JIRA issue links.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 use std::io::{self, BufRead, Write};
@@ -434,6 +434,9 @@ async fn run_parent_link(
     child: &str,
 ) -> Result<()> {
     if let Some(parent) = parent {
+        if parent.trim().is_empty() {
+            bail!("`--parent` is empty; pass `--remove` to remove the parent of {child}");
+        }
         client.set_issue_parent(child, parent).await?;
         println!("Set parent of {child} to {parent}.");
     } else {
@@ -1071,6 +1074,19 @@ mod tests {
         let client = mock_client(&server.uri());
         let err = run_parent_link(&client, None, "PROJ-3").await.unwrap_err();
         assert!(err.to_string().contains("400"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_parent_link_refuses_an_empty_parent() {
+        // Nothing listens here: the empty key is refused before any request.
+        let client = mock_client("http://127.0.0.1:1");
+        let err = run_parent_link(&client, Some(" "), "PROJ-2")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`--parent` is empty; pass `--remove` to remove the parent of PROJ-2"
+        );
     }
 
     #[tokio::test]
