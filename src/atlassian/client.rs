@@ -10416,6 +10416,30 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// A path whose metadata reads but which cannot be opened is named in the
+    /// error, and nothing is sent. Unix only: a socket is such a path, for
+    /// root too, and Windows has no socket files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_attachments_names_a_file_it_cannot_open() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let error = client
+            .upload_attachments("PROJ-1", std::slice::from_ref(&socket))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Failed to open {}", socket.display())
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn upload_attachments_api_error() {
         let server = wiremock::MockServer::start().await;
