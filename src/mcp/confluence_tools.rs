@@ -23,7 +23,7 @@ use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject, BLOG_FLAG_MCP,
-    LONG_TASK_WAIT_INTERVAL,
+    LONG_TASK_WAIT_INTERVAL, READ_MCP, READ_TO_FILE_MCP, WRITE_MCP,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
@@ -4457,9 +4457,15 @@ pub(super) async fn read_content(
     let (client, instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
     let item = match version {
-        Some(v) => api.get_content_at_version(content_type, id, v).await?,
-        None => api.content(content_type).get_content(id).await?,
+        Some(v) => api.get_content_at_version(content_type, id, v).await,
+        None => api.content(content_type).get_content(id).await,
     };
+    let hint = if output_file.is_some() {
+        READ_TO_FILE_MCP
+    } else {
+        READ_MCP
+    };
+    let item = api.hint_content_type(item, content_type, id, hint).await?;
     let label = format_label(&format);
     let rendered = render_content_item(&item, format, &instance_url)?;
     match output_file {
@@ -4788,9 +4794,11 @@ pub(super) async fn write_content(
         }
         Err(err) => return Err(err),
     };
-    let api = ConfluenceApi::new(client);
-    let api = api.content(content_type);
-    let current = api.get_content(id).await?;
+    let confluence = ConfluenceApi::new(client);
+    let api = confluence.content(content_type);
+    let current = confluence
+        .hint_content_type(api.get_content(id).await, content_type, id, WRITE_MCP)
+        .await?;
     let mut plan = plan_page_write(&content, id, &current, &instance_url, on_mismatch, on_stale)?;
     if dry_run {
         // The write checks the new title against the space as it sends it.
@@ -14404,6 +14412,67 @@ mod tests {
                 };
                 assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
                 assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_and_write_of_the_other_content_types_id_name_the_tool_for_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let _lock = env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for tool in [
+                "read",
+                "read_version",
+                "read_to_file",
+                "write",
+                "write_dry_run",
+            ] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let _env = EnvGuard::set(&server.uri());
+                let out_path = tmp.path().join(format!("{asked:?}-{tool}.md"));
+                let output = OutputFile::prepare(out_path.to_str().unwrap(), false).unwrap();
+                let (result, hint) = match tool {
+                    "read" => (
+                        read_content(asked, "777", ContentFormat::Jfm, None, None).await,
+                        READ_MCP,
+                    ),
+                    "read_version" => (
+                        read_content(asked, "777", ContentFormat::Jfm, None, Some(2)).await,
+                        READ_MCP,
+                    ),
+                    "read_to_file" => (
+                        read_content(asked, "777", ContentFormat::Jfm, Some(&output), None).await,
+                        READ_TO_FILE_MCP,
+                    ),
+                    _ => (
+                        write_content(
+                            asked,
+                            "777",
+                            "A body",
+                            ContentFormat::Jfm,
+                            WriteOptions {
+                                allow_mismatch: false,
+                                ignore_version: false,
+                                detach_comments: false,
+                                dry_run: tool == "write_dry_run",
+                            },
+                        )
+                        .await,
+                        WRITE_MCP,
+                    ),
+                };
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    other_type_hint("777", asked, hint),
+                    "{tool}"
+                );
+                assert_other_type_probed(&server, "777", asked).await;
+                assert!(!out_path.exists(), "{tool}");
             }
         }
     }

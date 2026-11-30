@@ -3,9 +3,11 @@
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::api::AtlassianApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, READ_CLI};
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::format::ContentFormat;
-use crate::cli::atlassian::helpers::{create_client, render_content_item, run_read};
+use crate::cli::atlassian::helpers::{create_client, render_content_item};
 
 /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON.
 ///
@@ -44,27 +46,39 @@ impl ReadCommand {
         }
 
         let (client, instance_url) = create_client()?;
-        let api = ConfluenceApi::new(client);
-
-        match self.version {
-            Some(version) => {
-                // `get_page_at_version` is Confluence-specific (not on the shared
-                // `AtlassianApi` trait), so fetch here and reuse the shared renderer.
-                let item = api.get_page_at_version(&self.id, version).await?;
-                render_content_item(&item, self.out_file.as_deref(), &self.format, &instance_url)
-            }
-            None => {
-                run_read(
-                    &self.id,
-                    self.out_file.as_deref(),
-                    &self.format,
-                    &api,
-                    &instance_url,
-                )
-                .await
-            }
-        }
+        run_read_content(
+            &ConfluenceApi::new(client),
+            ConfluenceContentType::Page,
+            &self.id,
+            self.version,
+            self.out_file.as_deref(),
+            &self.format,
+            &instance_url,
+        )
+        .await
     }
+}
+
+/// Fetches `content_type` content `id`, at historical `version` if one is
+/// given, and outputs it to `out_file` (or stdout) in `format`. When the ID
+/// is the other type's, the error names the command that reads it.
+pub(super) async fn run_read_content(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    version: Option<u32>,
+    out_file: Option<&str>,
+    format: &ContentFormat,
+    instance_url: &str,
+) -> Result<()> {
+    let item = match version {
+        Some(version) => api.get_content_at_version(content_type, id, version).await,
+        None => api.content(content_type).get_content(id).await,
+    };
+    let item = api
+        .hint_content_type(item, content_type, id, READ_CLI)
+        .await?;
+    render_content_item(&item, out_file, format, instance_url)
 }
 
 #[cfg(test)]
@@ -236,5 +250,36 @@ mod tests {
 
         let written = std::fs::read_to_string(&out_path).unwrap();
         assert!(written.contains("Version three body"));
+    }
+
+    #[tokio::test]
+    async fn the_other_content_types_id_names_the_command_that_reads_it() {
+        use crate::atlassian::client::AtlassianClient;
+        use crate::atlassian::confluence_api::READ_CLI;
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for version in [None, Some(2)] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap(),
+                );
+                let err = run_read_content(
+                    &api,
+                    asked,
+                    "777",
+                    version,
+                    None,
+                    &ContentFormat::Jfm,
+                    &server.uri(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.to_string(), other_type_hint("777", asked, READ_CLI));
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
     }
 }

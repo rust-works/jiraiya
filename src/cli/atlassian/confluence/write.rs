@@ -6,7 +6,7 @@ use clap::Parser;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, WRITE_CLI};
 use crate::atlassian::confluence_links::{link_warnings, LinkWrite};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
@@ -121,9 +121,16 @@ impl WriteCommand {
             content.source.as_deref(),
         )?;
         let (client, instance_url) = make_client()?;
-        let api = ConfluenceApi::new(client);
-        let api = api.content(content_type);
-        let current = api.get_content(&self.id).await?;
+        let confluence = ConfluenceApi::new(client);
+        let api = confluence.content(content_type);
+        let current = confluence
+            .hint_content_type(
+                api.get_content(&self.id).await,
+                content_type,
+                &self.id,
+                WRITE_CLI,
+            )
+            .await?;
         let mut plan = plan_page_write(
             &content,
             &self.id,
@@ -156,9 +163,16 @@ impl WriteCommand {
     {
         let (title, status) = match make_client() {
             Ok((client, instance_url)) => {
-                let api = ConfluenceApi::new(client);
-                let api = api.content(content_type);
-                let current = api.get_content(&self.id).await?;
+                let confluence = ConfluenceApi::new(client);
+                let api = confluence.content(content_type);
+                let current = confluence
+                    .hint_content_type(
+                        api.get_content(&self.id).await,
+                        content_type,
+                        &self.id,
+                        WRITE_CLI,
+                    )
+                    .await?;
                 let plan = plan_page_write(
                     content,
                     &self.id,
@@ -1007,5 +1021,37 @@ mod tests {
             "{message}"
         );
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_other_content_types_id_names_the_command_that_writes_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("body.md");
+        fs::write(&file_path, "---\ntype: confluence\n---\n\nA body\n").unwrap();
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for dry_run in [false, true] {
+                let server = wiremock::MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let mut cmd = command(&file_path);
+                cmd.id = "777".to_string();
+                cmd.dry_run = dry_run;
+                let uri = server.uri();
+                let err = cmd
+                    .dispatch(asked, || {
+                        Ok((AtlassianClient::new(&uri, "u@t.com", "tok")?, uri.clone()))
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    other_type_hint("777", asked, WRITE_CLI),
+                    "dry run: {dry_run}"
+                );
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
     }
 }
