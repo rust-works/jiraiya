@@ -3,7 +3,7 @@
 //! Provides HTTP access to JIRA Cloud REST API v3 for reading and
 //! writing issues. Most operations use Cloud APIs; auth probes also support self-hosted APIs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 
@@ -25,8 +25,9 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
 use crate::atlassian::jira_types::{
-    AgileBoard, AgileBoardColumn, AgileBoardConfig, AgileBoardConfigResponse, AgileBoardEstimation,
-    AgileBoardList, AgileBoardListResponse, AgileIssueListResponse, AgileIssueResult,
+    AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
+    AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
+    AgileEpic, AgileEpicList, AgileEpicListResponse, AgileIssueListResponse, AgileIssueResult,
     AgileIssueResults, AgileIssueStatusEntry, AgileIssueStatusResponse, AgileSprint,
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, AssignableScope, CreateMeta,
     CreateMetaField, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
@@ -47,13 +48,13 @@ use crate::atlassian::jira_types::{
     JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
     JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
     JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse,
-    JiraSearchResult, JiraStatus, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
-    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
-    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount, JiraVersionDetails,
-    JiraVersionIssueCounts, JiraVersionRelatedCountsResponse, JiraVersionRelease,
-    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
-    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
-    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    JiraSearchResult, JiraStatus, JiraStatusEntry, JiraTransition, JiraTransitionEntry,
+    JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
+    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
+    JiraVersionDetails, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse,
+    JiraVersionRelease, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
+    JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
+    JiraWorklogResponse, RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -7736,6 +7737,20 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // Status 4 is not in the list, so it keeps its ID alone.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"id": "1", "name": "To Do", "statusCategory": {"key": "new"}},
+                    {"id": 3, "name": "In Progress",
+                     "statusCategory": {"key": "indeterminate"}},
+                    {"id": "9", "name": "Elsewhere"}
+                ])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let config = client.get_board_configuration(84).await.unwrap();
@@ -7748,8 +7763,28 @@ mod tests {
             Some("PROJ")
         );
         assert_eq!(config.columns.len(), 2);
-        assert_eq!(config.columns[0].status_ids, ["1", "4"]);
-        assert_eq!(config.columns[1].status_ids, ["3"]);
+        let statuses = |i: usize| -> Vec<(String, Option<String>, Option<String>)> {
+            config.columns[i]
+                .statuses
+                .iter()
+                .map(|s| (s.id.clone(), s.name.clone(), s.category.clone()))
+                .collect()
+        };
+        assert_eq!(
+            statuses(0),
+            [
+                ("1".into(), Some("To Do".into()), Some("new".into())),
+                ("4".into(), None, None),
+            ]
+        );
+        assert_eq!(
+            statuses(1),
+            [(
+                "3".into(),
+                Some("In Progress".into()),
+                Some("indeterminate".into())
+            )]
+        );
         assert_eq!(
             (config.columns[1].min, config.columns[1].max),
             (Some(2), Some(4))
@@ -7760,6 +7795,186 @@ mod tests {
         assert_eq!(estimation.field_id.as_deref(), Some("customfield_10002"));
         assert_eq!(estimation.field_name.as_deref(), Some("Story Points"));
         assert_eq!(config.rank_field_id, Some(10020));
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_keeps_status_ids_when_the_status_list_fails() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/7/configuration",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 7, "name": "Board",
+                    "columnConfig": {"columns": [
+                        {"name": "Done", "statuses": [{"id": "10009"}]}
+                    ]}
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let config = client.get_board_configuration(7).await.unwrap();
+        let status = &config.columns[0].statuses[0];
+        assert_eq!(status.id, "10009");
+        assert_eq!((&status.name, &status.category), (&None, &None));
+    }
+
+    #[tokio::test]
+    async fn get_board_configuration_reports_a_missing_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/agile/1.0/board/8/configuration",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/status"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_board_configuration(8).await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_board_epics_pages_by_offset_and_reads_each_epic() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .and(wiremock::matchers::query_param("maxResults", "50"))
+            .and(wiremock::matchers::query_param("done", "false"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": false,
+                    "values": [{
+                        "id": 11, "key": "PROJ-1", "name": "Checkout",
+                        "summary": "Checkout epic", "color": {"key": "color_4"},
+                        "done": false
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // A team-managed project's epic has an empty name and no colour.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .and(wiremock::matchers::query_param("startAt", "1"))
+            .and(wiremock::matchers::query_param("maxResults", "49"))
+            .and(wiremock::matchers::query_param("done", "false"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [{"id": 12, "key": "PROJ-2", "name": "", "summary": "Search"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let list = client.get_board_epics(3, Some(false), 50).await.unwrap();
+        assert_eq!((list.total, list.has_more), (2, false));
+        let first = &list.epics[0];
+        assert_eq!(
+            (first.id, first.key.as_str(), first.name.as_deref()),
+            (11, "PROJ-1", Some("Checkout"))
+        );
+        assert_eq!(first.summary.as_deref(), Some("Checkout epic"));
+        assert_eq!(first.color.as_deref(), Some("color_4"));
+        assert!(!first.done);
+        let second = &list.epics[1];
+        assert_eq!(
+            (second.name.as_deref(), second.color.as_deref()),
+            (None, None)
+        );
+        assert_eq!(second.title(), "Search");
+    }
+
+    #[tokio::test]
+    async fn get_board_epics_without_a_done_filter_sends_none() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [{"id": 11, "key": "PROJ-1", "done": true}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let list = client.get_board_epics(3, None, 0).await.unwrap();
+        assert!(list.epics[0].done);
+        assert_eq!(list.epics[0].title(), "");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests[0].url.query().unwrap_or("").contains("done"),
+            "{}",
+            requests[0].url
+        );
+    }
+
+    #[tokio::test]
+    async fn get_board_epics_cut_by_the_limit_says_more_match() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/3/epic"))
+            .and(wiremock::matchers::query_param("done", "true"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": false,
+                    "values": [
+                        {"id": 1, "key": "PROJ-1", "done": true},
+                        {"id": 2, "key": "PROJ-2", "done": true},
+                        {"id": 3, "key": "PROJ-3", "done": true}
+                    ]
+                })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        // A page longer than the limit is cut to it.
+        let list = client.get_board_epics(3, Some(true), 2).await.unwrap();
+        assert_eq!(list.epics.len(), 2);
+        assert_eq!((list.total, list.has_more), (2, true));
+        assert!(list.truncation_note().unwrap().contains("more match"));
+        // A page that fills the limit ends the listing before another request.
+        let list = client.get_board_epics(3, Some(true), 3).await.unwrap();
+        assert_eq!((list.total, list.has_more), (3, true));
+    }
+
+    #[tokio::test]
+    async fn get_board_epics_reports_a_missing_board() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/9/epic"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client.get_board_epics(9, None, 50).await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     #[tokio::test]
@@ -15707,17 +15922,23 @@ impl AtlassianClient {
 
     /// Fetches a board's configuration: columns, filter, estimation and rank
     /// field.
+    ///
+    /// Jira names each column's statuses by ID only, so Jira's status list
+    /// (`GET /rest/api/3/status`) is read at the same time to give each its
+    /// name and category. That lookup is best-effort: when it fails, or does
+    /// not hold a status, the status keeps its ID alone.
     pub async fn get_board_configuration(&self, board_id: u64) -> Result<AgileBoardConfig> {
         let url = format!(
             "{}/rest/agile/1.0/board/{}/configuration",
             self.instance_url, board_id
         );
-        let response = self.get_json(&url).await?;
+        let (response, statuses) = tokio::join!(self.get_json(&url), self.status_lookup());
         let raw: AgileBoardConfigResponse = Self::parse_json(
-            Self::ensure_success(response).await?,
+            Self::ensure_success(response?).await?,
             "Failed to parse board configuration response",
         )
         .await?;
+        let statuses = statuses.unwrap_or_default();
         let (columns, constraint_type) = match raw.column_config {
             Some(config) => (
                 config
@@ -15725,10 +15946,15 @@ impl AtlassianClient {
                     .into_iter()
                     .map(|column| AgileBoardColumn {
                         name: column.name,
-                        status_ids: column
+                        statuses: column
                             .statuses
                             .into_iter()
-                            .map(|status| json_id(&status.id))
+                            .map(|status| {
+                                let id = json_id(&status.id);
+                                let (name, category) =
+                                    statuses.get(&id).cloned().unwrap_or_default();
+                                AgileBoardColumnStatus { id, name, category }
+                            })
                             .collect(),
                         min: column.min,
                         max: column.max,
@@ -15758,6 +15984,103 @@ impl AtlassianClient {
                 }
             }),
             rank_field_id: raw.ranking.and_then(|r| r.rank_custom_field_id),
+        })
+    }
+
+    /// Reads Jira's status list (`GET /rest/api/3/status`, every status in
+    /// an active workflow) as a map from status ID to its name and category
+    /// key.
+    async fn status_lookup(&self) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+        let url = format!("{}/rest/api/3/status", self.instance_url);
+        let response = self.get_json(&url).await?;
+        let entries: Vec<JiraStatusEntry> = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse status list response",
+        )
+        .await?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                (
+                    json_id(&entry.id),
+                    (
+                        entry.name,
+                        entry.status_category.and_then(|category| category.key),
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    /// Lists the epics on a board with auto-pagination
+    /// (`GET /rest/agile/1.0/board/{boardId}/epic`).
+    ///
+    /// `done` keeps only the epics that are done (`Some(true)`) or not done
+    /// (`Some(false)`); `None` lists them all. `limit` 0 means no limit.
+    pub async fn get_board_epics(
+        &self,
+        board_id: u64,
+        done: Option<bool>,
+        limit: u32,
+    ) -> Result<AgileEpicList> {
+        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let mut epics = Vec::new();
+        let mut start_at: u32 = 0;
+        let mut reported = None;
+        let mut reached_limit = false;
+
+        loop {
+            let remaining = effective_limit.saturating_sub(epics.len() as u32);
+            if remaining == 0 {
+                reached_limit = true;
+                break;
+            }
+            let page_size = remaining.min(PAGE_SIZE);
+
+            let mut url = format!(
+                "{}/rest/agile/1.0/board/{}/epic?maxResults={}&startAt={}",
+                self.instance_url, board_id, page_size, start_at
+            );
+            if let Some(done) = done {
+                url.push_str(&format!("&done={done}"));
+            }
+
+            let response = self.get_json(&url).await?;
+            let resp: AgileEpicListResponse = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse board epic list response",
+            )
+            .await?;
+
+            let page_count = resp.values.len() as u32;
+            reported = resp.total.or(reported);
+            // Jira can answer with more than was asked for; keep to the limit.
+            for entry in resp.values.into_iter().take(remaining as usize) {
+                epics.push(AgileEpic {
+                    id: entry.id,
+                    key: entry.key,
+                    name: entry.name.filter(|name| !name.is_empty()),
+                    summary: entry.summary,
+                    color: entry.color.and_then(|color| color.key),
+                    done: entry.done,
+                });
+            }
+
+            if page_count > remaining {
+                reached_limit = true;
+                break;
+            }
+            if resp.is_last || page_count == 0 {
+                break;
+            }
+            start_at += page_count;
+        }
+
+        let (total, has_more) = listing_count(epics.len(), reached_limit, reported);
+        Ok(AgileEpicList {
+            epics,
+            total,
+            has_more,
         })
     }
 

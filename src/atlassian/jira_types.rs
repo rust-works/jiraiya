@@ -1035,14 +1035,88 @@ where
 pub struct AgileBoardColumn {
     /// Column name.
     pub name: String,
-    /// IDs of the statuses mapped to the column.
-    pub status_ids: Vec<String>,
+    /// The statuses mapped to the column.
+    pub statuses: Vec<AgileBoardColumnStatus>,
     /// Minimum issue count, when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<u64>,
     /// Maximum issue count, when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<u64>,
+}
+
+/// A status mapped to a board column.
+///
+/// Jira's board configuration names each status by ID only; the name and
+/// category come from Jira's status list, read alongside it, and are absent
+/// when that list could not be read or does not hold the status.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileBoardColumnStatus {
+    /// Status ID.
+    pub id: String,
+    /// Status name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Status category key: `new`, `indeterminate` or `done`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// An epic on a board, from `GET /rest/agile/1.0/board/{boardId}/epic`.
+///
+/// See [`AgileEpicList`] for the paginated wrapper.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileEpic {
+    /// Epic issue ID.
+    pub id: u64,
+    /// Epic issue key.
+    pub key: String,
+    /// Epic name. A team-managed project's epics have none; their title is
+    /// the summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Epic summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Epic colour key (e.g. `color_4`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Whether the epic is done.
+    pub done: bool,
+}
+
+impl AgileEpic {
+    /// The epic's title: its name, or its summary when it has no name.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.summary.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// Paginated wrapper around [`AgileEpic`] hits from
+/// `GET /rest/agile/1.0/board/{boardId}/epic`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgileEpicList {
+    /// Epics returned.
+    pub epics: Vec<AgileEpic>,
+    /// How many epics match: the count Jira reports, or the number returned
+    /// when Jira reports none.
+    pub total: u32,
+    /// Whether more epics match than were returned: the limit cut the list
+    /// short.
+    pub has_more: bool,
+}
+
+impl AgileEpicList {
+    /// The line a table of these epics ends with when it does not show every
+    /// match, or `None` when it does.
+    #[must_use]
+    pub fn truncation_note(&self) -> Option<String> {
+        listing_note(self.epics.len(), self.total, self.has_more, "epics")
+    }
 }
 
 /// How a board estimates issues.
@@ -2318,6 +2392,53 @@ pub(crate) struct AgileEstimationField {
 pub(crate) struct AgileRanking {
     #[serde(rename = "rankCustomFieldId", default)]
     pub(crate) rank_custom_field_id: Option<u64>,
+}
+
+/// One entry of `GET /rest/api/3/status`.
+#[derive(Deserialize)]
+pub(crate) struct JiraStatusEntry {
+    pub(crate) id: serde_json::Value,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(rename = "statusCategory", default)]
+    pub(crate) status_category: Option<JiraStatusCategoryRef>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraStatusCategoryRef {
+    #[serde(default)]
+    pub(crate) key: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileEpicListResponse {
+    #[serde(default)]
+    pub(crate) values: Vec<AgileEpicEntry>,
+    #[serde(default)]
+    pub(crate) total: Option<u32>,
+    #[serde(rename = "isLast", default)]
+    pub(crate) is_last: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileEpicEntry {
+    pub(crate) id: u64,
+    #[serde(default)]
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) color: Option<AgileEpicColor>,
+    #[serde(default)]
+    pub(crate) done: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AgileEpicColor {
+    #[serde(default)]
+    pub(crate) key: Option<String>,
 }
 
 /// The body of a 207 answer to a move or rank request.
