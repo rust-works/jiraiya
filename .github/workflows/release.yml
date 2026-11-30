@@ -13,11 +13,40 @@ name: Release
 # and no crate, and `gh run rerun --failed` resumes from it. The crate goes to
 # crates.io last, so it never names a version whose archives are missing, and
 # `check-crate` has already packaged and built it the way `cargo publish` will.
+#
+# Dry runs. A manual dispatch (`gh workflow run release.yml --ref <branch>`,
+# optionally with `-f tag=vX.Y.Z`) and a pull request that changes this
+# workflow or the scripts it runs both run `check-version`, the build legs and
+# `check-crate`, and nothing else: `publish-release` and `publish-crates` each
+# carry the same `if:`, which is true only for a pushed `v*` tag. There is no
+# "publish" switch on the dispatch on purpose; publishing means pushing a tag.
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Tag to check against Cargo.toml, e.g. v0.2.0. Empty derives it from
+          Cargo.toml. A dispatch never publishes.
+        required: false
+        default: ''
+        type: string
+  # `pull_request`, never `pull_request_target`: a fork's pull request gets a
+  # read-only token and no secrets.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/check_release_tag.py'
+      - 'scripts/check_glibc_floor.py'
+
+# A newer dry run of the same branch or pull request replaces an older one. A
+# tag run is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # Read-only by default; only `publish-release` writes (it creates the release).
 permissions:
@@ -40,9 +69,20 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     # A tag that is not `v` + the Cargo.toml version would label the archives
-    # with one version and publish the crate as another.
+    # with one version and publish the crate as another. A pushed tag is always
+    # checked; a dry run checks the `tag` input if given, else derives the tag.
+    # The input reaches the shell through the environment, never `${{ }}`.
     - name: Check the tag against Cargo.toml
-      run: python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
+      run: |
+        if [ "$GITHUB_EVENT_NAME" = push ]; then
+          python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+        elif [ -n "$INPUT_TAG" ]; then
+          python3 scripts/check_release_tag.py "$INPUT_TAG"
+        else
+          python3 scripts/check_release_tag.py --derive
+        fi
 
   # `cargo publish --dry-run` packages the crate and builds the package, as the
   # real publish will, so a lockfile or packaging failure stops the run before
@@ -147,9 +187,14 @@ jobs:
         path: archive/${{ matrix.archive-name }}
         if-no-files-found: error
 
+  # The publish guard: only a pushed `v*` tag publishes. A dry run (dispatch or
+  # pull request) skips this job and `publish-crates`, which repeats the guard
+  # rather than rely on this job being skipped. With no status function in it,
+  # the `if:` also requires everything in `needs` to have succeeded.
   publish-release:
     name: Publish GitHub Release
     needs: [build-release, check-crate]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -216,6 +261,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     needs: publish-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable

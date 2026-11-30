@@ -90,19 +90,48 @@ class CheckReleaseTagTests(unittest.TestCase):
         self.assertEqual(crt.crate_version(path), "0.2.0")
         self.assertEqual(self.run_main("v0.2.0", "--manifest", str(path))[0], 0)
 
+    def test_derive_prints_the_tag_the_manifest_calls_for(self) -> None:
+        path = self.manifest('[package]\nversion = "0.3.0-rc.1"\n')
+        status, out = self.run_main("--derive", "--manifest", str(path))
+        self.assertEqual(status, 0)
+        self.assertIn("v0.3.0-rc.1", out)
+
+    def test_derive_still_needs_a_version(self) -> None:
+        path = self.manifest('[package]\nname = "x"\n')
+        status, out = self.run_main("--derive", "--manifest", str(path))
+        self.assertEqual(status, 2)
+        self.assertIn("::error::", out)
+
+    def test_exactly_one_of_a_tag_and_derive_is_required(self) -> None:
+        # A dropped argument must not turn the check into a pass.
+        path = self.manifest('[package]\nversion = "0.1.0"\n')
+        for argv in (["--manifest", str(path)], ["v0.1.0", "--derive", "--manifest", str(path)]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_main(*argv)
+                self.assertEqual(raised.exception.code, 2)
+
     def test_the_repository_manifest_has_a_version(self) -> None:
         version = crt.crate_version(crt.DEFAULT_MANIFEST)
         self.assertRegex(version, r"^\d+\.\d+\.\d+")
         self.assertEqual(self.run_main(crt.expected_tag(version))[0], 0)
 
 
+# The only condition under which release.yml may publish: a pushed `v*` tag.
+PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+PUBLISH_JOBS = ("publish-release", "publish-crates")
+
+
 class ReleaseWorkflowTests(unittest.TestCase):
-    """The ordering and safety properties of release.yml that issue 158 fixed."""
+    """The ordering and safety properties of release.yml (issues 158 and 213)."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         cls.jobs = cls.split_jobs(cls.text)
+        cls.on = cls.text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        # The workflow without its comment lines, which name what the code must not do.
+        cls.code = "\n".join(line for line in cls.text.splitlines() if not line.lstrip().startswith("#"))
 
     @staticmethod
     def split_jobs(text: str) -> dict[str, str]:
@@ -131,8 +160,64 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.needs("publish-release"), "[build-release, check-crate]")
         self.assertEqual(self.needs("publish-crates"), "publish-release")
 
+    def job_if(self, job: str) -> str | None:
+        match = re.search(r"^    if:\s*(.+)$", self.jobs[job], re.MULTILINE)
+        return match.group(1).strip() if match else None
+
     def test_the_tag_is_checked_before_building(self) -> None:
         self.assertIn("scripts/check_release_tag.py", self.jobs["check-version"])
+
+    def test_the_triggers_are_a_tag_push_and_the_two_dry_runs(self) -> None:
+        triggers = re.findall(r"(?m)^  ([a-z_]+):", self.on)
+        self.assertEqual(triggers, ["push", "workflow_dispatch", "pull_request"])
+        # A push publishes only from a tag; a branch push would bypass nothing,
+        # but it is not a release either.
+        self.assertRegex(self.on, r"(?m)^  push:\n    tags:\n      - 'v\*'\n  workflow_dispatch:")
+        # `pull_request_target` would hand a fork's pull request the secrets.
+        self.assertNotIn("pull_request_target", self.code)
+        paths = re.findall(r"(?m)^      - '([^']+)'$", self.on.split("  pull_request:", 1)[1])
+        self.assertEqual(
+            paths,
+            [".github/workflows/release.yml", "scripts/check_release_tag.py", "scripts/check_glibc_floor.py"],
+        )
+
+    def test_only_a_pushed_v_tag_publishes(self) -> None:
+        for job in PUBLISH_JOBS:
+            with self.subTest(job=job):
+                self.assertEqual(self.job_if(job), PUBLISH_GUARD)
+
+    def test_a_dry_run_runs_every_check_and_build(self) -> None:
+        # No job-level condition on the jobs a dry run is for, so a dispatch or
+        # pull request runs them exactly as a tag push does.
+        self.assertEqual(set(self.jobs), {"check-version", "check-crate", "build-release", *PUBLISH_JOBS})
+        for job in ("check-version", "check-crate", "build-release"):
+            with self.subTest(job=job):
+                self.assertIsNone(self.job_if(job))
+
+    def test_secrets_are_used_only_by_the_guarded_jobs(self) -> None:
+        self.assertEqual(self.code.count("secrets."), 2)
+        self.assertIn("secrets.GITHUB_TOKEN", self.jobs["publish-release"])
+        self.assertIn("secrets.CARGO_REGISTRY_TOKEN", self.jobs["publish-crates"])
+
+    def test_a_dispatch_never_offers_a_publish_switch(self) -> None:
+        dispatch = self.on.split("  workflow_dispatch:", 1)[1].split("\n  pull_request:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^      ([a-z_]+):", dispatch), ["tag"])
+        self.assertNotIn("dry_run", self.code)
+
+    def test_the_tag_input_reaches_the_shell_only_through_the_environment(self) -> None:
+        # `${{ inputs.tag }}` inside `run:` would be a script injection.
+        uses = re.findall(r"(?m)^(.*)\$\{\{\s*(?:inputs|github\.event\.inputs)\.tag\s*\}\}", self.text)
+        self.assertEqual([line.strip() for line in uses], ["INPUT_TAG:"])
+
+    def test_the_pushed_tag_is_checked_and_a_dry_run_derives_or_checks_its_input(self) -> None:
+        check = self.jobs["check-version"]
+        self.assertIn('if [ "$GITHUB_EVENT_NAME" = push ]; then\n'
+                      '          python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"\n', check)
+        self.assertIn('python3 scripts/check_release_tag.py "$INPUT_TAG"', check)
+        self.assertIn("python3 scripts/check_release_tag.py --derive", check)
+
+    def test_a_tag_run_is_never_cancelled(self) -> None:
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", self.text)
 
     def test_only_publish_release_can_write(self) -> None:
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
