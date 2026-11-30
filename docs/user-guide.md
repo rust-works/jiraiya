@@ -1389,8 +1389,9 @@ title another current folder of the space has. Confluence compares folder
 titles ignoring case and surrounding space, and so does jiraiya. A page's title
 does not count, nor does a trashed folder's. `create` checks the space and the
 parent as a page create does, and `--dry-run` makes the same checks and shows
-the request. The title check searches with CQL, whose index can lag a folder
-made a moment ago; Confluence then refuses the create itself.
+the request. The title check searches with CQL, whose index misses a folder
+created or restored in the last half-minute or so; Confluence then refuses the
+create itself.
 
 `get` shows the folder's title, status, space, parent, ancestors (from the top
 of the space down) and web link. A trashed folder has no parent or ancestors.
@@ -1413,7 +1414,9 @@ it was:
 
 A folder that is not in the trash is refused. So is one whose title another
 current folder of the space has taken since: Confluence would restore it
-regardless and leave two folders with one title, which its create refuses.
+regardless and leave two folders with one title, which its create refuses. The
+check uses the same search as `create`, so it cannot see a folder created or
+restored in the last half-minute or so.
 
 ### Version history and comparison
 
