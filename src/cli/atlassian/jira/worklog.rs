@@ -156,7 +156,9 @@ pub struct AddCommand {
     #[arg(long)]
     pub time_spent: String,
 
-    /// When the work was started (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000").
+    /// When the work was started, in the one form Jira accepts:
+    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000").
+    /// Jira rejects a bare date or a time without milliseconds and offset.
     #[arg(long)]
     pub started: Option<String>,
 
@@ -328,7 +330,9 @@ pub struct EditCommand {
     #[arg(long)]
     pub time_spent: Option<String>,
 
-    /// New start time (ISO 8601, e.g., "2026-04-16T09:00:00.000+0000").
+    /// New start time, in the one form Jira accepts:
+    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g., "2026-04-16T09:00:00.000+0000").
+    /// Jira rejects a bare date or a time without milliseconds and offset.
     #[arg(long)]
     pub started: Option<String>,
 

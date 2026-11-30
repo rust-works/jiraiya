@@ -13392,10 +13392,12 @@ impl AtlassianClient {
         })
     }
 
-    /// Searches JIRA users by display name or email substring.
+    /// Searches JIRA users by display name or email.
     ///
-    /// `query` is matched against `displayName` and `emailAddress` server-
-    /// side; matching is substring and case-insensitive. `limit` of `0`
+    /// `query` is matched server-side and case-insensitively: against the
+    /// start of each word of `displayName` (`al` finds "Alice Smith", `lic`
+    /// does not) and against `emailAddress`. It is not a substring match on
+    /// the display name. `limit` of `0`
     /// returns every match (paginating internally), otherwise the result
     /// is truncated. Inactive users and app/customer account types are
     /// included — callers that need only assignable atlassian-account

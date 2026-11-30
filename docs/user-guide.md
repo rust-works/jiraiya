@@ -783,6 +783,11 @@ For watchers, `--user` takes an account ID, not a name or email address:
 as such. Adding a user who already watches the issue, or removing one who does
 not, changes nothing and says so.
 
+`--started` takes the one form Jira accepts,
+`yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (as in the example above); Jira rejects other
+ISO 8601 forms, such as a bare date or a time without milliseconds and offset,
+with `Invalid date format`.
+
 `worklog edit` changes only the values you give. `--comment` takes JFM
 Markdown, as `comment add` does, and `worklog list` shows each comment in the
 same form, so a listed comment can be passed back to `worklog edit --comment`
@@ -845,6 +850,10 @@ each saved, with the attachment ID in the file name.
 jiraiya jira user search --query "alice"                # display name or email
 jiraiya jira user get --account-id ACCOUNT_ID           # repeat for several
 ```
+
+Jira matches the query against the start of each word of a display name
+(`al` finds "Alice Smith", `lic` does not) and against email addresses; it is
+not a substring search on the name.
 
 ### History and development information
 

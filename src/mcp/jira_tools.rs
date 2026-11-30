@@ -1452,7 +1452,9 @@ pub struct WorklogAddParams {
     pub key: String,
     /// Time spent (e.g., `1h 30m`, `2d`).
     pub time_spent: String,
-    /// ISO 8601 timestamp when the work started.
+    /// When the work started, in the one form Jira accepts:
+    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. `2026-04-16T09:00:00.000+0000`).
+    /// Jira rejects a bare date or a time without milliseconds and offset.
     #[serde(default)]
     pub started: Option<String>,
     /// Optional comment in JFM markdown, the form `jira_worklog_list` returns.
@@ -1572,7 +1574,9 @@ pub struct WorklogUpdateParams {
     /// New time spent (e.g., `1h 30m`, `2d`). Omit to leave unchanged.
     #[serde(default)]
     pub time_spent: Option<String>,
-    /// New ISO 8601 start timestamp. Omit to leave unchanged.
+    /// New start time, in the one form Jira accepts:
+    /// `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. `2026-04-16T09:00:00.000+0000`).
+    /// Omit to leave unchanged.
     #[serde(default)]
     pub started: Option<String>,
     /// New comment in JFM markdown, the form `jira_worklog_list` returns. Omit to
@@ -3397,7 +3401,10 @@ impl JiraiyaServer {
     /// Tool: log time on an issue.
     #[tool(
         description = "Log time on a JIRA issue. `time_spent` accepts JIRA's duration format \
-                       (e.g., `1h 30m`, `2d`). The optional `comment` is JFM markdown, the form \
+                       (e.g., `1h 30m`, `2d`). The optional `started` takes the one form Jira \
+                       accepts, `yyyy-MM-ddTHH:mm:ss.SSS±hhmm` (e.g. \
+                       `2026-04-16T09:00:00.000+0000`). The optional `comment` is JFM \
+                       markdown, the form \
                        `jira_worklog_list` returns. By default Jira reduces the remaining \
                        estimate by the time logged; `adjust_estimate` changes that (`leave`, \
                        `new` with `new_estimate`, `manual` with `reduce_by`). \
@@ -3439,8 +3446,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
-                       e.g. `1h 30m`), `started` (ISO 8601), `comment` (JFM markdown, the form \
-                       `jira_worklog_list` returns; an empty string clears it), `visibility` \
+                       e.g. `1h 30m`), `started` (`yyyy-MM-ddTHH:mm:ss.SSS±hhmm`), `comment` \
+                       (JFM markdown, the form `jira_worklog_list` returns; an empty string \
+                       clears it), `visibility` \
                        ({type: role|group, value: NAME} or {type: group, identifier: \
                        GROUP_ID}), `clear_visibility: true` (removes the restriction), or \
                        `adjust_estimate: new` with `new_estimate`; omitted \
@@ -3836,8 +3844,8 @@ impl JiraiyaServer {
     /// Tool: get the change history for an issue.
     #[tool(
         description = "Get the change history for a JIRA issue. Returns YAML with one entry \
-                       per change (author, timestamp, items). The author is an Atlassian \
-                       account ID — resolve it to a display name with `jira_user_get`. \
+                       per change (author, timestamp, items). The author is a display \
+                       name, not an account ID. \
                        Reads one issue per call: call it once per issue for several. \
                        Mirrors `jiraiya jira changelog`.",
         annotations(

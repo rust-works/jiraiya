@@ -100,7 +100,7 @@ pub enum JiraSubcommands {
     /// credentials, an unreachable site, a server error) stops at that key.
     /// Repeated keys are read once.
     Changelog(changelog::ChangelogCommand),
-    /// Downloads JIRA issue attachments.
+    /// Lists, uploads, downloads and deletes JIRA issue attachments.
     Attachment(attachment::AttachmentCommand),
     /// Manages watchers on a JIRA issue.
     Watcher(watcher::WatcherCommand),
