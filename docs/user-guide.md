@@ -687,7 +687,7 @@ Server or Data Center personal access token they read the agile 1.0 listings,
 as only those exist there. The Cloud listings come from Jira's search index, so
 a change made a moment ago can take a few seconds to show.
 
-`board config` names each column's statuses, as `To Do (10010)`, from Jira's
+`board config` names each column's statuses, as `To Do (10000)`, from Jira's
 status list; JSON and YAML give each as `{id, name, category}`, where `category`
 is Jira's status category key: `new`, `indeterminate`, `done` or `undefined`. A
 status the list does not hold, or every status if the list cannot be read (a
