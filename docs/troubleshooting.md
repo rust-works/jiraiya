@@ -148,9 +148,12 @@ The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-docum
 A request is retried up to three times when it is answered:
 
 - `429 Too Many Requests`, whatever the method;
-- `502`, `503` or `504` with a `Retry-After` header, for a GET, PUT or DELETE
-  (a request that can safely be sent twice). A POST, or a `5xx` without
-  `Retry-After`, is not retried.
+- `503 Service Unavailable` with a `Retry-After` header, for a GET, PUT or
+  DELETE (a request that can safely be sent twice);
+- `502 Bad Gateway` or `504 Gateway Timeout` with a `Retry-After` header, for
+  a GET only: behind a gateway, a write may have been applied already.
+
+A POST answered `5xx`, or a `5xx` without `Retry-After`, is not retried.
 
 Before each retry jiraiya prints the reason and the wait, such as
 `Rate limited (429). Retrying in 2.6s (attempt 1)...`. It waits as long as
@@ -159,8 +162,9 @@ Before each retry jiraiya prints the reason and the wait, such as
 parallel requests do not retry together.
 
 A wait is never longer than `JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS` (60 seconds by
-default). When the server asks for longer, the request fails at once instead of
-hanging:
+default); a wait for `X-RateLimit-Reset`, which depends on the local clock, is
+cut to it. When `Retry-After` asks for longer, the request is not retried: a
+`5xx` is reported as it came, and a `429` fails at once instead of hanging:
 
 ```text
 Error: HTTP 429: the server asked to wait 3600s before retrying, longer than the 60s limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS
@@ -168,7 +172,8 @@ Error: HTTP 429: the server asked to wait 3600s before retrying, longer than the
 
 If `auth status` reports `HTTP 503: Jira is temporarily unavailable`, the site
 is down for now; try again later. If it says the site was not found or is not
-available, check the instance URL.
+available, check the instance URL; Atlassian serves the same page during some
+outages.
 
 If requests time out on a slow connection, raise
 `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` or

@@ -1,11 +1,11 @@
 //! Shared HTTP helpers for the REST clients.
 //!
 //! [`send_with_retry`] is the driver behind the Atlassian client; it retries a
-//! 429, and a 502, 503 or 504 carrying `Retry-After` for an idempotent method.
+//! 429, and a 503 (or, for a read, a 502 or 504) carrying `Retry-After`.
 //! It rebuilds the request per attempt, logs every attempt, and on a
 //! retryable response waits per `Retry-After`, then
 //! `X-RateLimit-Reset`, then jittered exponential backoff, never longer than
-//! [`max_retry_wait`]: a server asking for more is not waited for.
+//! [`max_retry_wait`]: a `Retry-After` asking for more is not waited for.
 //! Consolidating the previously per-verb loops also unified the
 //! `X-RateLimit-Reset` awareness (#1152).
 
@@ -90,11 +90,12 @@ pub(crate) fn duration_from_secs(raw: Option<String>, default: Duration) -> Dura
 /// missing, non-numeric, or non-positive value falls back to the default.
 pub(crate) const MAX_RETRY_WAIT_ENV_VAR: &str = "JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS";
 
-/// The longest a request waits before one retry. A server that asks for
-/// longer (in `Retry-After` or `X-RateLimit-Reset`) is not waited for: the
-/// request fails with [`RetryError::WaitTooLong`] instead, so an interactive
-/// command or an MCP tool call does not hang. Atlassian's sample client caps
-/// its waits at 30 s.
+/// The longest a request waits before one retry. A server whose
+/// `Retry-After` asks for longer is not waited for, so an interactive command
+/// or an MCP tool call does not hang: a 429 fails with
+/// [`RetryError::WaitTooLong`], and a 5xx is returned as it came. A wait for
+/// `X-RateLimit-Reset`, or a backoff, is cut to this limit. Atlassian's
+/// sample client caps its waits at 30 s.
 pub(crate) const DEFAULT_MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// Resolves the retry-wait limit, honouring [`MAX_RETRY_WAIT_ENV_VAR`]. See
@@ -137,8 +138,7 @@ impl From<reqwest::Error> for RetryError {
     }
 }
 
-/// A retryable response whose server asked for a longer wait than
-/// [`max_retry_wait`] allows.
+/// A 429 whose server asked for a longer wait than [`max_retry_wait`] allows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "HTTP {status}: the server asked to wait {}s before retrying, longer than the {}s limit. \
@@ -157,8 +157,8 @@ pub(crate) struct WaitTooLong {
 
 /// Drives an Atlassian request through the shared retry loop.
 ///
-/// Retries what [`is_transient`] recognises: a 429, and a 502, 503 or 504
-/// carrying `Retry-After` for an idempotent method.
+/// Retries what [`is_transient`] recognises: a 429, and a 503 (or, for a
+/// read, a 502 or 504) carrying `Retry-After`.
 pub(crate) async fn send_with_retry<B, L>(build: B, log: L) -> Result<Response, RetryError>
 where
     B: Fn() -> reqwest::RequestBuilder + Send + Sync,
@@ -191,29 +191,23 @@ where
     retry_loop(build, log, is_transient).await
 }
 
-/// Whether Atlassian's answer is worth retrying: a 429 for any method (the
-/// request was not processed), or a 502, 503 or 504 that says when to retry
-/// (`Retry-After` in seconds) for an idempotent method, which can be repeated
-/// safely whether or not the first attempt took effect.
+/// Whether Atlassian's answer is worth retrying, when it says when to retry
+/// (`Retry-After` in seconds) for a 5xx:
+///
+/// - a 429, for any method: the request was not processed;
+/// - a 503 for an idempotent method, which can be repeated safely;
+/// - a 502 or 504 only for a safe (read-only) method: a gateway reports these
+///   when it lost touch with a server that may already have applied a PUT or
+///   DELETE, and repeating one would then fail on its own effect (a
+///   Confluence version conflict, a deleted page not found).
 fn is_transient(method: &Method, status: u16, headers: &HeaderMap, _body: &[u8]) -> bool {
+    let says_when = || retry_after(headers).is_some();
     match status {
         429 => true,
-        502..=504 => is_idempotent(method) && retry_after(headers).is_some(),
+        503 => method.is_idempotent() && says_when(),
+        502 | 504 => method.is_safe() && says_when(),
         _ => false,
     }
-}
-
-/// RFC 9110's idempotent methods.
-fn is_idempotent(method: &Method) -> bool {
-    [
-        Method::GET,
-        Method::HEAD,
-        Method::PUT,
-        Method::DELETE,
-        Method::OPTIONS,
-        Method::TRACE,
-    ]
-    .contains(method)
 }
 
 /// The loop behind [`send_with_retry`] and [`send_with_retry_rebuilt`], and
@@ -227,7 +221,8 @@ fn is_idempotent(method: &Method) -> bool {
 /// response, the body is buffered once (every caller reads a non-2xx body
 /// downstream anyway) and passed to `is_retryable` with the method, status
 /// and headers; a `true` verdict below the retry ceiling waits per
-/// [`retry_wait`] and retries, or fails with [`RetryError::WaitTooLong`].
+/// [`retry_wait`] and retries, unless the server asks for too long a wait
+/// (then a 429 fails with [`RetryError::WaitTooLong`]).
 /// Otherwise the response is reconstructed from its captured status,
 /// version, headers, URL, and buffered body and returned — callers see an
 /// ordinary [`Response`] whose body reads exactly as it would have
@@ -273,18 +268,21 @@ where
             );
             match wait {
                 Ok(delay) => {
-                    eprintln!("{}", retry_notice(status.as_u16(), delay, attempt));
+                    eprintln!("{}", retry_notice(status, delay, attempt));
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }
-                Err((requested, limit)) => {
+                // A rate limit is reported with the wait it asks for. A 5xx is
+                // returned as it came, for the caller's own diagnosis.
+                Err((requested, limit)) if status.as_u16() == 429 => {
                     return Err(RetryError::WaitTooLong(WaitTooLong {
                         status: status.as_u16(),
                         requested,
                         limit,
                     }));
                 }
+                Err(_) => {}
             }
         }
 
@@ -309,15 +307,17 @@ where
     }
 }
 
-/// How long to wait before retry `attempt` (0-based), or, when the server
+/// How long to wait before retry `attempt` (0-based), or, when `Retry-After`
 /// asks for longer than `limit`, `Err((requested, limit))`.
 ///
 /// Consults, in order: `Retry-After` (seconds), then `X-RateLimit-Reset` (an
 /// RFC 3339 timestamp, waited for until `now` reaches it), then exponential
 /// backoff (`DEFAULT_RETRY_DELAY_SECS ^ (attempt + 1)` seconds times
-/// `jitter`, at most `limit`). A wait the server asked for is used as given;
-/// only the computed backoff is jittered. Pure, so the clock and the random
-/// factor are the caller's.
+/// `jitter`). A wait the server asked for is used as given; only the computed
+/// backoff is jittered. Only `Retry-After` can exceed `limit`: the time to
+/// `X-RateLimit-Reset` depends on the local clock, which may be wrong, and
+/// the backoff is ours, so both are cut to `limit` instead. Pure, so the
+/// clock and the random factor are the caller's.
 fn retry_wait(
     headers: &HeaderMap,
     attempt: u32,
@@ -325,12 +325,15 @@ fn retry_wait(
     jitter: f64,
     limit: Duration,
 ) -> Result<Duration, (Duration, Duration)> {
-    if let Some(requested) = retry_after(headers).or_else(|| rate_limit_reset(headers, now)) {
+    if let Some(requested) = retry_after(headers) {
         return if requested > limit {
             Err((requested, limit))
         } else {
             Ok(requested)
         };
+    }
+    if let Some(until_reset) = rate_limit_reset(headers, now) {
+        return Ok(until_reset.min(limit));
     }
     let backoff = DEFAULT_RETRY_DELAY_SECS.saturating_pow(attempt + 1) as f64 * jitter;
     Ok(Duration::try_from_secs_f64(backoff).map_or(limit, |delay| delay.min(limit)))
@@ -359,13 +362,13 @@ fn rate_limit_reset(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duratio
 
 /// The stderr notice printed before waiting to retry. `attempt` is the
 /// 0-based retry count the loop keeps; the notice shows it 1-based.
-fn retry_notice(status: u16, delay: Duration, attempt: u32) -> String {
+fn retry_notice(status: reqwest::StatusCode, delay: Duration, attempt: u32) -> String {
     let attempt_number = attempt + 1;
-    let reason = if status == 429 {
-        "Rate limited"
-    } else {
-        "Service unavailable"
+    let reason = match status.as_u16() {
+        429 => "Rate limited",
+        _ => status.canonical_reason().unwrap_or("Server error"),
     };
+    let status = status.as_u16();
     // Tenths of a second: a jittered backoff is rarely a whole number.
     let tenths = (delay.as_millis() + 50) / 100;
     let seconds = if tenths.is_multiple_of(10) {
@@ -542,11 +545,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_503_is_not_retried_for_a_post_or_without_retry_after() {
+    async fn a_read_is_retried_on_a_gateway_error_with_retry_after() {
+        for status in [502, 504] {
+            let server = once_then_ok(
+                "GET",
+                ResponseTemplate::new(status).append_header("Retry-After", "0"),
+            )
+            .await;
+            let client = reqwest::Client::new();
+            let url = format!("{}/x", server.uri());
+            let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "{status}");
+            assert_eq!(requests(&server).await, 2, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_5xx_is_not_retried_for_a_post_a_gateway_error_on_a_write_or_without_retry_after() {
         for (verb, response) in [
             (
                 "POST",
                 ResponseTemplate::new(503).append_header("Retry-After", "0"),
+            ),
+            (
+                "PUT",
+                ResponseTemplate::new(504).append_header("Retry-After", "0"),
+            ),
+            (
+                "DELETE",
+                ResponseTemplate::new(502).append_header("Retry-After", "0"),
             ),
             ("GET", ResponseTemplate::new(503)),
             (
@@ -566,11 +595,15 @@ mod tests {
         }
     }
 
+    /// The limit can be overridden in `settings.json`, so the test asks for
+    /// one second more than whatever it is.
     #[tokio::test(start_paused = true)]
-    async fn a_wait_longer_than_the_limit_fails_at_once() {
+    async fn a_rate_limit_asking_for_longer_than_the_limit_fails_at_once() {
+        let limit = max_retry_wait();
+        let asked = limit.as_secs() + 1;
         let server = once_then_ok(
             "GET",
-            ResponseTemplate::new(429).append_header("Retry-After", "86400"),
+            ResponseTemplate::new(429).append_header("Retry-After", asked.to_string()),
         )
         .await;
         let client = reqwest::Client::new();
@@ -585,15 +618,47 @@ mod tests {
             wait,
             WaitTooLong {
                 status: 429,
-                requested: Duration::from_hours(24),
-                limit: DEFAULT_MAX_RETRY_WAIT,
+                requested: Duration::from_secs(asked),
+                limit,
             }
         );
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    #[test]
+    fn wait_too_long_names_the_status_the_wait_and_the_limit() {
+        let wait = WaitTooLong {
+            status: 429,
+            requested: Duration::from_hours(24),
+            limit: DEFAULT_MAX_RETRY_WAIT,
+        };
         assert_eq!(
             wait.to_string(),
             "HTTP 429: the server asked to wait 86400s before retrying, longer than the 60s \
              limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS"
         );
+    }
+
+    /// A 5xx asking for too long a wait is returned as it came, so the
+    /// caller's diagnosis of the response (such as a site that is not there)
+    /// still applies.
+    #[tokio::test(start_paused = true)]
+    async fn an_unavailable_server_asking_for_longer_than_the_limit_is_returned() {
+        let asked = max_retry_wait().as_secs() + 1;
+        let server = once_then_ok(
+            "GET",
+            ResponseTemplate::new(503)
+                .append_header("Retry-After", asked.to_string())
+                .set_body_string("Site temporarily unavailable"),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let resp = send_with_retry(|| client.get(&url), |_s, _r| {})
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(resp.text().await.unwrap(), "Site temporarily unavailable");
         assert_eq!(requests(&server).await, 1);
     }
 
@@ -736,19 +801,32 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_error_is_transient_only_with_retry_after_for_an_idempotent_method() {
+    fn a_5xx_is_transient_only_with_retry_after_and_a_method_safe_to_repeat() {
         let after = headers(&[("Retry-After", "5")]);
-        for status in [502, 503, 504] {
-            for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+        let none = HeaderMap::new();
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+            assert!(is_transient(&method, 503, &after, b""), "{method}");
+            assert!(!is_transient(&method, 503, &none, b""), "{method}");
+        }
+        for status in [502, 504] {
+            for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
                 assert!(
                     is_transient(&method, status, &after, b""),
                     "{method} {status}"
                 );
                 assert!(
-                    !is_transient(&method, status, &HeaderMap::new(), b""),
+                    !is_transient(&method, status, &none, b""),
                     "{method} {status}"
                 );
             }
+            for method in [Method::PUT, Method::DELETE] {
+                assert!(
+                    !is_transient(&method, status, &after, b""),
+                    "{method} {status}"
+                );
+            }
+        }
+        for status in [502, 503, 504] {
             assert!(
                 !is_transient(&Method::POST, status, &after, b""),
                 "{status}"
@@ -797,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn x_ratelimit_reset_is_a_timestamp_waited_for_up_to_the_limit() {
+    fn x_ratelimit_reset_is_a_timestamp_waited_for_and_cut_to_the_limit() {
         let wait = |value: &str| {
             retry_wait(
                 &headers(&[("X-RateLimit-Reset", value)]),
@@ -812,10 +890,8 @@ mod tests {
             wait("2025-10-08T15:00:00.250+00:00"),
             Ok(Duration::from_millis(30_250))
         );
-        assert_eq!(
-            wait("2025-10-08T15:05:00Z"),
-            Err((Duration::from_secs(330), LIMIT))
-        );
+        // Measured on the local clock, which may be wrong: cut, not refused.
+        assert_eq!(wait("2025-10-08T15:05:00Z"), Ok(LIMIT));
     }
 
     #[test]
@@ -873,17 +949,18 @@ mod tests {
 
     #[test]
     fn retry_notice_names_the_reason_the_delay_and_the_attempt_counted_from_one() {
+        let status = |code| reqwest::StatusCode::from_u16(code).unwrap();
         assert_eq!(
-            retry_notice(429, Duration::from_secs(4), 1),
+            retry_notice(status(429), Duration::from_secs(4), 1),
             "Rate limited (429). Retrying in 4s (attempt 2)..."
         );
         assert_eq!(
-            retry_notice(503, Duration::from_millis(2_640), 0),
-            "Service unavailable (503). Retrying in 2.6s (attempt 1)..."
+            retry_notice(status(503), Duration::from_millis(2_640), 0),
+            "Service Unavailable (503). Retrying in 2.6s (attempt 1)..."
         );
         assert_eq!(
-            retry_notice(429, Duration::from_millis(9_970), 2),
-            "Rate limited (429). Retrying in 10s (attempt 3)..."
+            retry_notice(status(504), Duration::from_millis(9_970), 2),
+            "Gateway Timeout (504). Retrying in 10s (attempt 3)..."
         );
     }
 }
