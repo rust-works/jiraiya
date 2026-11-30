@@ -555,6 +555,20 @@ ADF v1.
 | `breakout`        | Trailing block attr: `{breakout=wide breakoutWidth=N}`  |
 | `border`          | On media/table cells: `border-color=#hex border-size=N` |
 
+> **Colours.** A `color` or `bg` is `#rrggbb`, six hex digits
+> (`^#[0-9a-fA-F]{6}$`, the pinned schema's pattern). The converter writes it
+> in lowercase, as Confluence stores it, and writes `#rgb` out as `#rrggbb`.
+> Any other form, such as `red`, `#ff000080` or `rgb(255, 0, 0)`, is refused
+> before any request, in JFM and in ADF input: Confluence drops the mark for
+> most of them, saying the write succeeded, or stores a colour it read itself,
+> and Jira refuses all of them with an opaque 400. Both only ever store
+> `#rrggbb`, so a colour read back from either always writes back.
+>
+> **One mark of each type.** A text run, inline node or block carries at most
+> one mark of each type, except `annotation` (inline comments overlap). Given
+> two, Confluence keeps the last and Jira the first, and two `alignment` marks
+> make Confluence answer 500, so `:span[x]{sub sup}` is refused.
+
 > **Inline `code` in headings.** Heading text takes the same marks as
 > paragraph text, `code` included: `` ### `GET /api/services/example` `` is a
 > heading whose text `GET /api/services/example` carries the `code` mark, and
@@ -982,6 +996,18 @@ URL in text becomes a smart link (see [Smart Link Cards](#smart-link-cards)),
 so a control character inside one is refused as the smart link's `url`. Jira stores all of these as
 written, in text and in attributes, so a Jira write is not checked.
 
+### Dates on Confluence
+
+Confluence reads a date's `timestamp` as a whole number of milliseconds, an
+optional sign and digits that fit in 64 bits, and answers anything else, such
+as `2026-01-15`, `1.5` or a leading space, with an HTTP 400
+(`java.lang.NumberFormatException`). A Confluence page write, create or comment
+(CLI and MCP, dry runs included) refuses such a date before any request,
+naming each timestamp. Jira stores any non-empty string there, so a Jira write
+is not checked, and a Jira date that holds one still writes back. An empty
+`timestamp` is refused for both: Confluence drops the date and Jira answers
+400.
+
 ### Nesting depth limit
 
 JFM → ADF conversion caps nesting at **64 levels** (issue #1130):
@@ -1050,6 +1076,16 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   right after a word reads back: `Hello:smile:{shortName=":smile:"}`
 - The content of `:span` is markdown, and may hold several runs:
   `:span[red and **bold**]{color=#ff0000}`
+- `:date[YYYY-MM-DD]` is midnight UTC on that date, and `:date[DIGITS]` is that
+  many milliseconds since 1970. Without a `timestamp`, any other content is a
+  conversion error. The renderer always writes the stored `timestamp`, which
+  is kept as written
+- A mention's `id` must not be empty: Confluence stores a mention with an
+  empty `id` as `Unlicensed user` and Jira as `unknown`
+- An image (`media`) of type `file` or `link`, and inline media of any type but
+  `external`, needs an `id`, which must not be empty, and a `collection`, which
+  may be (Jira's is). Without them Confluence stores the media as
+  `UNKNOWN_MEDIA_ID` and Jira refuses the write
 - A card URL that the brackets cannot hold, one with an unmatched bracket, a
   backslash or a backtick, goes in an attribute: `:card[]{url="..."}`
 
@@ -1136,7 +1172,7 @@ Attributes follow Pandoc-style `{key=value flag}` syntax:
 
 ```
 {type=info}                          # simple key-value
-{color="bright red"}                 # quoted value with spaces
+{title="Release notes"}              # quoted value with spaces
 {bg=#DEEBFF numbered}               # mixed key-value and flag
 {title="What does \"done\" mean?"}   # quotes inside a quoted value
 {params='{"jql":"project=PROJ"}'}   # single-quoted JSON value
@@ -1234,7 +1270,7 @@ Inline content within paragraphs is parsed for:
 - Bold, italic, code, strikethrough
 - Links and bare URLs
 - Inline directives (status, date, mention, emoji)
-- Bracketed spans with attributes (`[text]{color=red}`, `[text]{annotation-id=...}`)
+- Bracketed spans with attributes (`[text]{underline}`, `[text]{annotation-id=...}`)
 
 ### ADF to Markdown
 
@@ -1248,20 +1284,35 @@ Block-level attributes can follow a block on a separate line:
 
 ```markdown
 # Section Title
-{align=center breakout=wide}
+{align=center}
 ```
 
 Supported attributes: `align`, `indent`, `breakout` (with `breakoutWidth`),
 `fontSize`, `localId`, `order` (on `orderedList`), `wrap`, `hideLineNumbers`
 and `uniqueId` (on a code block), and `list` (on any list).
 
-An indented line holding marks, directly under a list item's text, applies to
-the item's first paragraph:
+`align`, `indent`, `breakout` and `fontSize` are marks, and a block takes only
+the marks Confluence and Jira keep on it where it stands. Any other is refused
+before any request, in JFM and in ADF input: Confluence drops it while saying
+the write succeeded (for a list it also appends a junk
+`__confluenceADFMigrationUnsupportedContentInternalExtension__` block to the
+page), and Jira refuses the write with an opaque 400.
 
-```markdown
-- Centred item
-  {align=center}
-```
+| Block                                                             | Where                                                      | Marks it keeps                  |
+|-------------------------------------------------------------------|------------------------------------------------------------|---------------------------------|
+| paragraph                                                         | top level, layout column                                   | `align` or `indent`, `fontSize` |
+| paragraph                                                         | table cell or header                                       | `align`, `fontSize`             |
+| paragraph                                                         | list item, quote, panel, expand, bodied macro              | `fontSize`                      |
+| heading                                                           | top level, layout column, table cell or header             | `align` or `indent`             |
+| heading                                                           | panel, expand, bodied macro                                | none                            |
+| code block                                                        | top level, quote, panel                                    | `breakout`                      |
+| code block                                                        | list item, layout column, expand, table cell, bodied macro | none                            |
+| expand                                                            | top level                                                  | `breakout`                      |
+| layout section                                                    | anywhere                                                   | `breakout`                      |
+| list, task list, decision list, quote, rule, panel, nested expand | anywhere                                                   | none                            |
+
+A paragraph or heading takes `align` or `indent`, not both: Confluence answers
+both with a 500.
 
 **An attrs line ends a list.** A list runs until a line that is not one of
 its own items, and a trailing `{…}` line is such a line — so the attrs
@@ -1269,11 +1320,11 @@ belong to the list above it and a list that follows starts fresh:
 
 ```markdown
 - a
-{align=center}
+{localId=list-1}
 - b
 ```
 
-is two `bulletList`s, the first centred.
+is two `bulletList`s, the first with a `localId`.
 
 #### `list=separate`
 
