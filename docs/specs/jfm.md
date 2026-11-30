@@ -332,6 +332,10 @@ explicit: they must apply, and take precedence over the document. The
 description is the exception: the body supplies it, so a `--set-field` value for
 it is rejected unless the body is empty, as is a `Description` entry in
 `custom_fields` alongside the `description` parameter.
+A `--set-field` value for the summary (a `Summary` entry in `custom_fields`
+without a document) gives the summary on its own and overrides the frontmatter
+`summary:` with a warning, but is rejected together with an explicit summary
+(`--summary`, or the `summary` parameter).
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

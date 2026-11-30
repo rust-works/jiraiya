@@ -155,8 +155,9 @@ pub struct JiraCreateParams {
     /// `project:` (or a `key:` it can be derived from). Overrides frontmatter.
     #[serde(default)]
     pub project: Option<String>,
-    /// Issue summary / title. Required unless `document` carries one.
-    /// Overrides frontmatter.
+    /// Issue summary / title. Required unless `document` carries one, or a
+    /// `Summary` entry in `custom_fields` gives it (not both). Overrides
+    /// frontmatter.
     #[serde(default)]
     pub summary: Option<String>,
     /// Optional description in JFM markdown — see resource
@@ -190,7 +191,8 @@ pub struct JiraCreateParams {
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
     /// The description belongs in `description`: a `Description` entry here
-    /// together with `description` (or `description_path`) is rejected.
+    /// together with `description` (or `description_path`) is rejected. A
+    /// `Summary` entry may give the summary instead of `summary`, not with it.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// When true, validate and return the would-be request (method, path,
@@ -672,7 +674,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
             jira_create_dry_run_preview(
                 &resolved.project,
                 &resolved.issue_type,
-                &resolved.summary,
+                resolved.summary_for(&plan.fields),
                 resolved.description_adf(&plan.fields),
                 &resolved.labels,
                 &plan.fields,
@@ -689,11 +691,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
              `project:`/`key:`)"
         )
     })?;
-    let summary = params.summary.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "`summary` is required (or provide a `document` whose frontmatter carries `summary:`)"
-        )
-    })?;
+    let summary = params.summary.as_deref();
     let issue_type = params.issue_type.as_deref().unwrap_or("Task");
 
     let adf = match description.as_deref() {
@@ -716,11 +714,30 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         }
         Ok(())
     };
+    // Issue #219: the summary may be a custom field instead, but not as well.
+    let summary_once = |names: Vec<&String>| {
+        let field = names.iter().any(|n| n.eq_ignore_ascii_case("summary"));
+        match (summary.is_some(), field) {
+            (true, true) => anyhow::bail!(
+                "`custom_fields` sets the summary, which `summary` already supplies; supply the \
+                 summary once"
+            ),
+            (false, false) => anyhow::bail!(
+                "`summary` is required (or a `Summary` entry in `custom_fields`, or a `document` \
+                 whose frontmatter carries `summary:`)"
+            ),
+            _ => Ok(()),
+        }
+    };
     description_twice(custom_scalars.keys().collect())?;
+    if summary.is_some() || custom_scalars.is_empty() {
+        summary_once(custom_scalars.keys().collect())?;
+    }
 
     let resolved =
         resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
     description_twice(resolved.keys().collect())?;
+    summary_once(resolved.keys().collect())?;
 
     if params.dry_run {
         return jira_create_dry_run_preview(
@@ -759,7 +776,7 @@ async fn run_jira_bulk_create(
 fn jira_create_dry_run_preview(
     project: &str,
     issue_type: &str,
-    summary: &str,
+    summary: Option<&str>,
     adf: Option<&ValidatedAdfDocument>,
     labels: &[String],
     custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
@@ -770,10 +787,12 @@ fn jira_create_dry_run_preview(
         "issuetype".to_string(),
         serde_json::json!({ "name": issue_type }),
     );
-    fields.insert(
-        "summary".to_string(),
-        serde_json::Value::String(summary.to_string()),
-    );
+    if let Some(summary) = summary {
+        fields.insert(
+            "summary".to_string(),
+            serde_json::Value::String(summary.to_string()),
+        );
+    }
     if let Some(adf) = adf {
         fields.insert(
             "description".to_string(),
@@ -3047,6 +3066,121 @@ mod tests {
             ..params("Beschreibung", false)
         };
         run_jira_create(&client, &alone).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_rejects_summary_and_a_summary_custom_field() {
+        // Issue #219: the field used to replace `summary` silently.
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let params = |name: &str, dry_run: bool| JiraCreateParams {
+            custom_fields: Some(std::collections::BTreeMap::from([(
+                name.to_string(),
+                serde_json::json!("From the field"),
+            )])),
+            dry_run,
+            ..jira_create_params(Some("PROJ"), Some("Base"), None, None)
+        };
+        for name in ["Summary", "summary"] {
+            for dry_run in [false, true] {
+                let err = run_jira_create(&client, &params(name, dry_run))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("supply the summary once"),
+                    "{name}, dry_run={dry_run}: {err}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A localized name is caught once the create screen resolves it.
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {
+                    "name": "Zusammenfassung",
+                    "schema": {"type": "string", "system": "summary"}
+                },
+                "customfield_1": {"name": "Team", "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        for dry_run in [false, true] {
+            let err = run_jira_create(&client, &params("Zusammenfassung", dry_run))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("supply the summary once"), "{err}");
+        }
+        // Without `summary`, a field that is not the summary is not enough.
+        let err = run_jira_create(
+            &client,
+            &JiraCreateParams {
+                summary: None,
+                ..params("Team", false)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("`summary` is required"), "{err}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_takes_the_summary_from_a_custom_field_alone() {
+        let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string", "system": "summary"}}
+            }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue"))
+            .and(body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "From the field"
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "100",
+                "key": "PROJ-100",
+                "self": "https://example.atlassian.net/rest/api/3/issue/100"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = |dry_run: bool| JiraCreateParams {
+            custom_fields: Some(std::collections::BTreeMap::from([(
+                "Summary".to_string(),
+                serde_json::json!("From the field"),
+            )])),
+            dry_run,
+            ..jira_create_params(Some("PROJ"), None, None, None)
+        };
+
+        let yaml = run_jira_create(&client, &params(true)).await.unwrap();
+        let preview: serde_json::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(
+            preview["body"]["fields"],
+            serde_json::json!({
+                "project": {"key": "PROJ"},
+                "issuetype": {"name": "Task"},
+                "summary": "From the field"
+            })
+        );
+
+        let yaml = run_jira_create(&client, &params(false)).await.unwrap();
+        assert!(yaml.contains("PROJ-100"), "{yaml}");
     }
 
     #[tokio::test]

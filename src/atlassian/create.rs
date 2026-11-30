@@ -105,8 +105,11 @@ pub struct ResolvedJiraCreate {
     pub project: String,
     /// Issue type (defaults to `Task`).
     pub issue_type: String,
-    /// Issue summary / title.
-    pub summary: String,
+    /// Issue summary / title. None when a `--set-field` is to supply it.
+    pub summary: Option<String>,
+    /// Whether `summary` is an explicit argument (`--summary`, the MCP
+    /// `summary`) rather than the document's, which a field may override.
+    pub summary_explicit: bool,
     /// Labels applied to the issue.
     pub labels: Vec<String>,
     /// Validated ADF body.
@@ -152,6 +155,14 @@ impl ResolvedJiraCreate {
         (self.has_body() || !fields.contains_key("description")).then_some(&self.adf)
     }
 
+    /// The summary to send with `fields`, the fields [`plan_create_fields`]
+    /// resolved: none when one of them is the summary.
+    pub fn summary_for(&self, fields: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+        self.summary
+            .as_deref()
+            .filter(|_| !fields.contains_key("summary"))
+    }
+
     /// Whether any value has to be checked against the create screen.
     fn has_custom_values(&self) -> bool {
         self.parent.is_some()
@@ -176,6 +187,15 @@ impl ResolvedJiraCreate {
 const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the document body \
     already supplies; put the description in the body, or leave the body empty to set it with \
     --set-field";
+
+/// Why a create cannot take a `--set-field` for the summary together with an
+/// explicit summary (issue #219).
+const SUMMARY_TWICE: &str = "--set-field sets the summary, which --summary (the `summary` \
+    parameter) already supplies; give the summary once";
+
+/// Why a create cannot be sent without a summary.
+const SUMMARY_REQUIRED: &str = "Summary is required: set `summary:` in the frontmatter, pass an \
+    explicit summary, or set the Summary field with --set-field";
 
 /// A notice as a warning line.
 fn warning(notice: &str) -> String {
@@ -265,10 +285,12 @@ pub fn resolve_jira_create(
         })?;
 
     let fm_summary = fm.summary.clone().filter(|s| !s.is_empty());
-    let summary =
-        resolve_override("summary", override_summary, fm_summary, &mut shadowed).ok_or_else(
-            || anyhow::anyhow!("Summary is required: set `summary:` in the frontmatter, or pass an explicit summary"),
-        )?;
+    let summary = resolve_override("summary", override_summary, fm_summary, &mut shadowed);
+    // Issue #219: a field may be the summary, which is known once its name is
+    // resolved against the create screen. Without any, nothing can supply it.
+    if summary.is_none() && set_field_overrides.is_empty() {
+        anyhow::bail!(SUMMARY_REQUIRED);
+    }
 
     let issue_type = resolve_override(
         "issue_type",
@@ -295,6 +317,7 @@ pub fn resolve_jira_create(
         project,
         issue_type,
         summary,
+        summary_explicit: override_summary.is_some(),
         labels: fm.labels,
         adf,
         priority: non_blank(fm.priority),
@@ -306,15 +329,19 @@ pub fn resolve_jira_create(
         shadowed,
         notices,
     };
-    // Names are resolved against the site later; the plain one is caught here,
-    // before anything is read.
-    if resolved.has_body()
-        && resolved
+    // Names are resolved against the site later; the plain ones are caught
+    // here, before anything is read.
+    let sets = |field: &str| {
+        resolved
             .set_fields
             .keys()
-            .any(|name| name.eq_ignore_ascii_case("description"))
-    {
+            .any(|name| name.eq_ignore_ascii_case(field))
+    };
+    if resolved.has_body() && sets("description") {
         anyhow::bail!(DESCRIPTION_TWICE);
+    }
+    if resolved.summary_explicit && sets("summary") {
+        anyhow::bail!(SUMMARY_TWICE);
     }
     Ok(resolved)
 }
@@ -408,11 +435,22 @@ pub async fn plan_create_fields(
     if create.has_body() && explicit.contains_key("description") {
         anyhow::bail!(DESCRIPTION_TWICE);
     }
+    // Issue #219: the same for the summary, given explicitly twice.
+    let field_summary = explicit.contains_key("summary");
+    if create.summary_explicit && field_summary {
+        anyhow::bail!(SUMMARY_TWICE);
+    }
+    if create.summary.is_none() && !field_summary {
+        anyhow::bail!(SUMMARY_REQUIRED);
+    }
 
     let mut plan = CreateFields {
         fields: offline_create_fields(create),
         warnings: Vec::new(),
     };
+    if create.summary.is_some() && field_summary {
+        plan.overridden("summary");
+    }
     if !create.labels.is_empty() && explicit.contains_key("labels") {
         plan.overridden("labels");
     }
@@ -661,7 +699,7 @@ pub async fn create_planned_jira_issue(
         .create_issue_with_custom_fields(
             &create.project,
             &create.issue_type,
-            &create.summary,
+            create.summary_for(fields),
             create.description_adf(fields),
             &create.labels,
             fields,
@@ -811,7 +849,7 @@ mod tests {
     fn jira_derives_project_from_key() {
         let r = resolve_jira_create(JIRA_DOC, None, None, None, vec![]).unwrap();
         assert_eq!(r.project, "PROJ");
-        assert_eq!(r.summary, "Title");
+        assert_eq!(r.summary.as_deref(), Some("Title"));
         assert_eq!(r.issue_type, "Task");
         assert!(r.shadowed.is_empty());
     }
@@ -847,7 +885,7 @@ mod tests {
         let r =
             resolve_jira_create("just a body\n", Some("PROJ"), Some("S"), None, vec![]).unwrap();
         assert_eq!(r.project, "PROJ");
-        assert_eq!(r.summary, "S");
+        assert_eq!(r.summary.as_deref(), Some("S"));
         assert!(r.shadowed.is_empty());
     }
 
@@ -862,7 +900,7 @@ mod tests {
     fn jira_missing_summary_errors() {
         let doc = "---\ntype: jira\nproject: PROJ\n---\n\nB\n";
         let err = resolve_jira_create(doc, None, None, None, vec![]).unwrap_err();
-        assert!(err.to_string().contains("Summary is required"));
+        assert_eq!(err.to_string(), SUMMARY_REQUIRED);
     }
 
     #[test]
@@ -1373,6 +1411,101 @@ mod tests {
         assert!(create.description_adf(&plan.fields).is_none());
         // With no description field, the (empty) body is sent as before.
         assert!(create.description_adf(&BTreeMap::new()).is_some());
+    }
+
+    // ── the summary given as a field (issue #219) ─────────────────────
+
+    /// Resolves a document with no `summary:` plus `set_fields`, and
+    /// optionally an explicit summary.
+    fn resolve_set_fields(
+        summary: Option<&str>,
+        set_fields: &[(&str, &str)],
+    ) -> Result<ResolvedJiraCreate> {
+        resolve_jira_create(
+            "---\nproject: PROJ\n---\n\nB\n",
+            None,
+            summary,
+            None,
+            set_fields
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).into()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_explicit_summary_and_a_set_field_summary_are_rejected_before_any_read() {
+        for name in ["Summary", "summary", "SUMMARY"] {
+            let error = resolve_set_fields(Some("Base"), &[(name, "Fix it")]).unwrap_err();
+            assert_eq!(error.to_string(), SUMMARY_TWICE, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_that_resolves_to_the_summary_is_rejected_with_an_explicit_summary() {
+        // A localized name is known to be the summary once the create screen
+        // is read.
+        let create = resolve_set_fields(Some("Base"), &[("Zusammenfassung", "Fix it")]).unwrap();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Zusammenfassung", "schema": {"type": "string", "system": "summary"}}
+            }),
+        )
+        .await;
+        let error = plan_create_fields(&client(&server), &create)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), SUMMARY_TWICE);
+    }
+
+    #[tokio::test]
+    async fn a_set_field_summary_alone_is_the_summary() {
+        let create = resolve_set_fields(None, &[("Summary", "Fix it")]).unwrap();
+        assert_eq!(create.summary, None);
+        assert!(!create.summary_explicit);
+        let server = create_site().await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"summary": "Fix it"})
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        // The field is sent, and no summary beside it.
+        assert_eq!(create.summary_for(&plan.fields), None);
+    }
+
+    #[tokio::test]
+    async fn a_set_field_summary_overrides_the_documents_with_a_warning() {
+        let (plan, _server) = plan("", &[("Summary", "Fix it")]).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"summary": "Fix it"})
+        );
+        assert_eq!(
+            plan.warnings,
+            [
+                "warning: the document's `summary` was not applied: an explicitly supplied value \
+              overrides it"
+            ]
+        );
+        let create = resolve("").unwrap();
+        assert!(!create.summary_explicit);
+        assert_eq!(create.summary_for(&plan.fields), None);
+        assert_eq!(create.summary_for(&BTreeMap::new()), Some("S"));
+    }
+
+    #[tokio::test]
+    async fn without_a_summary_a_set_field_must_be_the_summary() {
+        let create = resolve_set_fields(None, &[("Labels", "a")]).unwrap();
+        let server = create_site().await;
+        let error = plan_create_fields(&client(&server), &create)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), SUMMARY_REQUIRED);
     }
 
     #[tokio::test]
