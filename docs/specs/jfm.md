@@ -582,7 +582,8 @@ quotes or in parentheses: `[text](url "title")`, `[text](url 'title')` and
 kind is written `\"` or `\'`, a parenthesis in a parenthesised title `\(` or
 `\)`, and an empty title is none. In a URL that holds a space followed by a
 quote or a `(`, write it as `\"` or `\(` (and the `)` as `\)`), or it opens a
-title; ADF to JFM conversion does this.
+title; ADF to JFM conversion does this. A link has one title at most: in
+`[text](a "b" (c))` all of `a "b" (c)` is the URL.
 
 `<scheme:...>` is an autolink, as in CommonMark: `<https://example.com/a>` is
 the text `https://example.com/a`, linked to it. The scheme is an ASCII letter
@@ -593,7 +594,10 @@ character. A backslash inside it is part of the URI. Unlike a bare
 Cards](#smart-link-cards)), an autolink is a link. JFM does not read CommonMark's
 email autolinks: write `<user@example.com>` as
 `[user@example.com](mailto:user@example.com)`. Text that starts like an autolink
-is written `\<scheme:` so that it stays text.
+is written `\<scheme:` so that it stays text, as is a `<` at the end of a text
+node when what follows could finish one (`a \<`, `x \<ab`). Since any scheme
+counts, `Map<id:int>` outside a code span is a link too: write it in
+backticks, or as `Map\<id:int>`.
 
 A link with no text shows its URL: `[](url)` is the text `url`, linked to it.
 `[]()` names nothing, and stays as written.

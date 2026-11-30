@@ -539,7 +539,21 @@ fn split_title(written: &str) -> (&str, Option<&str>) {
     if destination.is_empty() || !before.ends_with(char::is_whitespace) {
         return whole;
     }
+    // A link has one title at most, so one before this is none.
+    if !destination.starts_with('<') && opens_title(destination) {
+        return whole;
+    }
     (destination, Some(&trimmed[open + 1..close]))
+}
+
+/// Whether `destination` holds a quote or `(` after a space, which would open a
+/// title.
+fn opens_title(destination: &str) -> bool {
+    destination.char_indices().any(|(at, ch)| {
+        matches!(ch, '"' | '\'' | '(')
+            && !is_escaped(destination, at)
+            && destination[..at].ends_with(char::is_whitespace)
+    })
 }
 
 /// Whether `text` holds `ch` other than escaped.
