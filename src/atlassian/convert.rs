@@ -1829,7 +1829,7 @@ fn span_color(value: &str) -> String {
 
 /// Converts an epoch milliseconds string to an ISO 8601 date string.
 /// If the input looks like an ISO date already, returns it unchanged.
-fn epoch_ms_to_iso_date(timestamp: &str) -> String {
+pub(crate) fn epoch_ms_to_iso_date(timestamp: &str) -> String {
     // If it looks like an ISO date already, pass through
     if timestamp.contains('-') {
         return timestamp.to_string();

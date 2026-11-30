@@ -16,6 +16,7 @@ pub(crate) mod filter;
 pub(crate) mod label;
 pub(crate) mod link;
 pub(crate) mod move_issue;
+pub(crate) mod notify;
 pub(crate) mod priority;
 pub(crate) mod project;
 pub(crate) mod rank;
@@ -64,6 +65,15 @@ pub enum JiraSubcommands {
     Transition(transition::TransitionCommand),
     /// Manages comments on a JIRA issue.
     Comment(comment::CommentCommand),
+    /// Emails people about a JIRA issue without adding a comment (mirrors the `jira_notify` MCP tool).
+    ///
+    /// The body is JFM, read from FILE or standard input, and is sent both as
+    /// text and as HTML. Name the recipients with `--to` (the issue's
+    /// reporter, assignee, watchers or voters), `--user` (an account ID) and
+    /// `--group` (a group name). Jira queues the email and reports no
+    /// delivery result, and it skips recipients who may not see the issue.
+    /// `--dry-run` shows the request and sends nothing.
+    Notify(notify::NotifyCommand),
     /// Deletes a JIRA issue (mirrors the `jira_delete` MCP tool).
     Delete(delete::DeleteCommand),
     /// Moves issues to another project, issue type or parent (mirrors the `jira_move` MCP tool).
@@ -132,6 +142,7 @@ impl JiraCommand {
             JiraSubcommands::Create(cmd) => cmd.execute().await,
             JiraSubcommands::Transition(cmd) => cmd.execute().await,
             JiraSubcommands::Comment(cmd) => cmd.execute().await,
+            JiraSubcommands::Notify(cmd) => cmd.execute().await,
             JiraSubcommands::Delete(cmd) => cmd.execute().await,
             JiraSubcommands::Move(cmd) => cmd.execute().await,
             JiraSubcommands::Bulk(cmd) => cmd.execute().await,
@@ -509,6 +520,49 @@ mod tests {
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
         assert!(cmd.execute().await.is_ok());
+    }
+
+    /// The `Notify` arm: `NotifyCommand::execute` reads the body from a file,
+    /// builds the client and sends the notification.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn jira_command_execute_notify_arm() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+        use crate::atlassian::jira_notify::NotifyRole;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/notify"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "subject": "S",
+                "textBody": "Body",
+                "htmlBody": "<p>Body</p>",
+                "to": {"reporter": true},
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("body.md");
+        std::fs::write(&file, "Body\n").unwrap();
+
+        let cmd = JiraCommand {
+            command: JiraSubcommands::Notify(notify::NotifyCommand {
+                key: "PROJ-1".to_string(),
+                file: Some(file.to_string_lossy().into_owned()),
+                subject: "S".to_string(),
+                to: vec![NotifyRole::Reporter],
+                users: vec![],
+                groups: vec![],
+                dry_run: false,
+            }),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        cmd.execute().await.unwrap();
     }
 
     /// The `Vote` arm, through `VoteCommand`'s own dispatch.
