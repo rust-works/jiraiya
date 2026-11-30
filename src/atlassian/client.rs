@@ -1580,6 +1580,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_issue_rejects_a_description_given_twice() {
+        // Issue #187: a `description` field would silently replace the body.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let adf = ValidatedAdfDocument::empty();
+        let custom = std::collections::BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!({"version": 1, "type": "doc", "content": []}),
+        )]);
+        let err = client
+            .update_issue_with_custom_fields("ACME-1", Some(&adf), None, &custom)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("supply it once"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Without a body, the field alone sets the description.
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        client
+            .update_issue_with_custom_fields("ACME-1", None, None, &custom)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn update_issue_with_no_fields_errors() {
         let client =
             AtlassianClient::new("https://example.atlassian.net", "user@test.com", "token")
@@ -8598,7 +8628,9 @@ impl AtlassianClient {
     /// both standard fields (`assignee`, `reporter`, `priority`, `labels`)
     /// and custom fields (`customfield_10088`). The system `parent` field is
     /// set via [`Self::set_issue_parent`], not here. Returns an error when
-    /// nothing would be sent (avoids a no-op PUT that JIRA still validates).
+    /// nothing would be sent (avoids a no-op PUT that JIRA still validates),
+    /// or when `custom_fields` also sets the description that
+    /// `description_adf` supplies, since one of them would be lost.
     pub async fn update_issue_with_custom_fields(
         &self,
         key: &str,
@@ -8606,6 +8638,12 @@ impl AtlassianClient {
         summary: Option<&str>,
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<()> {
+        if description_adf.is_some() && custom_fields.contains_key("description") {
+            anyhow::bail!(
+                "the description of {key} was given both as the body and as a field; supply it \
+                 once"
+            );
+        }
         let url = self.issue_url(key)?;
 
         let mut fields = serde_json::Map::new();

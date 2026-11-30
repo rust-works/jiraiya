@@ -321,6 +321,8 @@ pub struct JiraWriteParams {
     /// field. Pass a JSON object instead of a string to bypass conversion
     /// (raw ADF). Setting `assignee` or `reporter` here collides with the
     /// typed parameters and is rejected — pass the typed parameter instead.
+    /// Likewise the description belongs in `content`: `description` here
+    /// together with `content` (or `content_path`) is rejected.
     #[serde(default)]
     pub fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// When true, validate and return the would-be request (method, path,
@@ -977,6 +979,7 @@ async fn run_jira_edit(
 /// A JFM `content` carrying frontmatter is applied as a whole document: its
 /// body becomes the description and each writable frontmatter field that
 /// differs from the issue is sent too. The typed parameters take precedence.
+/// A `description` in `extra_fields` alongside `content` is rejected.
 #[allow(clippy::too_many_arguments)]
 async fn run_jira_write(
     client: &AtlassianClient,
@@ -1018,6 +1021,14 @@ async fn run_jira_write(
         for (k, v) in extras {
             merged.insert(k.clone(), v.clone());
         }
+    }
+
+    // Issue #187: one of the two would be silently lost.
+    if adf.is_some() && merged.contains_key("description") {
+        anyhow::bail!(
+            "`description` inside `fields` collides with `content`, which is the description; \
+             supply the description once, in `content`"
+        );
     }
 
     // Issue #866: when callers supply string values for rich-text custom
@@ -1504,6 +1515,8 @@ impl JiraiyaServer {
                        targeting rich-text custom fields (e.g. Acceptance Criteria) are \
                        auto-converted from JFM to ADF; pass the empty string `\"\"` to clear \
                        such a field. Pass a JSON object value to bypass conversion (raw ADF). \
+                       The description belongs in `content`: `description` inside `fields` \
+                       together with `content` is rejected. \
                        To set fields by display name with automatic value coercion, prefer \
                        the `jira_edit` tool. \
                        At least one of `content`, `assignee`, `reporter`, or `fields` must be \
@@ -3544,6 +3557,102 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("collides"));
+    }
+
+    /// Runs `jira_write` with `content` and a `description` in `fields`.
+    async fn write_description_twice(
+        server: &MockServer,
+        content: &str,
+        format: ReadFormat,
+        dry_run: bool,
+    ) -> anyhow::Error {
+        let extra = std::collections::BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!("# from fields"),
+        )]);
+        run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            Some(content),
+            format,
+            None,
+            None,
+            Some(&extra),
+            dry_run,
+        )
+        .await
+        .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_rejects_description_in_content_and_fields() {
+        // Issue #187: `fields.description` used to replace `content` silently.
+        let server = MockServer::start().await;
+        let adf = serde_json::to_string(&adf_paragraph("from content")).unwrap();
+        for (content, is_adf) in [
+            ("from content\n", false),
+            (EDITED_DOCUMENT, false),
+            (adf.as_str(), true),
+        ] {
+            for dry_run in [false, true] {
+                let format = if is_adf {
+                    ReadFormat::Adf
+                } else {
+                    ReadFormat::Jfm
+                };
+                let err = write_description_twice(&server, content, format, dry_run).await;
+                assert!(
+                    err.to_string()
+                        .contains("supply the description once, in `content`"),
+                    "{err}"
+                );
+            }
+        }
+        // Rejected before the issue, its edit screen or the write is reached.
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_jira_write_sets_description_from_fields_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "description": {"name": "Description", "schema": {
+                        "type": "string", "system": "description"
+                    }}
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .and(body_json(serde_json::json!({
+                "fields": {"description": adf_paragraph("from fields")}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let extra = std::collections::BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!("from fields"),
+        )]);
+        run_jira_write(
+            &mock_client(&server.uri()),
+            &mock_cache(),
+            "PROJ-1",
+            None,
+            ReadFormat::Jfm,
+            None,
+            None,
+            Some(&extra),
+            false,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
