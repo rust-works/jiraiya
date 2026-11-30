@@ -109,8 +109,180 @@ pub struct AtlassianCredentials {
 /// overrides the configured instance URL for every command; a blank value is
 /// ignored. Callers that carry their own explicit override should call
 /// [`load_credentials_with_instance`] directly.
+///
+/// Inside [`with_call_target`] (an MCP tool call that chose a `profile` or
+/// `instance`, issue #176), that selection is used instead; see
+/// `load_credentials_for_target`.
 pub fn load_credentials() -> Result<AtlassianCredentials> {
-    load_credentials_with_instance(instance_override().as_deref())
+    match current_call_target() {
+        Some(target) if !target.is_empty() => {
+            load_credentials_for_target(&Settings::load_or_warn_default(), &SystemEnv, &target)
+        }
+        _ => load_credentials_with_instance(instance_override().as_deref()),
+    }
+}
+
+/// The site and credentials one MCP tool call selects with its `profile` and
+/// `instance` parameters (issue #176). Neither is a secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallTarget {
+    /// A profile in `settings.json` to take the credentials from.
+    pub profile: Option<String>,
+    /// The instance URL to send requests to.
+    pub instance: Option<String>,
+}
+
+impl CallTarget {
+    /// Whether the call selected nothing, so the server's own selection
+    /// (`JIRAIYA_PROFILE`, `JIRAIYA_INSTANCE`) applies.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none() && self.instance.is_none()
+    }
+}
+
+/// A [`CallTarget`] that [`check_call_target`] accepted, with the instance
+/// URL its requests go to, for reporting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CheckedCallTarget {
+    /// The selected profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The instance requests go to, validated; absent when the selection
+    /// does not name one (a profile without `ATLASSIAN_INSTANCE_URL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_url: Option<String>,
+}
+
+tokio::task_local! {
+    /// The selection of the MCP tool call running on this task.
+    static CALL_TARGET: CallTarget;
+}
+
+/// Runs `future` with `target` as the selection that [`load_credentials`]
+/// and [`status`] honour. A task the future spawns does not inherit it, so
+/// a client must be built before work fans out to other tasks.
+pub async fn with_call_target<F: std::future::Future>(target: CallTarget, future: F) -> F::Output {
+    CALL_TARGET.scope(target, future).await
+}
+
+/// The selection of the current MCP tool call, if this task runs one.
+#[must_use]
+pub fn current_call_target() -> Option<CallTarget> {
+    CALL_TARGET.try_with(Clone::clone).ok()
+}
+
+/// Loads the credentials a tool call's `target` selects.
+///
+/// A `profile` reads the credentials from that profile's `env` map alone
+/// ([`Settings::profile_env_source`]): not from the process environment,
+/// and not with `JIRAIYA_INSTANCE`. The server's environment configures its
+/// default site, and mixing it in would send one site's credentials to
+/// another. Without a `profile`, the server's own credentials are used, as
+/// `--instance` uses them. Either way an `instance` must pass
+/// [`check_call_target`] first.
+pub(crate) fn load_credentials_for_target(
+    settings: &Settings,
+    raw: &impl EnvSource,
+    target: &CallTarget,
+) -> Result<AtlassianCredentials> {
+    check_call_target_with(settings, raw, target)?;
+    let instance = target.instance.as_deref();
+    if let Some(profile) = target.profile.as_deref() {
+        load_credentials_from(
+            &settings.profile_env_source(profile),
+            Some(profile),
+            instance,
+        )
+    } else {
+        let env = settings.env_source();
+        load_credentials_from(&env, env.active_profile(), instance)
+    }
+}
+
+/// Checks a tool call's `target` before anything runs: the profile must
+/// exist in `settings.json`, and the instance must pass
+/// [`validate_instance_url`] and be one that is already configured.
+///
+/// The model chooses the arguments, and the content it reads can steer it,
+/// so an instance that is not configured could receive the credentials of a
+/// configured one. Returns the selection with the instance its requests go
+/// to; reads no secret.
+pub fn check_call_target(target: &CallTarget) -> Result<CheckedCallTarget> {
+    check_call_target_with(&Settings::load_or_warn_default(), &SystemEnv, target)
+}
+
+/// [`check_call_target`] over injected settings and process environment.
+pub(crate) fn check_call_target_with(
+    settings: &Settings,
+    raw: &impl EnvSource,
+    target: &CallTarget,
+) -> Result<CheckedCallTarget> {
+    if let Some(profile) = target.profile.as_deref() {
+        settings.validate_profile(profile)?;
+    }
+    let allow_insecure_http = match target.profile.as_deref() {
+        Some(profile) => allow_insecure_http(&settings.profile_env_source(profile)),
+        None => allow_insecure_http(&settings.env_source()),
+    };
+    let instance_url = match target.instance.as_deref() {
+        Some(instance) => {
+            let wanted = validate_instance_url(instance, allow_insecure_http)?;
+            let configured = configured_instance_urls(settings, raw);
+            if !configured.contains(&wanted) {
+                let known = if configured.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    configured.join(", ")
+                };
+                anyhow::bail!(
+                    "instance `{wanted}` is not a configured site; a tool call may only \
+                     select an instance already set as {ATLASSIAN_INSTANCE_URL} (in the \
+                     environment, settings.json or one of its profiles) or \
+                     {ATLASSIAN_INSTANCE_OVERRIDE_ENV}; configured: {known}"
+                );
+            }
+            Some(wanted)
+        }
+        None => match target.profile.as_deref() {
+            Some(profile) => settings
+                .profile_env_source(profile)
+                .var(ATLASSIAN_INSTANCE_URL)
+                .filter(|url| !url.trim().is_empty())
+                .map(|url| validate_instance_url(&url, allow_insecure_http))
+                .transpose()?,
+            None => None,
+        },
+    };
+    Ok(CheckedCallTarget {
+        profile: target.profile.clone(),
+        instance_url,
+    })
+}
+
+/// Every instance URL configured anywhere, as [`validate_instance_url`]
+/// normalises it (lowercase scheme and host, no default port, no trailing
+/// slash), sorted and without duplicates: the process
+/// `ATLASSIAN_INSTANCE_URL` and `JIRAIYA_INSTANCE`, the base `env` and each
+/// profile. A URL validation refuses is left out. `http://` is let through
+/// here, so a site configured with the opt-in can match; the instance asked
+/// for has already been checked against the opt-in that applies to it.
+fn configured_instance_urls(settings: &Settings, raw: &impl EnvSource) -> Vec<String> {
+    let process = [ATLASSIAN_INSTANCE_URL, ATLASSIAN_INSTANCE_OVERRIDE_ENV]
+        .into_iter()
+        .filter_map(|key| raw.var(key));
+    let mut urls: Vec<String> = process
+        .chain(
+            settings
+                .values_of(ATLASSIAN_INSTANCE_URL)
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .filter_map(|url| validate_instance_url(&url, true).ok())
+        .collect();
+    urls.sort_unstable();
+    urls.dedup();
+    urls
 }
 
 /// The [`ATLASSIAN_INSTANCE_OVERRIDE_ENV`] value; a blank one is ignored.
@@ -246,9 +418,12 @@ pub enum ConfigurationState {
 /// Safe to serialize and return over the MCP surface.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AtlassianScopeStatus {
-    /// Scope name (currently always `"default"`; forward-compatible for
-    /// per-instance scopes).
+    /// Scope name: `"default"` for the selection requests use, the profile
+    /// name in [`AuthStatus::profiles`].
     pub name: String,
+    /// The `settings.json` profile the scope reads, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Whether [`ATLASSIAN_EMAIL`] is present.
     pub has_email: bool,
     /// Whether [`ATLASSIAN_API_TOKEN`] is present. Token value is never exposed.
@@ -279,9 +454,14 @@ pub struct AtlassianScopeStatus {
 /// Aggregate credential status across every known Atlassian scope.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AuthStatus {
-    /// One entry per scope. Currently a single default scope; kept as a list
-    /// so future multi-instance support does not require a schema change.
+    /// One entry per scope. Currently a single default scope, the one
+    /// requests use; kept as a list so future multi-instance support does not
+    /// require a schema change.
     pub scopes: Vec<AtlassianScopeStatus>,
+    /// Every profile in `settings.json`, as a tool call selecting it with
+    /// `profile` would read it (issue #176).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<AtlassianScopeStatus>,
 }
 
 /// Builds an [`AuthStatus`] from the current settings / environment.
@@ -292,41 +472,113 @@ pub struct AuthStatus {
 /// only. Safe to call with no credentials configured (returns a scope with
 /// every flag `false`).
 pub fn status() -> AuthStatus {
-    let settings = Settings::load_or_warn_default();
-    let configured_source = settings
-        .resolve_with_source(
-            &SystemEnv,
-            active_profile_from(&SystemEnv).as_deref(),
-            ATLASSIAN_INSTANCE_URL,
-        )
-        .map(|(_, source)| source);
+    status_with(
+        &Settings::load_or_warn_default(),
+        &SystemEnv,
+        &current_call_target().unwrap_or_default(),
+    )
+}
 
-    let env = settings.env_source();
-    let allow_insecure_http = allow_insecure_http(&env);
-    let mut scope = scope_status_with(&env, allow_insecure_http);
-    apply_effective_instance(
-        &mut scope,
-        instance_override().as_deref(),
-        configured_source.as_ref(),
-        allow_insecure_http,
-    );
+/// What the `instance` parameter of a tool call is called where a status
+/// reports the source of the instance URL.
+const CALL_INSTANCE_SOURCE: &str = "the tool call's `instance` parameter";
+
+/// [`status`] over injected settings and process environment `raw`, for the
+/// selection `target` makes (an empty one for the server's own).
+///
+/// The first scope is the one requests use, as [`load_credentials`] would
+/// choose it; `profiles` reports every profile in `settings.json` the way a
+/// tool call selecting it would read it.
+pub(crate) fn status_with(
+    settings: &Settings,
+    raw: &impl EnvSource,
+    target: &CallTarget,
+) -> AuthStatus {
+    let call_instance = target
+        .instance
+        .as_deref()
+        .map(|url| (url, CALL_INSTANCE_SOURCE));
+    let scope = if let Some(profile) = target.profile.as_deref() {
+        let mut scope = profile_scope_status(settings, profile);
+        scope.name = "default".to_string();
+        let allow_insecure_http = allow_insecure_http(&settings.profile_env_source(profile));
+        let configured_source = EnvValueSource::SettingsProfile(profile.to_string());
+        apply_effective_instance(
+            &mut scope,
+            call_instance,
+            Some(&configured_source),
+            allow_insecure_http,
+        );
+        scope
+    } else {
+        let active = active_profile_from(raw);
+        let configured_source = settings
+            .resolve_with_source(raw, active.as_deref(), ATLASSIAN_INSTANCE_URL)
+            .map(|(_, source)| source);
+        let env = settings.env_source();
+        let allow_insecure_http = allow_insecure_http(&env);
+        let mut scope = scope_status_with(&env, allow_insecure_http);
+        let env_instance = raw
+            .var(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
+            .filter(|s| !s.trim().is_empty());
+        let instance_override = call_instance.or_else(|| {
+            env_instance
+                .as_deref()
+                .map(|url| (url, ATLASSIAN_INSTANCE_OVERRIDE_ENV))
+        });
+        apply_effective_instance(
+            &mut scope,
+            instance_override,
+            configured_source.as_ref(),
+            allow_insecure_http,
+        );
+        scope.profile = active;
+        scope
+    };
+    let profiles = settings
+        .profile_names()
+        .into_iter()
+        .map(|name| {
+            let mut scope = profile_scope_status(settings, name);
+            if scope.instance_url.is_some() {
+                scope.instance_source = Some(format!(
+                    "{ATLASSIAN_INSTANCE_URL} from {}",
+                    EnvValueSource::SettingsProfile(name.to_string())
+                ));
+            }
+            scope
+        })
+        .collect();
     AuthStatus {
         scopes: vec![scope],
+        profiles,
     }
+}
+
+/// The presence status of `profile`'s own `env` map, as a tool call that
+/// selects it reads it: no process environment, no secret resolved.
+fn profile_scope_status(settings: &Settings, profile: &str) -> AtlassianScopeStatus {
+    let env = settings.profile_env_source(profile);
+    let mut scope = scope_status_with(&env, allow_insecure_http(&env));
+    scope.name = profile.to_string();
+    scope.profile = Some(profile.to_string());
+    scope
 }
 
 /// Replaces a scope's configured instance with the one requests go to, as
 /// [`load_credentials`] chooses it, and says where it comes from.
+///
+/// `instance_override` is an overriding URL with the name of what set it.
 fn apply_effective_instance(
     scope: &mut AtlassianScopeStatus,
-    instance_override: Option<&str>,
+    instance_override: Option<(&str, &str)>,
     configured_source: Option<&EnvValueSource>,
     allow_insecure_http: bool,
 ) {
-    if let Some(url) = instance_override {
+    if let Some((url, source)) = instance_override {
         let (url, error) = checked_instance_url(url, allow_insecure_http);
         scope.instance_url = Some(url);
-        scope.instance_source = Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV.to_string());
+        scope.instance_source = Some(source.to_string());
         scope.instance_url_error = error;
         scope.configuration_state = configuration_state(scope);
     } else if scope.instance_url.is_some() {
@@ -373,6 +625,7 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
 pub(crate) fn status_from(env: &impl EnvSource) -> AuthStatus {
     AuthStatus {
         scopes: vec![scope_status_from(env)],
+        profiles: Vec::new(),
     }
 }
 
@@ -406,6 +659,7 @@ fn scope_status_with(env: &impl EnvSource, allow_insecure_http: bool) -> Atlassi
     };
     let mut scope = AtlassianScopeStatus {
         name: "default".to_string(),
+        profile: None,
         has_email,
         has_token,
         has_pat,
@@ -1058,7 +1312,12 @@ mod tests {
         assert_eq!(scope.instance_url, None);
         assert_eq!(scope.instance_source, None);
 
-        apply_effective_instance(&mut scope, Some("https://flag.example"), None, false);
+        apply_effective_instance(
+            &mut scope,
+            Some(("https://flag.example", ATLASSIAN_INSTANCE_OVERRIDE_ENV)),
+            None,
+            false,
+        );
         assert_eq!(scope.configuration_state, ConfigurationState::Configured);
     }
 
@@ -1393,12 +1652,30 @@ mod tests {
 
         // An override replaces the configured URL's verdict with its own.
         let mut scope = scope_status_from(&basic_env("example.atlassian.net"));
-        apply_effective_instance(&mut scope, Some("https://flag.atlassian.net"), None, false);
+        apply_effective_instance(
+            &mut scope,
+            Some((
+                "https://flag.atlassian.net",
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+            )),
+            None,
+            false,
+        );
         assert_eq!(scope.instance_url_error, None);
-        apply_effective_instance(&mut scope, Some("http://jira.internal"), None, false);
+        apply_effective_instance(
+            &mut scope,
+            Some(("http://jira.internal", ATLASSIAN_INSTANCE_OVERRIDE_ENV)),
+            None,
+            false,
+        );
         assert!(scope.instance_url_error.unwrap().contains("unencrypted"));
         let mut scope = scope_status_from(&basic_env("https://example.atlassian.net"));
-        apply_effective_instance(&mut scope, Some("http://jira.internal"), None, true);
+        apply_effective_instance(
+            &mut scope,
+            Some(("http://jira.internal", ATLASSIAN_INSTANCE_OVERRIDE_ENV)),
+            None,
+            true,
+        );
         assert_eq!(scope.instance_url_error, None);
     }
 
@@ -1655,5 +1932,399 @@ mod tests {
         std::env::set_var(ATLASSIAN_PAT, "pat");
         assert!(load_credentials().is_ok());
         drop(guard);
+    }
+
+    // ── Issue #176: the profile or instance of one MCP tool call ──────
+
+    fn settings(json: &str) -> Settings {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// Two profiles on two sites; `work` is complete, `oss` uses a PAT.
+    const TWO_PROFILES: &str = r#"{
+        "env": {"ATLASSIAN_INSTANCE_URL": "https://base.atlassian.net"},
+        "profiles": {
+            "work": {"env": {
+                "ATLASSIAN_INSTANCE_URL": "https://Work.atlassian.net/",
+                "ATLASSIAN_EMAIL": "work@example.com",
+                "ATLASSIAN_API_TOKEN": "work-token"}},
+            "oss": {"env": {
+                "ATLASSIAN_INSTANCE_URL": "https://jira.oss.example/jira",
+                "ATLASSIAN_PAT": "oss-pat"}}
+        }
+    }"#;
+
+    fn target(profile: Option<&str>, instance: Option<&str>) -> CallTarget {
+        CallTarget {
+            profile: profile.map(str::to_owned),
+            instance: instance.map(str::to_owned),
+        }
+    }
+
+    fn check_error(settings: &Settings, raw: &MapEnv, target: &CallTarget) -> String {
+        format!(
+            "{:#}",
+            check_call_target_with(settings, raw, target).unwrap_err()
+        )
+    }
+
+    #[test]
+    fn a_call_may_only_select_a_profile_that_exists() {
+        let settings = settings(TWO_PROFILES);
+        let msg = check_error(&settings, &MapEnv::new(), &target(Some("wrok"), None));
+        assert_eq!(msg, "unknown profile 'wrok'; known profiles: oss, work");
+        let msg = check_error(
+            &Settings::default(),
+            &MapEnv::new(),
+            &target(Some("x"), None),
+        );
+        assert_eq!(msg, "unknown profile 'x'; known profiles: (none)");
+    }
+
+    #[test]
+    fn a_profile_reports_its_own_instance() {
+        let settings = settings(TWO_PROFILES);
+        let checked =
+            check_call_target_with(&settings, &MapEnv::new(), &target(Some("work"), None)).unwrap();
+        assert_eq!(checked.profile.as_deref(), Some("work"));
+        assert_eq!(
+            checked.instance_url.as_deref(),
+            Some("https://work.atlassian.net")
+        );
+        // A profile without an instance names none; a call without either
+        // checks nothing.
+        let bare = settings_with_profile_env(r#"{"ATLASSIAN_PAT": "p"}"#);
+        let checked =
+            check_call_target_with(&bare, &MapEnv::new(), &target(Some("p"), None)).unwrap();
+        assert_eq!(checked.instance_url, None);
+        assert_eq!(
+            check_call_target_with(&bare, &MapEnv::new(), &CallTarget::default()).unwrap(),
+            CheckedCallTarget::default()
+        );
+    }
+
+    fn settings_with_profile_env(env: &str) -> Settings {
+        settings(&format!(r#"{{"profiles": {{"p": {{"env": {env}}}}}}}"#))
+    }
+
+    #[test]
+    fn an_instance_must_be_one_that_is_configured() {
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://env.atlassian.net")
+            .with(
+                ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+                "https://flag.atlassian.net",
+            );
+        // Every source counts, compared as validation normalises the URL:
+        // lowercase host, no default port, no trailing slash.
+        for (asked, expected) in [
+            (
+                "https://WORK.atlassian.net:443/",
+                "https://work.atlassian.net",
+            ),
+            ("https://base.atlassian.net", "https://base.atlassian.net"),
+            ("https://env.atlassian.net", "https://env.atlassian.net"),
+            ("https://flag.atlassian.net", "https://flag.atlassian.net"),
+            (
+                "https://jira.oss.example/jira/",
+                "https://jira.oss.example/jira",
+            ),
+        ] {
+            let checked =
+                check_call_target_with(&settings, &raw, &target(None, Some(asked))).unwrap();
+            assert_eq!(checked.instance_url.as_deref(), Some(expected), "{asked}");
+        }
+        // Whole origins are compared, never prefixes.
+        for asked in [
+            "https://work.atlassian.net.evil.example",
+            "https://evil.example",
+            "https://jira.oss.example",
+            "https://jira.oss.example/jira/other",
+            "https://work.atlassian.net:8443",
+        ] {
+            let msg = check_error(&settings, &raw, &target(None, Some(asked)));
+            assert!(msg.contains("is not a configured site"), "{asked}: {msg}");
+            assert!(
+                msg.ends_with(
+                    "configured: https://base.atlassian.net, https://env.atlassian.net, \
+                     https://flag.atlassian.net, https://jira.oss.example/jira, \
+                     https://work.atlassian.net"
+                ),
+                "{msg}"
+            );
+        }
+        let msg = check_error(
+            &Settings::default(),
+            &MapEnv::new(),
+            &target(None, Some("https://a.example")),
+        );
+        assert!(msg.ends_with("configured: (none)"), "{msg}");
+    }
+
+    #[test]
+    fn an_instance_must_pass_url_validation_first() {
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new();
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(None, Some("https://work.atlassian.net@evil.example")),
+        );
+        assert!(
+            msg.contains("must not contain a user name or password"),
+            "{msg}"
+        );
+        assert!(!msg.contains("evil.example"), "{msg}");
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(None, Some("http://work.atlassian.net")),
+        );
+        assert!(msg.contains("unencrypted"), "{msg}");
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(Some("work"), Some("work.atlassian.net")),
+        );
+        assert!(msg.contains("does not start with https://"), "{msg}");
+    }
+
+    #[test]
+    fn a_profiles_insecure_http_opt_in_is_its_own() {
+        let settings = settings(
+            r#"{"profiles": {
+                "dc": {"env": {"ATLASSIAN_INSTANCE_URL": "http://jira.internal",
+                               "JIRAIYA_ALLOW_INSECURE_HTTP": "1"}},
+                "strict": {"env": {}}
+            }}"#,
+        );
+        let raw = MapEnv::new();
+        let asked = Some("http://jira.internal");
+        assert!(check_call_target_with(&settings, &raw, &target(Some("dc"), asked)).is_ok());
+        let msg = check_error(&settings, &raw, &target(Some("strict"), asked));
+        assert!(msg.contains("unencrypted"), "{msg}");
+        // A profile's own invalid instance is refused when it is selected.
+        let bad = settings_with_profile_env(r#"{"ATLASSIAN_INSTANCE_URL": "bad.example"}"#);
+        let msg = check_error(&bad, &raw, &target(Some("p"), None));
+        assert!(msg.contains("does not start with https://"), "{msg}");
+    }
+
+    #[test]
+    fn a_selected_profile_reads_only_its_own_credentials() {
+        let guard = EnvGuard::take();
+        // The process environment holds another site's credentials, and the
+        // server-level instance override is set: neither may leak into a
+        // call that selected a profile.
+        let _home = guard.set_credentials("https://process.atlassian.net");
+        std::env::set_var(
+            ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+            "https://flag.atlassian.net",
+        );
+        let settings = settings(TWO_PROFILES);
+
+        let creds = load_credentials_for_target(&settings, &SystemEnv, &target(Some("work"), None))
+            .unwrap();
+        assert_eq!(creds.instance_url, "https://work.atlassian.net");
+        assert_eq!(
+            creds.auth,
+            AtlassianAuth::Basic {
+                email: "work@example.com".to_string(),
+                api_token: Secret::from("work-token"),
+            }
+        );
+        let creds =
+            load_credentials_for_target(&settings, &SystemEnv, &target(Some("oss"), None)).unwrap();
+        assert_eq!(creds.instance_url, "https://jira.oss.example/jira");
+        assert_eq!(creds.auth.mode(), AuthMode::Bearer);
+
+        // A profile with no credentials of its own does not borrow them.
+        let empty =
+            settings_with_profile_env(r#"{"ATLASSIAN_INSTANCE_URL": "https://p.atlassian.net"}"#);
+        let msg = format!(
+            "{:#}",
+            load_credentials_for_target(&empty, &SystemEnv, &target(Some("p"), None)).unwrap_err()
+        );
+        assert!(msg.contains("profile 'p'"), "{msg}");
+        drop(guard);
+    }
+
+    #[test]
+    fn an_instance_alone_keeps_the_servers_credentials() {
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials("https://process.atlassian.net");
+        let settings = settings(TWO_PROFILES);
+        let creds = load_credentials_for_target(
+            &settings,
+            &SystemEnv,
+            &target(None, Some("https://work.atlassian.net")),
+        )
+        .unwrap();
+        assert_eq!(creds.instance_url, "https://work.atlassian.net");
+        assert_eq!(
+            creds.auth,
+            AtlassianAuth::Basic {
+                email: "test@example.com".to_string(),
+                api_token: Secret::from("test-token"),
+            }
+        );
+        // A profile and an instance: that profile's credentials, sent there.
+        let creds = load_credentials_for_target(
+            &settings,
+            &SystemEnv,
+            &target(Some("oss"), Some("https://work.atlassian.net")),
+        )
+        .unwrap();
+        assert_eq!(creds.instance_url, "https://work.atlassian.net");
+        assert_eq!(creds.auth.mode(), AuthMode::Bearer);
+        drop(guard);
+    }
+
+    #[test]
+    fn a_refused_selection_runs_no_secret_helper() {
+        let settings = settings_with_profile_env(
+            r#"{"ATLASSIAN_INSTANCE_URL": "https://p.atlassian.net",
+                "ATLASSIAN_PAT_COMMAND": "/does/not/exist"}"#,
+        );
+        let msg = format!(
+            "{:#}",
+            load_credentials_for_target(
+                &settings,
+                &MapEnv::new(),
+                &target(Some("p"), Some("https://other.atlassian.net"))
+            )
+            .unwrap_err()
+        );
+        assert!(msg.contains("is not a configured site"), "{msg}");
+        assert!(!msg.contains("/does/not/exist"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn load_credentials_and_status_honour_the_call_target() {
+        let guard = EnvGuard::take();
+        let dir = guard.set_credentials("https://process.atlassian.net");
+        let jiraiya_dir = dir.path().join(".jiraiya");
+        fs::create_dir_all(&jiraiya_dir).unwrap();
+        fs::write(jiraiya_dir.join("settings.json"), TWO_PROFILES).unwrap();
+
+        assert_eq!(current_call_target(), None);
+        let creds = load_credentials().unwrap();
+        assert_eq!(creds.instance_url, "https://process.atlassian.net");
+
+        let (creds, status, checked) = with_call_target(target(Some("work"), None), async {
+            (
+                load_credentials().unwrap(),
+                status(),
+                check_call_target(&current_call_target().unwrap()).unwrap(),
+            )
+        })
+        .await;
+        assert_eq!(creds.instance_url, "https://work.atlassian.net");
+        assert_eq!(status.scopes[0].profile.as_deref(), Some("work"));
+        assert_eq!(checked.profile.as_deref(), Some("work"));
+
+        // An empty selection is the server's own.
+        let creds =
+            with_call_target(CallTarget::default(), async { load_credentials().unwrap() }).await;
+        assert_eq!(creds.instance_url, "https://process.atlassian.net");
+        drop(guard);
+    }
+
+    #[test]
+    fn status_lists_every_profile_without_resolving_secrets() {
+        let marker = tempfile::tempdir().unwrap();
+        let ran = marker.path().join("ran");
+        let settings = settings(&format!(
+            r#"{{"profiles": {{
+                "work": {{"env": {{"ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
+                                  "ATLASSIAN_EMAIL": "work@example.com",
+                                  "ATLASSIAN_API_TOKEN_COMMAND": "touch {}"}}}},
+                "half": {{"env": {{"ATLASSIAN_EMAIL": "half@example.com"}}}}
+            }}}}"#,
+            ran.display()
+        ));
+        let status = status_with(&settings, &MapEnv::new(), &CallTarget::default());
+        assert!(!ran.exists(), "listing ran a secret command");
+        let names: Vec<_> = status.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["half", "work"]);
+        let work = &status.profiles[1];
+        assert_eq!(work.profile.as_deref(), Some("work"));
+        assert!(work.has_email && work.has_token && !work.has_pat);
+        assert_eq!(work.configuration_state, ConfigurationState::Configured);
+        assert_eq!(
+            work.instance_source.as_deref(),
+            Some(
+                "ATLASSIAN_INSTANCE_URL from the profile 'work' env map in \
+                 $HOME/.jiraiya/settings.json"
+            )
+        );
+        let half = &status.profiles[0];
+        assert_eq!(half.configuration_state, ConfigurationState::Incomplete);
+        assert_eq!(half.instance_source, None);
+        let yaml = serde_norway::to_string(&status).unwrap();
+        assert!(!yaml.contains("touch"), "{yaml}");
+        assert!(!yaml.contains("@example.com"), "{yaml}");
+    }
+
+    #[test]
+    fn status_reports_the_selection_a_call_makes() {
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new();
+        let status = status_with(&settings, &raw, &target(Some("work"), None));
+        let scope = &status.scopes[0];
+        assert_eq!(scope.name, "default");
+        assert_eq!(scope.profile.as_deref(), Some("work"));
+        assert_eq!(
+            scope.instance_url.as_deref(),
+            Some("https://work.atlassian.net")
+        );
+        assert_eq!(
+            scope.instance_source.as_deref(),
+            Some(
+                "ATLASSIAN_INSTANCE_URL from the profile 'work' env map in \
+                 $HOME/.jiraiya/settings.json"
+            )
+        );
+
+        let status = status_with(
+            &settings,
+            &raw,
+            &target(Some("work"), Some("https://jira.oss.example/jira")),
+        );
+        let scope = &status.scopes[0];
+        assert_eq!(
+            scope.instance_url.as_deref(),
+            Some("https://jira.oss.example/jira")
+        );
+        assert_eq!(scope.instance_source.as_deref(), Some(CALL_INSTANCE_SOURCE));
+
+        // Without a profile: the server's own, with the call's instance in
+        // front of the server-level override.
+        let raw = MapEnv::new().with(
+            ATLASSIAN_INSTANCE_OVERRIDE_ENV,
+            "https://flag.atlassian.net",
+        );
+        let status = status_with(&settings, &raw, &CallTarget::default());
+        assert_eq!(
+            status.scopes[0].instance_source.as_deref(),
+            Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV)
+        );
+        assert_eq!(status.scopes[0].profile, None);
+        let status = status_with(
+            &settings,
+            &raw,
+            &target(None, Some("https://work.atlassian.net")),
+        );
+        assert_eq!(
+            status.scopes[0].instance_url.as_deref(),
+            Some("https://work.atlassian.net")
+        );
+        assert_eq!(
+            status.scopes[0].instance_source.as_deref(),
+            Some(CALL_INSTANCE_SOURCE)
+        );
+        let raw = MapEnv::new().with(crate::utils::settings::PROFILE_ENV_VAR, "oss");
+        let status = status_with(&settings, &raw, &CallTarget::default());
+        assert_eq!(status.scopes[0].profile.as_deref(), Some("oss"));
     }
 }
