@@ -15627,18 +15627,18 @@ mod tests {
             assert_eq!(update.unchecked, None);
             api.send_page_update(&update).await.unwrap();
 
-            // Today's date holds no other post titled Plan.
+            // Today's date, in the site's time zone, holds no other post
+            // titled Plan.
             assert_eq!(
                 requested(&server).await,
                 [
                     "GET /wiki/api/v2/blogposts/777?body-format=atlas_doc_format",
                     "GET /wiki/rest/api/settings/systemInfo",
-                    "GET /rest/api/3/myself",
                     "GET /wiki/api/v2/spaces/98765/blogposts?title=Plan&status=current&limit=250",
                     "PUT /wiki/api/v2/blogposts/777",
                 ]
             );
-            let put = &server.received_requests().await.unwrap()[4];
+            let put = &server.received_requests().await.unwrap()[3];
             let body: serde_json::Value = put.body_json().unwrap();
             assert_eq!(body["status"], "current");
             assert_eq!(body["version"]["number"], 1);
