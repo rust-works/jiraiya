@@ -756,6 +756,11 @@ same form, so a listed comment can be passed back to `worklog edit --comment`
 unchanged. Escape a character you mean literally (`\*`). On `worklog edit`,
 `--comment ""` clears the comment.
 
+A comment that `worklog list` cannot render as JFM is not shown as empty: the
+table shows `[ADF content]` (as `comment list` does), the JSON/YAML output has
+`comment_unrendered`, with the reason, instead of `comment`, and a warning on
+stderr names the worklog. `worklog edit --comment` replaces such a comment.
+
 By default Jira adjusts the issue's remaining estimate itself: logging work
 reduces it by the time logged, editing a worklog by the change, and deleting
 one increases it by the time removed. `--adjust-estimate` changes that on

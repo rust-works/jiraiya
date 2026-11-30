@@ -205,7 +205,10 @@ The one spec shipped today is `jiraiya://specs/jfm`, the
 content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 `confluence_write` or `confluence_create`. The `comment` of `jira_transition`,
 `jira_worklog_add` and `jira_worklog_update` is JFM too, and
-`jira_worklog_list` returns worklog comments in the same form.
+`jira_worklog_list` returns worklog comments in the same form. A worklog whose
+comment cannot be rendered as JFM has `comment_unrendered`, saying why, in
+place of `comment`; it does have a comment, and a `comment` sent to
+`jira_worklog_update` replaces it.
 
 ## Common parameters
 
