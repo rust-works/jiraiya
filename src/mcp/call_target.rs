@@ -1,5 +1,5 @@
 //! The `profile` and `instance` parameters every Jira and Confluence tool
-//! takes (issue #176).
+//! takes (issue rust-works/jiraiya#176).
 //!
 //! They choose, for one call, the `settings.json` profile whose credentials
 //! are used and the site requests go to, as `--profile` and `--instance` do
@@ -469,15 +469,18 @@ mod server_tests {
     }
 
     #[tokio::test]
-    async fn an_instance_alone_keeps_the_servers_credentials() {
+    async fn an_instance_goes_with_the_credentials_of_its_own_site() {
         let sites = Sites::start().await;
         mount_issue(&sites.a).await;
         mount_issue(&sites.default).await;
 
+        // A profile and its own site, restated.
         let result = sites
             .call(
                 "jira_read",
-                serde_json::json!({"key": "PROJ-1", "instance": format!("{}/", sites.a.uri())}),
+                serde_json::json!({
+                    "key": "PROJ-1", "profile": "a", "instance": format!("{}/", sites.a.uri())
+                }),
             )
             .await;
         let texts = texts(&result);
@@ -485,20 +488,50 @@ mod server_tests {
         assert!(texts[0].contains("Sample"), "{texts:?}");
         assert_eq!(
             texts.last().unwrap(),
-            &format!("target:\n  instance_url: {}\n", sites.a.uri())
+            &format!("target:\n  profile: a\n  instance_url: {}\n", sites.a.uri())
         );
-        let [default, a, _] = sites.auth_headers().await;
-        assert!(default.is_empty(), "{default:?}");
-        assert_eq!(a.len(), 1);
-        assert!(a[0].starts_with("Basic "), "{a:?}");
+        let expected = format!("Basic {}", STANDARD.encode("a@example.com:token-a"));
+        assert_eq!(sites.auth_headers().await[1], [expected]);
 
-        // Without either, the server's own site, and no target block.
+        // The server's credentials are not sent to a profile's site that is
+        // not on Atlassian Cloud, nor a profile's to the server's.
+        for arguments in [
+            serde_json::json!({"key": "PROJ-1", "instance": sites.a.uri()}),
+            serde_json::json!({"key": "PROJ-1", "profile": "b", "instance": sites.a.uri()}),
+        ] {
+            let result = sites.call("jira_read", arguments).await;
+            let texts = super::server_tests::texts(&result);
+            assert_eq!(result.is_error, Some(true), "{texts:?}");
+            assert!(
+                texts[0].contains("so those credentials are not sent there"),
+                "{texts:?}"
+            );
+        }
+
+        // The server's own site by `instance`, then without either: no
+        // target block on the second.
+        let result = sites
+            .call(
+                "jira_read",
+                serde_json::json!({"key": "PROJ-1", "instance": sites.default.uri()}),
+            )
+            .await;
+        let texts = super::server_tests::texts(&result);
+        assert_eq!(
+            texts.last().unwrap(),
+            &format!("target:\n  instance_url: {}\n", sites.default.uri())
+        );
         let result = sites
             .call("jira_read", serde_json::json!({"key": "PROJ-1"}))
             .await;
         let plain = super::server_tests::texts(&result);
         assert_eq!(plain.len(), 1, "{plain:?}");
-        assert_eq!(sites.auth_headers().await[0].len(), 1);
+        let [default, a, b] = sites.auth_headers().await;
+        assert_eq!((default.len(), a.len(), b.len()), (2, 1, 0));
+        assert!(
+            default.iter().all(|auth| auth.starts_with("Basic ")),
+            "{default:?}"
+        );
     }
 
     #[tokio::test]

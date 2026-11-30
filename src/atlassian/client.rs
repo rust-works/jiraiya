@@ -1547,7 +1547,7 @@ mod tests {
     }
 
     /// A redirect to another site does not carry the credentials there: an
-    /// MCP tool call can choose the site (issue #176), and the site can
+    /// MCP tool call can choose the site (issue rust-works/jiraiya#176), and the site can
     /// choose where it redirects.
     #[tokio::test]
     async fn a_redirect_to_another_site_does_not_carry_the_credentials() {
