@@ -64,6 +64,9 @@ use crate::atlassian::confluence_types::{
     ConfluenceLabel,
     ConfluenceLabelEntry,
     ConfluenceListing,
+    ConfluenceLongTask,
+    ConfluenceLongTaskRaw,
+    ConfluenceLongTaskRef,
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
     ConfluencePageStatus,
@@ -93,6 +96,8 @@ use crate::atlassian::confluence_types::{
     ConfluenceVersionsResponse,
     ConfluenceWatchStatus,
     CopiedPage,
+    CopyDestination,
+    CopyOptions,
     CrossSpaceMove,
     FolderAncestor,
     InlineAnchor,
@@ -107,6 +112,7 @@ use crate::atlassian::confluence_types::{
     PageUpdate,
     PageVersion,
     SinceFilter,
+    TitleOptions,
     VersionRestore,
     WatchTarget,
     PAGE_CONTENT_TYPE,
@@ -129,6 +135,12 @@ const LABELS_PER_REQUEST: usize = 20;
 
 /// The largest page the group picker returns.
 const GROUP_PAGE_LIMIT: usize = 200;
+
+/// How often [`ConfluenceApi::wait_for_long_task`] polls by default.
+pub const LONG_TASK_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the CLI waits for a long-running task by default before giving up.
+pub const LONG_TASK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Whether `value` has the shape of a group ID: a UUID
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, hexadecimal).
@@ -1762,19 +1774,20 @@ impl ConfluenceApi {
         Ok(content.space.key)
     }
 
-    /// Copies a single Confluence page under a destination parent page.
+    /// Copies a single Confluence page under a parent page or folder, or to
+    /// the top of a space.
     ///
     /// Uses the v1 copy endpoint (`POST /wiki/rest/api/content/{id}/copy`),
-    /// carrying the page's attachments, labels, and properties (but not its
-    /// restrictions). Returns the new page's id and the title it got:
-    /// Confluence appends a number to one that is taken. A blank title is
-    /// refused, as Confluence would make one up. Single-page copy only — the
-    /// hierarchy-copy endpoint is a separate async task not handled here.
+    /// carrying what `options` names. Returns the new page's id and the title
+    /// it got: Confluence appends a number to one that is taken. A blank title
+    /// is refused, as Confluence would make one up. For a page with its
+    /// descendants, see [`Self::copy_page_hierarchy`].
     pub async fn copy_page(
         &self,
         page_id: &str,
-        dest_parent_id: &str,
+        destination: &CopyDestination,
         new_title: &str,
+        options: CopyOptions,
     ) -> Result<CopiedPage> {
         let url = format!("{}/copy", self.content_url(page_id)?);
         if new_title.trim().is_empty() {
@@ -1782,19 +1795,14 @@ impl ConfluenceApi {
         }
         check_page_title(new_title).context("Nothing was copied")?;
 
-        let body = serde_json::json!({
-            "destination": { "type": "parent_page", "value": dest_parent_id },
-            "pageTitle": new_title,
-            "copyAttachments": true,
-            "copyPermissions": false,
-            "copyProperties": true,
-            "copyLabels": true,
-            "copyCustomContents": false,
-        });
+        let mut body = serde_json::Map::new();
+        body.insert("destination".to_string(), destination.to_json());
+        body.insert("pageTitle".to_string(), new_title.into());
+        options.add_to(&mut body);
 
         let response = self
             .client
-            .post_json(&url, &body)
+            .post_json(&url, &serde_json::Value::Object(body))
             .await
             .context("Failed to send Confluence copy request")?;
 
@@ -1808,6 +1816,111 @@ impl ConfluenceApi {
             id: created.id,
             title: created.title,
         })
+    }
+
+    /// Starts copying a page and all its descendants under a destination
+    /// parent page or folder, returning the ID of the long-running task that does it.
+    ///
+    /// Uses `POST /wiki/rest/api/content/{id}/pagehierarchy/copy`. Confluence
+    /// refuses a copy into the source's own space that `titles` does not
+    /// rename, since titles must be unique within a space; that refusal, like
+    /// a missing destination, comes back at once rather than from the task.
+    /// Follow the task with [`Self::get_long_task`] or
+    /// [`Self::wait_for_long_task`].
+    pub async fn copy_page_hierarchy(
+        &self,
+        page_id: &str,
+        dest_parent_id: &str,
+        options: CopyOptions,
+        titles: &TitleOptions,
+    ) -> Result<String> {
+        let url = format!("{}/pagehierarchy/copy", self.content_url(page_id)?);
+        path_segment("destination page ID", dest_parent_id)?;
+        if titles
+            .prefix
+            .as_deref()
+            .is_some_and(|prefix| prefix.trim().is_empty())
+        {
+            anyhow::bail!("The title prefix must not be blank. Nothing was copied.");
+        }
+        if titles
+            .replace
+            .as_ref()
+            .is_some_and(|(from, _)| from.is_empty())
+        {
+            anyhow::bail!("The text to replace in titles must not be empty. Nothing was copied.");
+        }
+
+        let mut body = serde_json::Map::new();
+        body.insert("destinationPageId".to_string(), dest_parent_id.into());
+        options.add_to(&mut body);
+        if let Some(title_options) = titles.to_json() {
+            body.insert("titleOptions".to_string(), title_options);
+        }
+
+        let response = self
+            .client
+            .post_json(&url, &serde_json::Value::Object(body))
+            .await
+            .context("Failed to send Confluence page hierarchy copy request")?;
+        let task: ConfluenceLongTaskRef = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence page hierarchy copy response",
+        )
+        .await?;
+        Ok(task.id)
+    }
+
+    /// Reads a long-running task (`GET /wiki/rest/api/longtask/{id}`), such as
+    /// the one a page hierarchy copy starts.
+    pub async fn get_long_task(&self, task_id: &str) -> Result<ConfluenceLongTask> {
+        let url = format!(
+            "{}/wiki/rest/api/longtask/{}",
+            self.client.instance_url(),
+            path_segment("task ID", task_id)?
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch Confluence long-running task")?;
+        let raw: ConfluenceLongTaskRaw = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence long-running task",
+        )
+        .await?;
+        Ok(raw.into())
+    }
+
+    /// Polls a long-running task every `interval` until it finishes, and
+    /// returns it, successful or not.
+    ///
+    /// # Errors
+    ///
+    /// When a read fails, or the task has not finished after `timeout`; the
+    /// error names the task so it can be checked later.
+    pub async fn wait_for_long_task(
+        &self,
+        task_id: &str,
+        interval: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Result<ConfluenceLongTask> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let task = self.get_long_task(task_id).await?;
+            if task.finished {
+                return Ok(task);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Confluence task {task_id} has not finished after {} s ({}%); check it later \
+                     with `jiraiya confluence long-task status {task_id}`",
+                    timeout.as_secs(),
+                    task.percentage_complete
+                );
+            }
+            tokio::time::sleep(interval).await;
+        }
     }
 
     /// Builds the watch URL of a page, space or label, optionally scoped to a
@@ -5154,7 +5267,9 @@ fn resolve_anchor_indices(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::confluence_types::{ConfluenceLabelEntry, ConfluenceVersionEntry};
+    use crate::atlassian::confluence_types::{
+        ConfluenceLabelEntry, ConfluenceVersionEntry, CopyItem,
+    };
 
     #[test]
     fn confluence_api_backend_name() {
@@ -8358,7 +8473,7 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
 
         let copy = ConfluenceApi::new(client)
-            .copy_page("12345", "456", "Report")
+            .copy_page("12345", &parent("456"), "Report", CopyOptions::default())
             .await
             .unwrap();
 
@@ -8372,7 +8487,10 @@ mod tests {
         let api = ConfluenceApi::new(client);
 
         for title in ["", "   ", "\t"] {
-            let error = api.copy_page("12345", "456", title).await.unwrap_err();
+            let error = api
+                .copy_page("12345", &parent("456"), title, CopyOptions::default())
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("Nothing was copied"), "{error}");
         }
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -9242,7 +9360,12 @@ mod tests {
         let api = ConfluenceApi::new(client);
 
         let error = api
-            .copy_page("12345", "456", &"x".repeat(256))
+            .copy_page(
+                "12345",
+                &parent("456"),
+                &"x".repeat(256),
+                CopyOptions::default(),
+            )
             .await
             .unwrap_err();
         let message = format!("{error:#}");
@@ -9277,7 +9400,15 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let new_id = api.copy_page("12345", "456", "Copy of Page").await.unwrap();
+        let new_id = api
+            .copy_page(
+                "12345",
+                &parent("456"),
+                "Copy of Page",
+                CopyOptions::default(),
+            )
+            .await
+            .unwrap();
         assert_eq!(new_id.id, "99999");
     }
 
@@ -9294,7 +9425,10 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = api.copy_page("12345", "456", "Copy").await.unwrap_err();
+        let err = api
+            .copy_page("12345", &parent("456"), "Copy", CopyOptions::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -16938,5 +17072,286 @@ mod tests {
                 serde_json::json!({"spaceId": "98765", "title": "Plans"})
             );
         }
+    }
+
+    /// A copy destination under parent page `id`.
+    fn parent(id: &str) -> CopyDestination {
+        CopyDestination::ParentPage(id.to_string())
+    }
+
+    #[tokio::test]
+    async fn copy_page_to_a_space_sends_the_items_chosen() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/copy",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "destination": {"type": "space", "value": "ENG"},
+                "pageTitle": "Top",
+                "copyAttachments": false,
+                "copyPermissions": true,
+                "copyProperties": false,
+                "copyLabels": true,
+                "copyCustomContents": false
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "99999", "title": "Top"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let options = CopyOptions::from_items(&[CopyItem::Labels, CopyItem::Permissions]);
+        let copy = api
+            .copy_page(
+                "12345",
+                &CopyDestination::Space("ENG".to_string()),
+                "Top",
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(copy.id, "99999");
+    }
+
+    /// Mounts a hierarchy copy of page 12345 that expects `body` and starts
+    /// task 777.
+    async fn mount_hierarchy_copy(server: &wiremock::MockServer, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/12345/pagehierarchy/copy",
+            ))
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(
+                serde_json::json!({"id": "777", "links": {"status": "/rest/api/longtask/777"}}),
+            ))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn copy_page_hierarchy_sends_the_title_options_and_returns_the_task() {
+        let cases = [
+            (TitleOptions::default(), None),
+            (
+                TitleOptions {
+                    prefix: Some("Copy - ".to_string()),
+                    replace: None,
+                },
+                Some(serde_json::json!({"prefix": "Copy - "})),
+            ),
+            (
+                TitleOptions {
+                    prefix: None,
+                    replace: Some(("2025".to_string(), String::new())),
+                },
+                Some(serde_json::json!({"search": "2025", "replace": ""})),
+            ),
+            (
+                TitleOptions {
+                    prefix: Some("New ".to_string()),
+                    replace: Some(("Draft".to_string(), "Final".to_string())),
+                },
+                Some(serde_json::json!({"prefix": "New ", "search": "Draft", "replace": "Final"})),
+            ),
+        ];
+        for (titles, title_options) in cases {
+            let (server, api) = mock_api().await;
+            let mut body = serde_json::json!({
+                "destinationPageId": "456",
+                "copyAttachments": true,
+                "copyPermissions": false,
+                "copyProperties": true,
+                "copyLabels": true,
+                "copyCustomContents": false
+            });
+            if let Some(options) = title_options {
+                body["titleOptions"] = options;
+            }
+            mount_hierarchy_copy(&server, body).await;
+
+            let task = api
+                .copy_page_hierarchy("12345", "456", CopyOptions::default(), &titles)
+                .await
+                .unwrap();
+            assert_eq!(task, "777");
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_page_hierarchy_refuses_blank_title_options_without_a_request() {
+        let (server, api) = mock_api().await;
+        let blank_prefix = TitleOptions {
+            prefix: Some("  ".to_string()),
+            replace: None,
+        };
+        let empty_search = TitleOptions {
+            prefix: None,
+            replace: Some((String::new(), "x".to_string())),
+        };
+        for (titles, expected) in [(blank_prefix, "prefix"), (empty_search, "replace")] {
+            let error = api
+                .copy_page_hierarchy("12345", "456", CopyOptions::default(), &titles)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(error.to_string().contains("Nothing was copied"), "{error}");
+        }
+        let error = api
+            .copy_page_hierarchy(
+                "12345",
+                "",
+                CopyOptions::default(),
+                &TitleOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("destination page ID"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn copy_page_hierarchy_reports_confluence_refusal() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string(
+                "The copied content tree has conflicting titles. Please specify a title \
+                 prefix to avoid conflict.",
+            ))
+            .mount(&server)
+            .await;
+        let error = api
+            .copy_page_hierarchy(
+                "12345",
+                "456",
+                CopyOptions::default(),
+                &TitleOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("conflicting titles"), "{message}");
+    }
+
+    /// The body of a finished, successful hierarchy copy task, as Confluence
+    /// sends it.
+    fn copied_task_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "777",
+            "name": {"key": "BulkPageCopyTaskRunner", "args": []},
+            "elapsedTime": 610,
+            "percentageComplete": 100,
+            "successful": true,
+            "finished": true,
+            "messages": [{"translation": "copied", "args": []}],
+            "status": "STATUS_COPIED_PAGES",
+            "errors": [],
+            "additionalDetails": {"destinationId": "900", "totalPageNeedToCopy": 3}
+        })
+    }
+
+    #[tokio::test]
+    async fn get_long_task_reads_the_copy_details() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/longtask/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(copied_task_json()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let task = api.get_long_task("777").await.unwrap();
+        assert_eq!(
+            task,
+            ConfluenceLongTask {
+                id: "777".to_string(),
+                name: Some("BulkPageCopyTaskRunner".to_string()),
+                status: Some("STATUS_COPIED_PAGES".to_string()),
+                finished: true,
+                successful: true,
+                percentage_complete: 100,
+                elapsed_ms: Some(610),
+                destination_id: Some("900".to_string()),
+                pages_to_copy: Some(3),
+                messages: vec!["copied".to_string()],
+                errors: vec![],
+            }
+        );
+        assert_eq!(task.failure(), None);
+    }
+
+    #[tokio::test]
+    async fn get_long_task_reports_a_missing_task_and_refuses_a_bad_id() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No task found"))
+            .mount(&server)
+            .await;
+        let error = api.get_long_task("1").await.unwrap_err();
+        assert!(format!("{error:#}").contains("404"), "{error:#}");
+        let error = api.get_long_task("../x").await.unwrap_err();
+        assert!(error.to_string().contains("task ID"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn wait_for_long_task_polls_until_finished() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/longtask/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "percentageComplete": 40, "finished": false}),
+            ))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/longtask/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(copied_task_json()))
+            .mount(&server)
+            .await;
+
+        let task = api
+            .wait_for_long_task(
+                "777",
+                std::time::Duration::from_millis(1),
+                LONG_TASK_WAIT_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(task.finished);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn wait_for_long_task_gives_up_after_the_timeout() {
+        let (server, api) = mock_api().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "percentageComplete": 40, "finished": false}),
+            ))
+            .mount(&server)
+            .await;
+
+        let error = api
+            .wait_for_long_task(
+                "777",
+                std::time::Duration::from_millis(1),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("has not finished after 0 s (40%)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("jiraiya confluence long-task status 777"),
+            "{message}"
+        );
     }
 }

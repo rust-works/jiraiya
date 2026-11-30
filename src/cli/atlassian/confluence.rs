@@ -14,6 +14,7 @@ pub(crate) mod folder;
 pub(crate) mod group;
 pub(crate) mod history;
 pub(crate) mod label;
+pub(crate) mod long_task;
 pub(crate) mod move_page;
 pub(crate) mod publish;
 pub(crate) mod read;
@@ -76,8 +77,10 @@ pub enum ConfluenceSubcommands {
     Restore(restore::RestoreCommand),
     /// Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool).
     Move(move_page::MoveCommand),
-    /// Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool).
+    /// Copies a Confluence page, alone or with its descendants, under a parent or to the top of a space (mirrors the `confluence_copy` MCP tool).
     Copy(copy::CopyCommand),
+    /// Shows Confluence long-running tasks, such as a page hierarchy copy.
+    LongTask(long_task::LongTaskCommand),
     /// Manages labels on Confluence pages and blog posts.
     Label(label::LabelCommand),
     /// Manages attachments on Confluence pages.
@@ -126,6 +129,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Restore(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Move(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Copy(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::LongTask(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Folder(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Download(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Children(cmd) => cmd.execute().await,
@@ -703,10 +707,34 @@ mod tests {
         set_dead_credentials();
 
         let cmd = ConfluenceCommand {
-            command: ConfluenceSubcommands::Copy(copy::CopyCommand {
-                id: "12345".to_string(),
-                parent: "67890".to_string(),
-                title: "Copy".to_string(),
+            command: ConfluenceSubcommands::Copy(
+                <copy::CopyCommand as clap::Parser>::try_parse_from([
+                    "copy", "12345", "--parent", "67890", "--title", "Copy",
+                ])
+                .unwrap(),
+            ),
+            instance: crate::cli::atlassian::InstanceArg::default(),
+        };
+        let _ = cmd.execute().await;
+
+        clear_credentials_env();
+    }
+
+    /// Exercises the `LongTask` dispatch arm in `ConfluenceCommand::execute`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn confluence_command_execute_long_task_dispatch() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_dead_credentials();
+
+        let cmd = ConfluenceCommand {
+            command: ConfluenceSubcommands::LongTask(long_task::LongTaskCommand {
+                command: long_task::LongTaskSubcommands::Status(long_task::StatusCommand {
+                    task_id: "777".to_string(),
+                    output: crate::cli::atlassian::format::OutputFormat::Table,
+                }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };
