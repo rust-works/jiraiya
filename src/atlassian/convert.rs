@@ -547,18 +547,7 @@ impl<'a> MarkdownParser<'a> {
         self.advance();
         // Collect indented continuation lines produced by hardBreaks (issue #433).
         self.collect_hardbreak_continuations(&mut full_text);
-        let mut inline_nodes = parse_inline(&full_text);
-        // ADF's `heading` content model forbids the `code` mark, but
-        // JFM/CommonMark parses inline-code spans inside `#`-headings. Strip
-        // them here (keeping the text as plain) so we don't build a document
-        // the validator only rejects at write time (issue #1005).
-        if strip_heading_code_marks(&mut inline_nodes) > 0 {
-            warn!(
-                "Stripped inline `code` from heading (ADF forbids code marks on \
-                 headings; kept the text as plain): {}",
-                full_text.trim()
-            );
-        }
+        let inline_nodes = parse_inline(&full_text);
 
         #[allow(clippy::cast_possible_truncation)]
         Some(AdfNode::heading(level as u8, inline_nodes))
@@ -2668,34 +2657,6 @@ fn add_mark(node: &mut AdfNode, mark: AdfMark) {
     }
 }
 
-/// Removes `code` marks from heading inline content, returning the count
-/// removed.
-///
-/// ADF's `heading` content model forbids the `code` mark (a heading styles
-/// its own text), but JFM/CommonMark parses inline-code spans inside
-/// `#`-headings. Stripping here keeps the text as plain — a lossy but safe
-/// direction, since Atlassian renders no inline-code styling on headings —
-/// rather than building a document the validator only rejects at write time
-/// (issue #1005). Recurses into `content` to be robust to future inline
-/// containers; today heading inline content is flat text nodes.
-fn strip_heading_code_marks(nodes: &mut [AdfNode]) -> usize {
-    let mut removed = 0;
-    for node in nodes.iter_mut() {
-        if let Some(marks) = node.marks.as_mut() {
-            let before = marks.len();
-            marks.retain(|m| m.mark_type != "code");
-            removed += before - marks.len();
-            if marks.is_empty() {
-                node.marks = None;
-            }
-        }
-        if let Some(children) = node.content.as_mut() {
-            removed += strip_heading_code_marks(children);
-        }
-    }
-    removed
-}
-
 /// Marks that markdown emphasis syntax can layer onto an inline-code run but
 /// that ADF forbids combining with `code` (issue #1391). Deliberately not the
 /// full complement of marks illegal with `code`: span-syntax marks
@@ -2712,9 +2673,8 @@ const EMPHASIS_MARKS_SPLIT_FROM_CODE: [&str; 3] = ["strong", "em", "strike"];
 /// emphasis span keep their marks — dropping the leaked marks here is the
 /// "split into adjacent legal runs" of issue #1391, and rendering is
 /// visually unchanged (the code font dominates inside a bold/italic
-/// sentence). Must run at the document level, after block building: heading
-/// runs are already code-free via [`strip_heading_code_marks`] by then, so
-/// a bold heading around inline code keeps its bold.
+/// sentence). Runs at the document level, after block building, so heading
+/// text is split the same way as paragraph text.
 fn split_emphasis_code_marks(nodes: &mut [AdfNode]) -> usize {
     let mut dropped = 0;
     for node in nodes.iter_mut() {
@@ -2732,8 +2692,28 @@ fn split_emphasis_code_marks(nodes: &mut [AdfNode]) -> usize {
     dropped
 }
 
-/// Prepends a mark before existing marks to preserve outside-in ordering.
+/// True when `node` may carry `mark`: always for text and block nodes, and
+/// for any other inline node only when the mark is one of its own
+/// ([`crate::atlassian::adf_mark_schema::allowed_inline_node_marks`]).
+///
+/// Emphasis, links and spans put their mark on every inline node they cover,
+/// so `**a`, a hard break and `b**` would give the `hardBreak` a `strong`
+/// mark, and `[:mention[X]{id=a}](url)` the `mention` a `link`. Confluence
+/// drops such marks on save and Jira refuses the whole document
+/// (issue #141), so the construct leaves them off the node. A node's own
+/// marks, such as those of one restored from `:adf-unsupported[]`, are
+/// never filtered.
+fn takes_mark(node: &AdfNode, mark: &AdfMark) -> bool {
+    crate::atlassian::adf_mark_schema::allowed_inline_node_marks(&node.node_type)
+        .is_none_or(|allowed| allowed.contains(&mark.mark_type.as_str()))
+}
+
+/// Prepends a mark before existing marks to preserve outside-in ordering,
+/// unless the node cannot carry it ([`takes_mark`]).
 fn prepend_mark(node: &mut AdfNode, mark: AdfMark) {
+    if !takes_mark(node, &mark) {
+        return;
+    }
     if let Some(ref mut marks) = node.marks {
         // A run carries a mark once: `_*a*_` is emphasised, not doubly so.
         // ADF does not repeat a mark, and two `em` marks were written back as
@@ -3121,15 +3101,22 @@ fn try_dispatch_inline_directive(
     Some((vec![node], d.end_pos))
 }
 
-/// Gives each of `nodes` the marks of the construct around them, ahead of its
-/// own so that the original ADF mark order is kept.
+/// Gives each of `nodes` the marks of the construct around them that it can
+/// carry ([`takes_mark`]), ahead of its own so that the original ADF mark
+/// order is kept.
 fn with_outer_marks(nodes: Vec<AdfNode>, outer: &[AdfMark]) -> Vec<AdfNode> {
     nodes
         .into_iter()
         .map(|mut node| {
-            let mut combined = outer.to_vec();
-            combined.extend(node.marks.take().into_iter().flatten());
-            node.marks = Some(combined);
+            let mut combined: Vec<AdfMark> = outer
+                .iter()
+                .filter(|mark| takes_mark(&node, mark))
+                .cloned()
+                .collect();
+            if !combined.is_empty() {
+                combined.extend(node.marks.take().into_iter().flatten());
+                node.marks = Some(combined);
+            }
             node
         })
         .collect()
@@ -5939,58 +5926,52 @@ mod tests {
         }
     }
 
-    // ── issue #1005: inline `code` is not permitted on headings ─────
+    // ── inline `code` in headings is kept (issue #119) ──────────────
 
     #[test]
-    fn heading_inline_code_mark_stripped() {
-        // `### `GET /api`` parses an inline-code span; ADF forbids the `code`
-        // mark on headings, so it is stripped and the text kept as plain.
+    fn heading_inline_code_mark_kept() {
+        // `### `GET /api`` keeps its `code` mark: the ADF schema allows it
+        // on heading text, and Confluence and Jira both store it.
         let doc = markdown_to_adf("### `GET /api`").unwrap();
         let heading = &doc.content[0];
         assert_eq!(heading.node_type, "heading");
         let content = heading.content.as_ref().unwrap();
         assert_eq!(content.len(), 1);
         assert_eq!(content[0].text.as_deref(), Some("GET /api"));
-        assert!(
-            content[0].marks.is_none(),
-            "expected no marks, got: {:?}",
-            content[0].marks
-        );
+        assert_eq!(mark_types(&content[0]), vec!["code"]);
     }
 
     #[test]
-    fn heading_code_strip_preserves_sibling_strong() {
-        // `### **`x`**` → text `x` carrying `strong`; only `code` is removed.
-        let doc = markdown_to_adf("### **`x`**").unwrap();
-        let content = doc.content[0].content.as_ref().unwrap();
-        let marks = content[0].marks.as_ref().unwrap();
-        assert!(marks.iter().any(|m| m.mark_type == "strong"));
-        assert!(!marks.iter().any(|m| m.mark_type == "code"));
-    }
-
-    #[test]
-    fn heading_code_strip_preserves_link() {
-        // `### [`x`](url)` → text `x` carrying `link`; only `code` is removed.
+    fn heading_code_keeps_link() {
+        // `### [`x`](url)` → text `x` carrying both `link` and `code`.
         let doc = markdown_to_adf("### [`x`](https://e.com)").unwrap();
         let content = doc.content[0].content.as_ref().unwrap();
-        let marks = content[0].marks.as_ref().unwrap();
-        assert!(marks.iter().any(|m| m.mark_type == "link"));
-        assert!(!marks.iter().any(|m| m.mark_type == "code"));
+        let mut marks = mark_types(&content[0]);
+        marks.sort_unstable();
+        assert_eq!(marks, vec!["code", "link"]);
     }
 
     #[test]
-    fn heading_with_code_now_passes_validation() {
-        // End-to-end guard: the converted document no longer trips the ADF
-        // mark validator that previously rejected it at write time.
-        let doc = markdown_to_adf("### `GET /api`").unwrap();
+    fn heading_with_code_passes_validation_and_round_trips() {
+        // Issue #119: an unchanged read then write keeps the formatting.
+        let md = "## Run `cargo build` or [`make`](https://e.com) first";
+        let doc = markdown_to_adf(md).unwrap();
         let violations = crate::atlassian::adf_schema::validate_document(&doc);
         assert!(violations.is_empty(), "got: {violations:?}");
+        assert_eq!(adf_to_markdown(&doc).unwrap().trim(), md);
+        let heading = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "heading", "attrs": {"level": 3}, "content": [
+                {"type": "text", "text": "Run "},
+                {"type": "text", "text": "cargo build", "marks": [{"type": "code"}]}
+            ]}
+        ]});
+        let back = round_trip_validates(heading.clone());
+        assert_eq!(serde_json::to_value(&back).unwrap(), heading);
     }
 
     #[test]
     fn paragraph_inline_code_mark_preserved() {
-        // Regression guard: the strip is heading-only — paragraph inline code
-        // keeps its `code` mark.
+        // Paragraph inline code keeps its `code` mark.
         let doc = markdown_to_adf("`x`").unwrap();
         let content = doc.content[0].content.as_ref().unwrap();
         let marks = content[0].marks.as_ref().unwrap();
@@ -6094,13 +6075,14 @@ mod tests {
     }
 
     #[test]
-    fn split_runs_after_heading_strip_bold_kept() {
-        // Ordering guard: the heading builder strips `code` first (#1005), so
-        // the document-level split pass must leave the heading's bold intact
-        // rather than dropping `strong` before the strip runs.
-        let doc = markdown_to_adf("# **`x`**").unwrap();
+    fn split_applies_in_headings() {
+        // Heading text is split as paragraph text is: the code run drops the
+        // bold, which Confluence drops too and Jira refuses (issue #119).
+        let doc = markdown_to_adf("# **a `x` b**").unwrap();
         let content = doc.content[0].content.as_ref().unwrap();
-        assert_eq!(mark_types(&content[0]), vec!["strong"]);
+        let marks: Vec<_> = content.iter().map(mark_types).collect();
+        assert_eq!(marks, vec![vec!["strong"], vec!["code"], vec!["strong"]]);
+        crate::atlassian::adf_validated::validate(&doc).unwrap();
     }
 
     #[test]
@@ -25690,5 +25672,127 @@ C
         }));
         assert_eq!(serde_json::to_value(&back.content[0]).unwrap(), tabs);
         assert_eq!(serde_json::to_value(&back.content[1]).unwrap(), unknown);
+    }
+
+    /// The mark types of every inline node of the first paragraph, by node
+    /// type.
+    fn inline_marks(doc: &AdfDocument) -> Vec<(String, Vec<String>)> {
+        doc.content[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n.node_type.clone(),
+                    n.marks
+                        .iter()
+                        .flatten()
+                        .map(|m| m.mark_type.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn emphasis_across_a_hard_break_leaves_the_break_unmarked() {
+        // Issue #141: Jira refuses a `hardBreak` with any mark.
+        let doc = markdown_to_adf("**a  \nb**").unwrap();
+        assert_eq!(
+            inline_marks(&doc),
+            [
+                ("text".into(), vec!["strong".into()]),
+                ("hardBreak".into(), vec![]),
+                ("text".into(), vec!["strong".into()]),
+            ]
+        );
+        crate::atlassian::adf_validated::validate(&doc).unwrap();
+    }
+
+    #[test]
+    fn formatting_and_links_skip_inline_nodes_that_cannot_carry_them() {
+        // Confluence drops these marks and Jira refuses them (issue #141).
+        for md in [
+            "**:mention[Some One]{id=abc}**",
+            "*:status[DONE]{color=green}*",
+            "**:date[2026-01-01]**",
+            "**:card[https://example.com]**",
+            "~~:placeholder[type here]~~",
+            "[:mention[X]{id=abc}](https://example.com)",
+            "[:span[:mention[X]{id=abc}]{color=#ff0000}]{underline}",
+        ] {
+            let doc = markdown_to_adf(md).unwrap();
+            let marks = inline_marks(&doc);
+            assert_eq!(marks.len(), 1, "{md}: {marks:?}");
+            assert_ne!(marks[0].0, "text", "{md}");
+            assert!(marks[0].1.is_empty(), "{md}: {marks:?}");
+            crate::atlassian::adf_validated::validate(&doc).unwrap_or_else(|e| panic!("{md}: {e}"));
+        }
+        // The text in the same span keeps its marks.
+        let doc = markdown_to_adf("**a :mention[X]{id=abc} b**").unwrap();
+        assert_eq!(
+            inline_marks(&doc),
+            [
+                ("text".into(), vec!["strong".into()]),
+                ("mention".into(), vec![]),
+                ("text".into(), vec!["strong".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_comment_on_a_mention_is_kept() {
+        // Confluence stores an inline comment's `annotation` on a mention.
+        let adf = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "a "},
+                {"type": "mention", "attrs": {"id": "abc", "text": "@X"},
+                 "marks": [{"type": "annotation",
+                            "attrs": {"id": "c1", "annotationType": "inlineComment"}}]}
+            ]}
+        ]});
+        let back = round_trip_validates(adf.clone());
+        assert_eq!(serde_json::to_value(&back).unwrap(), adf);
+    }
+
+    #[test]
+    fn inline_macro_marks_round_trip() {
+        // Issue #141: an inline macro's `fragment` and `dataConsumer` marks.
+        let adf = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "inlineExtension",
+                 "attrs": {"extensionKey": "k", "extensionType": "t"},
+                 "marks": [{"type": "dataConsumer", "attrs": {"sources": ["x"]}}]},
+                {"type": "text", "text": " and "},
+                {"type": "inlineExtension",
+                 "attrs": {"extensionKey": "anchor",
+                           "extensionType": "com.atlassian.confluence.macro.core"},
+                 "marks": [{"type": "fragment", "attrs": {"localId": "f1", "name": "frag"}},
+                           {"type": "dataConsumer", "attrs": {"sources": ["x"]}}]}
+            ]}
+        ]});
+        let back = round_trip_validates(adf.clone());
+        assert_eq!(serde_json::to_value(&back).unwrap(), adf);
+    }
+
+    #[test]
+    fn restored_inline_node_in_bold_keeps_only_its_own_marks() {
+        // A node restored from `:adf-unsupported[]` inside emphasis keeps its
+        // own marks, round-trip wrappers included, and drops the emphasis.
+        let ext = serde_json::json!({"type": "inlineExtension",
+            "attrs": {"extensionKey": "k", "extensionType": "t"},
+            "marks": [{"type": "fragment", "attrs": {"localId": "f1", "name": "frag"}},
+                      {"type": "unsupportedMark", "attrs": {"originalValue": {}}}]});
+        let json = serde_json::to_string(&ext.to_string()).unwrap();
+        let doc = markdown_to_adf(&format!("**:adf-unsupported[]{{json={json}}}**")).unwrap();
+        assert_eq!(
+            inline_marks(&doc),
+            [(
+                "inlineExtension".into(),
+                vec!["fragment".into(), "unsupportedMark".into()]
+            )]
+        );
+        crate::atlassian::adf_validated::validate(&doc).unwrap();
     }
 }
