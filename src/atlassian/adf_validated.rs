@@ -491,16 +491,24 @@ pub fn body_to_validated_adf(input: &str) -> anyhow::Result<ValidatedAdfDocument
 /// The node types whose `localId` Jira requires and Confluence does not.
 const LOCAL_ID_NODES: [&str; 4] = ["taskList", "taskItem", "decisionList", "decisionItem"];
 
-/// Gives every task or decision list or item in `nodes` (at any depth) whose
-/// `localId` is missing or null the id `""`, the placeholder the JFM converter
-/// writes.
+/// Gives each task or decision list or item without a `localId` the id `""`.
+///
+/// This covers every such node in `doc`, at any depth, whose `localId` is
+/// missing or null; `""` is the placeholder the JFM converter writes.
+/// [`ValidatedAdfDocument::try_new`] does this to every document it wraps, so
+/// a dry run calls it to show what a write would send.
 ///
 /// Confluence stores a task written in storage format without a task id as
 /// `"localId": null` and returns it so; it accepts any of these nodes without
 /// an id and assigns one. Jira refuses such a node, but takes `""`, and so
 /// does Confluence (issue rust-works/jiraiya#312). An id already present is
 /// left as it is.
-fn fill_missing_local_ids(nodes: &mut [AdfNode]) {
+pub fn fill_missing_local_ids(doc: &mut AdfDocument) {
+    fill_missing_local_ids_in(&mut doc.content);
+}
+
+/// [`fill_missing_local_ids`] over `nodes` and their descendants.
+fn fill_missing_local_ids_in(nodes: &mut [AdfNode]) {
     for node in nodes {
         if LOCAL_ID_NODES.contains(&node.node_type.as_str()) {
             if matches!(node.attrs, None | Some(serde_json::Value::Null)) {
@@ -514,7 +522,7 @@ fn fill_missing_local_ids(nodes: &mut [AdfNode]) {
             }
         }
         if let Some(content) = &mut node.content {
-            fill_missing_local_ids(content);
+            fill_missing_local_ids_in(content);
         }
     }
 }
@@ -563,7 +571,7 @@ impl ValidatedAdfDocument {
         mut doc: AdfDocument,
         source: Option<&str>,
     ) -> Result<Self, AdfValidationError> {
-        fill_missing_local_ids(&mut doc.content);
+        fill_missing_local_ids(&mut doc);
         let violations = validate_document(&doc);
         if violations.is_empty() {
             Ok(Self(doc))
@@ -1120,7 +1128,7 @@ mod tests {
             {"type": "taskList", "attrs": ["odd"]}
         ]))
         .unwrap();
-        fill_missing_local_ids(&mut nodes);
+        fill_missing_local_ids_in(&mut nodes);
         assert_eq!(nodes[0].attrs, Some(serde_json::json!(["odd"])));
     }
 }
