@@ -43,9 +43,11 @@ on:
       - 'scripts/check_glibc_floor.py'
 
 # A newer dry run of the same branch or pull request replaces an older one. A
-# tag run is never cancelled.
+# tag run is never cancelled: the event is part of the group, so a dry run
+# dispatched on a tag ref cannot cancel that tag's release, and a tag run does
+# not cancel in progress.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # Read-only by default; only `publish-release` writes (it creates the release).
@@ -71,15 +73,16 @@ jobs:
     # A tag that is not `v` + the Cargo.toml version would label the archives
     # with one version and publish the crate as another. A pushed tag is always
     # checked; a dry run checks the `tag` input if given, else derives the tag.
-    # The input reaches the shell through the environment, never `${{ }}`.
+    # The input reaches the shell through the environment, never `${{ }}`, and
+    # follows `--`, so an input such as `--derive` is a (wrong) tag, not a flag.
     - name: Check the tag against Cargo.toml
       env:
         INPUT_TAG: ${{ inputs.tag }}
       run: |
         if [ "$GITHUB_EVENT_NAME" = push ]; then
-          python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+          python3 scripts/check_release_tag.py -- "$GITHUB_REF_NAME"
         elif [ -n "$INPUT_TAG" ]; then
-          python3 scripts/check_release_tag.py "$INPUT_TAG"
+          python3 scripts/check_release_tag.py -- "$INPUT_TAG"
         else
           python3 scripts/check_release_tag.py --derive
         fi

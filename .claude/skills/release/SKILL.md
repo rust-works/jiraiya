@@ -115,9 +115,13 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
     ```
     Before enqueueing, dry-run `release.yml` on the release branch. It checks `vX.Y.Z` against the branch's `Cargo.toml`, builds the four archives and runs the crate package check. It cannot publish: `publish-release` and `publish-crates` run only for a pushed `v*` tag, and the dispatch has no switch to change that.
     ```bash
+    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     gh workflow run release.yml --ref release/vX.Y.Z -f tag=vX.Y.Z
-    gh run list --workflow=release.yml --branch=release/vX.Y.Z --event=workflow_dispatch --limit=1 --json databaseId,status,conclusion
-    gh run watch <run_id>   # every job succeeds; the two publish jobs are skipped
+    # The run takes a few seconds to appear; repeat until this prints an id.
+    # Without the time filter it can return an earlier dry run of the branch.
+    gh run list --workflow=release.yml --branch=release/vX.Y.Z --event=workflow_dispatch --limit=5 \
+      --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"$since\")] | .[0].databaseId // empty"
+    gh run watch <run_id> --exit-status   # every job succeeds; the two publish jobs are skipped
     ```
     A failure here is fixed on the release branch, before any tag exists. Then enqueue:
     ```bash
@@ -173,8 +177,9 @@ This skill performs the complete end-to-end release process for jiraiya, from ve
 
 18. **Wait for the Release Workflow**
     ```bash
-    gh run list --workflow=release.yml --branch=vX.Y.Z --limit=1 --json databaseId,status,conclusion
+    gh run list --workflow=release.yml --branch=vX.Y.Z --event=push --limit=1 --json databaseId,status,conclusion
     ```
+    `--event=push` matters: `release.yml` can also be dispatched as a dry run, including on a tag ref, and a dry run never publishes.
 
 19. **Poll Until Complete**
     Loop with 30-second intervals:
@@ -338,8 +343,8 @@ Then act on the cause:
 `gh run rerun --failed` re-runs only `publish-crates`, because `publish-release` succeeded. It uses the tag's commit and workflow, and reads the secrets as they are now, so a replaced token takes effect. GitHub allows re-runs for 30 days after the run. After that, publish from the tag by hand, in a clean checkout of it, with a crates.io token of your own:
 
 ```bash
-git worktree add --detach ../jiraiya-vX.Y.Z vX.Y.Z
-cd ../jiraiya-vX.Y.Z && cargo publish --locked
+git worktree add --detach "$HOME/wrk/work-trees/jiraiya/vX.Y.Z" vX.Y.Z
+cd "$HOME/wrk/work-trees/jiraiya/vX.Y.Z" && cargo publish --locked
 ```
 
 **The version already exists.** This can happen when an earlier attempt uploaded the crate and then reported a failure. The crate records the commit it was packaged from, so compare that commit with the tag:

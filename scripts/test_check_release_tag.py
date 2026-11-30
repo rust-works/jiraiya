@@ -111,6 +111,13 @@ class CheckReleaseTagTests(unittest.TestCase):
                     self.run_main(*argv)
                 self.assertEqual(raised.exception.code, 2)
 
+    def test_a_tag_after_the_separator_is_never_an_option(self) -> None:
+        # The workflow passes the dispatch input after `--`, so `--derive`
+        # given as a tag is checked (and fails) rather than switching modes.
+        path = self.manifest('[package]\nversion = "0.1.0"\n')
+        self.assertEqual(self.run_main("--manifest", str(path), "--", "--derive")[0], 1)
+        self.assertEqual(self.run_main("--manifest", str(path), "--", "v0.1.0")[0], 0)
+
     def test_the_repository_manifest_has_a_version(self) -> None:
         version = crt.crate_version(crt.DEFAULT_MANIFEST)
         self.assertRegex(version, r"^\d+\.\d+\.\d+")
@@ -212,12 +219,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_the_pushed_tag_is_checked_and_a_dry_run_derives_or_checks_its_input(self) -> None:
         check = self.jobs["check-version"]
         self.assertIn('if [ "$GITHUB_EVENT_NAME" = push ]; then\n'
-                      '          python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"\n', check)
-        self.assertIn('python3 scripts/check_release_tag.py "$INPUT_TAG"', check)
+                      '          python3 scripts/check_release_tag.py -- "$GITHUB_REF_NAME"\n', check)
+        self.assertIn('python3 scripts/check_release_tag.py -- "$INPUT_TAG"', check)
         self.assertIn("python3 scripts/check_release_tag.py --derive", check)
 
     def test_a_tag_run_is_never_cancelled(self) -> None:
+        # Not by itself, and not by a dry run dispatched on the same tag ref,
+        # which the event in the group keeps in a group of its own.
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", self.text)
+        self.assertIn("group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}", self.text)
 
     def test_only_publish_release_can_write(self) -> None:
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
