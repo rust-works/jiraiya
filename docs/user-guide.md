@@ -948,9 +948,10 @@ projects). Without `--query` it lists all of them. `--account-id` checks one
 account, which is listed only if it can be assigned. Jira leaves app accounts out
 of the list even when they can be assigned, so check one by `--account-id` and
 assign it with `jira write --assignee <account ID>`. Jira looks at no more than
-the first thousand users and filters each page after taking it, so the command
-reads on past a page with fewer users than it asked for, and stops at a page
-that adds no new user.
+the first thousand users and filters each page after taking it, so a page with
+few users or none is not the end. Unless the first page of a hundred fills
+`--limit`, the command reads the other nine up to the thousandth user at once.
+Resolving an `assignee:` does the same.
 
 A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those

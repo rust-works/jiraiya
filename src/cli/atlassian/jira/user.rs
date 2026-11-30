@@ -557,7 +557,7 @@ mod tests {
                     }
                 ])),
             )
-            .expect(2)
+            .expect(10)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
@@ -625,7 +625,7 @@ mod tests {
             ))
             .and(wiremock::matchers::query_param("project", "PROJ"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
+            .expect(10)
             .mount(&server)
             .await;
         let _env = EnvGuard::set(&server.uri());

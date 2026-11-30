@@ -1405,7 +1405,8 @@ async fn run_jira_user_assignable(
             anyhow::bail!("Give `key` (an issue to assign) or `projects` (for a new issue)")
         }
     };
-    if params.query.is_some() && params.account_id.is_some() {
+    let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if given(&params.query) && given(&params.account_id) {
         anyhow::bail!("Give `query` or `account_id`, not both");
     }
     let result = client
@@ -7227,7 +7228,7 @@ mod tests {
                     "accountType": "atlassian"
                 }
             ])))
-            .expect(2)
+            .expect(10)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
@@ -7258,8 +7259,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
+        // A blank `query` is no query, so it does not clash with `account_id`.
         let params = JiraUserAssignableParams {
             projects: Some(vec!["ONE".to_string(), "TWO".to_string()]),
+            query: Some(" ".to_string()),
             account_id: Some("abc123".to_string()),
             limit: Some(1),
             ..assignable_params()
@@ -7307,7 +7310,7 @@ mod tests {
             .and(path("/rest/api/3/user/assignable/search"))
             .and(query_param("project", "PROJ"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
+            .expect(10)
             .mount(&server)
             .await;
         let _env = EnvGuard::set(&server.uri());
