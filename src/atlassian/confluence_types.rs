@@ -204,7 +204,7 @@ pub(crate) struct ConfluenceSearchLinks {
 /// A page of `GET /wiki/rest/api/search` (Confluence v1 `searchByCQL`).
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceCqlSearchResponse {
-    #[serde(default)]
+    /// Required, so a body that is not a search result fails to parse.
     pub(crate) results: Vec<ConfluenceCqlSearchEntry>,
     /// Confluence's count of every match, not only this page's.
     #[serde(rename = "totalSize", default)]

@@ -564,13 +564,15 @@ fn confluence_search_hit(
             })
             .or(container_key)
             .unwrap_or_default();
-        // A comment's or attachment's container is the page holding it; a
-        // page's is its space, which has no title. Otherwise the direct
-        // parent is the last ancestor.
-        let parent = content
-            .container
-            .filter(|c| c.title.is_some())
-            .or_else(|| content.ancestors.into_iter().last());
+        // A comment or attachment sits in its container, the page holding
+        // it; anything else under its direct parent, the last ancestor. A
+        // page's container is its space, which has a name but no title.
+        let container = content.container.filter(|c| c.title.is_some());
+        let ancestor = content.ancestors.into_iter().last();
+        let parent = match content.content_type.as_deref() {
+            Some("comment" | "attachment") => container.or(ancestor),
+            _ => ancestor.or(container),
+        };
         let (parent_id, parent_title) = parent.map_or((None, None), |p| (p.id, p.title));
         ConfluenceSearchResult {
             id: content.id,
@@ -600,14 +602,30 @@ fn confluence_search_hit(
             ..ConfluenceSearchResult::default()
         }
     };
-    hit.url = url
-        .filter(|u| !u.is_empty())
-        .map(|u| format!("{}{u}", web_base.trim_end_matches('/')));
+    hit.url = url.filter(|u| !u.is_empty()).map(|u| {
+        format!(
+            "{}/{}",
+            web_base.trim_end_matches('/'),
+            u.trim_start_matches('/')
+        )
+    });
     hit.excerpt = excerpt
         .map(|e| strip_search_highlights(&e))
         .filter(|e| !e.trim().is_empty());
     hit.last_modified = last_modified.filter(|m| !m.is_empty());
     hit
+}
+
+/// What tells a search hit apart from the others: its type and ID, or its
+/// URL when it has no ID. `None` when it has neither, so it is never taken
+/// for a hit already listed.
+fn search_hit_key(hit: &ConfluenceSearchResult) -> Option<(String, String)> {
+    let id = if hit.id.is_empty() {
+        hit.url.clone()?
+    } else {
+        hit.id.clone()
+    };
+    Some((hit.content_type.clone(), id))
 }
 
 /// Removes the `@@@hl@@@` / `@@@endhl@@@` markers Confluence puts around
@@ -3846,6 +3864,107 @@ mod tests {
         assert_eq!(bare.excerpt, None);
     }
 
+    /// The parent is chosen by type: a page under a titled container still
+    /// names its direct parent, and a comment without a container falls back
+    /// to its ancestors. A relative URL without a leading `/` still joins.
+    #[test]
+    fn confluence_search_hit_picks_the_parent_by_type() {
+        let entry = |value: serde_json::Value| -> ConfluenceCqlSearchEntry {
+            serde_json::from_value(value).unwrap()
+        };
+        let page = confluence_search_hit(
+            entry(serde_json::json!({
+                "content": {
+                    "id": "3",
+                    "type": "page",
+                    "ancestors": [{"id": "1", "title": "Root"}, {"id": "2", "title": "Folder"}],
+                    "container": {"id": "9", "title": "Something else"}
+                },
+                "url": "spaces/ENG/pages/3"
+            })),
+            "https://example.atlassian.net/wiki",
+        );
+        assert_eq!(page.parent_id.as_deref(), Some("2"));
+        assert_eq!(
+            page.url.as_deref(),
+            Some("https://example.atlassian.net/wiki/spaces/ENG/pages/3")
+        );
+
+        let comment = confluence_search_hit(
+            entry(serde_json::json!({
+                "content": {
+                    "id": "4",
+                    "type": "comment",
+                    "ancestors": [{"id": 5, "title": "Parent comment"}]
+                }
+            })),
+            "https://example.atlassian.net/wiki",
+        );
+        assert_eq!(comment.parent_id.as_deref(), Some("5"));
+        assert_eq!(comment.parent_title.as_deref(), Some("Parent comment"));
+    }
+
+    /// Hits without an ID are told apart by their URL, or not at all.
+    #[tokio::test]
+    async fn search_confluence_keeps_hits_without_an_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [
+                        {"entityType": "user", "user": {"displayName": "A"}},
+                        {"entityType": "user", "user": {"displayName": "B"}},
+                        {"entityType": "user", "user": {}, "url": "/people/1"},
+                        {"entityType": "user", "user": {}, "url": "/people/1"}
+                    ]
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+
+        let result = client
+            .search_confluence("type = user", 0, SearchExcerpt::None)
+            .await
+            .unwrap();
+        let titles: Vec<_> = result.results.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["A", "B", ""]);
+        // Without `_links.base`, the URL hangs off the instance's `/wiki`.
+        assert_eq!(
+            result.results[2].url,
+            Some(format!("{}/wiki/people/1", server.uri()))
+        );
+
+        let result = client
+            .search_confluence("type = user", 1, SearchExcerpt::None)
+            .await
+            .unwrap();
+        assert!(result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_confluence_refuses_a_body_without_results() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/search"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"message": "not a search"})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let err = client
+            .search_confluence("type = page", 5, SearchExcerpt::None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to parse Confluence search response"),
+            "{err:#}"
+        );
+    }
+
     #[tokio::test]
     async fn search_confluence_sends_the_excerpt_mode() {
         for (mode, value) in [
@@ -4179,7 +4298,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.results[0].space_key, "");
         assert_eq!(result.results[0].content_type, "content");
-        // Without `_links.base`, no URL is made up: there was none.
+        // The result has no `url`, so none is made up.
         assert_eq!(result.results[0].url, None);
     }
 
@@ -4733,7 +4852,11 @@ mod tests {
                 &server,
                 content_page(
                     &["1", "2"],
-                    Some("/rest/api/search?next=true&cursor=c2%3D&limit=100&start=2"),
+                    Some(
+                        "/rest/api/search?next=true&cursor=c2%3D\
+                         &expand=content.space%2ccontent.ancestors%2ccontent.container\
+                         &limit=100&start=2&excerpt=highlight_unescaped&cql=type%3dpage",
+                    ),
                 ),
             )
             .await;
@@ -4751,7 +4874,11 @@ mod tests {
                 [
                     "/wiki/rest/api/search?cql=type%3Dpage&limit=100&excerpt=highlight_unescaped\
                      &expand=content.space%2Ccontent.ancestors%2Ccontent.container",
-                    "/wiki/rest/api/search?next=true&cursor=c2%3D&limit=100&start=2",
+                    // Confluence's link carries the options of the first
+                    // request, so the later pages keep them.
+                    "/wiki/rest/api/search?next=true&cursor=c2%3D\
+                     &expand=content.space%2ccontent.ancestors%2ccontent.container\
+                     &limit=100&start=2&excerpt=highlight_unescaped&cql=type%3dpage",
                 ]
             );
         }
@@ -11306,17 +11433,21 @@ impl AtlassianClient {
             let before = all_results.len();
             for entry in resp.results {
                 let hit = confluence_search_hit(entry, &web_base);
-                let key = (hit.content_type.clone(), hit.id.clone());
+                let key = search_hit_key(&hit);
+                let listed = key.as_ref().is_some_and(|key| seen.contains(key));
                 if all_results.len() >= effective_limit {
                     // A row already listed is no more.
-                    if !seen.contains(&key) {
+                    if !listed {
                         has_more = true;
                         break;
                     }
                     continue;
                 }
-                if !seen.insert(key) {
+                if listed {
                     continue;
+                }
+                if let Some(key) = key {
+                    seen.insert(key);
                 }
                 all_results.push(hit);
             }
