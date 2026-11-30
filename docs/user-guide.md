@@ -219,7 +219,8 @@ assigns automatically.
   `--no-content`): a document's body is the description, so giving both is an
   error.
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
-  mapping such as `{id: '10001'}` sent as written.
+  mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
+  `key` is sent as that key, whatever else it holds.
 - **Other types.** Users, sprints, attachments and other structured fields
   cannot be set this way, and are refused before the request; use `--assignee`,
   `--reporter` or [`jira sprint add`](#boards-and-sprints).

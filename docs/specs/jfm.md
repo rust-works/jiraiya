@@ -171,8 +171,10 @@ write; without credentials it only checks the input.
 `jira read --fields "Due date,customfield_10016"` adds the listed fields to the
 document, and `--all-fields` adds every field that has a value. Rich-text values
 become sections after the description; the rest go in `custom_fields:`, keyed by
-field name, or by ID when several fields share a name. The parent is always
-read, as the `parent` frontmatter key, and never appears in `custom_fields:`.
+field name, or by ID when several fields share a name. An option reads as its
+value, a user as their display name, and an issue (an issue-link field) as its
+key. The parent is always read, as the `parent` frontmatter key, and never
+appears in `custom_fields:`.
 
 A name is matched against the site's field names, exactly before ignoring case.
 A name that matches several fields, or none, is an error; pass the ID instead.
