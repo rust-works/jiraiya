@@ -1358,7 +1358,12 @@ Adding or modifying MCP tools, resources, or supporting types under `src/mcp/`.
    ending in `Params` (e.g. `GitViewCommitsParams`). All fields get a doc
    comment — it flows through to the tool's JSON schema and is what the
    assistant sees. Optional fields use `#[serde(default)]` and `Option<T>`;
-   never `Default::default()` in the handler body.
+   never `Default::default()` in the handler body. Do not add
+   `#[serde(deny_unknown_fields)]` to the `Params` struct or `#[serde(alias)]`
+   to its fields: `JiraiyaServer` closes every tool's input schema and refuses
+   an argument it does not declare ([params_check.rs](../src/mcp/params_check.rs)).
+   A typed object *inside* the parameters (a struct-valued field, or the item
+   type of a list) does need `#[serde(deny_unknown_fields)]`.
 
 2. **One tool router per module.** Group related tools in their own submodule
    and expose the router via `#[tool_router(router = name_tool_router, vis = "pub")]`
