@@ -533,7 +533,7 @@ fn known_reason(href: &str) -> Option<Cow<'static, str>> {
             Some(Some(c)) if !starts_kept(c) => {
                 return Some(Cow::Owned(format!(
                     "its host starts with {}, and Confluence keeps only a host that starts \
-                     with a letter or a number",
+                     with a letter, a number or `/`; remove it",
                     char_name(c)
                 )));
             }
@@ -542,7 +542,8 @@ fn known_reason(href: &str) -> Option<Cow<'static, str>> {
     } else if let Some(c) = rest.chars().next().filter(|&c| !starts_kept(c)) {
         return Some(Cow::Owned(format!(
             "it has {} right after the scheme, and Confluence keeps only an address that has \
-             a letter, a number or `/` there",
+             a letter, a number or `/` there; remove it, since percent-encoding it does not \
+             help",
             char_name(c)
         )));
     }
@@ -553,9 +554,10 @@ fn known_reason(href: &str) -> Option<Cow<'static, str>> {
 }
 
 /// Whether Confluence keeps an absolute `href` whose part after the scheme
-/// (or, for a scheme with a host, whose host) starts with `c`: a letter or a
-/// number of any script, or `/` (rust-works/jiraiya#303). So `tel:123` and
-/// `tel:/+1` are kept but `tel:+1` is not.
+/// (or, for a scheme in [`HOST_SCHEMES`], whose host) starts with `c`: a
+/// letter or a number of any script, or `/` (rust-works/jiraiya#303). So
+/// `tel:123` and `tel:/+1` are kept but `tel:+1` is not. Any other scheme
+/// keeps whatever follows a `/`, so `ssh://+h/x` is kept too.
 fn starts_kept(c: char) -> bool {
     c == '/' || KEPT_START.is_match(c.encode_utf8(&mut [0; 4]))
 }
@@ -880,6 +882,13 @@ mod tests {
         "https://\u{663}a.com/",
         "https://\u{216b}a.com/",
         "ftp://\u{b2}a.com/",
+        // Only a scheme in `HOST_SCHEMES` has its host checked.
+        "ssh://+h/x",
+        "smb://-h/x",
+        "git://_h/x",
+        "irc://%h/x",
+        "tel://.h/x",
+        "file://~h/x",
     ];
 
     /// `href`s Confluence Cloud stored as `#`, read back from a test page
@@ -1147,6 +1156,21 @@ mod tests {
         "news:-x",
         "urn:%1",
         "file:+1",
+        "file:\"x",
+        "mailto:?subject=Hello",
+        "git:-x",
+        "svn:~x",
+        "ssh:@x",
+        "smb:$x",
+        "notes:!x",
+        "nntp:=x",
+        "irc:#x",
+        "itms:&x",
+        "feed:*x",
+        "mvn:,x",
+        "news:;x",
+        "facetime::x",
+        "skype:'x",
         "https://+a.com/",
         "https://%a.com/",
         "https://~a.com/",
@@ -1566,7 +1590,8 @@ mod tests {
             (
                 "tel:+1",
                 "it has `+` right after the scheme, and Confluence keeps only an address that has \
-                 a letter, a number or `/` there",
+                 a letter, a number or `/` there; remove it, since percent-encoding it does not \
+                 help",
             ),
             ("mailto:\u{a0}a@example.com", "it has U+00A0 right after"),
             ("mailto:", "nothing after the scheme"),
@@ -1577,7 +1602,7 @@ mod tests {
             (
                 "https://+a.com/",
                 "its host starts with `+`, and Confluence keeps only a host that starts with a \
-                 letter or a number",
+                 letter, a number or `/`; remove it",
             ),
             ("https://\u{2014}a.com/", "its host starts with U+2014,"),
             ("smb://h\\x", "backslash"),
@@ -1624,7 +1649,8 @@ mod tests {
             [
                 "Confluence will store the address of the link \"our desk\" as `#`, so it will \
                  point nowhere: it has `+` right after the scheme, and Confluence keeps only an \
-                 address that has a letter, a number or `/` there (\"tel:+1555\")"
+                 address that has a letter, a number or `/` there; remove it, since \
+                 percent-encoding it does not help (\"tel:+1555\")"
             ]
         );
     }
