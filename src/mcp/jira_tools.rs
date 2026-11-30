@@ -1492,7 +1492,7 @@ pub enum WorklogVisibilityKind {
     Role,
 }
 
-/// A worklog's visibility restriction, shaped like `jira_comment_edit`'s.
+/// A worklog's visibility restriction.
 ///
 /// `{type, value}` takes a group or role name, `{type: group, identifier}` a
 /// group ID. Exactly one of `value` and `identifier`; a role is given by name
@@ -1654,11 +1654,11 @@ pub(crate) async fn worklog_update_yaml(
     if time_spent.is_none()
         && started.is_none()
         && comment.is_none()
-        && options.visibility.is_none()
+        && !options.changes_something_alone()
     {
         return Err(anyhow!(
-            "Nothing to update: supply at least one of `time_spent`, `started`, `comment`, or \
-             `visibility`."
+            "Nothing to update: supply at least one of `time_spent`, `started`, `comment`, \
+             `visibility`, or `adjust_estimate: new`."
         ));
     }
     let comment = comment.map(body_to_validated_adf).transpose()?;
@@ -3058,12 +3058,12 @@ impl JiraiyaServer {
     #[tool(
         description = "Edit an existing JIRA worklog (by `key` + `worklog_id`; get the id from \
                        `jira_worklog_list`). Supply at least one of `time_spent` (JIRA duration, \
-                       e.g. `1h 30m`), `started` (ISO 8601), or `comment` (JFM markdown, the \
-                       form `jira_worklog_list` returns; an empty string clears it), or \
-                       `visibility` ({type: role|group, value: NAME} or {type: group, \
-                       identifier: GROUP_ID}); omitted fields keep their current value. \
-                       `adjust_estimate` (`auto` by default, `leave`, or `new` with \
-                       `new_estimate`) sets how the remaining estimate changes, and \
+                       e.g. `1h 30m`), `started` (ISO 8601), `comment` (JFM markdown, the form \
+                       `jira_worklog_list` returns; an empty string clears it), `visibility` \
+                       ({type: role|group, value: NAME} or {type: group, identifier: \
+                       GROUP_ID}), or `adjust_estimate: new` with `new_estimate`; omitted \
+                       fields keep their current value. `adjust_estimate` (`auto` by default, \
+                       `leave`, or `new`) sets how the remaining estimate changes, and \
                        `notify_users: false` skips the watcher email. Returns YAML `{status: \
                        ok}`. Mirrors `jiraiya jira worklog edit`."
     )]
@@ -5781,6 +5781,36 @@ mod tests {
         .await
         .unwrap();
         assert!(yaml.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn worklog_update_yaml_takes_a_new_estimate_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/issue/PROJ-1/worklog/100"))
+            .and(query_param("adjustEstimate", "new"))
+            .and(query_param("newEstimate", "1d"))
+            .and(body_json(serde_json::json!({})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let leave = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::Leave),
+            ..WorklogWriteOptions::default()
+        };
+        let err = worklog_update_yaml(&client, "PROJ-1", "100", None, None, None, &leave)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Nothing to update"), "{err}");
+        let new = WorklogWriteOptions {
+            estimate: Some(WorklogEstimate::New("1d".to_string())),
+            ..WorklogWriteOptions::default()
+        };
+        worklog_update_yaml(&client, "PROJ-1", "100", None, None, None, &new)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
