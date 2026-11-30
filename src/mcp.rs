@@ -17,6 +17,7 @@ pub mod jira_bulk_tools;
 pub mod jira_core_tools;
 pub mod jira_filter_tools;
 pub mod jira_tools;
+pub mod local_path;
 pub mod log_tools;
 pub mod output_file;
 pub mod resources;

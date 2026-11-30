@@ -147,6 +147,8 @@ pub struct JiraCreateParams {
     /// Filesystem path the server reads the JFM `document` from, instead of
     /// `document`. Prefer this when the document is already on disk — it avoids
     /// re-emitting the whole document inline. Mutually exclusive with `document`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub document_path: Option<String>,
     /// Project key (e.g., `PROJ`). Required unless `document` carries a
@@ -169,6 +171,8 @@ pub struct JiraCreateParams {
     /// avoids re-emitting a large body inline. Mutually exclusive with
     /// `description` (and, like `description`, rejected when
     /// `document`/`document_path` is given).
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub description_path: Option<String>,
     /// Issue type (defaults to `Task`). Overrides frontmatter.
@@ -231,6 +235,8 @@ pub struct JiraWriteParams {
     /// Filesystem path the server reads the description body from, instead of
     /// `content`. Prefer this when the body is already on disk — it avoids
     /// re-emitting a large body inline. Mutually exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Content format — `jfm` (default) parses Markdown/JFM; `adf` accepts
@@ -342,6 +348,8 @@ pub struct JiraCommentParams {
     /// Filesystem path the server reads the comment body from, instead of
     /// `body`. Prefer this when the body is already on disk. Mutually exclusive
     /// with `body`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub body_path: Option<String>,
     /// Maximum number of comments to return. `0` means unlimited.
@@ -382,6 +390,8 @@ pub struct JiraCommentEditParams {
     /// Filesystem path the server reads the comment body from, instead of
     /// `body`. Prefer this when the body is already on disk. Mutually exclusive
     /// with `body`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub body_path: Option<String>,
     /// Optional visibility restriction. Many JIRA configurations only allow

@@ -141,6 +141,8 @@ pub struct ConfluenceCreateParams {
     /// Filesystem path the server reads the JFM `document` from, instead of
     /// `document`. Prefer this when the document is already on disk — it avoids
     /// re-emitting the whole document inline. Mutually exclusive with `document`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub document_path: Option<String>,
     /// Target Confluence space key (e.g., `"ENG"`). Required unless `document`
@@ -163,6 +165,8 @@ pub struct ConfluenceCreateParams {
     /// `content`. Prefer this when the body is already on disk — it avoids
     /// re-emitting the whole body inline. Mutually exclusive with `content`
     /// (and, like `content`, rejected when `document`/`document_path` is given).
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Optional parent page ID for nesting under an existing page. Overrides
@@ -203,6 +207,8 @@ pub struct ConfluenceWriteParams {
     /// `confluence_read`'s `output_file`): the assistant avoids re-emitting the
     /// whole page inline, which for large pages is slow. Mutually exclusive with
     /// `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Format of `content`: `"jfm"` (default markdown) or `"adf"` (raw ADF JSON).
@@ -477,6 +483,8 @@ pub struct ConfluenceCommentAddParams {
     /// Filesystem path the server reads the comment body from, instead of
     /// `content`. Prefer this when the body is already on disk. Mutually
     /// exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
 }
@@ -494,6 +502,8 @@ pub struct ConfluenceCommentAddInlineParams {
     /// Filesystem path the server reads the comment body from, instead of
     /// `content`. Prefer this when the body is already on disk. Mutually
     /// exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// Exact text on the page that the comment should anchor to. Text from
@@ -540,6 +550,8 @@ pub struct ConfluenceCommentReplyParams {
     pub content: Option<String>,
     /// Filesystem path the server reads the reply from, instead of `content`.
     /// Mutually exclusive with `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
 }
@@ -585,6 +597,8 @@ pub struct ConfluenceCommentEditParams {
     pub content: Option<String>,
     /// Filesystem path the server reads the new body from, instead of
     /// `content`.
+    /// A relative path resolves against the MCP server's working directory
+    /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
     /// The `version` of the comment the new body was written from (from

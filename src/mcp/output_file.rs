@@ -11,8 +11,8 @@
 //!
 //! - A leading `~` names the home directory, and a relative path resolves
 //!   against the server's working directory, which the client chose and the
-//!   assistant cannot see. The summary therefore reports the absolute,
-//!   canonical path that was written.
+//!   assistant cannot see ([`super::local_path`]). The summary therefore
+//!   reports the absolute, canonical path that was written.
 //! - An existing file is replaced only with `overwrite`, as the download tools
 //!   do, so a name already in use does not destroy what is there. The new
 //!   file is renamed into place, so a symbolic link there is replaced rather
@@ -20,11 +20,12 @@
 //! - The server's own streams are refused: its standard output carries the
 //!   MCP protocol, which the content would corrupt.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+use super::local_path::resolve_local_path;
 use crate::utils::download::{ensure_not_overwritten, names_a_stream, save_download};
 
 /// Summary returned to the assistant when a read tool wrote its output to a
@@ -50,7 +51,7 @@ impl OutputFile {
     /// Resolves `path` (see the module docs) and fails if a file is already
     /// there, unless `overwrite`.
     pub fn prepare(path: &str, overwrite: bool) -> Result<Self> {
-        let path = resolve_output_path(path, dirs::home_dir().as_deref())?;
+        let path = resolve_local_path(path, "output_file")?;
         if names_a_stream(&path) {
             anyhow::bail!(
                 "output_file {} names one of the MCP server's own streams, which carry the \
@@ -90,24 +91,11 @@ pub fn prepare_output_file(
         .transpose()
 }
 
-/// Expands a leading `~` to `home` and makes `path` absolute against the
-/// current directory.
-fn resolve_output_path(path: &str, home: Option<&Path>) -> Result<PathBuf> {
-    let rest = path
-        .strip_prefix('~')
-        .filter(|rest| rest.chars().next().is_none_or(std::path::is_separator));
-    let expanded = match rest {
-        Some(rest) => home
-            .context("Cannot expand `~` in output_file: no home directory is known")?
-            .join(rest.trim_start_matches(std::path::is_separator)),
-        None => PathBuf::from(path),
-    };
-    std::path::absolute(&expanded).with_context(|| format!("Invalid output_file {path:?}"))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn write(path: &Path, content: &str, overwrite: bool) -> Result<String> {
@@ -186,31 +174,6 @@ mod tests {
         assert!(yaml.contains(&format!("path: {expected}")), "{yaml}");
     }
 
-    #[test]
-    fn a_relative_path_resolves_against_the_current_directory() {
-        let resolved = resolve_output_path("notes.md", None).unwrap();
-        assert!(resolved.is_absolute());
-        assert_eq!(resolved, std::env::current_dir().unwrap().join("notes.md"));
-    }
-
-    #[test]
-    fn a_leading_tilde_names_the_home_directory() {
-        let home = Path::new("/home/someone");
-        assert_eq!(
-            resolve_output_path("~/notes/a.md", Some(home)).unwrap(),
-            home.join("notes/a.md")
-        );
-        assert_eq!(resolve_output_path("~", Some(home)).unwrap(), home);
-        // Only the current user's home: `~user` and an inner `~` are literal.
-        assert!(resolve_output_path("~other/a.md", Some(home))
-            .unwrap()
-            .ends_with("~other/a.md"));
-        assert_eq!(
-            resolve_output_path("/tmp/~/a.md", Some(home)).unwrap(),
-            Path::new("/tmp/~/a.md")
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn the_servers_own_streams_are_refused() {
@@ -218,12 +181,6 @@ mod tests {
             let error = OutputFile::prepare(path, true).unwrap_err();
             assert!(error.to_string().contains("own streams"), "{path}: {error}");
         }
-    }
-
-    #[test]
-    fn a_tilde_without_a_home_directory_is_an_error() {
-        let error = resolve_output_path("~/a.md", None).unwrap_err();
-        assert!(error.to_string().contains("home directory"), "{error}");
     }
 
     #[test]
