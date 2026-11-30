@@ -33,12 +33,12 @@ use crate::atlassian::jira_types::{
     CreateMetaField, DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory,
     DevStatusSummaryResponse, EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw,
     JiraAttachment, JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment,
-    JiraChangelogEntry, JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry,
-    JiraCommentsResponse, JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw,
-    JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw,
-    JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch, JiraDevCommit,
-    JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus, JiraDevStatusCount,
-    JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
+    JiraChangelogEntry, JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentAuthor,
+    JiraCommentEntry, JiraCommentsResponse, JiraComponent, JiraComponentEntry,
+    JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage, JiraCreateMetaIssueTypesPage,
+    JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue, JiraCustomField, JiraDevBranch,
+    JiraDevCommit, JiraDevProvider, JiraDevPullRequest, JiraDevRepository, JiraDevStatus,
+    JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField, JiraEditMetaResponse, JiraField,
     JiraFieldContextEntry, JiraFieldEntry, JiraFieldOption, JiraFieldOptionEntry, JiraIssue,
     JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
     JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
@@ -678,17 +678,23 @@ fn with_vote_hint(err: anyhow::Error, explanation: String) -> anyhow::Error {
 
 /// A comment as the CLI and MCP report it, from Jira's comment object.
 fn comment_from_entry(entry: JiraCommentEntry) -> JiraComment {
+    let (author, author_account_id) = author_names(entry.author);
     JiraComment {
         id: entry.id,
-        author: entry
-            .author
-            .and_then(|a| a.display_name)
-            .unwrap_or_default(),
+        author,
+        author_account_id,
         body_adf: entry.body,
         created: entry.created.unwrap_or_default(),
         updated: entry.updated,
         visibility: entry.visibility,
     }
+}
+
+/// An author's display name (empty when Jira gives none) and account ID.
+fn author_names(author: Option<JiraCommentAuthor>) -> (String, Option<String>) {
+    author.map_or_else(Default::default, |a| {
+        (a.display_name.unwrap_or_default(), a.account_id)
+    })
 }
 
 /// The request body for adding or editing a comment: the ADF `body`, and a
@@ -889,6 +895,9 @@ mod tests {
             status: Some("Open".to_string()),
             issue_type: Some("Bug".to_string()),
             assignee: Some("Alice".to_string()),
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: Some("High".to_string()),
             labels: vec!["backend".to_string()],
             custom_fields: Vec::new(),
@@ -1558,7 +1567,14 @@ mod tests {
                 },
                 "status": {"name": "Open"},
                 "issuetype": {"name": "Bug"},
-                "assignee": {"displayName": "Alice"},
+                "assignee": {
+                    "displayName": "Alice",
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                },
+                "reporter": {
+                    "displayName": "Bob",
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000b"
+                },
                 "priority": {"name": "High"},
                 "labels": ["backend", "urgent"],
                 "parent": {
@@ -1574,7 +1590,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-42"))
             .and(wiremock::matchers::query_param(
                 "fields",
-                "summary,description,status,issuetype,assignee,priority,labels,parent",
+                "summary,description,status,issuetype,assignee,reporter,priority,labels,parent",
             ))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&issue_json))
             .expect(1)
@@ -1589,6 +1605,15 @@ mod tests {
         assert_eq!(issue.status.as_deref(), Some("Open"));
         assert_eq!(issue.issue_type.as_deref(), Some("Bug"));
         assert_eq!(issue.assignee.as_deref(), Some("Alice"));
+        assert_eq!(
+            issue.assignee_account_id.as_deref(),
+            Some("123456:00000000-0000-0000-0000-00000000000a")
+        );
+        assert_eq!(issue.reporter.as_deref(), Some("Bob"));
+        assert_eq!(
+            issue.reporter_account_id.as_deref(),
+            Some("123456:00000000-0000-0000-0000-00000000000b")
+        );
         assert_eq!(issue.priority.as_deref(), Some("High"));
         assert_eq!(issue.labels, vec!["backend", "urgent"]);
         assert_eq!(issue.parent.as_deref(), Some("PROJ-40"));
@@ -1694,7 +1719,7 @@ mod tests {
             .and(wiremock::matchers::path("/rest/api/3/issue/ACME-1"))
             .and(wiremock::matchers::query_param(
                 "fields",
-                "summary,description,status,issuetype,assignee,priority,labels,parent,\
+                "summary,description,status,issuetype,assignee,reporter,priority,labels,parent,\
                  duedate,customfield_1,duedate,customfield_3,*navigable,-comment",
             ))
             .respond_with(
@@ -4716,6 +4741,11 @@ mod tests {
             assert!(issue.description_adf.is_none());
             let json = serde_json::to_value(issue).unwrap();
             assert!(json.get("description_adf").is_none(), "{json}");
+            // A listing does not ask for the reporter, so says nothing of
+            // one; the assignee's ID is there, null when unassigned.
+            assert!(json.get("reporter").is_none(), "{json}");
+            assert!(json.get("reporter_account_id").is_none(), "{json}");
+            assert_eq!(json["assignee_account_id"], serde_json::Value::Null);
         }
     }
 
@@ -4765,6 +4795,43 @@ mod tests {
         assert_eq!(custom[0].value, "2027-01-31");
         assert_eq!(custom[1].name, "Story Points");
         assert_eq!(custom[1].value, 3);
+    }
+
+    #[tokio::test]
+    async fn a_listing_asked_for_the_reporter_keeps_it_as_a_field_too() {
+        // Issue #321: `jira search --fields reporter` shows it as a column,
+        // which is read from the custom fields.
+        let server = wiremock::MockServer::start().await;
+        let reporter = serde_json::json!({
+            "displayName": "Bob",
+            "accountId": "123456:00000000-0000-0000-0000-00000000000b"
+        });
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/search/jql"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issues": [{"key": "A-1", "fields": {"summary": "S", "reporter": reporter}}],
+                    "names": {"reporter": "Reporter"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let result = client
+            .search_issues("project = A", 10, &["reporter".to_string()])
+            .await
+            .unwrap();
+        let issue = &result.issues[0];
+        assert_eq!(issue.reporter.as_deref(), Some("Bob"));
+        assert_eq!(
+            issue.reporter_account_id.as_deref(),
+            Some("123456:00000000-0000-0000-0000-00000000000b")
+        );
+        assert_eq!(issue.custom_fields.len(), 1);
+        assert_eq!(issue.custom_fields[0].id, "reporter");
+        assert_eq!(issue.custom_fields[0].value, reporter);
     }
 
     #[tokio::test]
@@ -13930,7 +13997,7 @@ impl AtlassianClient {
         selection: FieldSelection,
     ) -> Result<JiraIssue> {
         const STANDARD_FIELDS: &str =
-            "summary,description,status,issuetype,assignee,priority,labels,parent";
+            "summary,description,status,issuetype,assignee,reporter,priority,labels,parent";
 
         let fields_param = match &selection {
             FieldSelection::Standard => STANDARD_FIELDS.to_string(),
@@ -14606,10 +14673,10 @@ impl AtlassianClient {
             .comments
             .into_iter()
             .map(|entry| {
-                let author_account_id = entry.author.as_ref().and_then(|a| a.account_id.clone());
+                let comment = comment_from_entry(entry);
                 JiraAuthoredComment {
-                    comment: comment_from_entry(entry),
-                    author_account_id,
+                    author_account_id: comment.author_account_id.clone(),
+                    comment,
                 }
             })
             .collect())
@@ -17727,9 +17794,11 @@ impl AtlassianClient {
 
             let page_count = resp.values.len() as u32;
             for e in resp.values {
+                let (author, author_account_id) = author_names(e.author);
                 all_entries.push(JiraChangelogEntry {
                     id: e.id,
-                    author: e.author.and_then(|a| a.display_name).unwrap_or_default(),
+                    author,
+                    author_account_id,
                     created: e.created.unwrap_or_default(),
                     items: e
                         .items

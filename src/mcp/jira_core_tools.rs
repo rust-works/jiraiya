@@ -1457,10 +1457,13 @@ impl JiraiyaServer {
                        `jiraiya://specs/jfm`) or the raw ADF description JSON when \
                        `format = \"adf\"`. The whole document is returned inline; for an issue \
                        too large for that, `jira_read_to_file` writes it to a file instead. In \
-                       JFM output, people fields (`assignee` and user-valued `fields`) are \
-                       display names, not account IDs; find a person's account ID with \
-                       `jira_user_search`. With `format = \"adf\"`, a user-valued field is \
-                       Jira's raw user object, which carries its `accountId`. `fields` adds fields by ID or name \
+                       JFM output, `assignee` and `reporter` are display names, each followed \
+                       by the person's account ID (`assignee_account_id`, \
+                       `reporter_account_id`), which `jira_write`'s `assignee`, the watcher \
+                       tools and `jira_user_get` take; editing `assignee_account_id` reassigns \
+                       the issue on write. A user-valued field in `fields` is a display name \
+                       in JFM; with `format = \"adf\"` it is Jira's raw user object, which \
+                       carries its `accountId`. `fields` adds fields by ID or name \
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
@@ -1831,9 +1834,8 @@ impl JiraiyaServer {
                        `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
                        `identifier: <group id>` instead of `value`) restricts the new comment to \
                        that group or project role; listed comments carry their `visibility`. \
-                       Listed comment authors \
-                       are display names, not account IDs; find a person's account ID with \
-                       `jira_user_search`. To change the text of an existing comment use \
+                       Each listed comment has its author's display name (`author`) and \
+                       account ID (`author_account_id`). To change the text of an existing comment use \
                        `jira_comment_edit` (it needs the comment id from the `list` output).",
         annotations(
             title = "List or add Jira comments",
@@ -2033,8 +2035,9 @@ impl JiraiyaServer {
 
     /// Tool: resolve JIRA account IDs to user records.
     #[tool(
-        description = "Resolve one or more Atlassian `account_id`s (for example from \
-                       `jira_watcher_list` or a filter's `owner_account_id`) to user \
+        description = "Resolve one or more Atlassian `account_id`s (for example an \
+                       `assignee_account_id` from `jira_read`, an `author_account_id` from \
+                       `jira_comment` or `jira_changelog`, or `jira_watcher_list`) to user \
                        records — the reverse of `jira_user_search`. Returns YAML with one entry \
                        per requested ID: `account_id`, `display_name`, `email_address` (often \
                        redacted by GDPR), `active`, and `account_type`. Pass every ID you need \
@@ -2169,7 +2172,14 @@ mod tests {
                 },
                 "status": {"name": "Open"},
                 "issuetype": {"name": "Task"},
-                "assignee": {"displayName": "Alice"},
+                "assignee": {
+                    "displayName": "Alice",
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                },
+                "reporter": {
+                    "displayName": "Bob",
+                    "accountId": "123456:00000000-0000-0000-0000-00000000000b"
+                },
                 "priority": null,
                 "labels": ["backend"]
             }
@@ -2195,6 +2205,14 @@ mod tests {
         assert!(rendered.contains("key: PROJ-1"));
         assert!(rendered.contains("summary: Sample"));
         assert!(rendered.contains("Hello from JIRA"));
+        // Issue #321: each person comes with their account ID.
+        assert!(
+            rendered.contains(
+                "assignee: Alice\nassignee_account_id: 123456:00000000-0000-0000-0000-00000000000a\n\
+                 reporter: Bob\nreporter_account_id: 123456:00000000-0000-0000-0000-00000000000b\n"
+            ),
+            "{rendered}"
+        );
     }
 
     #[tokio::test]
@@ -2210,7 +2228,7 @@ mod tests {
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(query_param(
                 "fields",
-                "summary,description,status,issuetype,assignee,priority,labels,parent",
+                "summary,description,status,issuetype,assignee,reporter,priority,labels,parent",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .expect(1)
@@ -2508,6 +2526,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![],
@@ -2739,7 +2760,7 @@ mod tests {
             .await;
         mount_issue_with_fields(
             &server,
-            "summary,description,status,issuetype,assignee,priority,labels,parent,duedate",
+            "summary,description,status,issuetype,assignee,reporter,priority,labels,parent,duedate",
         )
         .await;
 
@@ -6200,7 +6221,10 @@ mod tests {
                 "total": 1,
                 "comments": [{
                     "id": "1",
-                    "author": {"displayName": "Alice"},
+                    "author": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
                     "created": "2026-04-01T10:00:00.000+0000",
                     "body": null
                 }]
@@ -6212,7 +6236,12 @@ mod tests {
         let yaml = run_jira_comment(&client, "PROJ-1", "list", None, 0, None)
             .await
             .unwrap();
-        assert!(yaml.contains("Alice"));
+        assert!(
+            yaml.contains(
+                "author: Alice\n  author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n"
+            ),
+            "{yaml}"
+        );
     }
 
     #[tokio::test]

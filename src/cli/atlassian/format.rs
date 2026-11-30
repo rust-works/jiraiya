@@ -372,6 +372,9 @@ mod tests {
             status: None,
             issue_type: None,
             assignee: None,
+            assignee_account_id: None,
+            reporter: None,
+            reporter_account_id: None,
             priority: None,
             labels: vec![],
             custom_fields: vec![],
@@ -444,6 +447,7 @@ mod tests {
         JiraComment {
             id: id.to_string(),
             author: "alice".to_string(),
+            author_account_id: None,
             created: "2025-01-01T00:00:00Z".to_string(),
             body_adf: None,
             updated: None,

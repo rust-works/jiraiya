@@ -99,7 +99,8 @@ pub enum JiraSubcommands {
     /// (and has an `error` entry in JSON or YAML output), and the command
     /// exits non-zero. An error that would fail every key alike (rejected
     /// credentials, an unreachable site, a server error) stops at that key.
-    /// Repeated keys are read once.
+    /// Repeated keys are read once. JSON and YAML output give each author's
+    /// account ID (`author_account_id`) as well as their name.
     Changelog(changelog::ChangelogCommand),
     /// Lists, uploads, downloads and deletes JIRA issue attachments.
     Attachment(attachment::AttachmentCommand),

@@ -26,7 +26,7 @@ use crate::atlassian::document::{
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{AssignableScope, EditMeta, JiraCreatedIssue, JiraField};
 use crate::atlassian::jira_write::{
-    matching_ids, resolve_assignee, site_spelling, FRONTMATTER_KEYS,
+    check_account_id, matching_ids, resolve_assignee, site_spelling, FRONTMATTER_KEYS,
 };
 
 // ── override warnings ───────────────────────────────────────────────────────
@@ -120,8 +120,11 @@ pub struct ResolvedJiraCreate {
     pub priority: Option<String>,
     /// Key of the parent issue from the document.
     pub parent: Option<String>,
-    /// Assignee as the document names them: a display name or email.
+    /// Assignee as the document names them: a display name or email. `None`
+    /// when the document gives an `assignee_account_id`, which decides.
     pub assignee: Option<String>,
+    /// Assignee account ID from the document, sent as it is.
+    pub assignee_account_id: Option<String>,
     /// Custom field values from the document, keyed by name or ID. Those the
     /// create cannot set, as in a document read from an issue, are skipped.
     pub custom_scalars: BTreeMap<String, serde_norway::Value>,
@@ -334,6 +337,27 @@ pub fn resolve_jira_create(
              `jira transition` to move it to {status:?}"
         ));
     }
+    let reporter: Vec<&str> = [
+        ("`reporter`", non_blank(fm.reporter)),
+        ("`reporter_account_id`", non_blank(fm.reporter_account_id)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|_| name))
+    .collect();
+    if !reporter.is_empty() {
+        notices.push(format!(
+            "{} {} not applied: Jira gives the new issue its default reporter; change it \
+             afterwards with `jira write --reporter <account ID>`",
+            reporter.join(" and "),
+            if reporter.len() == 1 { "is" } else { "are" }
+        ));
+    }
+    // The account ID decides the assignee, and the name is then not looked up.
+    let assignee_account_id = non_blank(fm.assignee_account_id);
+    if let Some(id) = &assignee_account_id {
+        check_account_id("assignee_account_id", id)?;
+    }
+    let assignee = non_blank(fm.assignee).filter(|_| assignee_account_id.is_none());
 
     let set_fields = merge_set_field_overrides(BTreeMap::new(), set_field_overrides);
     // Names are resolved against the site later; the plain ones are caught
@@ -361,7 +385,8 @@ pub fn resolve_jira_create(
         adf,
         priority: non_blank(fm.priority),
         parent,
-        assignee: non_blank(fm.assignee),
+        assignee,
+        assignee_account_id,
         custom_scalars: fm.custom_fields,
         custom_sections,
         set_fields,
@@ -434,11 +459,17 @@ pub struct CreateFields {
 
 /// The fields of a create that need nothing read from the site.
 pub fn offline_create_fields(create: &ResolvedJiraCreate) -> BTreeMap<String, serde_json::Value> {
-    create
+    let priority = create
         .priority
         .iter()
-        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })))
-        .collect()
+        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })));
+    let assignee = create.assignee_account_id.iter().map(|id| {
+        (
+            "assignee".to_string(),
+            serde_json::json!({ "accountId": id }),
+        )
+    });
+    priority.chain(assignee).collect()
 }
 
 /// Resolves everything a create sends that depends on the site: the assignee,
@@ -1621,6 +1652,57 @@ mod tests {
         assert_eq!(
             offline_create_fields(&r)["priority"],
             serde_json::json!({"name": "Major"})
+        );
+    }
+
+    /// An invented account ID.
+    const BOB_ID: &str = "123456:00000000-0000-0000-0000-00000000000b";
+
+    #[test]
+    fn jira_create_takes_the_assignee_account_id_over_the_name() {
+        let r = resolve(&format!("assignee: Alice\nassignee_account_id: {BOB_ID}\n")).unwrap();
+        assert_eq!(r.assignee, None);
+        assert_eq!(r.assignee_account_id.as_deref(), Some(BOB_ID));
+        // Nothing is looked up: the ID is sent as it is.
+        assert!(!r.needs_lookup());
+        assert!(r.warnings().is_empty());
+        assert_eq!(
+            serde_json::to_value(offline_create_fields(&r)).unwrap(),
+            serde_json::json!({"assignee": {"accountId": BOB_ID}})
+        );
+        // An emptied ID leaves the name to decide.
+        let r = resolve("assignee: Alice\nassignee_account_id: ''\n").unwrap();
+        assert_eq!(
+            (r.assignee.as_deref(), r.assignee_account_id),
+            (Some("Alice"), None)
+        );
+    }
+
+    #[test]
+    fn jira_create_refuses_an_assignee_account_id_that_is_not_one() {
+        let err = resolve("assignee_account_id: Alice Smith\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(r#"`assignee_account_id` "Alice Smith" is not an account ID"#),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn jira_create_notes_that_the_reporter_is_not_applied() {
+        let r = resolve(&format!("reporter: Bob\nreporter_account_id: {BOB_ID}\n")).unwrap();
+        let lines = r.warnings();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("`reporter` and `reporter_account_id` are not applied"),
+            "{lines:?}"
+        );
+        assert!(!r.needs_lookup());
+        let r = resolve("reporter: Bob\n").unwrap();
+        assert!(
+            r.warnings()[0].contains("`reporter` is not applied"),
+            "{:?}",
+            r.warnings()
         );
     }
 

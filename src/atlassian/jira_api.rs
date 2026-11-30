@@ -41,6 +41,9 @@ impl AtlassianApi for JiraApi {
                     status: issue.status,
                     issue_type: issue.issue_type,
                     assignee: issue.assignee,
+                    assignee_account_id: issue.assignee_account_id,
+                    reporter: issue.reporter,
+                    reporter_account_id: issue.reporter_account_id,
                     priority: issue.priority,
                     labels: issue.labels,
                     parent: issue.parent,
@@ -122,7 +125,14 @@ mod tests {
                     },
                     "status": {"name": "Open"},
                     "issuetype": {"name": "Bug"},
-                    "assignee": {"displayName": "Alice"},
+                    "assignee": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
+                    "reporter": {
+                        "displayName": "Bob",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000b"
+                    },
                     "priority": {"name": "High"},
                     "labels": ["backend"],
                     "parent": {"id": "10040", "key": "PROJ-40", "fields": {"summary": "Epic"}}
@@ -152,6 +162,9 @@ mod tests {
                 status,
                 issue_type,
                 assignee,
+                assignee_account_id,
+                reporter,
+                reporter_account_id,
                 priority,
                 labels,
                 parent,
@@ -159,6 +172,15 @@ mod tests {
                 assert_eq!(status.as_deref(), Some("Open"));
                 assert_eq!(issue_type.as_deref(), Some("Bug"));
                 assert_eq!(assignee.as_deref(), Some("Alice"));
+                assert_eq!(
+                    assignee_account_id.as_deref(),
+                    Some("123456:00000000-0000-0000-0000-00000000000a")
+                );
+                assert_eq!(reporter.as_deref(), Some("Bob"));
+                assert_eq!(
+                    reporter_account_id.as_deref(),
+                    Some("123456:00000000-0000-0000-0000-00000000000b")
+                );
                 assert_eq!(priority.as_deref(), Some("High"));
                 assert_eq!(labels, &["backend"]);
                 assert_eq!(parent.as_deref(), Some("PROJ-40"));
