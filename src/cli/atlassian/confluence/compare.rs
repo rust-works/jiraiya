@@ -250,9 +250,9 @@ pub async fn run_compare(
     // 2. Resolve `to` first (with anchor = latest), then `from` relative to `to`.
     let latest = versions[0].number;
     let VersionSelectors { from, to } = selectors;
-    let to_v = resolve_version(&cmd.to, &versions, latest)
+    let to_v = resolve_version(&cmd.to, &versions, latest, content_type)
         .with_context(|| format!("Failed to resolve {to} \"{}\"", cmd.to))?;
-    let from_v = resolve_version(&cmd.from, &versions, to_v)
+    let from_v = resolve_version(&cmd.from, &versions, to_v, content_type)
         .with_context(|| format!("Failed to resolve {from} \"{}\"", cmd.from))?;
     if from_v == to_v {
         anyhow::bail!(
@@ -1244,6 +1244,40 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 format!("{from} and {to} resolved to the same version (1); nothing to compare")
+            );
+        }
+    }
+
+    // ── run_compare error: a version not in the history ───────────
+
+    #[tokio::test]
+    async fn run_compare_names_the_content_type_of_a_missing_version() {
+        for (blog, collection, history) in [
+            (false, "pages", "page history"),
+            (true, "blogposts", "blog post history"),
+        ] {
+            let (server, api) = setup_api().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/{collection}/12/versions"
+                )))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                    "results": [
+                        {"number": 2, "createdAt": "2026-05-08T10:00:00Z", "authorId": "a", "message": "", "minorEdit": false},
+                        {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "b", "message": "", "minorEdit": false},
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            let mut c = cmd("12");
+            c.blog = blog;
+            c.from = "99".to_string();
+            let err = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("Failed to resolve --from \"99\": Version 99 not found in {history}")
             );
         }
     }
