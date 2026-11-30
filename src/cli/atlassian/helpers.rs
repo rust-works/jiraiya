@@ -269,7 +269,7 @@ impl FieldPreview<'_> {
 pub fn print_create_dry_run(
     project: &str,
     issue_type: &str,
-    summary: &str,
+    summary: Option<&str>,
     adf: Option<&ValidatedAdfDocument>,
     labels: &[String],
     fields: FieldPreview<'_>,
@@ -277,7 +277,10 @@ pub fn print_create_dry_run(
     println!("Dry run — would create issue:");
     println!("  Project:    {project}");
     println!("  Type:       {issue_type}");
-    println!("  Summary:    {summary}");
+    match summary {
+        Some(summary) => println!("  Summary:    {summary}"),
+        None => println!("  Summary:    (set as a field)"),
+    }
     if !labels.is_empty() {
         println!("  Labels:     {}", labels.join(", "));
     }
@@ -1332,7 +1335,7 @@ mod tests {
         let result = print_create_dry_run(
             "PROJ",
             "Bug",
-            "Fix login",
+            Some("Fix login"),
             Some(&adf),
             &labels,
             FieldPreview::Resolved(&BTreeMap::new()),
@@ -1345,7 +1348,7 @@ mod tests {
         let result = print_create_dry_run(
             "PROJ",
             "Task",
-            "Add feature",
+            None,
             None,
             &[],
             FieldPreview::Resolved(&BTreeMap::new()),

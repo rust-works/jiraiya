@@ -2239,7 +2239,7 @@ mod tests {
             serde_json::json!({"version": 1, "type": "doc", "content": []}),
         )]);
         let err = client
-            .create_issue_with_custom_fields("PROJ", "Task", "S", Some(&adf), &[], &custom)
+            .create_issue_with_custom_fields("PROJ", "Task", Some("S"), Some(&adf), &[], &custom)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("supply it once"), "{err}");
@@ -2256,7 +2256,58 @@ mod tests {
             .mount(&server)
             .await;
         client
-            .create_issue_with_custom_fields("PROJ", "Task", "S", None, &[], &custom)
+            .create_issue_with_custom_fields("PROJ", "Task", Some("S"), None, &[], &custom)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_issue_rejects_a_summary_given_twice_or_not_at_all() {
+        // Issue #219: a `summary` field would silently replace the summary.
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let custom = std::collections::BTreeMap::from([(
+            "summary".to_string(),
+            serde_json::json!("From the field"),
+        )]);
+        let err = client
+            .create_issue_with_custom_fields("PROJ", "Task", Some("S"), None, &[], &custom)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("supply it once"), "{err}");
+        let err = client
+            .create_issue_with_custom_fields(
+                "PROJ",
+                "Task",
+                None,
+                None,
+                &[],
+                &std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no summary"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Without a summary argument, the field alone is the summary.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "From the field"
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "1", "key": "PROJ-1", "self": "x"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        client
+            .create_issue_with_custom_fields("PROJ", "Task", None, None, &[], &custom)
             .await
             .unwrap();
     }
@@ -2293,7 +2344,7 @@ mod tests {
             serde_json::json!({"value": "Unplanned"}),
         );
         let result = client
-            .create_issue_with_custom_fields("PROJ", "Task", "Test", None, &[], &custom)
+            .create_issue_with_custom_fields("PROJ", "Task", Some("Test"), None, &[], &custom)
             .await
             .unwrap();
         assert_eq!(result.key, "PROJ-100");
@@ -2323,7 +2374,7 @@ mod tests {
             .create_issue_with_custom_fields(
                 "PROJ",
                 "Task",
-                "Test",
+                Some("Test"),
                 None,
                 &[],
                 &std::collections::BTreeMap::new(),
@@ -11654,7 +11705,7 @@ impl AtlassianClient {
         self.create_issue_with_custom_fields(
             project_key,
             issue_type,
-            summary,
+            Some(summary),
             description_adf,
             labels,
             &std::collections::BTreeMap::new(),
@@ -11665,12 +11716,13 @@ impl AtlassianClient {
     /// Creates a new JIRA issue with standard fields and any custom fields
     /// keyed by stable ID (e.g., `customfield_10088`). Returns an error when
     /// `custom_fields` also sets the description that `description_adf`
-    /// supplies, since one of them would be lost.
+    /// supplies, or the summary that `summary` supplies, since one of them
+    /// would be lost, and when nothing supplies the summary.
     pub async fn create_issue_with_custom_fields(
         &self,
         project_key: &str,
         issue_type: &str,
-        summary: &str,
+        summary: Option<&str>,
         description_adf: Option<&ValidatedAdfDocument>,
         labels: &[String],
         custom_fields: &std::collections::BTreeMap<String, serde_json::Value>,
@@ -11680,6 +11732,14 @@ impl AtlassianClient {
                 "the description of the new issue was given both as the body and as a field; \
                  supply it once"
             );
+        }
+        match (summary, custom_fields.contains_key("summary")) {
+            (Some(_), true) => anyhow::bail!(
+                "the summary of the new issue was given both as the summary and as a field; \
+                 supply it once"
+            ),
+            (None, false) => anyhow::bail!("the new issue has no summary; supply one"),
+            _ => {}
         }
         let url = format!("{}/rest/api/3/issue", self.instance_url);
 
@@ -11692,10 +11752,12 @@ impl AtlassianClient {
             "issuetype".to_string(),
             serde_json::json!({ "name": issue_type }),
         );
-        fields.insert(
-            "summary".to_string(),
-            serde_json::Value::String(summary.to_string()),
-        );
+        if let Some(summary) = summary {
+            fields.insert(
+                "summary".to_string(),
+                serde_json::Value::String(summary.to_string()),
+            );
+        }
         if let Some(adf) = description_adf {
             fields.insert(
                 "description".to_string(),

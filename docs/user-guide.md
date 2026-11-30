@@ -228,6 +228,9 @@ assigns automatically.
   error.
   `jira create` sets `Description` this way only when the document body is
   empty: the body is the description, so giving both is an error.
+- **Summary.** `jira create --set-field 'Summary=...'` gives the summary without
+  `--summary`, and overrides a document's `summary:` with a warning. Giving it
+  together with `--summary` is an error, as both are explicit.
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
   mapping: `{key: PROJ-1}`, or `{id: '10001'}` alone. A mapping that has a
   `key` is sent as that key, whatever else it holds.

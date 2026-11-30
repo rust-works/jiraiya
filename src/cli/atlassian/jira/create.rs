@@ -98,7 +98,8 @@ pub struct CreateCommand {
     /// to list accepted fields, their types, and allowed values. Overrides the
     /// frontmatter `custom_fields:` entry of the same name. Setting the
     /// description this way needs an empty body, since the body is the
-    /// description.
+    /// description. `Summary` may give the summary instead of --summary, but
+    /// not together with it.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
@@ -198,7 +199,8 @@ impl CreateCommand {
         Ok(ResolvedJiraCreate {
             project,
             issue_type,
-            summary,
+            summary: Some(summary),
+            summary_explicit: true,
             labels: vec![],
             adf,
             priority: None,
@@ -267,7 +269,10 @@ where
     print_create_dry_run(
         &params.project,
         &params.issue_type,
-        &params.summary,
+        match &resolved {
+            Some(fields) => params.summary_for(fields),
+            None => params.summary.as_deref(),
+        },
         match &resolved {
             Some(fields) => params.description_adf(fields),
             None => Some(&params.adf),
@@ -331,7 +336,7 @@ mod tests {
 
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "PROJ");
-        assert_eq!(params.summary, "No instance here");
+        assert_eq!(params.summary.as_deref(), Some("No instance here"));
     }
 
     #[test]
@@ -354,7 +359,7 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "PROJ");
         assert_eq!(params.issue_type, "Bug");
-        assert_eq!(params.summary, "My Title");
+        assert_eq!(params.summary.as_deref(), Some("My Title"));
         assert_eq!(params.labels, vec!["backend"]);
     }
 
@@ -399,7 +404,7 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "NEW");
         assert_eq!(params.issue_type, "Story");
-        assert_eq!(params.summary, "New Title");
+        assert_eq!(params.summary.as_deref(), Some("New Title"));
     }
 
     #[test]
@@ -503,7 +508,7 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "PROJ");
         assert_eq!(params.issue_type, "Bug");
-        assert_eq!(params.summary, "Fix it");
+        assert_eq!(params.summary.as_deref(), Some("Fix it"));
     }
 
     #[test]
@@ -685,7 +690,7 @@ mod tests {
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "PROJ");
         assert_eq!(params.issue_type, "Story");
-        assert_eq!(params.summary, "Flag-driven");
+        assert_eq!(params.summary.as_deref(), Some("Flag-driven"));
     }
 
     #[test]
@@ -771,7 +776,7 @@ mod tests {
 
         let params = cmd.resolve_params().unwrap();
         assert_eq!(params.project, "PROJ");
-        assert_eq!(params.summary, "From flag");
+        assert_eq!(params.summary.as_deref(), Some("From flag"));
         assert_eq!(params.labels, vec!["backend"]);
     }
 
@@ -850,7 +855,8 @@ mod tests {
         ResolvedJiraCreate {
             project: "PROJ".to_string(),
             issue_type: "Task".to_string(),
-            summary: "Test issue".to_string(),
+            summary: Some("Test issue".to_string()),
+            summary_explicit: true,
             labels: vec![],
             adf: ValidatedAdfDocument::empty(),
             priority: None,
@@ -1285,6 +1291,148 @@ mod tests {
             .dispatch(move || Ok(client))
             .await
             .unwrap();
+    }
+
+    // ── the summary given as a field (issue #219) ─────────────────────
+
+    /// `jira create --project PROJ` of a plain body, with `summary` and
+    /// `set_fields`.
+    fn summary_cmd(
+        dir: &tempfile::TempDir,
+        summary: Option<&str>,
+        set_fields: &[&str],
+        dry_run: bool,
+    ) -> CreateCommand {
+        let file_path = dir.path().join("issue.md");
+        fs::write(&file_path, "Body\n").unwrap();
+        CreateCommand {
+            project: Some("PROJ".to_string()),
+            summary: summary.map(ToString::to_string),
+            ..create_cmd(&file_path, set_fields, dry_run)
+        }
+    }
+
+    /// A site whose PROJ Task create screen names the summary `summary_name`.
+    async fn summary_site(summary_name: &str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": summary_name, "schema": {"type": "string", "system": "summary"}}
+            }),
+        )
+        .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn an_explicit_summary_and_a_set_field_summary_are_rejected_before_any_request() {
+        // Issue #219: the field used to replace --summary silently. The input
+        // is rejected before `dispatch` builds a client, dry run or not.
+        let dir = tempfile::tempdir().unwrap();
+        for (field, dry_run) in [("Summary=Fix it", false), ("summary=Fix it", true)] {
+            let err = summary_cmd(&dir, Some("Base"), &[field], dry_run)
+                .dispatch(|| panic!("no client is needed to reject the input"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("which --summary"),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_resolving_to_the_summary_is_rejected_with_summary_before_the_post() {
+        // A localized name is the summary once the create screen is read.
+        let server = summary_site("Zusammenfassung").await;
+        for dry_run in [false, true] {
+            let client = mock_client(&server.uri());
+            let err = summary_cmd(
+                &tempfile::tempdir().unwrap(),
+                Some("Base"),
+                &["Zusammenfassung=Fix it"],
+                dry_run,
+            )
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("which --summary"), "{err}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn a_set_field_summary_alone_creates_the_issue_with_it() {
+        let server = summary_site("Summary").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "Fix it",
+                    "description": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "Body"}]
+                        }]
+                    }
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+
+        // The dry run resolves it and sends nothing.
+        let client = mock_client(&server.uri());
+        summary_cmd(&dir, None, &["Summary=Fix it"], true)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap();
+        // Without credentials it shows the field unchecked.
+        summary_cmd(&dir, None, &["Summary=Fix it"], true)
+            .dispatch(|| anyhow::bail!("no credentials configured"))
+            .await
+            .unwrap();
+
+        let client = mock_client(&server.uri());
+        summary_cmd(&dir, None, &["Summary=Fix it"], false)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_summary_a_set_field_must_be_it() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "summary": {"name": "Summary", "schema": {"type": "string", "system": "summary"}},
+                "customfield_1": {"name": "Team", "schema": {"type": "string"}}
+            }),
+        )
+        .await;
+        let client = mock_client(&server.uri());
+        let err = summary_cmd(&tempfile::tempdir().unwrap(), None, &["Team=A"], false)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Summary is required"), "{err}");
     }
 
     #[tokio::test]
