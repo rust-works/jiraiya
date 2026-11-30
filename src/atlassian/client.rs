@@ -14974,7 +14974,21 @@ impl AtlassianClient {
         )
         .await?;
 
-        Ok(Self::worklog_from_entry(key, entry))
+        Ok(Self::worklog_from_entry(
+            key,
+            self.without_wiki_comment(entry),
+        ))
+    }
+
+    /// `entry` without its comment when the client is signed in to Server or
+    /// Data Center, which return it as wiki markup rather than ADF. The
+    /// comment of a worklog written there is not reported, rather than
+    /// reported as one that cannot be rendered.
+    fn without_wiki_comment(&self, mut entry: JiraWorklogEntry) -> JiraWorklogEntry {
+        if self.auth_mode == AuthMode::Bearer {
+            entry.comment = None;
+        }
+        entry
     }
 
     /// A worklog start time, ISO 8601 / RFC 3339 or Jira's own form, in the
@@ -15113,7 +15127,10 @@ impl AtlassianClient {
         )
         .await?;
 
-        Ok(Self::worklog_from_entry(key, entry))
+        Ok(Self::worklog_from_entry(
+            key,
+            self.without_wiki_comment(entry),
+        ))
     }
 
     /// Deletes a worklog entry from a JIRA issue.
@@ -17516,6 +17533,7 @@ impl AtlassianClient {
     /// Sub-task to its Story, or any issue to a parent of a hierarchy-allowed
     /// type).
     pub async fn set_issue_parent(&self, issue_key: &str, parent_key: &str) -> Result<()> {
+        self.require_jira_cloud("Setting a Jira issue's parent", ServerDcGap::CloudOnlyField)?;
         let url = self.issue_url(issue_key)?;
         let body = serde_json::json!({"fields": {"parent": {"key": parent_key}}});
         let response = self.put_json(&url, &body).await?;
@@ -17530,6 +17548,10 @@ impl AtlassianClient {
     /// issue without one. (The `update` form, `{"parent": [{"set": null}]}`, is
     /// answered with success and changes nothing.)
     pub async fn remove_issue_parent(&self, issue_key: &str) -> Result<()> {
+        self.require_jira_cloud(
+            "Removing a Jira issue's parent",
+            ServerDcGap::CloudOnlyField,
+        )?;
         let url = self.issue_url(issue_key)?;
         let body = serde_json::json!({"fields": {"parent": null}});
         let response = self.put_json(&url, &body).await?;

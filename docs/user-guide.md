@@ -1066,9 +1066,9 @@ These commands, and their MCP tools, work with a personal access token:
 
 | Area                    | Commands                                                                                                        |
 |-------------------------|-----------------------------------------------------------------------------------------------------------------|
-| Issues                  | `delete`, `label add/remove`, `link create/list/remove/types/parent`, `link remote create/list/delete`          |
+| Issues                  | `delete`, `label add/remove`, `link create/list/remove/types`, `link remote create/list/delete`                 |
 | Transitions             | `transition list`, and `transition execute` without a comment or a rich-text field                              |
-| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment, `worklog delete`                          |
+| Comments and worklogs   | `comment delete`, `worklog add` and `worklog edit` without a comment (the reply shows none), `worklog delete`   |
 | Votes                   | `vote list/add/remove` (voters have no account ID there, so that column is empty)                               |
 | Attachments             | `attachment list/upload/download/delete`                                                                        |
 | Projects and fields     | `project read`, `project statuses`, `field list`                                                                |
@@ -1086,6 +1086,7 @@ These are refused until each gets its Server/Data Center form:
   `resolution list`, `project list`, `field options`, `filter list` (except
   `--favourite`), `filter favourite/unfavourite`, `move` and every `bulk`
   command.
+- **A field only Cloud lets an edit set**: `link parent`.
 - **A different response shape**: `project create-meta` and
   `project issue-types`.
 - **Account and group IDs**: `user search/assignable/get`,
