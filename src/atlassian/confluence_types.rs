@@ -385,6 +385,121 @@ pub(crate) struct ConfluenceAncestorsResponse {
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceAncestorEntry {
     pub(crate) id: String,
+    /// `page`, `folder`, `whiteboard`, ... Pages' ancestors are read by ID
+    /// alone.
+    #[serde(rename = "type", default)]
+    pub(crate) content_type: Option<String>,
+}
+
+// ── Folders ─────────────────────────────────────────────────────────
+
+/// A Confluence folder, as `confluence folder get` and the folder tools
+/// report it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfluenceFolder {
+    /// Folder ID.
+    pub id: String,
+    /// Folder title.
+    pub title: String,
+    /// `current`, or `trashed` for a folder in the space's trash.
+    pub status: String,
+    /// The key of the folder's space, when it was looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_key: Option<String>,
+    /// The ID of the folder's space.
+    pub space_id: String,
+    /// The ID of the page or folder the folder sits under. A trashed folder
+    /// has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// The type of the parent: `page` or `folder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_type: Option<String>,
+    /// The folder's ancestors, from the top of the space down to its parent.
+    /// Left out when none were read: a trashed folder has none, and a create
+    /// does not read them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<FolderAncestor>,
+    /// The folder's web link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl ConfluenceFolder {
+    /// The folder's parent, as `page 123`, if it has one.
+    pub fn parent(&self) -> Option<String> {
+        let id = self.parent_id.as_deref()?;
+        Some(match self.parent_type.as_deref() {
+            Some(kind) => format!("{kind} {id}"),
+            None => id.to_string(),
+        })
+    }
+
+    /// Where the folder's pages and folders go when it is deleted: up to its
+    /// parent.
+    pub fn children_destination(&self) -> String {
+        self.parent()
+            .unwrap_or_else(|| "the folder's parent".to_string())
+    }
+}
+
+/// An ancestor of a [`ConfluenceFolder`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FolderAncestor {
+    /// Content ID.
+    pub id: String,
+    /// `page` or `folder`.
+    #[serde(rename = "type")]
+    pub content_type: String,
+}
+
+/// `GET`/`POST /wiki/api/v2/folders`: a folder as Confluence returns it.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceFolderResponse {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(rename = "spaceId", default)]
+    pub(crate) space_id: String,
+    #[serde(rename = "parentId", default)]
+    pub(crate) parent_id: Option<String>,
+    #[serde(rename = "parentType", default)]
+    pub(crate) parent_type: Option<String>,
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceWebLinks>,
+}
+
+/// The checked request of a folder create: every check a create makes has
+/// passed. Made by `ConfluenceApi::check_new_folder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewFolder {
+    /// The key of the space the folder goes in.
+    pub space_key: String,
+    /// The ID of that space.
+    pub space_id: String,
+    /// The folder's title.
+    pub title: String,
+    /// The page or folder it goes under, if any.
+    pub parent_id: Option<String>,
+}
+
+impl NewFolder {
+    /// The path the create is sent to, relative to the instance URL.
+    pub const PATH: &'static str = "/wiki/api/v2/folders";
+
+    /// The body of the create request.
+    pub fn body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "spaceId": self.space_id,
+            "title": self.title,
+        });
+        if let Some(parent_id) = &self.parent_id {
+            body["parentId"] = serde_json::Value::String(parent_id.clone());
+        }
+        body
+    }
 }
 
 #[derive(Deserialize)]

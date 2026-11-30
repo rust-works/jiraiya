@@ -182,6 +182,74 @@ pub(crate) async fn mount_parent(
         .await;
 }
 
+/// The space every folder of [`mount_folder`] and [`mount_folder_space`] is
+/// in: key `ENG`, ID `98765`.
+pub(crate) const FOLDER_SPACE_ID: &str = "98765";
+
+/// Mocks the lookups of space `ENG` (ID [`FOLDER_SPACE_ID`]): its ID by key,
+/// and its key by ID.
+pub(crate) async fn mount_folder_space(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
+        .and(wiremock::matchers::query_param("keys", "ENG"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"id": FOLDER_SPACE_ID, "key": "ENG"}]}),
+            ),
+        )
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/spaces/{FOLDER_SPACE_ID}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": FOLDER_SPACE_ID, "key": "ENG"})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// A folder `id` titled `Plans` in `status`, under page `100` of space `ENG`,
+/// as the v2 folder API returns it.
+pub(crate) fn folder_json(id: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "folder",
+        "title": "Plans",
+        "status": status,
+        "spaceId": FOLDER_SPACE_ID,
+        "parentId": "100",
+        "parentType": "page",
+        "_links": {"webui": format!("/spaces/ENG/folder/{id}")},
+    })
+}
+
+/// Mocks a site holding folder `id` ([`folder_json`]) in `status`: its read,
+/// its ancestors (page `100`), and the space lookups of
+/// [`mount_folder_space`].
+pub(crate) async fn mount_folder(server: &wiremock::MockServer, id: &str, status: &str) {
+    mount_folder_space(server).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/folders/{id}"
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(folder_json(id, status)))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/folders/{id}/ancestors"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": [{"id": "100", "type": "page"}]})),
+        )
+        .mount(server)
+        .await;
+}
+
 /// Mocks the read of page `id` that precedes its deletion, answering that the
 /// page's status is `status`.
 pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, status: &str) {
