@@ -24,7 +24,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
     version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
 };
-use crate::atlassian::confluence_links::{check_links, link_warnings};
+use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     check_page_title, ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment,
@@ -1462,7 +1462,7 @@ pub async fn list_comment_replies_yaml(
 /// reporting what it will change in the body's links (see [`check_links`]).
 fn comment_body(content: &str) -> Result<ValidatedAdfDocument> {
     let adf = body_to_validated_adf(content)?;
-    check_links(&adf)?;
+    check_links(&adf, LinkWrite::Comment)?;
     Ok(adf)
 }
 
@@ -3548,7 +3548,7 @@ pub(super) async fn create_content(
         ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
     };
-    check_links(&adf)?;
+    check_links(&adf, LinkWrite::Create)?;
 
     if params.dry_run {
         return confluence_create_dry_run(
@@ -3751,7 +3751,7 @@ pub(super) async fn write_content(
             let mut report = format!(
                 "warning: the {content_type} was not read ({err:#}); only the input was checked\n"
             );
-            for warning in link_warnings(&content.adf) {
+            for warning in link_warnings(&content.adf, LinkWrite::Update) {
                 report.push_str(&format!("warning: {warning}\n"));
             }
             return Ok(report + &preview);
@@ -5839,7 +5839,8 @@ mod tests {
                 .await;
         }
 
-        let body = "[a](https://example.com \"t\") and [b](a b)";
+        // Issue #292: a comment replaces a bare fragment with its own address.
+        let body = "[a](https://example.com \"t\") and [b](a b) and [c](#top)";
         let api = phase2d_mock_api(&server);
         let (add, add_warnings) = crate::atlassian::warnings::collect(add_comment_result(
             &api,
@@ -5877,9 +5878,13 @@ mod tests {
             result.unwrap();
         }
         for warnings in [add_warnings, inline_warnings, reply_warnings, edit_warnings] {
-            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert_eq!(warnings.len(), 3, "{warnings:?}");
             assert!(warnings[0].contains("link titles"), "{warnings:?}");
             assert!(warnings[1].contains("\"b\" as `#`"), "{warnings:?}");
+            assert!(
+                warnings[2].contains("\"c\" with the comment's own address"),
+                "{warnings:?}"
+            );
         }
         let sent = server
             .received_requests()

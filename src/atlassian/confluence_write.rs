@@ -17,7 +17,7 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_links::{check_control_characters, link_warnings};
+use crate::atlassian::confluence_links::{check_control_characters, link_warnings, LinkWrite};
 use crate::atlassian::confluence_types::{
     check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
 };
@@ -365,7 +365,8 @@ pub fn plan_page_write(
         current_title: current.title.clone(),
         warnings: Vec::new(),
     };
-    plan.warnings.extend(link_warnings(&content.adf));
+    plan.warnings
+        .extend(link_warnings(&content.adf, LinkWrite::Update));
     let Some(frontmatter) = &content.frontmatter else {
         return Ok(plan);
     };
@@ -724,6 +725,25 @@ mod tests {
         assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
         assert!(
             plan.warnings[0].contains("\"the desk\" as `#`"),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_bare_fragment_is_reported_as_an_update_stores_it() {
+        // Issue #292: an update keeps a bare fragment, but drops U+FFFE and
+        // U+FFFF from it.
+        let plan = plan(
+            &content("Body", "[gap](#a(b)) and [odd](#a\u{fffe}b)"),
+            OnMismatch::Refuse(None),
+        )
+        .unwrap();
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings[0].contains(
+                "drop U+FFFE from the address of the link \"odd\", so it will point to \"#ab\""
+            ),
             "{:?}",
             plan.warnings
         );
