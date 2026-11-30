@@ -511,6 +511,11 @@ jiraiya jira sprint update --sprint-id 10 --state active
 jiraiya jira sprint delete --sprint-id 10
 ```
 
+`sprint add` moves the issues into the sprint, out of any other active or
+future sprint. Like the backlog commands below, it sends at most 50 issues per
+request, lists each issue Jira did not add (exiting with status 1) and prints
+the result for every issue with `-o json` (or `yaml`, `jsonl`).
+
 `sprint update` changes only the fields you give. Jira changes only the name and
 goal of a closed sprint and ignores the rest, so on a closed sprint `sprint
 update` refuses a new `--state`, `--start-date` or `--end-date` without sending
@@ -545,8 +550,9 @@ jiraiya jira rank --issues PROJ-4,PROJ-5 --after PROJ-2
   keeping the given order. Jira can move or rank some issues of a request and
   not others: the command lists each issue that failed, with Jira's reason, and
   exits with status 1. If a later request fails outright, the error says how
-  many issues earlier requests had already moved and names those they had
-  not. `-o json` (or `yaml`, `jsonl`) prints the result for every issue.
+  many issues earlier requests had already moved, which issues those requests
+  carried ("the first 50 given, PROJ-1 to PROJ-50") and which of them Jira did
+  not move. `-o json` (or `yaml`, `jsonl`) prints the result for every issue.
 
 ### Links
 
