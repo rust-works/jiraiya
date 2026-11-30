@@ -121,7 +121,8 @@ mod tests {
         let err = resolve_content_input(None, Some("nonexistent_zxq/nope.md"), "body").unwrap_err();
         let expected = std::env::current_dir()
             .unwrap()
-            .join("nonexistent_zxq/nope.md");
+            .join("nonexistent_zxq")
+            .join("nope.md");
         assert_eq!(
             err.to_string(),
             format!("Failed to read `body_path` file {}", expected.display())
@@ -137,10 +138,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     use crate::test_support::HomeGuard;
 
-    #[cfg(unix)]
     #[test]
     fn a_tilde_path_reads_from_the_home_directory() {
         let guard = HomeGuard::new();
@@ -151,7 +150,6 @@ mod tests {
         assert_eq!(got.as_deref(), Some("from home"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_missing_tilde_path_is_reported_under_the_home_directory() {
         let guard = HomeGuard::new();

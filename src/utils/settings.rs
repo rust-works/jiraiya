@@ -416,7 +416,8 @@ impl Settings {
 
     /// Returns the default settings path.
     pub fn get_settings_path() -> Result<PathBuf> {
-        let home_dir = dirs::home_dir().context("Failed to determine home directory")?;
+        let home_dir =
+            crate::utils::path::home_dir().context("Failed to determine home directory")?;
 
         Ok(home_dir.join(".jiraiya").join("settings.json"))
     }

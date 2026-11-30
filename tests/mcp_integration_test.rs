@@ -13,8 +13,6 @@
 
 mod common;
 
-use std::fs;
-
 use anyhow::Result;
 use rmcp::{
     model::{CallToolRequestParams, ContentBlock, ReadResourceRequestParams, ResourceContents},
@@ -1379,6 +1377,9 @@ async fn list_tools_includes_atlassian_auth_status() -> Result<()> {
     Ok(())
 }
 
+// Unix only: it plants settings.json under a `HOME` it sets in-process, and
+// on Windows the library finds the home directory without reading `HOME`.
+#[cfg(unix)]
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn atlassian_auth_status_never_leaks_secrets() -> Result<()> {
@@ -1392,11 +1393,11 @@ async fn atlassian_auth_status_never_leaks_secrets() -> Result<()> {
     let original_token = std::env::var("ATLASSIAN_API_TOKEN").ok();
 
     let tmp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp");
-    fs::create_dir_all(&tmp_root)?;
+    std::fs::create_dir_all(&tmp_root)?;
     let tmp = tempfile::tempdir_in(&tmp_root)?;
     let omni_dir = tmp.path().join(".jiraiya");
-    fs::create_dir_all(&omni_dir)?;
-    fs::write(
+    std::fs::create_dir_all(&omni_dir)?;
+    std::fs::write(
         omni_dir.join("settings.json"),
         r#"{"env":{
             "ATLASSIAN_INSTANCE_URL":"https://leakcheck.atlassian.net",

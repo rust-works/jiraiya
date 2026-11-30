@@ -492,16 +492,16 @@ pub(crate) static HOME_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// Points `HOME` at a fresh, empty directory for the life of the guard,
 /// holding [`HOME_ENV_MUTEX`] and restoring the previous `HOME` on drop.
 ///
-/// For tests of a path parameter that expands `~`. Unix only: on Windows the
-/// home directory does not come from `HOME`.
-#[cfg(all(unix, feature = "mcp"))]
+/// For tests of a path parameter that expands `~`. On Windows a test build
+/// reads the home directory from `HOME` too (`utils::path::home_dir`).
+#[cfg(feature = "mcp")]
 pub(crate) struct HomeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
     home: tempfile::TempDir,
 }
 
-#[cfg(all(unix, feature = "mcp"))]
+#[cfg(feature = "mcp")]
 impl HomeGuard {
     pub(crate) fn new() -> Self {
         let lock = HOME_ENV_MUTEX
@@ -523,7 +523,7 @@ impl HomeGuard {
     }
 }
 
-#[cfg(all(unix, feature = "mcp"))]
+#[cfg(feature = "mcp")]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
         match self.previous.take() {

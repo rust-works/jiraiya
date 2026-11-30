@@ -2267,13 +2267,17 @@ mod tests {
         let api = build_arc_api(&server);
         let temp = tempfile::tempdir().unwrap();
 
-        // Seed an existing manifest so resume takes the skip path.
+        // Seed an existing manifest so resume takes the skip path. The
+        // manifest records the path with the platform's separator.
         let mut manifest = BTreeMap::new();
         manifest.insert(
             "12345".to_string(),
             ManifestEntry {
                 title: "Root Page".to_string(),
-                path: "12345-root-page/index.md".to_string(),
+                path: Path::new("12345-root-page")
+                    .join("index.md")
+                    .to_string_lossy()
+                    .into_owned(),
                 parent_id: None,
             },
         );
@@ -2985,7 +2989,13 @@ mod tests {
         );
         let meta = std::fs::read_to_string(at("777-release-notes/meta.json")).unwrap();
         assert!(meta.contains("\"id\": \"777\""), "{meta}");
-        assert_eq!(manifest["777"].path, BLOG_FILE);
+        // The manifest records the path with the platform's separator.
+        assert_eq!(
+            manifest["777"].path,
+            Path::new("777-release-notes")
+                .join("index.md")
+                .to_string_lossy()
+        );
         assert_eq!(manifest["777"].parent_id, None);
         let requests = requested(&server).await;
         // The blog post is read to seed the run and again for its body.

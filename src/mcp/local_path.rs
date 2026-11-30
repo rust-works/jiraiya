@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 /// path are kept literally. The path is not canonicalised, so it need not
 /// exist.
 pub fn resolve_local_path(path: &str, param: &str) -> Result<PathBuf> {
-    resolve_with_home(path, param, dirs::home_dir().as_deref())
+    resolve_with_home(path, param, crate::utils::path::home_dir().as_deref())
 }
 
 /// [`resolve_local_path`] with the home directory supplied, so tests do not
@@ -73,7 +73,9 @@ mod tests {
 
     #[test]
     fn a_leading_tilde_names_the_home_directory() {
-        let home = Path::new("/home/someone");
+        // Absolute on every platform, so resolving it changes nothing.
+        let home = std::env::temp_dir().join("someone");
+        let home = home.as_path();
         let resolve = |path| resolve_with_home(path, "output_file", Some(home)).unwrap();
         assert_eq!(resolve("~/notes/a.md"), home.join("notes/a.md"));
         assert_eq!(resolve("~"), home);
@@ -82,7 +84,8 @@ mod tests {
         assert_eq!(resolve("~/").as_os_str(), home.as_os_str());
         // Only the current user's home: `~user` and an inner `~` are literal.
         assert!(resolve("~other/a.md").ends_with("~other/a.md"));
-        assert_eq!(resolve("/tmp/~/a.md"), Path::new("/tmp/~/a.md"));
+        let inner = home.join("~").join("a.md");
+        assert_eq!(resolve(inner.to_str().unwrap()), inner);
     }
 
     #[cfg(windows)]

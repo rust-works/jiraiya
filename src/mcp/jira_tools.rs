@@ -4662,9 +4662,10 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        // A path under /dev/null cannot be created.
-        let bad = Path::new("/dev/null/does/not/exist");
-        let err = attachment_download_yaml(&client, "PROJ-1", bad, None, false)
+        // A directory cannot be created under a file.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bad = file.path().join("does/not/exist");
+        let err = attachment_download_yaml(&client, "PROJ-1", &bad, None, false)
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -4676,8 +4677,9 @@ mod tests {
 
     #[test]
     fn resolve_output_dir_uses_supplied_path() {
-        let dir = resolve_output_dir(Some("/tmp/foo")).unwrap();
-        assert_eq!(dir, PathBuf::from("/tmp/foo"));
+        let supplied = std::env::temp_dir().join("foo");
+        let dir = resolve_output_dir(supplied.to_str()).unwrap();
+        assert_eq!(dir, supplied);
     }
 
     #[test]
@@ -4693,7 +4695,6 @@ mod tests {
         assert_eq!(dir, std::env::current_dir().unwrap().join("downloads/sub"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolve_output_dir_expands_a_leading_tilde() {
         let home = crate::test_support::HomeGuard::new();
@@ -4721,7 +4722,6 @@ mod tests {
             ])))
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn attachment_upload_yaml_reads_a_tilde_path_from_the_home_directory() {
         let home = crate::test_support::HomeGuard::new();
@@ -4739,7 +4739,6 @@ mod tests {
         assert!(yaml.contains("10001"), "{yaml}");
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn attachment_upload_yaml_reports_a_missing_tilde_file_by_its_absolute_path() {
         let home = crate::test_support::HomeGuard::new();
@@ -4762,7 +4761,6 @@ mod tests {
     }
 
     /// `~` alone names the home directory, which is refused before any request.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn attachment_upload_yaml_refuses_the_home_directory() {
         let home = crate::test_support::HomeGuard::new();
@@ -4871,7 +4869,6 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn jira_attachment_upload_handler_reads_a_tilde_path_from_the_home_directory() {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
@@ -4919,7 +4916,6 @@ mod tests {
 
     /// `jira_attachment_download` and `jira_attachment_images` write under the
     /// home directory for a `~` `output_dir` and report the absolute paths.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn jira_attachment_download_handlers_expand_a_tilde_output_dir() {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
@@ -4959,7 +4955,6 @@ mod tests {
     }
 
     /// A `~` `output_dir` keeps the refusal to replace an existing file.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn jira_attachment_download_handler_refuses_an_existing_file_under_a_tilde_dir() {
         let guard = crate::atlassian::auth::test_util::EnvGuard::take();
