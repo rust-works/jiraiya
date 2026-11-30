@@ -255,10 +255,10 @@ impl serde::de::Visitor<'_> for TextVisitor {
 
 /// Reads a scalar as the text it is written with: YAML hands a plain scalar
 /// to a string deserializer as written, whatever it would otherwise read as.
-/// Anything else reads as `None`.
+/// A null reads as `None`; anything else is an error.
 struct WrittenVisitor;
 
-impl<'de> serde::de::Visitor<'de> for WrittenVisitor {
+impl serde::de::Visitor<'_> for WrittenVisitor {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -271,14 +271,6 @@ impl<'de> serde::de::Visitor<'de> for WrittenVisitor {
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(None)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        serde::de::IgnoredAny.visit_seq(seq).map(|_| None)
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        serde::de::IgnoredAny.visit_map(map).map(|_| None)
     }
 }
 
