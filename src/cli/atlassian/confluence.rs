@@ -47,20 +47,19 @@ pub enum ConfluenceSubcommands {
     Comment(comment::CommentCommand),
     /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool).
     ///
-    /// The output carries `localId` attributes (and inline-comment anchor
-    /// spans) that anchor inline comments and other stateful nodes. Preserve
-    /// them verbatim when editing so a later `write` does not drop those
-    /// comments.
+    /// The output carries the `annotation-id` spans that anchor inline
+    /// comments, and the `localId` attributes of task items and other stateful
+    /// nodes. Preserve them verbatim when editing so a later `write` does not
+    /// detach those comments.
     Read(read::ReadCommand),
     /// Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool).
     ///
-    /// This fully replaces the page body, so it can silently lose data. Inline
-    /// comments (and task-item state) are anchored to the page through the
-    /// `localId` attributes that `read` emits; if the body you push omits them,
-    /// Confluence drops the inline comments tied to those anchors. Edit the JFM
-    /// produced by `read` and keep its `localId`s intact — do not hand-author a
-    /// fresh body or push content produced with local IDs stripped (see
-    /// `convert from-adf --strip-local-ids`).
+    /// This fully replaces the page body. Edit the JFM produced by `read`
+    /// rather than writing a fresh body, and keep its `annotation-id` spans
+    /// and `localId` attributes intact. An inline comment is anchored by the
+    /// span around the text it highlights: a body that drops the span of an
+    /// open comment would detach it (it stays open but highlights nothing), so
+    /// such a write is refused unless `--detach-comments` is given.
     Write(write::WriteCommand),
     /// Interactive fetch-edit-push cycle for a Confluence page.
     Edit(edit::EditCommand),
@@ -185,6 +184,7 @@ mod tests {
                 format: ContentFormat::Adf,
                 allow_mismatch: false,
                 ignore_version: false,
+                detach_comments: false,
                 force: false,
                 dry_run: false,
             }),

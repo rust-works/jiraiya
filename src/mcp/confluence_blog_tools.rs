@@ -150,8 +150,9 @@ pub struct ConfluenceBlogWriteParams {
     /// exactly one of the two is required.
     ///
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
-    /// NOT Confluence wiki markup. Preserve the `localId` attributes from the
-    /// `confluence_blog_read` output: they anchor inline comments.
+    /// NOT Confluence wiki markup. Preserve the `annotation-id` spans and
+    /// `localId` attributes from the `confluence_blog_read` output: the spans
+    /// anchor inline comments.
     #[serde(default)]
     pub content: Option<String>,
     /// Filesystem path the server reads the body from, instead of `content`.
@@ -172,6 +173,12 @@ pub struct ConfluenceBlogWriteParams {
     /// in the document's frontmatter. Defaults to `false`.
     #[serde(default)]
     pub ignore_version: bool,
+    /// Writes a body that drops the `annotation-id` span of an open inline
+    /// comment, detaching the comment from the text: it stays open but
+    /// highlights nothing. Without it such a write (and its dry run) is
+    /// refused, naming the comments. Defaults to `false`.
+    #[serde(default)]
+    pub detach_comments: bool,
     /// When true, validate, read the blog post to check the content against
     /// it, and return the would-be request without updating it. Defaults to
     /// `false`.
@@ -286,8 +293,8 @@ impl JiraiyaServer {
         description = "Fetch a Confluence blog post by numeric ID. Returns JFM markdown by default \
                        (the form to edit and feed back to `confluence_blog_write`), whose \
                        frontmatter says `content_type: blogpost` so that the document cannot be \
-                       written to a page by mistake. Preserve its `localId` attributes when \
-                       editing: they anchor inline comments. Pass format=\"adf\" for the raw ADF \
+                       written to a page by mistake. Preserve its `annotation-id` spans and \
+                       `localId` attributes when editing: the spans anchor inline comments. Pass format=\"adf\" for the raw ADF \
                        JSON. Pass `version` to read that historical version instead of the latest. \
                        The whole document is returned inline; for a blog post too large for \
                        that, `confluence_blog_read_to_file` writes it to a file instead. Use \
@@ -395,8 +402,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Overwrite an EXISTING Confluence blog post's body (identified by `id`) from \
                        JFM markdown (default) or raw ADF JSON. This fully replaces the body. \
-                       DATA LOSS: keep the `localId` attributes from `confluence_blog_read`, or \
-                       Confluence drops the inline comments anchored to them. Provide the body as \
+                       DATA LOSS: keep the `annotation-id` spans from `confluence_blog_read`: a \
+                       body that drops the span of an open inline comment would detach it, so it \
+                       is refused unless `detach_comments: true`. Provide the body as \
                        `content` OR `content_path`, not both. JFM content that opens with a `---` \
                        line is a document whose frontmatter is checked against the blog post: a \
                        page's document (one with a `page_id` and no `content_type: blogpost`), or \
@@ -433,6 +441,7 @@ impl JiraiyaServer {
             WriteOptions {
                 allow_mismatch: params.allow_mismatch,
                 ignore_version: params.ignore_version,
+                detach_comments: params.detach_comments,
                 dry_run: params.dry_run,
             },
         )
@@ -595,6 +604,7 @@ mod tests {
             format: None,
             allow_mismatch: false,
             ignore_version: false,
+            detach_comments: false,
             dry_run: false,
         }
     }
@@ -899,6 +909,71 @@ mod tests {
         let body = body.as_ref().unwrap();
         assert_eq!(body["version"]["number"], 3);
         assert_eq!(body["title"], "Release notes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_refuses_to_detach_an_open_comment_unless_asked() {
+        // Issue #194.
+        let (server, _guard, _home) = mock_site().await;
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Hello",
+                "marks": [{"type": "annotation",
+                    "attrs": {"id": "a", "annotationType": "inlineComment"}}]}]}]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777", "title": "Release notes", "status": "current",
+                    "spaceId": "98765", "version": {"number": 2},
+                    "body": {"atlas_doc_format": {"value": body.to_string()}}
+                })),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/inline-comments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "101", "resolutionStatus": "open",
+                        "properties": {"inlineMarkerRef": "a"}}]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let err = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(write("New body")))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains(
+                "Refusing to write blog post 777: the new body drops the highlight of 1 open \
+                 inline comment (comment 101 on \"Hello\")"
+            ),
+            "{err:?}"
+        );
+        assert!(err.message.contains("`detach_comments: true`"), "{err:?}");
+        let puts = |sent: &[(String, Option<serde_json::Value>)]| {
+            sent.iter().filter(|(r, _)| r.starts_with("PUT")).count()
+        };
+        assert_eq!(puts(&received(&server).await), 0);
+
+        let mut params = write("New body");
+        params.detach_comments = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with("warning: detaching 1 open inline comment"),
+            "{text}"
+        );
+        assert!(text.contains("Updated 777"), "{text}");
+        assert_eq!(puts(&received(&server).await), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

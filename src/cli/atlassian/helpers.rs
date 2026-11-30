@@ -13,7 +13,7 @@ use crate::atlassian::adf_validated::{
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_types::PageStatus;
+use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
@@ -22,6 +22,7 @@ use crate::atlassian::document::{
     content_item_to_document, issue_to_jfm_document, CustomFieldSection, JfmDocument,
     JfmFrontmatter,
 };
+use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::atlassian::jira_types::{FieldSelection, JiraIssue};
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::cli::confirm::ask;
@@ -668,7 +669,7 @@ async fn apply_page_edit(
             .unwrap_or_else(|e| format!("<serialization error: {e}>"));
         tracing::trace!("ADF payload:\n{adf_json}");
     }
-    let plan = plan_page_write(
+    let mut plan = plan_page_write(
         &content,
         id,
         original,
@@ -687,6 +688,18 @@ async fn apply_page_edit(
         )?,
         _ => ValidatedAdfDocument::try_new_with_source(content.adf, content.source.as_deref())?,
     };
+    // An edit has no flag to detach comments: the document is kept, and can be
+    // written with one.
+    let hint = match &original.metadata {
+        ContentMetadata::Confluence {
+            content_type: ConfluenceContentType::BlogPost,
+            ..
+        } => "quit and write the kept document with `jiraiya confluence blog write --detach-comments`",
+        _ => "quit and write the kept document with `jiraiya confluence write --detach-comments`",
+    };
+    plan.warnings.extend(
+        check_write_anchors(api, id, original, &validated, OnDetach::Refuse(Some(hint))).await?,
+    );
 
     print_write_warnings(&plan.warnings);
     api.update_content(id, &validated, plan.title.as_deref(), plan.base_version)
@@ -868,6 +881,7 @@ fn open_editor(file: &std::path::Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::atlassian::api::{ContentItem, ContentMetadata};
+    use crate::atlassian::confluence_types::{CommentKind, ConfluenceComment};
 
     // ── Mock AtlassianApi ──────────────────────────────────────────
 
@@ -876,6 +890,8 @@ mod tests {
         update_called: std::sync::Mutex<bool>,
         update_base_version: std::sync::Mutex<Option<u32>>,
         update_body: std::sync::Mutex<Option<serde_json::Value>>,
+        /// The inline comments listed.
+        inline_comments: Vec<ConfluenceComment>,
     }
 
     impl MockApi {
@@ -897,6 +913,7 @@ mod tests {
                 update_called: std::sync::Mutex::new(false),
                 update_base_version: std::sync::Mutex::new(None),
                 update_body: std::sync::Mutex::new(None),
+                inline_comments: Vec::new(),
             }
         }
 
@@ -918,6 +935,7 @@ mod tests {
                 update_called: std::sync::Mutex::new(false),
                 update_base_version: std::sync::Mutex::new(None),
                 update_body: std::sync::Mutex::new(None),
+                inline_comments: Vec::new(),
             }
         }
 
@@ -957,6 +975,15 @@ mod tests {
 
         fn backend_name(&self) -> &'static str {
             "mock"
+        }
+
+        fn get_inline_comments<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(self.inline_comments.clone()) })
         }
     }
 
@@ -2182,6 +2209,81 @@ mod tests {
         result.unwrap();
         assert!(api.was_update_called());
         assert!(!file.exists());
+    }
+
+    /// A page or blog post whose body anchors open inline comment 101 to
+    /// "rollout plan".
+    fn commented(content_type: ConfluenceContentType) -> MockApi {
+        let body = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "The "},
+                {"type": "text", "text": "rollout plan", "marks": [{"type": "annotation",
+                    "attrs": {"id": "a", "annotationType": "inlineComment"}}]}]}]});
+        let mut api = MockApi::confluence_page(Some(body));
+        if let ContentMetadata::Confluence {
+            content_type: kind, ..
+        } = &mut api.content.metadata
+        {
+            *kind = content_type;
+        }
+        api.inline_comments = vec![ConfluenceComment {
+            id: "101".to_string(),
+            author: "someone".to_string(),
+            kind: CommentKind::Inline,
+            body_adf: None,
+            created: "2026-01-01T00:00:00Z".to_string(),
+            version: Some(1),
+            updated: None,
+            updated_by: None,
+            resolution_status: Some("open".to_string()),
+            inline_marker_ref: Some("a".to_string()),
+            inline_original_selection: Some("rollout plan".to_string()),
+            parent_comment_id: None,
+        }];
+        api
+    }
+
+    #[tokio::test]
+    async fn confluence_edit_refuses_to_detach_an_open_comment() {
+        const SITE: &str = "https://example.atlassian.net";
+        for (content_type, command) in [
+            (
+                ConfluenceContentType::Page,
+                "`jiraiya confluence write --detach-comments`",
+            ),
+            (
+                ConfluenceContentType::BlogPost,
+                "`jiraiya confluence blog write --detach-comments`",
+            ),
+        ] {
+            let api = commented(content_type);
+            let original = content_item_to_document(&api.content, SITE)
+                .unwrap()
+                .render()
+                .unwrap();
+            let span = "[rollout plan]{annotation-id=\"a\" annotation-type=inlineComment}";
+            assert!(original.contains(span), "{original}");
+            let edited = original.replace(span, "rollout plan");
+            let err = apply_page_edit("12345", &api, SITE, &api.content, &edited)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("comment 101 on \"rollout plan\""), "{err}");
+            assert!(
+                err.ends_with(&format!(
+                    "To detach it anyway, quit and write the kept document with {command}"
+                )),
+                "{err}"
+            );
+            assert!(!api.was_update_called());
+
+            // Keeping the span writes.
+            let kept = original.replace("The [", "Then [");
+            apply_page_edit("12345", &api, SITE, &api.content, &kept)
+                .await
+                .unwrap();
+            assert!(api.was_update_called());
+        }
     }
 
     #[tokio::test]

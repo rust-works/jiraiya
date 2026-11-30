@@ -18,21 +18,24 @@
 //!   current when the comment was made.
 //! - [`reanchor_inline_comment`] — write: move a comment's annotation mark to a
 //!   new run in the current-version ADF and PUT the page back in one update.
+//! - [`check_write_anchors`] — read-only: before a write replaces a page's
+//!   body, find the open inline comments the new body would detach, and refuse
+//!   the write unless the caller allows it.
 //!
 //! Both operate directly on the typed ADF (`atlas_doc_format`) — never via JFM,
 //! which would lose the mark structure the anchor depends on.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
-use crate::atlassian::api::{AtlassianApi, ContentMetadata};
+use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ConfluenceComment, PageStatus};
+use crate::atlassian::confluence_types::{ConfluenceComment, ConfluenceContentType, PageStatus};
 
 // ── Drift classification ────────────────────────────────────────────
 
@@ -355,6 +358,233 @@ fn classify(anchor: &AnchoredText, original: &str) -> DriftStatus {
     } else {
         DriftStatus::Ok
     }
+}
+
+// ── Write guard ─────────────────────────────────────────────────────
+
+/// What to do with a write whose new body would detach open inline comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDetach {
+    /// Fail. The string, if any, tells the user how to write it regardless.
+    Refuse(Option<&'static str>),
+    /// Write, with a warning naming the comments.
+    Allow,
+}
+
+/// How many comments a refusal or warning names before it counts the rest.
+const NAMED_COMMENTS: usize = 20;
+
+/// How many characters of a highlight a refusal or warning quotes.
+const QUOTED_CHARS: usize = 60;
+
+/// Checks a write of `new_body` over `current`, the page or blog post `id` as
+/// it was read, against the inline comments its body anchors.
+///
+/// Confluence anchors an inline comment to the run of text that bears its
+/// `annotation` mark. A body that drops the mark detaches the comment: it stays
+/// open, but highlights nothing, and nobody is told. So when the new body drops
+/// the mark of an open comment, the write is refused, naming each comment and
+/// the text it highlights, unless `on_detach` allows it, in which case the
+/// same list is returned as a warning. An open comment whose text is reworded
+/// under a kept mark stays attached, and Confluence takes the new words as its
+/// highlight; that is returned as a warning.
+///
+/// The comments are listed only when a mark the current body carries is
+/// dropped or covers other text, so a write that keeps every anchor costs no
+/// request. A comment whose mark the current body already lacks is not
+/// reported: the write does not change it. Resolved comments are not guarded.
+///
+/// Returns the warnings to show with the write.
+pub async fn check_write_anchors(
+    api: &dyn AtlassianApi,
+    id: &str,
+    current: &ContentItem,
+    new_body: &AdfDocument,
+    on_detach: OnDetach,
+) -> Result<Vec<String>> {
+    let noun = match &current.metadata {
+        ContentMetadata::Confluence { content_type, .. } => content_type.noun(),
+        ContentMetadata::Jira { .. } => ConfluenceContentType::Page.noun(),
+    };
+    let current_body = page_adf(current.body_adf.clone())?;
+    let changes = anchor_changes(&current_body, new_body);
+    if changes.dropped.is_empty() && changes.reworded.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let comments = match api.get_inline_comments(id).await {
+        Ok(comments) => comments,
+        Err(err) if changes.dropped.is_empty() || on_detach == OnDetach::Allow => {
+            return Ok(vec![format!(
+                "the inline comments of {noun} {id} could not be listed ({err:#}), so the write \
+                 was not checked for comments it detaches or rewords"
+            )]);
+        }
+        Err(err) => {
+            let hint = match on_detach {
+                OnDetach::Refuse(Some(hint)) => format!(". To write without the check, {hint}"),
+                _ => String::new(),
+            };
+            return Err(err.context(format!(
+                "The new body drops inline-comment highlights of {noun} {id}, but its inline \
+                 comments could not be listed to see which are open. Nothing was written{hint}"
+            )));
+        }
+    };
+    let open: HashMap<&str, &ConfluenceComment> = comments
+        .iter()
+        .filter(|comment| is_open(comment))
+        .filter_map(|comment| Some((comment.inline_marker_ref.as_deref()?, comment)))
+        .collect();
+
+    let detached: Vec<String> = changes
+        .dropped
+        .iter()
+        .filter_map(|marker| {
+            let comment = open.get(marker.as_str())?;
+            let highlight = Some(normalize(
+                &anchored_text(&current_body, marker).pieces.join(" "),
+            ))
+            .filter(|text| !text.is_empty())
+            .or_else(|| comment.inline_original_selection.clone())
+            .unwrap_or_default();
+            Some(format!("comment {} on {}", comment.id, quote(&highlight)))
+        })
+        .collect();
+
+    let mut warnings: Vec<String> = changes
+        .reworded
+        .iter()
+        .filter_map(|(marker, before, after)| {
+            let comment = open.get(marker.as_str())?;
+            Some(format!(
+                "inline comment {} will highlight {} instead of {}",
+                comment.id,
+                quote(after),
+                quote(before)
+            ))
+        })
+        .collect();
+    if detached.is_empty() {
+        return Ok(warnings);
+    }
+
+    let count = detached.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let named = name_some(&detached);
+    match on_detach {
+        OnDetach::Refuse(hint) => {
+            let hint = hint
+                .map(|hint| {
+                    format!(
+                        ". To detach {} anyway, {hint}",
+                        if count == 1 { "it" } else { "them" }
+                    )
+                })
+                .unwrap_or_default();
+            bail!(
+                "Refusing to write {noun} {id}: the new body drops the highlight of {count} open \
+                 inline comment{plural} ({named}). Confluence would keep {} open but attached to \
+                 no text, and nobody is told. Keep the `annotation-id` spans that `read` shows \
+                 around the commented text{hint}",
+                if count == 1 { "it" } else { "them" }
+            )
+        }
+        OnDetach::Allow => {
+            warnings.push(format!(
+                "detaching {count} open inline comment{plural} from the text of {noun} {id} \
+                 ({named}); `comment reanchor` attaches one to text again"
+            ));
+            Ok(warnings)
+        }
+    }
+}
+
+/// Whether an inline comment is open: neither resolved nor already detached
+/// by Confluence. A comment without a status counts as open.
+fn is_open(comment: &ConfluenceComment) -> bool {
+    !comment.resolution_status.as_deref().is_some_and(|status| {
+        status.eq_ignore_ascii_case("resolved") || status.eq_ignore_ascii_case("dangling")
+    })
+}
+
+/// `text` in double quotes, cut short when long.
+fn quote(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut quoted: String = chars.by_ref().take(QUOTED_CHARS).collect();
+    if chars.next().is_some() {
+        quoted.push('…');
+    }
+    format!("{quoted:?}")
+}
+
+/// The first [`NAMED_COMMENTS`] of `items`, joined, with a count of the rest.
+fn name_some(items: &[String]) -> String {
+    let mut named = items
+        .iter()
+        .take(NAMED_COMMENTS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if items.len() > NAMED_COMMENTS {
+        named.push_str(&format!("; and {} more", items.len() - NAMED_COMMENTS));
+    }
+    named
+}
+
+/// What a new body does to the inline-comment anchors of the current one.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AnchorChanges {
+    /// The `annotation` mark IDs the current body carries and the new one
+    /// does not, in document order.
+    dropped: Vec<String>,
+    /// The mark IDs both carry, over different text: the ID, the text before
+    /// and the text after.
+    reworded: Vec<(String, String, String)>,
+}
+
+/// Compares the `annotation` marks of `current` and `new`.
+fn anchor_changes(current: &AdfDocument, new: &AdfDocument) -> AnchorChanges {
+    let kept: HashSet<String> = annotation_ids(new).into_iter().collect();
+    let mut changes = AnchorChanges::default();
+    for marker in annotation_ids(current) {
+        if !kept.contains(&marker) {
+            changes.dropped.push(marker);
+            continue;
+        }
+        let before = normalize(&anchored_text(current, &marker).pieces.join(" "));
+        let after = normalize(&anchored_text(new, &marker).pieces.join(" "));
+        if before != after {
+            changes.reworded.push((marker, before, after));
+        }
+    }
+    changes
+}
+
+/// The distinct `annotation` mark IDs on any node of `doc`, in document order.
+fn annotation_ids(doc: &AdfDocument) -> Vec<String> {
+    fn visit(node: &AdfNode, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        for mark in node.marks.iter().flatten() {
+            if mark.mark_type != "annotation" {
+                continue;
+            }
+            let id = mark.attrs.as_ref().and_then(|attrs| attrs.get("id"));
+            if let Some(id) = id.and_then(serde_json::Value::as_str) {
+                if seen.insert(id.to_string()) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+        for child in node.content.iter().flatten() {
+            visit(child, seen, out);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for node in &doc.content {
+        visit(node, &mut seen, &mut out);
+    }
+    out
 }
 
 // ── ADF mark helpers ────────────────────────────────────────────────
@@ -1820,5 +2050,444 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(children[0].marks.is_none());
         assert_eq!(children[0].text.as_deref(), Some("foo bar"));
+    }
+
+    // ── check_write_anchors ─────────────────────────────────────────
+
+    #[test]
+    fn anchor_changes_finds_dropped_and_reworded_marks() {
+        let current = doc(vec![
+            vec![AdfNode::text("See "), annotated("the plan", "a")],
+            vec![annotated("the budget", "b")],
+            vec![annotated("the date", "c")],
+            vec![annotated("the move", "d")],
+        ]);
+        // `a` reworded, `b` dropped with its text, `c` dropped with its text
+        // kept, `d` kept as it was.
+        let new = doc(vec![
+            vec![AdfNode::text("See "), annotated("the new plan", "a")],
+            vec![AdfNode::text("the date")],
+            vec![AdfNode::text("x "), annotated("the move", "d")],
+        ]);
+        assert_eq!(
+            anchor_changes(&current, &new),
+            AnchorChanges {
+                dropped: vec!["b".to_string(), "c".to_string()],
+                reworded: vec![(
+                    "a".to_string(),
+                    "the plan".to_string(),
+                    "the new plan".to_string()
+                )],
+            }
+        );
+    }
+
+    #[test]
+    fn anchor_changes_ignores_order_formatting_and_whitespace() {
+        let current = doc(vec![
+            vec![annotated("one", "a")],
+            vec![annotated("two  words", "b")],
+        ]);
+        let mut bold = annotated("two", "b");
+        bold.marks.as_mut().unwrap().push(strong());
+        let new = doc(vec![
+            vec![bold, annotated(" words", "b")],
+            vec![annotated("one", "a")],
+        ]);
+        assert_eq!(anchor_changes(&current, &new), AnchorChanges::default());
+        let plain = doc(vec![vec![AdfNode::text("no comments")]]);
+        assert_eq!(anchor_changes(&plain, &plain), AnchorChanges::default());
+    }
+
+    #[test]
+    fn annotation_ids_reads_marks_on_any_node_once() {
+        let mut mention = AdfNode::mention("u1", "@someone");
+        mention.marks = Some(vec![AdfMark::annotation("m", "inlineComment")]);
+        let d = doc(vec![vec![
+            annotated("a", "x"),
+            mention,
+            AdfNode::text_with_marks("b", vec![strong()]),
+            annotated("c", "x"),
+        ]]);
+        assert_eq!(annotation_ids(&d), ["x", "m"]);
+    }
+
+    /// A page or blog post whose inline comments are listed from a fixed
+    /// answer, counting the listings.
+    struct CommentsApi {
+        comments: std::result::Result<Vec<ConfluenceComment>, String>,
+        listings: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CommentsApi {
+        fn new(comments: Vec<ConfluenceComment>) -> Self {
+            Self {
+                comments: Ok(comments),
+                listings: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                comments: Err("HTTP 500".to_string()),
+                listings: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn listings(&self) -> usize {
+            self.listings.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl AtlassianApi for CommentsApi {
+        fn get_content<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ContentItem>> + Send + 'a>>
+        {
+            unreachable!("the check reads no content")
+        }
+
+        fn update_content<'a>(
+            &'a self,
+            _id: &'a str,
+            _body_adf: &'a ValidatedAdfDocument,
+            _title: Option<&'a str>,
+            _base_version: Option<u32>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            unreachable!("the check writes nothing")
+        }
+
+        fn verify_auth<'a>(
+            &'a self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>>
+        {
+            unreachable!("the check needs no identity")
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "confluence"
+        }
+
+        fn get_inline_comments<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>,
+        > {
+            assert_eq!(id, "12345");
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let comments = self.comments.clone().map_err(|err| anyhow::anyhow!(err));
+            Box::pin(async move { comments })
+        }
+    }
+
+    fn inline(id: &str, marker: &str, status: Option<&str>) -> ConfluenceComment {
+        ConfluenceComment {
+            id: id.to_string(),
+            author: "someone".to_string(),
+            kind: crate::atlassian::confluence_types::CommentKind::Inline,
+            body_adf: None,
+            created: "2026-01-01T00:00:00Z".to_string(),
+            version: Some(1),
+            updated: None,
+            updated_by: None,
+            resolution_status: status.map(str::to_string),
+            inline_marker_ref: Some(marker.to_string()),
+            inline_original_selection: Some(format!("original {marker}")),
+            parent_comment_id: None,
+        }
+    }
+
+    fn item(body: &AdfDocument, content_type: ConfluenceContentType) -> ContentItem {
+        ContentItem {
+            id: "12345".to_string(),
+            title: "Page".to_string(),
+            body_adf: Some(serde_json::to_value(body).unwrap()),
+            metadata: ContentMetadata::Confluence {
+                content_type,
+                space_key: "ENG".to_string(),
+                status: Some("current".to_string()),
+                version: Some(3),
+                parent_id: None,
+            },
+        }
+    }
+
+    /// A page with comments `a` ("rollout plan"), `b` ("budget review") and
+    /// `c` ("hiring freeze") anchored.
+    fn commented() -> AdfDocument {
+        doc(vec![
+            vec![AdfNode::text("About the "), annotated("rollout plan", "a")],
+            vec![annotated("budget review", "b")],
+            vec![annotated("hiring freeze", "c")],
+        ])
+    }
+
+    async fn check(
+        api: &CommentsApi,
+        current: &AdfDocument,
+        new: &AdfDocument,
+        on_detach: OnDetach,
+    ) -> Result<Vec<String>> {
+        check_write_anchors(
+            api,
+            "12345",
+            &item(current, ConfluenceContentType::Page),
+            new,
+            on_detach,
+        )
+        .await
+    }
+
+    const REFUSE: OnDetach = OnDetach::Refuse(Some("pass --detach-comments"));
+
+    #[tokio::test]
+    async fn a_write_that_keeps_every_anchor_lists_no_comments() {
+        let api = CommentsApi::failing();
+        let current = commented();
+        assert!(check(&api, &current, &current, REFUSE)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut grown = commented();
+        grown
+            .content
+            .push(AdfNode::paragraph(vec![AdfNode::text("More")]));
+        assert!(check(&api, &current, &grown, REFUSE)
+            .await
+            .unwrap()
+            .is_empty());
+        // Nor does a page without inline comments.
+        let plain = doc(vec![vec![AdfNode::text("Plain")]]);
+        assert!(check(&api, &plain, &doc(vec![]), REFUSE)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(api.listings(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_anchor_of_open_comments_is_refused_naming_them() {
+        let api = CommentsApi::new(vec![
+            inline("101", "a", Some("open")),
+            inline("102", "b", Some("reopened")),
+            inline("103", "c", Some("open")),
+        ]);
+        let new = doc(vec![
+            vec![AdfNode::text("hiring freeze")],
+            vec![annotated("budget review", "b")],
+        ]);
+        let err = check(&api, &commented(), &new, REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Refusing to write page 12345: the new body drops the highlight of 2 open inline \
+             comments (comment 101 on \"rollout plan\"; comment 103 on \"hiring freeze\"). \
+             Confluence would keep them open but attached to no text, and nobody is told. Keep \
+             the `annotation-id` spans that `read` shows around the commented text. To detach \
+             them anyway, pass --detach-comments"
+        );
+        assert_eq!(api.listings(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_hint_offers_no_override() {
+        let api = CommentsApi::new(vec![inline("101", "a", None)]);
+        let err = check(&api, &commented(), &doc(vec![]), OnDetach::Refuse(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 open inline comment (comment 101"), "{err}");
+        assert!(err.contains("keep it open"), "{err}");
+        assert!(!err.contains("anyway"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_detach_is_a_warning() {
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let mut current = commented();
+        current.content.truncate(1);
+        let warnings = check(&api, &current, &doc(vec![]), OnDetach::Allow)
+            .await
+            .unwrap();
+        assert_eq!(
+            warnings,
+            [
+                "detaching 1 open inline comment from the text of page 12345 (comment 101 on \
+              \"rollout plan\"); `comment reanchor` attaches one to text again"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_detached_and_unknown_anchors_are_not_reported() {
+        // `a` is resolved, `b` dangling, and `c` belongs to no comment listed;
+        // `z` is open but its mark was already gone from the page.
+        let api = CommentsApi::new(vec![
+            inline("101", "a", Some("resolved")),
+            inline("102", "b", Some("DANGLING")),
+            inline("109", "z", Some("open")),
+        ]);
+        let warnings = check(&api, &commented(), &doc(vec![]), REFUSE)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(api.listings(), 1);
+    }
+
+    #[tokio::test]
+    async fn rewording_commented_text_is_a_warning() {
+        let api = CommentsApi::new(vec![
+            inline("101", "a", Some("open")),
+            inline("102", "b", Some("resolved")),
+        ]);
+        let new = doc(vec![
+            vec![AdfNode::text("About the "), annotated("release plan", "a")],
+            vec![annotated("spending review", "b")],
+            vec![annotated("hiring freeze", "c")],
+        ]);
+        let warnings = check(&api, &commented(), &new, REFUSE).await.unwrap();
+        assert_eq!(
+            warnings,
+            ["inline comment 101 will highlight \"release plan\" instead of \"rollout plan\""]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_a_node_without_text_is_named_by_its_original_highlight() {
+        let mut mention = AdfNode::mention("u1", "@someone");
+        mention.marks = Some(vec![AdfMark::annotation("m", "inlineComment")]);
+        let current = doc(vec![vec![mention]]);
+        let api = CommentsApi::new(vec![inline("101", "m", Some("open"))]);
+        let err = check(&api, &current, &doc(vec![]), REFUSE)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("comment 101 on \"original m\""), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_is_named_as_one() {
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let err = check_write_anchors(
+            &api,
+            "12345",
+            &item(&commented(), ConfluenceContentType::BlogPost),
+            &doc(vec![]),
+            REFUSE,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("Refusing to write blog post 12345"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn comments_that_cannot_be_listed_refuse_a_detach_unless_allowed() {
+        let api = CommentsApi::failing();
+        let err = check(&api, &commented(), &doc(vec![]), REFUSE)
+            .await
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with(
+                "The new body drops inline-comment highlights of page 12345, but its inline \
+                 comments could not be listed to see which are open. Nothing was written. To \
+                 write without the check, pass --detach-comments"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with("HTTP 500"), "{message}");
+        let err = check(&api, &commented(), &doc(vec![]), OnDetach::Refuse(None))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("without the check"), "{err}");
+
+        for (new, on_detach) in [
+            (doc(vec![]), OnDetach::Allow),
+            // Only a reworded highlight is at stake.
+            (
+                doc(vec![
+                    vec![AdfNode::text("About the "), annotated("release plan", "a")],
+                    vec![annotated("budget review", "b")],
+                    vec![annotated("hiring freeze", "c")],
+                ]),
+                REFUSE,
+            ),
+        ] {
+            let warnings = check(&api, &commented(), &new, on_detach).await.unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "the inline comments of page 12345 could not be listed (HTTP 500)"
+                ),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_body_that_is_not_adf_fails_the_check() {
+        let api = CommentsApi::new(Vec::new());
+        let mut page = item(&commented(), ConfluenceContentType::Page);
+        page.body_adf = Some(serde_json::json!({"content": 5}));
+        let err = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to parse page ADF"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_read_without_confluence_metadata_is_called_a_page() {
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let mut page = item(&commented(), ConfluenceContentType::BlogPost);
+        page.metadata = ContentMetadata::Jira {
+            status: None,
+            issue_type: None,
+            assignee: None,
+            priority: None,
+            labels: vec![],
+            parent: None,
+        };
+        let err = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Refusing to write page"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn quote_cuts_a_long_highlight_short() {
+        assert_eq!(quote("short \"one\""), r#""short \"one\"""#);
+        let long = "é".repeat(QUOTED_CHARS + 1);
+        assert_eq!(quote(&long), format!("\"{}…\"", "é".repeat(QUOTED_CHARS)));
+        assert_eq!(
+            quote(&long[..QUOTED_CHARS * 2]).chars().count(),
+            QUOTED_CHARS + 2
+        );
+    }
+
+    #[test]
+    fn name_some_counts_the_comments_it_does_not_name() {
+        let items: Vec<String> = (1..=NAMED_COMMENTS + 2).map(|n| n.to_string()).collect();
+        let named = name_some(&items);
+        assert!(named.starts_with("1; 2; "), "{named}");
+        assert!(
+            named.ends_with(&format!("; {NAMED_COMMENTS}; and 2 more")),
+            "{named}"
+        );
+        assert_eq!(name_some(&items[..2]), "1; 2");
     }
 }

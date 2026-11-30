@@ -526,6 +526,16 @@ impl AtlassianApi for ConfluenceContent<'_> {
     fn backend_name(&self) -> &'static str {
         self.api.backend_name()
     }
+
+    fn get_inline_comments<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>> {
+        Box::pin(
+            self.api
+                .get_comments_of(self.content_type, id, CommentKind::Inline),
+        )
+    }
 }
 
 impl AtlassianApi for ConfluenceApi {
@@ -562,6 +572,13 @@ impl AtlassianApi for ConfluenceApi {
 
     fn backend_name(&self) -> &'static str {
         "confluence"
+    }
+
+    fn get_inline_comments<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>> {
+        Box::pin(self.get_page_inline_comments(id))
     }
 }
 
@@ -5564,6 +5581,39 @@ mod tests {
             comments[0].inline_original_selection.as_deref(),
             Some("the original highlight")
         );
+    }
+
+    #[tokio::test]
+    async fn inline_comments_are_listed_through_the_content_api() {
+        let server = wiremock::MockServer::start().await;
+        for path in [
+            "/wiki/api/v2/pages/12345/inline-comments",
+            "/wiki/api/v2/blogposts/777/inline-comments",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"results": [{
+                        "id": "ic1",
+                        "resolutionStatus": "open",
+                        "properties": {"inlineMarkerRef": "marker-abc"}
+                    }]}),
+                ))
+                .mount(&server)
+                .await;
+        }
+        let api = mock_confluence_api(&server);
+        for comments in [
+            AtlassianApi::get_inline_comments(&api, "12345").await,
+            api.content(ConfluenceContentType::BlogPost)
+                .get_inline_comments("777")
+                .await,
+        ] {
+            let comments = comments.unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].kind, CommentKind::Inline);
+            assert_eq!(comments[0].inline_marker_ref.as_deref(), Some("marker-abc"));
+        }
     }
 
     #[tokio::test]

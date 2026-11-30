@@ -12,6 +12,7 @@ use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent, PageWritePlan,
 };
+use crate::atlassian::inline_comment::{check_write_anchors, OnDetach};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{
     confirm_apply, create_client, print_dry_run, print_write_warnings, read_input,
@@ -24,6 +25,10 @@ use crate::cli::atlassian::helpers::{
 /// type is refused, as is a changed `space_key`, `parent_id` or `status`, or a
 /// `version` the page has moved on from. A draft stays a draft, and trashed or
 /// archived pages are not written.
+///
+/// A body that drops the `annotation-id` span of an open inline comment would
+/// detach the comment from the text, so it is refused (dry run included)
+/// unless `--detach-comments` is given; `--force` does not skip this check.
 #[derive(Parser)]
 pub struct WriteCommand {
     /// Confluence page ID (e.g., 12345678).
@@ -45,6 +50,11 @@ pub struct WriteCommand {
     /// document was read at.
     #[arg(long)]
     pub ignore_version: bool,
+
+    /// Writes a body that drops the highlight of open inline comments,
+    /// detaching them from the text. Without it such a write is refused.
+    #[arg(long)]
+    pub detach_comments: bool,
 
     /// Skips the confirmation prompt.
     #[arg(long)]
@@ -88,11 +98,20 @@ impl WriteCommand {
         } else {
             OnStaleVersion::Refuse(Some("pass --ignore-version"))
         };
+        let checks = WriteChecks {
+            on_mismatch,
+            on_stale,
+            on_detach: if self.detach_comments {
+                OnDetach::Allow
+            } else {
+                OnDetach::Refuse(Some("pass --detach-comments"))
+            },
+        };
         check_target(&content, &self.id, content_type, None, on_mismatch)?;
 
         if self.dry_run {
             return self
-                .dry_run(&content, content_type, on_mismatch, on_stale, make_client)
+                .dry_run(&content, content_type, checks, make_client)
                 .await;
         }
 
@@ -105,7 +124,7 @@ impl WriteCommand {
         let api = ConfluenceApi::new(client);
         let api = api.content(content_type);
         let current = api.get_content(&self.id).await?;
-        let plan = plan_page_write(
+        let mut plan = plan_page_write(
             &content,
             &self.id,
             &current,
@@ -117,6 +136,9 @@ impl WriteCommand {
         // before the question is asked.
         api.check_title_change(&self.id, &current, plan.title.as_deref())
             .await?;
+        plan.warnings.extend(
+            check_write_anchors(&api, &self.id, &current, &validated, checks.on_detach).await?,
+        );
 
         run_write(&self.id, &validated, &plan, self.force, &api).await
     }
@@ -126,8 +148,7 @@ impl WriteCommand {
         &self,
         content: &PageContent,
         content_type: ConfluenceContentType,
-        on_mismatch: OnMismatch,
-        on_stale: OnStaleVersion,
+        checks: WriteChecks,
         make_client: F,
     ) -> Result<()>
     where
@@ -138,18 +159,22 @@ impl WriteCommand {
                 let api = ConfluenceApi::new(client);
                 let api = api.content(content_type);
                 let current = api.get_content(&self.id).await?;
-                let plan = plan_page_write(
+                let mut plan = plan_page_write(
                     content,
                     &self.id,
                     &current,
                     &instance_url,
-                    on_mismatch,
-                    on_stale,
+                    checks.on_mismatch,
+                    checks.on_stale,
                 )?;
-                print_write_warnings(&plan.warnings);
                 // The write checks the new title against the space as it sends it.
                 api.check_title_change(&self.id, &current, plan.title.as_deref())
                     .await?;
+                plan.warnings.extend(
+                    check_write_anchors(&api, &self.id, &current, &content.adf, checks.on_detach)
+                        .await?,
+                );
+                print_write_warnings(&plan.warnings);
                 (plan.describe_title(), Some(plan.status))
             }
             // A dry run stays usable as an offline check of the document; it
@@ -173,6 +198,14 @@ impl WriteCommand {
             content.source.as_deref(),
         )
     }
+}
+
+/// What a write does with a document that would lose something.
+#[derive(Debug, Clone, Copy)]
+struct WriteChecks {
+    on_mismatch: OnMismatch,
+    on_stale: OnStaleVersion,
+    on_detach: OnDetach,
 }
 
 /// Confirms and sends a planned page write.
@@ -215,6 +248,7 @@ mod tests {
             format: ContentFormat::Jfm,
             allow_mismatch: false,
             ignore_version: false,
+            detach_comments: false,
             force: true,
             dry_run: false,
         }
@@ -733,6 +767,172 @@ mod tests {
             })
             .collect();
         (result, sent)
+    }
+
+    /// A body anchoring inline comments `a` ("rollout plan") and `b`
+    /// ("budget review").
+    fn commented_body() -> String {
+        let annotation = |id: &str| serde_json::json!([{"type": "annotation", "attrs": {"id": id, "annotationType": "inlineComment"}}]);
+        serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "The "},
+                {"type": "text", "text": "rollout plan", "marks": annotation("a")}]},
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "budget review", "marks": annotation("b")}]}]})
+        .to_string()
+    }
+
+    /// Serves `path` (a page or blog post) with [`commented_body`], over the
+    /// mock already mounted, and its inline comments: 101 on `a`, open, and
+    /// 102 on `b`, resolved.
+    async fn mount_comments(server: &wiremock::MockServer, path: &str, id: &str, version: u32) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "title": "Old",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": version},
+                    "body": {"atlas_doc_format": {"value": commented_body()}},
+                    "_links": {"webui": "/spaces/ENG/blog/2026/11/30/777/Old"}
+                })),
+            )
+            .with_priority(1)
+            .mount(server)
+            .await;
+        let comment = |id: &str, status: &str, marker: &str, text: &str| {
+            serde_json::json!({
+                "id": id,
+                "resolutionStatus": status,
+                "version": {"authorId": "someone", "createdAt": "2026-01-01T00:00:00Z"},
+                "properties": {"inlineMarkerRef": marker, "inlineOriginalSelection": text}
+            })
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("{path}/inline-comments")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [
+                    comment("101", "open", "a", "rollout plan"),
+                    comment("102", "resolved", "b", "budget review"),
+                ]}),
+            ))
+            .mount(server)
+            .await;
+    }
+
+    /// A page `12345` at version 3 whose body anchors inline comments (see
+    /// [`mount_comments`]).
+    async fn mock_commented_page() -> wiremock::MockServer {
+        let server = mock_page("current", 3).await;
+        mount_comments(&server, "/wiki/api/v2/pages/12345", "12345", 3).await;
+        server
+    }
+
+    /// The paths of the inline-comment listings `server` received.
+    async fn comment_listings(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|path| path.ends_with("/inline-comments"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_body_that_detaches_an_open_comment_is_refused_even_with_force() {
+        // Issue #194: the write detached the comments without a word.
+        for dry_run in [false, true] {
+            let (result, sent) = write_to(mock_commented_page().await, DOCUMENT, |cmd| {
+                cmd.dry_run = dry_run;
+            })
+            .await;
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.starts_with(
+                    "Refusing to write page 12345: the new body drops the highlight of 1 open \
+                     inline comment (comment 101 on \"rollout plan\")"
+                ),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("To detach it anyway, pass --detach-comments"),
+                "{message}"
+            );
+            assert!(sent.is_empty(), "dry run {dry_run}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_comments_writes_the_body_that_detaches_them() {
+        let server = mock_commented_page().await;
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| cmd.detach_comments = true).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["body"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Page body"));
+
+        let server = mock_commented_page().await;
+        let (result, sent) = write_to(server, DOCUMENT, |cmd| {
+            cmd.detach_comments = true;
+            cmd.dry_run = true;
+        })
+        .await;
+        result.unwrap();
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_body_that_keeps_the_spans_lists_no_comments() {
+        let server = mock_commented_page().await;
+        let kept = DOCUMENT.replace(
+            "Page body",
+            "The [rollout plan]{annotation-id=\"a\" annotation-type=inlineComment}\n\n\
+             [budget review]{annotation-id=\"b\" annotation-type=inlineComment}",
+        );
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("page.md");
+        fs::write(&file_path, kept.replace("INSTANCE", &server.uri())).unwrap();
+        command(&file_path)
+            .dispatch(ConfluenceContentType::Page, || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            })
+            .await
+            .unwrap();
+        assert!(comment_listings(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_body_that_detaches_an_open_comment_is_refused() {
+        let server = mock_blog_post_among(serde_json::json!([])).await;
+        mount_comments(&server, "/wiki/api/v2/blogposts/777", "777", 2).await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("post.md");
+        fs::write(&file_path, BLOG_DOCUMENT.replace("INSTANCE", &server.uri())).unwrap();
+        let mut cmd = command(&file_path);
+        cmd.id = "777".to_string();
+        let err = cmd
+            .dispatch(ConfluenceContentType::BlogPost, || {
+                let client = AtlassianClient::new(&server.uri(), "user@test.com", "token")?;
+                Ok((client, server.uri()))
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Refusing to write blog post 777"),
+            "{err}"
+        );
+        assert_eq!(
+            comment_listings(&server).await,
+            ["/wiki/api/v2/blogposts/777/inline-comments"]
+        );
     }
 
     const BLOG_DOCUMENT: &str = "---\ntype: confluence\ncontent_type: blogpost\ninstance: INSTANCE\npage_id: '777'\ntitle: New Title\nspace_key: ENG\nversion: 2\n---\n\nPost body\n";
