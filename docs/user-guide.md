@@ -1218,13 +1218,14 @@ jiraiya confluence folder delete 12345678                                     # 
 A folder holds pages and other folders. Put a page in one with
 `confluence create --parent` or `confluence move --target`, and list what it
 holds with `confluence children`. Without `--parent`, Confluence puts a new
-folder under the space's home page. A blank title is refused, as is a title
-another folder of the space has. `create` checks the space and the parent as a
-page create does, and `--dry-run` makes the same checks and shows the request.
+folder under the space's home page. A blank title is refused. `create` checks
+the space and the parent as a page create does, and `--dry-run` makes the same
+checks and shows the request. Confluence itself refuses a title another folder
+of the space has, so a dry run does not catch that.
 
 `get` shows the folder's title, status, space, parent, ancestors (from the top
-of the space down) and web link. The ID must be a folder's: a page's ID is not
-found.
+of the space down) and web link. A trashed folder has no parent or ancestors.
+The ID must be a folder's: a page's ID is not found.
 
 `delete` moves only the folder to the trash. Its pages and folders are not
 deleted: Confluence moves them up to the folder's parent, and the question,

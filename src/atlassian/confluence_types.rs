@@ -401,7 +401,8 @@ pub struct ConfluenceFolder {
     pub id: String,
     /// Folder title.
     pub title: String,
-    /// `current`, or `trashed` for a folder in the space's trash.
+    /// `current`, or `trashed` for a folder in the space's trash; `unknown`
+    /// when Confluence does not say.
     pub status: String,
     /// The key of the folder's space, when it was looked up.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -416,8 +417,8 @@ pub struct ConfluenceFolder {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_type: Option<String>,
     /// The folder's ancestors, from the top of the space down to its parent.
-    /// Left out when none were read: a trashed folder has none, and a create
-    /// does not read them.
+    /// Left out when none were read: they are read only for a current
+    /// folder, and a create does not read them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ancestors: Vec<FolderAncestor>,
     /// The folder's web link.
@@ -439,7 +440,7 @@ impl ConfluenceFolder {
     /// parent.
     pub fn children_destination(&self) -> String {
         self.parent()
-            .unwrap_or_else(|| "the folder's parent".to_string())
+            .unwrap_or_else(|| "the top level of the space".to_string())
     }
 }
 

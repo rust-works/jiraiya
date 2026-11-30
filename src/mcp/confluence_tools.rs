@@ -972,8 +972,8 @@ pub struct ConfluenceTaskUpdateParams {
 pub struct ConfluenceFolderCreateParams {
     /// Key of the space to create the folder in (e.g. `ENG`).
     pub space_key: String,
-    /// Folder title (e.g. `Release notes`). Must not be blank, and no other
-    /// folder of the space may have it.
+    /// Folder title (e.g. `Release notes`). Must not be blank. Confluence
+    /// refuses a title another folder of the space has.
     pub title: String,
     /// ID of the page or folder to create the folder under (e.g. `12345678`).
     /// Omitted, Confluence puts the folder under the space's home page.
@@ -3838,8 +3838,9 @@ impl JiraiyaServer {
         description = "Create a Confluence folder, which holds pages and other folders, in \
                        space `space_key`, e.g. `{space_key: \"ENG\", title: \"Release notes\"}`. \
                        Give `parent_id` (a page or folder ID) to nest it; without one, \
-                       Confluence puts it under the space's home page. A blank title, or one \
-                       another folder of the space has, is refused. Returns the new folder as \
+                       Confluence puts it under the space's home page. A blank title is \
+                       refused, and Confluence refuses a title another folder of the space \
+                       has (which a dry run does not check). Returns the new folder as \
                        YAML (`id`, `title`, `space_key`, `parent_id`, `parent_type`, `url`). \
                        Put pages in it with `confluence_create`'s `parent_id` or \
                        `confluence_move`'s `target_id`. Set `dry_run: true` to make the \
