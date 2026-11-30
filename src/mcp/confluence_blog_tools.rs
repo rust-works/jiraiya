@@ -559,7 +559,7 @@ mod tests {
     async fn a_write_dry_run_without_credentials_checks_only_the_input() {
         let guard = EnvGuard::take();
         let _home = guard.clear_credentials();
-        let mut params = write("New body");
+        let mut params = write("New body, [the desk](tel:+1555)");
         params.dry_run = true;
         let result = JiraiyaServer::new()
             .confluence_blog_write(Parameters(params))
@@ -571,6 +571,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("only the input was checked"), "{text}");
+        // Issue #204: the links are checked offline too.
+        assert!(
+            text.contains("\nwarning: Confluence will store the address of the link \"the desk\""),
+            "{text}"
+        );
         assert!(text.contains("/wiki/api/v2/blogposts/777"), "{text}");
     }
 

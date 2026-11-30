@@ -176,8 +176,7 @@ impl Found {
             };
             self.rewritten.push(format!(
                 "Confluence will store the address of {text} as `#`, so it will point nowhere: \
-                 {reason} ({})",
-                serde_json::Value::from(href)
+                 {reason} ({href:?})"
             ));
         }
     }
