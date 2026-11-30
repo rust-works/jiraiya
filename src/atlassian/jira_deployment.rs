@@ -817,6 +817,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn mcp_link_previews_name_the_api_version_in_use() {
         use crate::mcp::jira_tools::{
@@ -878,6 +879,7 @@ mod tests {
         assert!(sent(&s).await.is_empty());
     }
 
+    #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn an_mcp_bulk_dry_run_is_refused_with_a_pat() {
         use crate::mcp::jira_bulk_tools::{bulk_watch_yaml, BulkWatchParams};
