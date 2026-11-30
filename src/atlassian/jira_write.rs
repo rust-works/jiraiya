@@ -536,10 +536,8 @@ async fn plan_custom_fields(
             (id.to_string(), empty)
         } else {
             let one = BTreeMap::from([(name.clone(), value.clone())]);
-            single(
-                resolve_custom_fields(&one, &[], editmeta).map_err(on_edit_screen)?,
-                name,
-            )?
+            let resolved = resolve_custom_fields(&one, &[], editmeta).map_err(on_edit_screen)?;
+            single(resolved, name)?
         };
         if id == "description" {
             bail!("`{name}` is the description; edit the document body, not `custom_fields`");
