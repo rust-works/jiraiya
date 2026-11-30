@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::atlassian::error::AtlassianError;
-use crate::atlassian::instance_url::{allow_insecure_http, validate_instance_url};
+use crate::atlassian::instance_url::{allow_insecure_http, is_cloud_url, validate_instance_url};
 use crate::utils::env::{EnvSource, SystemEnv};
 use crate::utils::secret::Secret;
 use crate::utils::secret_env::{secret_var, secret_var_is_set};
@@ -111,7 +111,7 @@ pub struct AtlassianCredentials {
 /// [`load_credentials_with_instance`] directly.
 ///
 /// Inside [`with_call_target`] (an MCP tool call that chose a `profile` or
-/// `instance`, issue #176), that selection is used instead; see
+/// `instance`, issue rust-works/jiraiya#176), that selection is used instead; see
 /// `load_credentials_for_target`.
 pub fn load_credentials() -> Result<AtlassianCredentials> {
     match current_call_target() {
@@ -123,7 +123,7 @@ pub fn load_credentials() -> Result<AtlassianCredentials> {
 }
 
 /// The site and credentials one MCP tool call selects with its `profile` and
-/// `instance` parameters (issue #176). Neither is a secret.
+/// `instance` parameters (issue rust-works/jiraiya#176). Neither is a secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallTarget {
     /// A profile in `settings.json` to take the credentials from.
@@ -225,6 +225,15 @@ pub(crate) fn check_call_target_with(
         Some(profile) => allow_insecure_http(&settings.profile_env_source(profile)),
         None => allow_insecure_http(&settings.env_source()),
     };
+    let own_instance = match target.profile.as_deref() {
+        Some(profile) => settings
+            .profile_env_source(profile)
+            .var(ATLASSIAN_INSTANCE_URL)
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| validate_instance_url(&url, allow_insecure_http))
+            .transpose()?,
+        None => None,
+    };
     let instance_url = match target.instance.as_deref() {
         Some(instance) => {
             let wanted = validate_instance_url(instance, allow_insecure_http)?;
@@ -242,22 +251,67 @@ pub(crate) fn check_call_target_with(
                      {ATLASSIAN_INSTANCE_OVERRIDE_ENV}; configured: {known}"
                 );
             }
+            let (own, has_pat) = match target.profile.as_deref() {
+                Some(profile) => (
+                    own_instance.iter().cloned().collect(),
+                    secret_var_is_set(&settings.profile_env_source(profile), ATLASSIAN_PAT),
+                ),
+                None => (
+                    server_instance_urls(settings, raw),
+                    secret_var_is_set(&settings.env_source(), ATLASSIAN_PAT),
+                ),
+            };
+            // An Atlassian account's API token works on every Cloud site it
+            // belongs to, and Atlassian runs them all; any other pairing would
+            // hand one party's credentials to another.
+            let cloud_to_cloud = !has_pat
+                && is_cloud_url(&wanted)
+                && !own.is_empty()
+                && own.iter().all(|url| is_cloud_url(url));
+            if !own.contains(&wanted) && !cloud_to_cloud {
+                let whose = target.profile.as_deref().map_or_else(
+                    || "the server's own site".to_string(),
+                    |p| format!("the site of profile '{p}'"),
+                );
+                anyhow::bail!(
+                    "instance `{wanted}` is not {whose}, so those credentials are not sent \
+                     there (only Cloud API-token credentials may go to another Cloud site); \
+                     select the profile configured for that site instead"
+                );
+            }
             Some(wanted)
         }
-        None => match target.profile.as_deref() {
-            Some(profile) => settings
-                .profile_env_source(profile)
-                .var(ATLASSIAN_INSTANCE_URL)
-                .filter(|url| !url.trim().is_empty())
-                .map(|url| validate_instance_url(&url, allow_insecure_http))
-                .transpose()?,
-            None => None,
-        },
+        None => own_instance,
     };
     Ok(CheckedCallTarget {
         profile: target.profile.clone(),
         instance_url,
     })
+}
+
+/// The instance URLs the server's own credentials are configured with: the
+/// process `ATLASSIAN_INSTANCE_URL` and `JIRAIYA_INSTANCE`, and the
+/// `ATLASSIAN_INSTANCE_URL` of the settings layer it reads (the base `env`,
+/// or the `JIRAIYA_PROFILE` profile's), normalised as in
+/// [`configured_instance_urls`].
+fn server_instance_urls(settings: &Settings, raw: &impl EnvSource) -> Vec<String> {
+    let active = active_profile_from(raw);
+    let layer = match active.as_deref() {
+        Some(profile) => settings
+            .profiles
+            .get(profile)
+            .and_then(|p| p.env.get(ATLASSIAN_INSTANCE_URL).cloned()),
+        None => settings.env.get(ATLASSIAN_INSTANCE_URL).cloned(),
+    };
+    let mut urls: Vec<String> = [ATLASSIAN_INSTANCE_URL, ATLASSIAN_INSTANCE_OVERRIDE_ENV]
+        .into_iter()
+        .filter_map(|key| raw.var(key))
+        .chain(layer)
+        .filter_map(|url| validate_instance_url(&url, true).ok())
+        .collect();
+    urls.sort_unstable();
+    urls.dedup();
+    urls
 }
 
 /// Every instance URL configured anywhere, as [`validate_instance_url`]
@@ -459,7 +513,7 @@ pub struct AuthStatus {
     /// require a schema change.
     pub scopes: Vec<AtlassianScopeStatus>,
     /// Every profile in `settings.json`, as a tool call selecting it with
-    /// `profile` would read it (issue #176).
+    /// `profile` would read it (issue rust-works/jiraiya#176).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<AtlassianScopeStatus>,
 }
@@ -1934,7 +1988,7 @@ mod tests {
         drop(guard);
     }
 
-    // ── Issue #176: the profile or instance of one MCP tool call ──────
+    // ── Issue rust-works/jiraiya#176: the profile or instance of one MCP tool call ──────
 
     fn settings(json: &str) -> Settings {
         serde_json::from_str(json).unwrap()
@@ -2026,15 +2080,21 @@ mod tests {
             ("https://base.atlassian.net", "https://base.atlassian.net"),
             ("https://env.atlassian.net", "https://env.atlassian.net"),
             ("https://flag.atlassian.net", "https://flag.atlassian.net"),
-            (
-                "https://jira.oss.example/jira/",
-                "https://jira.oss.example/jira",
-            ),
         ] {
             let checked =
                 check_call_target_with(&settings, &raw, &target(None, Some(asked))).unwrap();
             assert_eq!(checked.instance_url.as_deref(), Some(expected), "{asked}");
         }
+        let checked = check_call_target_with(
+            &settings,
+            &raw,
+            &target(Some("oss"), Some("https://jira.oss.example/jira/")),
+        )
+        .unwrap();
+        assert_eq!(
+            checked.instance_url.as_deref(),
+            Some("https://jira.oss.example/jira")
+        );
         // Whole origins are compared, never prefixes.
         for asked in [
             "https://work.atlassian.net.evil.example",
@@ -2168,16 +2228,66 @@ mod tests {
                 api_token: Secret::from("test-token"),
             }
         );
-        // A profile and an instance: that profile's credentials, sent there.
+        // A Cloud profile's API token may go to another configured Cloud
+        // site: Atlassian runs both, and the token works on every site of
+        // the account.
         let creds = load_credentials_for_target(
             &settings,
             &SystemEnv,
-            &target(Some("oss"), Some("https://work.atlassian.net")),
+            &target(Some("work"), Some("https://base.atlassian.net")),
         )
         .unwrap();
-        assert_eq!(creds.instance_url, "https://work.atlassian.net");
-        assert_eq!(creds.auth.mode(), AuthMode::Bearer);
+        assert_eq!(creds.instance_url, "https://base.atlassian.net");
+        assert_eq!(creds.auth.mode(), AuthMode::Basic);
         drop(guard);
+    }
+
+    #[test]
+    fn credentials_never_go_to_a_site_run_by_someone_else() {
+        let settings = settings(TWO_PROFILES);
+        let raw = MapEnv::new();
+        // A PAT never leaves its own site, not even for a Cloud one.
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(Some("oss"), Some("https://work.atlassian.net")),
+        );
+        assert_eq!(
+            msg,
+            "instance `https://work.atlassian.net` is not the site of profile 'oss', so \
+             those credentials are not sent there (only Cloud API-token credentials may go \
+             to another Cloud site); select the profile configured for that site instead"
+        );
+        // Cloud credentials never go to a self-hosted site.
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(Some("work"), Some("https://jira.oss.example/jira")),
+        );
+        assert!(msg.contains("is not the site of profile 'work'"), "{msg}");
+        // Nor do the server's own, which here are for a Cloud site.
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(None, Some("https://jira.oss.example/jira")),
+        );
+        assert!(msg.contains("is not the server's own site"), "{msg}");
+        // A profile with no site of its own lends its credentials nowhere,
+        // and the server's own site follows `JIRAIYA_PROFILE`.
+        let settings = settings_with_profile_env(r#"{"ATLASSIAN_API_TOKEN": "t"}"#);
+        let raw = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "https://env.atlassian.net")
+            .with(crate::utils::settings::PROFILE_ENV_VAR, "p");
+        let msg = check_error(
+            &settings,
+            &raw,
+            &target(Some("p"), Some("https://env.atlassian.net")),
+        );
+        assert!(msg.contains("is not the site of profile 'p'"), "{msg}");
+        assert_eq!(
+            server_instance_urls(&settings, &raw),
+            ["https://env.atlassian.net"]
+        );
     }
 
     #[test]

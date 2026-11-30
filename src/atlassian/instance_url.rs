@@ -149,6 +149,15 @@ fn site_root(url: &Url, scheme: &str) -> String {
 const CLOUD_DOMAINS: [&str; 2] = ["atlassian.net", "jira.com"];
 
 /// Whether `host` is an Atlassian Cloud site (in [`CLOUD_DOMAINS`]).
+/// Whether `url` (an instance URL [`validate_instance_url`] accepted) is on
+/// an Atlassian Cloud host. A URL that does not parse is not.
+pub(crate) fn is_cloud_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|url| url.host().map(|host| is_cloud_host(&host)))
+        .unwrap_or(false)
+}
+
 fn is_cloud_host(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(domain) => {
