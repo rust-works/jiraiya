@@ -1327,12 +1327,14 @@ async fn atlassian_auth_status_never_leaks_secrets() -> Result<()> {
 }
 
 /// Pipes the `jiraiya-mcp` binary, drives a full `initialize` →
-/// `tools/list` exchange, and asserts that every line on stdout parses as
-/// valid JSON-RPC (no stray `println!`, progress bars, or debug prints). This
-/// is the regression guard per STYLE-0018 / STYLE-0001: stdout is the MCP
-/// frame wire and must never carry anything else.
+/// `tools/list` exchange, closes stdin, and asserts that every line on stdout
+/// up to the server's exit parses as valid JSON-RPC (no stray `println!`,
+/// progress bars, or debug prints). This is the regression guard per
+/// STYLE-0018 / STYLE-0001: stdout is the MCP frame wire and must never carry
+/// anything else.
 #[tokio::test]
 async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
+    use anyhow::Context;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
@@ -1343,7 +1345,10 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
         .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Only stdout is checked; an unread stderr pipe could fill and stall
+        // the server before it exits.
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
 
     let mut stdin = child.stdin.take().expect("stdin pipe");
@@ -1381,42 +1386,57 @@ async fn mcp_binary_stdout_is_pure_json_rpc() -> Result<()> {
         .await?;
     stdin.flush().await?;
 
-    // Collect frames until we see the tools/list response (id=2).
-    let mut frames: Vec<serde_json::Value> = Vec::new();
-    let deadline = tokio::time::Instant::now() + common::deadline();
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
+    // One generous limit for the whole exchange rather than one per read: a
+    // freshly linked binary can take seconds to start on a loaded machine
+    // (rust-works/jiraiya#214).
+    tokio::time::timeout(common::deadline(), async move {
+        // Every frame up to the tools/list response (id=2) ...
+        let mut ids = Vec::new();
         let mut line = String::new();
-        let read = tokio::time::timeout(common::deadline(), reader.read_line(&mut line)).await??;
-        if read == 0 {
-            break;
+        while !ids.contains(&2) {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                break;
+            }
+            ids.extend(json_rpc_frame_id(&line));
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: serde_json::Value = serde_json::from_str(trimmed)
-            .unwrap_or_else(|e| panic!("stdout line is not JSON: {e}: {trimmed:?}"));
-        // Every frame must be a JSON-RPC object with "jsonrpc": "2.0".
-        assert_eq!(
-            parsed.get("jsonrpc").and_then(|v| v.as_str()),
-            Some("2.0"),
-            "frame missing jsonrpc version: {parsed}",
+        assert!(
+            ids.contains(&2),
+            "stdout closed before the tools/list response; frame ids: {ids:?}"
         );
-        let seen_id = parsed.get("id").and_then(serde_json::Value::as_i64);
-        frames.push(parsed);
-        if seen_id == Some(2) {
-            break;
+        // ... and, with stdin closed, every line until the server exits.
+        drop(stdin);
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 {
+                break;
+            }
+            json_rpc_frame_id(&line);
         }
+        child.wait().await?;
+        anyhow::Ok(())
+    })
+    .await
+    .context("jiraiya-mcp did not finish the exchange in time")?
+}
+
+/// Checks one line the MCP binary wrote to stdout: blank, or a JSON-RPC 2.0
+/// frame. Returns the frame's numeric `id`, or `None` for a blank line or a
+/// notification.
+fn json_rpc_frame_id(line: &str) -> Option<i64> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
     }
-
-    drop(stdin);
-    let _ = tokio::time::timeout(common::deadline(), child.wait()).await;
-
-    assert!(!frames.is_empty(), "server emitted no stdout frames");
-    Ok(())
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .unwrap_or_else(|e| panic!("stdout line is not JSON: {e}: {trimmed:?}"));
+    // Every frame must be a JSON-RPC object with "jsonrpc": "2.0".
+    assert_eq!(
+        parsed.get("jsonrpc").and_then(|v| v.as_str()),
+        Some("2.0"),
+        "frame missing jsonrpc version: {parsed}",
+    );
+    parsed.get("id").and_then(serde_json::Value::as_i64)
 }
 
 #[tokio::test]
