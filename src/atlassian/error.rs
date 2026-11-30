@@ -243,13 +243,13 @@ fn restore_advice(content_type: ConfluenceContentType, id: &str) -> String {
     match content_type {
         ConfluenceContentType::Page => {
             format!(
-                "Restore the page (`jiraiya confluence restore {id}` or the `confluence_restore` \
-                 tool restores a trashed page)"
+                "Restore the page (`jiraiya confluence restore {id}`, MCP: `confluence_restore`, \
+                 restores a trashed page)"
             )
         }
         ConfluenceContentType::BlogPost => format!(
-            "Restore the blog post (`jiraiya confluence blog restore {id}` or the \
-             `confluence_blog_restore` tool restores a trashed blog post)"
+            "Restore the blog post (`jiraiya confluence blog restore {id}`, MCP: \
+             `confluence_blog_restore`, restores a trashed blog post)"
         ),
     }
 }
@@ -335,7 +335,8 @@ fn failure_hint(status: u16, body: &str) -> &'static str {
         404 if is_bare_confluence_not_found(body) => {
             "\nConfluence also answers this way when it does not accept the credentials: check \
              them with `jiraiya auth status --service confluence` (MCP: \
-             `atlassian_auth_status` shows which are configured)"
+             `atlassian_auth_status` shows only which are configured, not whether Confluence \
+             accepts them)"
         }
         401 => "\nCheck the credentials, and that the account has access to this product",
         // Confluence's answers to credentials it does not accept.
@@ -453,16 +454,16 @@ mod tests {
         assert_eq!(
             message(ConfluenceContentType::Page),
             "Page 777 is trashed, so nothing was written: only current and draft pages can be \
-             written. Restore the page (`jiraiya confluence restore 777` or the \
-             `confluence_restore` tool restores a trashed page), then read it again and reapply \
-             your change"
+             written. Restore the page (`jiraiya confluence restore 777`, MCP: \
+             `confluence_restore`, restores a trashed page), then read it again and reapply your \
+             change"
         );
         assert_eq!(
             message(ConfluenceContentType::BlogPost),
             "Blog post 777 is trashed, so nothing was written: only current and draft blog \
-             posts can be written. Restore the blog post (`jiraiya confluence blog restore 777` \
-             or the `confluence_blog_restore` tool restores a trashed blog post), then read it \
-             again and reapply your change"
+             posts can be written. Restore the blog post (`jiraiya confluence blog restore 777`, \
+             MCP: `confluence_blog_restore`, restores a trashed blog post), then read it again \
+             and reapply your change"
         );
     }
 
@@ -645,7 +646,8 @@ mod tests {
             rejected.ends_with(
                 "\nConfluence also answers this way when it does not accept the credentials: \
                  check them with `jiraiya auth status --service confluence` (MCP: \
-                 `atlassian_auth_status` shows which are configured)"
+                 `atlassian_auth_status` shows only which are configured, not whether \
+                 Confluence accepts them)"
             ),
             "{rejected}"
         );
