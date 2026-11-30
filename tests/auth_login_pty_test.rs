@@ -42,17 +42,12 @@ fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn ctrl_c_at_the_token_prompt_restores_echo_and_exits_130() {
-    let home = tempfile::TempDir::new().unwrap();
-    let pty = openpty(None, None).unwrap();
-    let observer = pty.slave.try_clone().unwrap();
-
+/// `jiraiya auth login` with `HOME` at `home` and no credential variables.
+fn login_command(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_jiraiya"));
     command
         .args(["auth", "login"])
-        .env("HOME", home.path())
-        .stdin(Stdio::from(pty.slave))
+        .env("HOME", home)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (key, _) in std::env::vars_os() {
@@ -61,7 +56,48 @@ fn ctrl_c_at_the_token_prompt_restores_echo_and_exits_130() {
             command.env_remove(&key);
         }
     }
-    let mut child = Reaped(command.spawn().unwrap());
+    command
+}
+
+#[test]
+fn piped_input_is_read_without_hiding() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut child = Reaped(
+        login_command(home.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    child
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"https://example.atlassian.net\nuser@example.com\ndummy-token\n")
+        .unwrap();
+
+    let mut status = None;
+    wait_for("the command to exit", || {
+        status = child.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(status.unwrap().success());
+    let settings = std::fs::read_to_string(home.path().join(".jiraiya/settings.json")).unwrap();
+    assert!(settings.contains("dummy-token"));
+}
+
+#[test]
+fn ctrl_c_at_the_token_prompt_restores_echo_and_exits_130() {
+    let home = tempfile::TempDir::new().unwrap();
+    let pty = openpty(None, None).unwrap();
+    let observer = pty.slave.try_clone().unwrap();
+
+    let mut child = Reaped(
+        login_command(home.path())
+            .stdin(Stdio::from(pty.slave))
+            .spawn()
+            .unwrap(),
+    );
 
     let mut master = std::fs::File::from(pty.master);
     master
