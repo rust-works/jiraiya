@@ -43,6 +43,21 @@ use escape::{
 /// nest well under 20 levels.
 const MAX_NESTING_DEPTH: usize = 64;
 
+thread_local! {
+    /// The first inline construct the conversion in progress on this thread
+    /// cannot convert. Inline parsing cannot fail, so it records the problem
+    /// here and [`markdown_to_adf`] fails with it once the blocks are parsed.
+    static INLINE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records `message` as the conversion's error, unless one is recorded.
+fn report_inline_error(message: String) {
+    INLINE_ERROR.with(|slot| {
+        slot.borrow_mut().get_or_insert(message);
+    });
+}
+
 /// The keys of the `{…}` block that ends a list or task item's text.
 const ITEM_ID_KEYS: [&str; 2] = ["localId", "paraLocalId"];
 
@@ -151,7 +166,12 @@ pub fn markdown_to_adf(markdown: &str) -> Result<AdfDocument> {
     );
     let mut doc = AdfDocument::new();
     let mut parser = MarkdownParser::new(markdown);
-    doc.content = parser.parse_blocks()?;
+    INLINE_ERROR.with(|slot| slot.borrow_mut().take());
+    let parsed = parser.parse_blocks();
+    if let Some(message) = INLINE_ERROR.with(|slot| slot.borrow_mut().take()) {
+        bail!(message);
+    }
+    doc.content = parsed?;
     let split = split_emphasis_code_marks(&mut doc.content);
     if split > 0 {
         debug!(
@@ -1747,17 +1767,40 @@ fn build_border_marks(attrs: &crate::atlassian::attrs::Attrs) -> Vec<AdfMark> {
 }
 
 /// Converts an ISO 8601 date string (e.g., "2026-04-15") to epoch milliseconds string.
-/// If the input is already numeric (epoch ms), returns it unchanged.
-fn iso_date_to_epoch_ms(date_str: &str) -> String {
+/// If the input is already numeric (epoch ms), returns it unchanged. `None`
+/// for anything else, which no product reads as a date
+/// (issue rust-works/jiraiya#184).
+fn iso_date_to_epoch_ms(date_str: &str) -> Option<String> {
     // If it's already a numeric timestamp, pass through
-    if date_str.chars().all(|c| c.is_ascii_digit()) {
-        return date_str.to_string();
+    if !date_str.is_empty() && date_str.chars().all(|c| c.is_ascii_digit()) {
+        return Some(date_str.to_string());
     }
-    if let Ok(midnight) = crate::utils::time::parse_date_as_utc_midnight(date_str) {
-        midnight.as_millisecond().to_string()
+    crate::utils::time::parse_date_as_utc_midnight(date_str)
+        .ok()
+        .map(|midnight| midnight.as_millisecond().to_string())
+}
+
+/// The colour a `:span`'s `color` or `bg` gives its mark: `#rrggbb` in
+/// lowercase, which is how Confluence stores it, with `#rgb` written out.
+/// Any other value is kept, for the ADF validator to refuse
+/// (issue rust-works/jiraiya#184).
+fn span_color(value: &str) -> String {
+    let short = value.len() == 4
+        && value.starts_with('#')
+        && value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit);
+    if short {
+        value[1..]
+            .chars()
+            .fold(String::from("#"), |mut color, digit| {
+                color.push(digit);
+                color.push(digit);
+                color
+            })
+            .to_ascii_lowercase()
+    } else if crate::atlassian::adf_attr_schema::is_hex_color(value) {
+        value.to_ascii_lowercase()
     } else {
-        // Fallback: pass through as-is
-        date_str.to_string()
+        value.to_string()
     }
 }
 
@@ -3073,11 +3116,18 @@ fn try_dispatch_inline_directive(
             node
         }
         "date" => {
-            let timestamp = d
-                .attrs
-                .as_ref()
-                .and_then(|a| a.get("timestamp"))
-                .map_or_else(|| iso_date_to_epoch_ms(&plain()), ToString::to_string);
+            let given = d.attrs.as_ref().and_then(|a| a.get("timestamp"));
+            let timestamp = if let Some(timestamp) = given {
+                timestamp.to_string()
+            } else if let Some(timestamp) = iso_date_to_epoch_ms(&plain()) {
+                timestamp
+            } else {
+                report_inline_error(format!(
+                    "`:date[{content}]` is not a date: write it as `YYYY-MM-DD`, or give its \
+                     milliseconds since 1970 as `{{timestamp=…}}`"
+                ));
+                return None;
+            };
             let mut node = AdfNode::date(&timestamp);
             pass_through_local_id(&d.attrs, &mut node);
             node
@@ -3116,10 +3166,10 @@ fn try_dispatch_inline_directive(
             let mut marks = Vec::new();
             if let Some(ref attrs) = d.attrs {
                 if let Some(color) = attrs.get("color") {
-                    marks.push(AdfMark::text_color(color));
+                    marks.push(AdfMark::text_color(&span_color(color)));
                 }
                 if let Some(bg) = attrs.get("bg") {
-                    marks.push(AdfMark::background_color(bg));
+                    marks.push(AdfMark::background_color(&span_color(bg)));
                 }
                 if attrs.has_flag("sub") {
                     marks.push(AdfMark::subsup("sub"));
@@ -26698,5 +26748,169 @@ C
             )]
         );
         crate::atlassian::adf_validated::validate(&doc).unwrap();
+    }
+
+    // ── Block marks, dates and colours (issues rust-works/jiraiya#181 and #184) ──
+
+    /// The error the validated conversion of `md` fails with.
+    fn validation_error(md: &str) -> String {
+        crate::atlassian::adf_validated::markdown_to_validated_adf(md)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn align_or_indent_after_a_block_that_drops_it_is_refused() {
+        for (md, node) in [
+            ("- a\n{align=center}\n", "'bulletList'"),
+            ("1. a\n{indent=2}\n", "'orderedList'"),
+            ("- [ ] a\n{align=center}\n", "'taskList'"),
+            ("> q\n{align=center}\n", "'blockquote'"),
+            ("```\ncode\n```\n{align=center}\n", "'codeBlock'"),
+            ("---\n{indent=1}\n", "'rule'"),
+            ("- item\n  {align=center}\n", "'paragraph inside listItem'"),
+        ] {
+            let message = validation_error(md);
+            assert!(
+                message.contains(&format!("not permitted on {node}")),
+                "{md:?}: {message}"
+            );
+        }
+        let message = validation_error("# H\n{align=center indent=2}\n");
+        assert!(message.contains("on one 'heading'"), "{message}");
+    }
+
+    #[test]
+    fn list_attrs_without_marks_still_validate() {
+        for md in [
+            "- a\n{list=separate}\n\n- b\n",
+            "3. a\n{order=3}\n",
+            "- a\n{localId=l1}\n",
+            "```\ncode\n```\n{breakout=wide}\n",
+            "# H\n{align=center}\n",
+            "Text\n{indent=2}\n",
+        ] {
+            crate::atlassian::adf_validated::markdown_to_validated_adf(md)
+                .unwrap_or_else(|e| panic!("{md:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_date_that_is_not_a_date_is_a_conversion_error() {
+        for (md, shown) in [
+            ("on :date[2026-13-45] x", "`:date[2026-13-45]`"),
+            ("on :date[next week]", "`:date[next week]`"),
+            ("on :date[]", "`:date[]`"),
+        ] {
+            let message = markdown_to_adf(md).unwrap_err().to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "{shown} is not a date: write it as `YYYY-MM-DD`, or give its milliseconds \
+                     since 1970 as `{{timestamp=…}}`"
+                )
+            );
+        }
+        // An error does not outlive its conversion.
+        let doc = markdown_to_adf(":date[2026-04-15] :date[1767225600000]").unwrap();
+        let timestamps: Vec<&str> = doc.content[0]
+            .content
+            .iter()
+            .flatten()
+            .filter_map(|n| n.attrs.as_ref()?.get("timestamp")?.as_str())
+            .collect();
+        assert_eq!(timestamps, ["1776211200000", "1767225600000"]);
+        // A timestamp given outright is kept as written.
+        let doc = markdown_to_adf(":date[2026-13-45]{timestamp=2026-13-45}").unwrap();
+        assert_eq!(
+            doc.content[0].content.as_ref().unwrap()[0]
+                .attrs
+                .as_ref()
+                .unwrap()["timestamp"],
+            "2026-13-45"
+        );
+    }
+
+    #[test]
+    fn span_colours_are_written_as_confluence_stores_them() {
+        let doc =
+            markdown_to_adf(":span[a]{color=#F0A} :span[b]{bg=#ABCDEF} :span[c]{color=#00ff00}")
+                .unwrap();
+        let colours: Vec<&str> = doc.content[0]
+            .content
+            .iter()
+            .flatten()
+            .flat_map(|n| n.marks.iter().flatten())
+            .filter_map(|m| m.attrs.as_ref()?.get("color")?.as_str())
+            .collect();
+        assert_eq!(colours, ["#ff00aa", "#abcdef", "#00ff00"]);
+        for md in [
+            ":span[a]{color=red}",
+            ":span[a]{bg=#ff00}",
+            ":span[a]{color=\"rgb(1, 2, 3)\"}",
+        ] {
+            assert!(validation_error(md).contains("`#rrggbb`"), "{md}");
+        }
+        assert!(
+            validation_error(":span[x]{sub sup}").contains("'subsup' mark appears more than once")
+        );
+    }
+
+    #[test]
+    fn stored_bodies_still_round_trip_and_validate() {
+        // Shapes read back from Confluence and Jira: an image with an empty
+        // `collection` (Jira), inline media with no `type` (Confluence), a
+        // date before 1970, a non-numeric Jira date, a wide code block at the
+        // top and in a quote, aligned and indented top-level blocks, an
+        // aligned cell paragraph, an indented cell heading, a layout column's
+        // aligned paragraph, an upper-case Jira colour and two comments on one
+        // run.
+        let adf = serde_json::json!({"version": 1, "type": "doc", "content": [
+            {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+                {"type": "media", "attrs": {"type": "file", "id": "f-1", "collection": "", "width": 200, "height": 183}}
+            ]},
+            {"type": "paragraph", "content": [
+                {"type": "mediaInline", "attrs": {"id": "f-2", "collection": "contentId-1"}},
+                {"type": "text", "text": " "},
+                {"type": "date", "attrs": {"timestamp": "-86400000"}},
+                {"type": "text", "text": " "},
+                {"type": "date", "attrs": {"timestamp": "2026-13-45"}},
+                {"type": "text", "text": " "},
+                {"type": "text", "text": "red", "marks": [{"type": "textColor", "attrs": {"color": "#FF0000"}}]},
+                {"type": "text", "text": " "},
+                {"type": "text", "text": "noted", "marks": [
+                    {"type": "annotation", "attrs": {"id": "a-1", "annotationType": "inlineComment"}},
+                    {"type": "annotation", "attrs": {"id": "a-2", "annotationType": "inlineComment"}}
+                ]}
+            ]},
+            {"type": "codeBlock", "attrs": {"language": "rust"}, "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}], "content": [{"type": "text", "text": "fn a() {}"}]},
+            {"type": "blockquote", "content": [
+                {"type": "codeBlock", "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}], "content": [{"type": "text", "text": "fn b() {}"}]}
+            ]},
+            {"type": "heading", "attrs": {"level": 2}, "marks": [{"type": "alignment", "attrs": {"align": "center"}}], "content": [{"type": "text", "text": "H"}]},
+            {"type": "paragraph", "marks": [{"type": "indentation", "attrs": {"level": 2}}], "content": [{"type": "text", "text": "P"}]},
+            {"type": "table", "content": [{"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [
+                    {"type": "paragraph", "marks": [{"type": "alignment", "attrs": {"align": "end"}}], "content": [{"type": "text", "text": "c"}]},
+                    {"type": "heading", "attrs": {"level": 3}, "marks": [{"type": "indentation", "attrs": {"level": 1}}], "content": [{"type": "text", "text": "h"}]}
+                ]}
+            ]}]},
+            {"type": "layoutSection", "marks": [{"type": "breakout", "attrs": {"mode": "wide"}}], "content": [
+                {"type": "layoutColumn", "attrs": {"width": 50}, "content": [
+                    {"type": "paragraph", "marks": [{"type": "alignment", "attrs": {"align": "center"}}], "content": [{"type": "text", "text": "l"}]}
+                ]},
+                {"type": "layoutColumn", "attrs": {"width": 50}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "r"}]}]}
+            ]}
+        ]});
+        let doc: AdfDocument = serde_json::from_value(adf).unwrap();
+        crate::atlassian::adf_validated::validate(&doc).unwrap();
+        let md = adf_to_markdown(&doc).unwrap();
+        let back = crate::atlassian::adf_validated::markdown_to_validated_adf(&md)
+            .unwrap_or_else(|e| panic!("{md}\n{e}"));
+        assert!(md.contains("color=#FF0000"), "{md}");
+        assert!(md.contains("timestamp=2026-13-45"), "{md}");
+        // The colour goes back as Confluence stores it.
+        let json = serde_json::to_string(&*back).unwrap();
+        assert!(json.contains("#ff0000"), "{json}");
     }
 }

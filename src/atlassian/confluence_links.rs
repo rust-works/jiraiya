@@ -32,6 +32,11 @@
 //! [`check_control_characters`] refuses it first. Such a body cannot have been
 //! read from Confluence, which never stores one. In a text node Confluence
 //! drops these characters instead, so text is not checked.
+//!
+//! A date whose `timestamp` is not a whole number of milliseconds is refused
+//! the same way, by [`check_dates`]: Confluence answers it with an HTTP 400
+//! `NumberFormatException` (rust-works/jiraiya#184). Jira stores any non-empty
+//! string there, so the shared ADF validator does not check the digits.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -92,14 +97,65 @@ pub fn link_warnings(doc: &AdfDocument, write: LinkWrite) -> Vec<String> {
 }
 
 /// Checks a body sent to Confluence with `write` without a write plan (a
-/// create or a comment): refuses one [`check_control_characters`] refuses,
-/// then reports [`link_warnings`] through [`warnings::report`].
+/// create or a comment): refuses one [`check_attributes`] refuses, then
+/// reports [`link_warnings`] through [`warnings::report`].
 pub fn check_links(doc: &AdfDocument, write: LinkWrite) -> Result<()> {
-    check_control_characters(doc)?;
+    check_attributes(doc)?;
     for warning in link_warnings(doc, write) {
         warnings::report(warning);
     }
     Ok(())
+}
+
+/// Refuses a body whose attributes Confluence refuses: one that
+/// [`check_control_characters`] or [`check_dates`] refuses.
+pub fn check_attributes(doc: &AdfDocument) -> Result<()> {
+    check_control_characters(doc)?;
+    check_dates(doc)
+}
+
+/// Refuses `doc` when a date's `timestamp`, at any depth, is not a whole
+/// number of milliseconds that fits in 64 bits, naming each one.
+///
+/// Confluence reads the timestamp with Java's `Long.parseLong`, which takes an
+/// optional sign and digits, and answers anything else, such as
+/// `2026-01-15`, `1.5` or a leading space, with an HTTP 400
+/// `NumberFormatException` (rust-works/jiraiya#184). Rust's `i64` parser
+/// takes the same forms. An absent or empty timestamp is left to the ADF
+/// validator.
+pub fn check_dates(doc: &AdfDocument) -> Result<()> {
+    let mut found = Vec::new();
+    bad_dates_in(&doc.content, &mut found);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let dates: Vec<String> = found.iter().map(|t| format!("{t:?}")).collect();
+    bail!(
+        "Confluence refuses a date whose timestamp is not a whole number of milliseconds \
+         since 1970: {}. Write the date as `:date[YYYY-MM-DD]`, or give its milliseconds as \
+         `{{timestamp=…}}`",
+        dates.join(", ")
+    )
+}
+
+/// Adds to `found` the timestamp of each date in `nodes`, at any depth, that
+/// Confluence cannot read as a number.
+fn bad_dates_in<'a>(nodes: &'a [AdfNode], found: &mut Vec<&'a str>) {
+    for node in nodes {
+        if node.node_type == "date" {
+            let timestamp = node
+                .attrs
+                .as_ref()
+                .and_then(|a| a.get("timestamp"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(t) = timestamp.filter(|t| !t.is_empty() && t.parse::<i64>().is_err()) {
+                found.push(t);
+            }
+        }
+        if let Some(content) = &node.content {
+            bad_dates_in(content, found);
+        }
+    }
 }
 
 /// Whether Confluence refuses a body that holds `c` in an attribute: the
@@ -1662,5 +1718,55 @@ mod tests {
              "content": [{"type": "paragraph"}]}
         ]));
         check_control_characters(&doc).unwrap();
+    }
+
+    // ---- Dates (rust-works/jiraiya#184) -----------------------------------
+
+    /// A table cell holding a paragraph with a date whose timestamp is each of
+    /// `timestamps`, and an empty one.
+    fn dated(timestamps: &[&str]) -> AdfDocument {
+        let dates: Vec<serde_json::Value> = timestamps
+            .iter()
+            .map(|t| serde_json::json!({"type": "date", "attrs": {"timestamp": t}}))
+            .chain([serde_json::json!({"type": "date", "attrs": {}})])
+            .collect();
+        doc_of(
+            serde_json::json!([{"type": "table", "content": [{"type": "tableRow", "content": [
+                {"type": "tableCell", "content": [{"type": "paragraph", "content": dates}]}
+            ]}]}]),
+        )
+    }
+
+    #[test]
+    fn dates_confluence_reads_pass() {
+        // Each was stored as sent (`+` is dropped); an empty one is left to
+        // the ADF validator.
+        let doc = dated(&["1767225600000", "-86400000", "0", "+1767225600000", ""]);
+        assert!(check_dates(&doc).is_ok());
+        assert!(check_attributes(&doc).is_ok());
+    }
+
+    #[test]
+    fn dates_confluence_cannot_read_are_named() {
+        let doc = dated(&["1", "2026-01-15", " 1", "1.5", "99999999999999999999"]);
+        let message = check_attributes(&doc).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Confluence refuses a date whose timestamp is not a whole number of milliseconds \
+             since 1970: \"2026-01-15\", \" 1\", \"1.5\", \"99999999999999999999\". Write the \
+             date as `:date[YYYY-MM-DD]`, or give its milliseconds as `{timestamp=…}`"
+        );
+        let (checked, _) = warnings::collect_sync(|| check_links(&doc, LinkWrite::Update));
+        assert!(checked.is_err());
+    }
+
+    #[test]
+    fn control_characters_are_refused_before_dates() {
+        let mut doc = dated(&["x"]);
+        doc.content.extend(linked("a\u{1}").content);
+        assert!(check_attributes(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("control character"));
     }
 }

@@ -54,6 +54,10 @@ pub fn hint_for(violation: &AdfSchemaViolation) -> Option<&'static str> {
             conflicts_with,
             ..
         } => forbidden_mark_combination_hint(mark_type, conflicts_with),
+        AdfSchemaViolation::RepeatedMark { .. } => Some(
+            "keep one mark of each type on a node (only `annotation` may repeat); \
+             Confluence and Jira each keep just one, and not the same one",
+        ),
     }
 }
 
@@ -168,6 +172,14 @@ fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static s
         (_, "mediaInline") => {
             Some("mediaInline takes only `annotation`, `border`, `dataConsumer` and `link` marks")
         }
+        ("alignment" | "indentation", context) if context.contains(" inside ") => Some(
+            "alignment/indentation are kept on a paragraph or heading only at the top level, in a \
+             layout column or in a table cell (and a cell paragraph takes no indentation)",
+        ),
+        ("breakout", _) => Some(
+            "breakout is kept on a code block, an expand or a layout section at the top level \
+             (and on a code block in a quote or panel)",
+        ),
         (_, "codeBlock") => Some("codeBlock text is literal and accepts no marks; remove the mark"),
         ("border" | "backgroundColor", _)
             if parent_type != "tableCell" && parent_type != "tableHeader" =>
@@ -206,6 +218,9 @@ fn invalid_mark_attr_hint(
 }
 
 fn forbidden_mark_combination_hint(mark_type: &str, conflicts_with: &str) -> Option<&'static str> {
+    if (mark_type, conflicts_with) == ("alignment", "indentation") {
+        return Some("a paragraph or heading takes an alignment or an indentation, not both");
+    }
     // The dominant real-world case is `code` paired with a styling mark.
     if mark_type == "code" || conflicts_with == "code" {
         return Some(
@@ -594,6 +609,39 @@ mod tests {
         assert!(hint_for(&dm("indentation", "tableCell"))
             .unwrap()
             .contains("paragraph/heading only"));
+    }
+
+    #[test]
+    fn disallowed_mark_hint_for_a_nested_paragraph_or_code_block() {
+        assert!(hint_for(&dm("alignment", "paragraph inside listItem"))
+            .unwrap()
+            .contains("only at the top level"));
+        assert!(hint_for(&dm("breakout", "codeBlock inside listItem"))
+            .unwrap()
+            .contains("breakout is kept"));
+        assert!(hint_for(&dm("breakout", "bulletList"))
+            .unwrap()
+            .contains("breakout is kept"));
+    }
+
+    #[test]
+    fn repeated_mark_hint() {
+        let v = AdfSchemaViolation::RepeatedMark {
+            mark_type: "em".to_string(),
+            parent_type: "paragraph".to_string(),
+            inline_index: Some(0),
+            path: vec![0, 0],
+        };
+        assert!(hint_for(&v)
+            .unwrap()
+            .contains("only `annotation` may repeat"));
+    }
+
+    #[test]
+    fn forbidden_mark_combination_hint_alignment_and_indentation() {
+        assert!(hint_for(&fmc("alignment", "indentation"))
+            .unwrap()
+            .contains("not both"));
     }
 
     #[test]
