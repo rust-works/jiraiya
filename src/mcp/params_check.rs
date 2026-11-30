@@ -27,43 +27,42 @@ const META_KEY: &str = "_meta";
 /// The JSON Schema keyword that closes an object to undeclared properties.
 const ADDITIONAL_PROPERTIES: &str = "additionalProperties";
 
+/// Keywords that let an object accept members its `properties` do not list,
+/// or that build the schema from other schemas. A schema using any of them is
+/// not a plain list of parameters, so it is left open.
+const OPEN_KEYWORDS: [&str; 7] = [
+    ADDITIONAL_PROPERTIES,
+    "patternProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "$ref",
+    "not",
+];
+
 /// Declares `additionalProperties: false` on a tool's input schema, so
 /// schema-validating clients refuse an unknown argument before calling.
 ///
 /// A parameterless tool's schema (an object with no `properties`, as schemars
 /// renders an empty struct) also gets an empty `properties`. A schema that
-/// already says what to do with additional properties, or one built from
-/// combinators (`anyOf`, `$ref`, ...) rather than plain properties, is left as
-/// it is.
+/// already says what to do with additional properties, or that uses a
+/// combinator (`anyOf`, `$ref`, ...), as schemars renders a flattened enum, is
+/// left as it is.
 pub fn close_input_schema(schema: &mut JsonObject) {
-    if schema.contains_key(ADDITIONAL_PROPERTIES) {
+    if OPEN_KEYWORDS
+        .iter()
+        .any(|keyword| schema.contains_key(*keyword))
+    {
         return;
     }
     match schema.get("properties") {
         Some(Value::Object(_)) => {}
-        None if is_plain_empty_object(schema) => {
+        None if schema.get("type") == Some(&Value::String("object".to_string())) => {
             schema.insert("properties".to_string(), Value::Object(JsonObject::new()));
         }
         _ => return,
     }
     schema.insert(ADDITIONAL_PROPERTIES.to_string(), Value::Bool(false));
-}
-
-/// Whether `schema` is an object schema that declares nothing about its
-/// members: no properties of any kind and no combinators.
-fn is_plain_empty_object(schema: &JsonObject) -> bool {
-    const OPEN_KEYWORDS: [&str; 6] = [
-        "patternProperties",
-        "anyOf",
-        "oneOf",
-        "allOf",
-        "$ref",
-        "not",
-    ];
-    schema.get("type") == Some(&Value::String("object".to_string()))
-        && !OPEN_KEYWORDS
-            .iter()
-            .any(|keyword| schema.contains_key(*keyword))
 }
 
 /// Returns the error for any argument `schema` does not accept, or `None` when
@@ -226,6 +225,9 @@ mod tests {
             json!({"type": "object", "anyOf": [{"properties": {"a": {}}}]}),
             json!({"$ref": "#/$defs/Params"}),
             json!({"type": "object", "properties": []}),
+            json!({"type": "object", "properties": {"a": {}}, "oneOf": [{"properties": {"b": {}}}]}),
+            json!({"type": "object", "properties": {}, "patternProperties": {"^x-": {}}}),
+            json!({"type": "array"}),
         ] {
             let mut schema = object(schema);
             close_input_schema(&mut schema);
