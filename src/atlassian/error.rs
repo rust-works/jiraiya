@@ -294,8 +294,23 @@ pub(crate) fn is_site_unavailable_page(body: &str) -> bool {
 /// address, rather than that the item the request named does not exist:
 /// Atlassian Cloud's page for an unknown site, another web page, or the REST
 /// layer's answer for a path nothing serves.
-pub(crate) fn is_no_api_page(body: &str) -> bool {
+fn is_no_api_page(body: &str) -> bool {
     is_site_unavailable_page(body) || is_html(body) || body.contains("null for uri:")
+}
+
+/// Whether a 404 `body` is Confluence's bare "Not Found", its answer to a read
+/// with credentials it does not accept. A page that does not exist names its
+/// ID instead ("Cannot find a page with id").
+fn is_bare_confluence_not_found(body: &str) -> bool {
+    body.contains("\"code\":\"NOT_FOUND\"") && body.contains("\"title\":\"Not Found\"")
+}
+
+/// Whether a failed request's `status` and `body` say that the item it named
+/// does not exist: a 404 that is neither an answer for an address with no
+/// Atlassian API nor Confluence's bare "Not Found", which credentials it does
+/// not accept get too.
+pub(crate) fn is_missing_item(status: u16, body: &str) -> bool {
+    status == 404 && !is_no_api_page(body) && !is_bare_confluence_not_found(body)
 }
 
 fn failure_hint(status: u16, body: &str) -> &'static str {
@@ -309,11 +324,7 @@ fn failure_hint(status: u16, body: &str) -> &'static str {
             "\nNo Atlassian API answered at this address: check the instance URL, and that the \
              site has this product"
         }
-        // Confluence's answer to a read with credentials it does not accept:
-        // a missing page names the ID instead ("Cannot find a page with id").
-        404 if body.contains("\"code\":\"NOT_FOUND\"")
-            && body.contains("\"title\":\"Not Found\"") =>
-        {
+        404 if is_bare_confluence_not_found(body) => {
             "\nConfluence also answers this way when it does not accept the credentials: check \
              them with `jiraiya auth status --service confluence`"
         }
@@ -561,22 +572,27 @@ mod tests {
     }
 
     #[test]
-    fn a_no_api_page_is_told_apart_from_a_missing_item() {
+    fn only_a_404_naming_the_item_is_a_missing_item() {
+        for body in [
+            r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."]}"#,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find a page with id [1]","detail":null}]}"#,
+            "not found",
+            "",
+        ] {
+            assert!(is_missing_item(404, body), "{body}");
+        }
         for body in [
             "<!DOCTYPE html><html><title>Page Unavailable</title></html>",
             "Site temporarily unavailable",
             "<html><title>Not found</title></html>",
             r#"{"message":"null for uri: https://x","status-code":404}"#,
-        ] {
-            assert!(is_no_api_page(body), "{body}");
-        }
-        for body in [
-            r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."]}"#,
+            // Confluence's answer to credentials it does not accept.
             r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
-            "",
         ] {
-            assert!(!is_no_api_page(body), "{body}");
+            assert!(!is_missing_item(404, body), "{body}");
         }
+        assert!(!is_missing_item(410, "gone"));
+        assert!(!is_missing_item(401, "not found"));
     }
 
     #[test]

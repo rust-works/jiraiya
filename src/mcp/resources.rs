@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::document::content_item_to_document;
-use crate::atlassian::error::{is_no_api_page, AtlassianError};
+use crate::atlassian::error::{is_missing_item, AtlassianError};
 use crate::atlassian::jira_api::JiraApi;
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
@@ -154,6 +154,39 @@ impl ResourceUri {
     }
 }
 
+/// A failed fetch of the issue or page a URI names.
+///
+/// `missing` is whether the fetch's own request was answered with a 404 that
+/// names the item ([`is_missing_item`]). A 404 from a later request the fetch
+/// makes, such as Confluence's space lookup, is under a context of its own and
+/// does not count: the item exists.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}")]
+struct FetchFailed {
+    /// What was being fetched, the error's message.
+    what: String,
+    /// Whether the item does not exist.
+    missing: bool,
+    /// The fetch's error.
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl FetchFailed {
+    fn new(what: String, err: anyhow::Error) -> Self {
+        let missing = matches!(
+            err.chain().next().and_then(|top| top.downcast_ref::<AtlassianError>()),
+            Some(AtlassianError::ApiRequestFailed { status, body })
+                if is_missing_item(*status, body)
+        );
+        Self {
+            what,
+            missing,
+            source: err.into(),
+        }
+    }
+}
+
 /// Checks that `value`, the identifier in `uri`, can be sent as the one URL
 /// path segment the request puts it in, so a URI that could never name an
 /// issue or page is refused as malformed before any credentials are loaded.
@@ -256,10 +289,9 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
             let (client, instance_url) =
                 create_client().context("Failed to load Atlassian credentials")?;
             let api = JiraApi::new(client);
-            let item = api
-                .get_content(key)
-                .await
-                .with_context(|| format!("Failed to fetch JIRA issue {key}"))?;
+            let item = api.get_content(key).await.map_err(|err| {
+                FetchFailed::new(format!("Failed to fetch JIRA issue {key}"), err)
+            })?;
             let (text, mime) = render_content_item(&item, &instance_url, *format)?;
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 text, raw_uri,
@@ -270,10 +302,9 @@ pub async fn read_resource(uri: &ResourceUri, raw_uri: &str) -> Result<ReadResou
             let (client, instance_url) =
                 create_client().context("Failed to load Atlassian credentials")?;
             let api = ConfluenceApi::new(client);
-            let item = api
-                .get_content(id)
-                .await
-                .with_context(|| format!("Failed to fetch Confluence page {id}"))?;
+            let item = api.get_content(id).await.map_err(|err| {
+                FetchFailed::new(format!("Failed to fetch Confluence page {id}"), err)
+            })?;
             let (text, mime) = render_content_item(&item, &instance_url, *format)?;
             Ok(ReadResourceResult::new(vec![ResourceContents::text(
                 text, raw_uri,
@@ -353,11 +384,9 @@ pub fn read_error(uri: &str, err: anyhow::Error) -> McpError {
 fn names_missing_resource(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.is::<UnknownSpec>()
-            || matches!(
-                cause.downcast_ref::<AtlassianError>(),
-                Some(AtlassianError::ApiRequestFailed { status: 404, body })
-                    if !is_no_api_page(body)
-            )
+            || cause
+                .downcast_ref::<FetchFailed>()
+                .is_some_and(|fetch| fetch.missing)
     })
 }
 
@@ -661,14 +690,17 @@ mod tests {
     fn read_error_for_a_404_naming_the_item_is_resource_not_found() {
         for body in [
             r#"{"errorMessages":["Issue does not exist or you do not have permission to see it."]}"#,
-            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
+            r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find a page with id [1]","detail":null}]}"#,
         ] {
-            let err = anyhow::Error::from(AtlassianError::ApiRequestFailed {
-                status: 404,
-                body: body.to_string(),
-            })
-            .context("Failed to fetch JIRA issue PROJ-1");
-            let mcp = read_error("jira://issue/PROJ-1", err);
+            let err = FetchFailed::new(
+                "Failed to fetch JIRA issue PROJ-1".to_string(),
+                AtlassianError::ApiRequestFailed {
+                    status: 404,
+                    body: body.to_string(),
+                }
+                .into(),
+            );
+            let mcp = read_error("jira://issue/PROJ-1", err.into());
             assert_eq!(mcp.code, ErrorCode::RESOURCE_NOT_FOUND, "{body}");
             assert!(
                 mcp.message.starts_with(
@@ -693,6 +725,12 @@ mod tests {
                 status: 401,
                 body: "Client must be authenticated".to_string(),
             },
+            // Confluence's answer to credentials it does not accept.
+            AtlassianError::ApiRequestFailed {
+                status: 404,
+                body: r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#
+                    .to_string(),
+            },
             AtlassianError::ApiRequestFailed {
                 status: 500,
                 body: String::new(),
@@ -704,8 +742,11 @@ mod tests {
         ];
         for failure in failures {
             let expected = failure.to_string();
-            let err = anyhow::Error::from(failure).context("Failed to fetch Confluence page 1");
-            let mcp = read_error("confluence://page/1", err);
+            let err = FetchFailed::new(
+                "Failed to fetch Confluence page 1".to_string(),
+                failure.into(),
+            );
+            let mcp = read_error("confluence://page/1", err.into());
             assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR, "{expected}");
             assert_eq!(
                 mcp.message,
@@ -713,6 +754,28 @@ mod tests {
             );
             assert_uri_data(&mcp, "confluence://page/1");
         }
+    }
+
+    #[test]
+    fn read_error_for_a_404_under_a_later_request_is_internal() {
+        // The item was fetched; a request made after it (Confluence's space
+        // lookup) was answered with a 404.
+        let inner = anyhow::Error::from(AtlassianError::ApiRequestFailed {
+            status: 404,
+            body: "not found".to_string(),
+        })
+        .context("Failed to look up the key of Confluence space 10");
+        let err = FetchFailed::new("Failed to fetch Confluence page 1".to_string(), inner);
+        let mcp = read_error("confluence://page/1", err.into());
+        assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR);
+        assert!(
+            mcp.message.starts_with(
+                "Failed to fetch Confluence page 1\n  Caused by: Failed to look up the key of \
+                 Confluence space 10\n  Caused by: Atlassian API request failed: HTTP 404"
+            ),
+            "{}",
+            mcp.message
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1112,6 +1175,55 @@ mod tests {
             mcp.message
                 .contains("Failed to fetch Confluence page 404404")
                 && mcp.message.contains("HTTP 404"),
+            "unexpected message: {}",
+            mcp.message
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_resource_confluence_space_404_is_internal_error() {
+        // The page exists; only the lookup of its space's key fails, so the
+        // read is not "resource not found".
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/123"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "123",
+                    "title": "A test page",
+                    "status": "current",
+                    "spaceId": "10",
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/10"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("not found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _guard = env_lock();
+        let _env = EnvGuard::set(&[
+            ("ATLASSIAN_INSTANCE_URL", server.uri()),
+            ("ATLASSIAN_EMAIL", "test@example.com".to_string()),
+            ("ATLASSIAN_API_TOKEN", "fake-token".to_string()),
+        ]);
+
+        let uri = ResourceUri::parse("confluence://page/123").unwrap();
+        let err = read_resource(&uri, "confluence://page/123")
+            .await
+            .expect_err("a failed space lookup must error");
+        let mcp = read_error("confluence://page/123", err);
+        assert_eq!(mcp.code, ErrorCode::INTERNAL_ERROR);
+        assert!(
+            mcp.message.starts_with(
+                "Failed to fetch Confluence page 123\n  Caused by: Failed to look up the key of \
+                 Confluence space 10"
+            ),
             "unexpected message: {}",
             mcp.message
         );

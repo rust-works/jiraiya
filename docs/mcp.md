@@ -205,6 +205,16 @@ or page ID to read one.
 | `confluence://page/{id}.adf` | Confluence page body as ADF JSON                |
 | `jiraiya://specs/{name}`     | Reference specifications embedded in the binary |
 
+A read that fails is a JSON-RPC error whose message is the error with its
+causes, and whose `data.uri` is the URI read. A URI that names nothing jiraiya
+can serve (an unknown scheme or path, an issue key or page ID that is not one
+path segment, an unknown spec) or an issue or page that Jira or Confluence
+says does not exist (HTTP 404) is `-32002` (resource not found; `-32602` for a
+client on protocol `2026-07-28` or later). Every other failure is `-32603`
+(internal error): missing or rejected credentials, a network error, an address
+with no Atlassian API, and Confluence's bare `Not Found`, which it also gives
+for credentials it does not accept.
+
 The one spec shipped today is `jiraiya://specs/jfm`, the
 [JFM specification](specs/jfm.md). Clients should read it before writing
 content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
@@ -214,14 +224,6 @@ content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 comment cannot be rendered as JFM has `comment_unrendered`, saying why, in
 place of `comment`, and a [warning](#warnings) names it; it does have a
 comment, and a `comment` sent to `jira_worklog_update` replaces it.
-
-A read that fails is a JSON-RPC error whose message is the error with its
-causes, and whose `data.uri` is the URI read. A URI that names nothing jiraiya
-can serve (an unknown scheme or path, an issue key or page ID that is not one
-path segment, an unknown spec) or an issue or page that Jira or Confluence
-answers with HTTP 404 is `-32002` (resource not found; `-32602` for a client on
-protocol `2026-07-28` or later). Every other failure, such as missing or
-rejected credentials or a network error, is `-32603` (internal error).
 
 ## Common parameters
 
