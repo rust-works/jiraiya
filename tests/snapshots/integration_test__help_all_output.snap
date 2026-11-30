@@ -3240,7 +3240,7 @@ Options:
       --issue <KEY>      The issue to assign (e.g. `PROJ-123`)
       --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects
       --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
-      --account-id <ID>  Checks one account: it is listed only if it can be assigned
+      --account-id <ID>  Checks one account: it is listed only if it can be assigned. This is how to check an app account, which Jira leaves out of the list
       --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
