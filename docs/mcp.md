@@ -255,8 +255,10 @@ The CLI's `confluence attachment upload` and `update` behave the same way.
 These behave as the CLI does:
 
 - `confluence_label_add` returns the labels as Confluence stores them
-  (lowercased), and refuses a name with a space or a comma, which Confluence
-  would split into several labels.
+  (lowercased). Before sending anything it refuses a name with a space or a
+  comma, which Confluence would split into several labels, or with a character
+  Confluence does not allow in a label (`! # & ( ) * . : ; < > ? @ [ ] ^`, or
+  whitespace such as a tab), and names every such label.
 - `confluence_label_remove` tries every label. If any cannot be removed, the
   error says which were removed and which were not.
 - `confluence_copy` returns the title of the new page. Confluence renames a

@@ -761,8 +761,12 @@ jiraiya confluence restriction grant 12345678 --operation update --account-id AC
 jiraiya confluence restriction revoke 12345678 --operation read --group developers
 ```
 
-`label add` refuses a name containing a space, which Confluence would split into
-several labels, and prints the labels as Confluence stores them. `label remove`
+`label add` prints the labels as Confluence stores them. Before sending anything
+it refuses a name containing a space, which Confluence would split into several
+labels, or a character Confluence does not allow in a label
+(`! # & ( ) * . : ; < > ? @ [ ] ^`, or whitespace such as a tab), and names every
+such label. It sends at most 20 labels per request, so if a later request fails
+the error says how many were added first. `label remove`
 tries every label and, if any cannot be removed, says which were and which were
 not.
 
