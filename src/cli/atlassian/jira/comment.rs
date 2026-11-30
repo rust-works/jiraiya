@@ -754,11 +754,14 @@ mod tests {
     fn parsed_visibility(args: &[&str]) -> Result<Option<JiraVisibility>> {
         let cmd =
             CommentCommand::try_parse_from(std::iter::once("comment").chain(args.iter().copied()))?;
-        match cmd.command {
-            CommentSubcommands::Add(add) => add.visibility.into_visibility(),
-            CommentSubcommands::Edit(edit) => edit.visibility.into_visibility(),
-            _ => panic!("expected add or edit"),
-        }
+        let args = match cmd.command {
+            CommentSubcommands::Add(add) => add.visibility,
+            CommentSubcommands::Edit(edit) => edit.visibility,
+            CommentSubcommands::List(_) | CommentSubcommands::Delete(_) => {
+                VisibilityArgs::default()
+            }
+        };
+        args.into_visibility()
     }
 
     #[test]
@@ -832,6 +835,7 @@ mod tests {
     #[test]
     fn no_visibility_flags_mean_unrestricted() {
         assert!(parsed_visibility(&["add", "PROJ-1"]).unwrap().is_none());
+        assert!(parsed_visibility(&["list", "PROJ-1"]).unwrap().is_none());
         assert!(parsed_visibility(&["edit", "PROJ-1", "100"])
             .unwrap()
             .is_none());
@@ -1417,6 +1421,87 @@ mod tests {
                 comment_id: "100".to_string(),
                 force: true,
                 dry_run: false,
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    fn role_args() -> VisibilityArgs {
+        VisibilityArgs {
+            visibility_type: Some(CliVisibilityType::Role),
+            visibility_value: Some("Administrators".to_string()),
+            visibility_id: None,
+        }
+    }
+
+    /// `comment add` sends the restriction its flags ask for.
+    #[tokio::test]
+    async fn comment_command_execute_add_sends_visibility() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100",
+                    "visibility": {"type": "role", "value": "Administrators"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        fs::write(&file, "Internal note").unwrap();
+        CommentCommand {
+            command: CommentSubcommands::Add(AddCommand {
+                key: "PROJ-1".to_string(),
+                file: Some(file.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                visibility: role_args(),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    /// `comment edit` sends the restriction its flags ask for.
+    #[tokio::test]
+    async fn comment_command_execute_edit_sends_visibility() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/comment/100",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "100", "body": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        fs::write(&file, "Revised note").unwrap();
+        CommentCommand {
+            command: CommentSubcommands::Edit(EditCommand {
+                key: "PROJ-1".to_string(),
+                comment_id: "100".to_string(),
+                file: Some(file.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                visibility: role_args(),
             }),
         }
         .execute()
