@@ -34,8 +34,8 @@ use crate::atlassian::jira_label::{
 };
 use crate::atlassian::jira_types::{AgileBoard, JiraAttachment, JiraProject, RankPosition};
 use crate::atlassian::jira_types::{
-    JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode, WorklogWrite,
-    WorklogWriteOptions,
+    JiraVersionRelease, JiraVisibilityChange, JiraWorklog, WorklogEstimate, WorklogEstimateMode,
+    WorklogWrite, WorklogWriteOptions,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
@@ -860,6 +860,51 @@ pub struct VersionReleaseParams {
     /// Release date (ISO 8601, `YYYY-MM-DD`). Validated client-side.
     #[serde(default)]
     pub release_date: Option<String>,
+    /// When `true`, refuse to release (changing nothing) while any of the
+    /// version's issues are unresolved, or when they cannot be counted.
+    /// Otherwise the version is released and the reply carries a `warning`.
+    #[serde(default)]
+    pub require_resolved: bool,
+}
+
+/// Parameters for the `jira_version_get` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionGetParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
+}
+
+/// Parameters for the `jira_version_edit` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionEditParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
+    /// New version name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// New start date (ISO 8601, `YYYY-MM-DD`). Validated client-side.
+    #[serde(default)]
+    pub start_date: Option<String>,
+    /// New release date (ISO 8601, `YYYY-MM-DD`). Validated client-side.
+    #[serde(default)]
+    pub release_date: Option<String>,
+}
+
+/// Parameters for the `jira_version_unrelease` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionUnreleaseParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
+}
+
+/// Parameters for the `jira_version_unarchive` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct VersionUnarchiveParams {
+    /// Version ID (from `jira_version_list`).
+    pub version_id: String,
 }
 
 /// Parameters for the `jira_version_archive` tool.
@@ -893,19 +938,91 @@ pub struct VersionDeleteParams {
     /// Reassign the `affectedVersion` of affected issues to this version id.
     #[serde(default)]
     pub move_affected_issues_to: Option<String>,
+    /// Reassign version-picker custom fields that hold the version: a map of
+    /// custom field ID (`customfield_10010` or `10010`) to target version
+    /// ID. Jira Cloud only; refused on Server and Data Center.
+    #[serde(default)]
+    pub move_custom_fields: std::collections::BTreeMap<String, String>,
     /// Must be `true` to authorise the irreversible delete; the tool refuses
     /// (without calling the API) when `false`.
     #[serde(default)]
     pub confirm: bool,
 }
 
+/// The reply of `jira_version_release`: `status: ok` plus what the release
+/// found about unresolved issues.
+#[derive(Serialize)]
+struct VersionReleaseReply {
+    status: &'static str,
+    #[serde(flatten)]
+    release: JiraVersionRelease,
+}
+
 pub(crate) async fn version_release_yaml(
     client: &AtlassianClient,
     version_id: &str,
     release_date: Option<&str>,
+    require_resolved: bool,
+) -> Result<String> {
+    let release = client
+        .release_project_version(version_id, release_date, require_resolved)
+        .await?;
+    serde_norway::to_string(&VersionReleaseReply {
+        status: "ok",
+        release,
+    })
+    .context("Failed to serialize version release as YAML")
+}
+
+pub(crate) async fn version_get_yaml(client: &AtlassianClient, version_id: &str) -> Result<String> {
+    let details = client.get_project_version_details(version_id).await?;
+    serde_norway::to_string(&details).context("Failed to serialize project version as YAML")
+}
+
+pub(crate) async fn version_edit_yaml(
+    client: &AtlassianClient,
+    version_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    start_date: Option<&str>,
+    release_date: Option<&str>,
+) -> Result<String> {
+    if name.is_none() && description.is_none() && start_date.is_none() && release_date.is_none() {
+        return Err(anyhow!(
+            "Nothing to change: pass at least one of `name`, `description`, `start_date` or \
+             `release_date`."
+        ));
+    }
+    client
+        .update_project_version(
+            version_id,
+            name,
+            description,
+            None,
+            release_date,
+            None,
+            start_date,
+        )
+        .await?;
+    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+}
+
+pub(crate) async fn version_unrelease_yaml(
+    client: &AtlassianClient,
+    version_id: &str,
 ) -> Result<String> {
     client
-        .update_project_version(version_id, None, None, Some(true), release_date, None, None)
+        .update_project_version(version_id, None, None, Some(false), None, None, None)
+        .await?;
+    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+}
+
+pub(crate) async fn version_unarchive_yaml(
+    client: &AtlassianClient,
+    version_id: &str,
+) -> Result<String> {
+    client
+        .update_project_version(version_id, None, None, None, None, Some(false), None)
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -937,6 +1054,7 @@ pub(crate) async fn version_delete_yaml(
     version_id: &str,
     move_fix_issues_to: Option<&str>,
     move_affected_issues_to: Option<&str>,
+    move_custom_fields: &std::collections::BTreeMap<String, String>,
     confirm: bool,
 ) -> Result<String> {
     if !confirm {
@@ -945,7 +1063,15 @@ pub(crate) async fn version_delete_yaml(
         ));
     }
     client
-        .delete_project_version(version_id, move_fix_issues_to, move_affected_issues_to)
+        .delete_project_version(
+            version_id,
+            move_fix_issues_to,
+            move_affected_issues_to,
+            &move_custom_fields
+                .iter()
+                .map(|(field, to)| (field.clone(), to.clone()))
+                .collect::<Vec<_>>(),
+        )
         .await?;
     serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
 }
@@ -2793,8 +2919,10 @@ impl JiraiyaServer {
     #[tool(
         description = "Mark a JIRA project version as released (by `version_id` from \
                        `jira_version_list`). Optional `release_date` (`YYYY-MM-DD`, validated \
-                       client-side). Returns YAML `{status: ok}`. Mirrors `jiraiya \
-                       jira version release`.",
+                       client-side). Counts the version's unresolved issues first: the reply \
+                       `{status: ok, unresolved_issues, warning}` names any left, and \
+                       `require_resolved: true` refuses the release instead. Mirrors \
+                       `jiraiya jira version release`.",
         annotations(
             title = "Release Jira version",
             read_only_hint = false,
@@ -2809,7 +2937,13 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            version_release_yaml(&client, &params.version_id, params.release_date.as_deref()).await
+            version_release_yaml(
+                &client,
+                &params.version_id,
+                params.release_date.as_deref(),
+                params.require_resolved,
+            )
+            .await
         })
         .await
         .map_err(tool_error)?;
@@ -2874,11 +3008,128 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
+    /// Tool: show one project version with its issue counts.
+    #[tool(
+        description = "Get one JIRA project version (by `version_id` from `jira_version_list`) \
+                       with its `issue_counts`: `fixed` (Fix versions), `affected` (Affects \
+                       versions), `in_custom_fields` with a per-field `custom_fields` list, \
+                       `issues` and `unresolved`. Check them before releasing or deleting a \
+                       version. Returns YAML. Mirrors `jiraiya jira version show`.",
+        annotations(
+            title = "Get Jira version",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_get(
+        &self,
+        Parameters(params): Parameters<VersionGetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            version_get_yaml(&client, &params.version_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: edit a project version's name, description or dates.
+    #[tool(
+        description = "Change a JIRA project version's `name`, `description`, `start_date` or \
+                       `release_date` (dates `YYYY-MM-DD`, validated client-side); fields not \
+                       given keep their value, and at least one is required. Returns YAML \
+                       `{status: ok}`. Mirrors `jiraiya jira version edit`.",
+        annotations(
+            title = "Edit Jira version",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_edit(
+        &self,
+        Parameters(params): Parameters<VersionEditParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            version_edit_yaml(
+                &client,
+                &params.version_id,
+                params.name.as_deref(),
+                params.description.as_deref(),
+                params.start_date.as_deref(),
+                params.release_date.as_deref(),
+            )
+            .await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: mark a released project version as unreleased.
+    #[tool(
+        description = "Mark a released JIRA project version as unreleased (by `version_id` \
+                       from `jira_version_list`). Returns YAML `{status: ok}`. Mirrors \
+                       `jiraiya jira version unrelease`.",
+        annotations(
+            title = "Unrelease Jira version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_unrelease(
+        &self,
+        Parameters(params): Parameters<VersionUnreleaseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            version_unrelease_yaml(&client, &params.version_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
+    /// Tool: restore an archived project version.
+    #[tool(
+        description = "Restore an archived JIRA project version (by `version_id` from \
+                       `jira_version_list`). Returns YAML `{status: ok}`. Mirrors `jiraiya \
+                       jira version unarchive`.",
+        annotations(
+            title = "Unarchive Jira version",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_version_unarchive(
+        &self,
+        Parameters(params): Parameters<VersionUnarchiveParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let yaml = (async {
+            let (client, _) = create_client()?;
+            version_unarchive_yaml(&client, &params.version_id).await
+        })
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(yaml))
+    }
+
     /// Tool: delete a project version.
     #[tool(
         description = "Delete a JIRA project version (by `version_id` from `jira_version_list`). \
                        Optionally reassign affected issues first via `move_fix_issues_to` / \
-                       `move_affected_issues_to` (target version ids). Irreversible: pass \
+                       `move_affected_issues_to` (target version ids), and version-picker \
+                       custom fields via `move_custom_fields` (Jira Cloud only). \
+                       Irreversible: pass \
                        `confirm: true` to authorise — without it the tool refuses and makes no \
                        API call. Returns YAML `{status: ok}`. Mirrors `jiraiya jira \
                        version delete`.",
@@ -2901,6 +3152,7 @@ impl JiraiyaServer {
                 &params.version_id,
                 params.move_fix_issues_to.as_deref(),
                 params.move_affected_issues_to.as_deref(),
+                &params.move_custom_fields,
                 params.confirm,
             )
             .await
@@ -3946,6 +4198,7 @@ mod tests {
     use super::*;
     use crate::atlassian::jira_types::{JiraVisibility, JiraVisibilityTarget, JiraVisibilityType};
     use crate::mcp::jira_core_tools::JiraVisibilityKind;
+    use std::collections::BTreeMap;
     use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -4811,7 +5064,7 @@ mod tests {
     async fn board_issues_yaml_returns_yaml() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/board/7/issue"))
+            .and(path("/rest/software/1.0/board/7/issue"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [{"key": "PROJ-7", "fields": {"summary": "Task"}}],
                 "isLast": true
@@ -4827,7 +5080,7 @@ mod tests {
     async fn board_issues_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/board/9/issue"))
+            .and(path("/rest/software/1.0/board/9/issue"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
             .mount(&server)
             .await;
@@ -4850,7 +5103,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/board/7/issue"))
+            .and(path("/rest/software/1.0/board/7/issue"))
             .and(query_param(
                 "fields",
                 "summary,status,issuetype,assignee,priority,labels,duedate",
@@ -5141,7 +5394,7 @@ mod tests {
     async fn sprint_issues_yaml_returns_yaml() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/sprint/5/issue"))
+            .and(path("/rest/software/1.0/sprint/5/issue"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [{"key": "PROJ-5", "fields": {"summary": "Sprint task"}}],
                 "isLast": true
@@ -5157,7 +5410,7 @@ mod tests {
     async fn sprint_issues_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/sprint/5/issue"))
+            .and(path("/rest/software/1.0/sprint/5/issue"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
             .mount(&server)
             .await;
@@ -5172,7 +5425,7 @@ mod tests {
     async fn sprint_issues_yaml_returns_selected_fields() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/sprint/5/issue"))
+            .and(path("/rest/software/1.0/sprint/5/issue"))
             .and(query_param(
                 "fields",
                 "summary,status,issuetype,assignee,priority,labels,customfield_10016",
@@ -5539,21 +5792,166 @@ mod tests {
         assert!(err.to_string().contains("YYYY-MM-DD"));
     }
 
-    #[tokio::test]
-    async fn version_release_yaml_returns_status_ok() {
-        let server = MockServer::start().await;
+    fn unresolved_count(server_unresolved: u64) -> Mock {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/100/unresolvedIssueCount"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"issuesCount": 5, "issuesUnresolvedCount": server_unresolved}),
+            ))
+    }
+
+    fn version_put(body: serde_json::Value, times: u64) -> Mock {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/version/100"))
+            .and(body_json(body))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "100"})),
             )
+            .expect(times)
+    }
+
+    #[tokio::test]
+    async fn version_release_yaml_names_the_unresolved_issues() {
+        let server = MockServer::start().await;
+        unresolved_count(2).mount(&server).await;
+        version_put(
+            serde_json::json!({"released": true, "releaseDate": "2026-06-01"}),
+            1,
+        )
+        .mount(&server)
+        .await;
+        let client = mock_client(&server.uri());
+        let yaml = version_release_yaml(&client, "100", Some("2026-06-01"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "status: ok\nunresolved_issues: 2\nwarning: Version 100 still has 2 unresolved issues.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn version_release_yaml_with_nothing_unresolved_has_no_warning() {
+        let server = MockServer::start().await;
+        unresolved_count(0).mount(&server).await;
+        version_put(serde_json::json!({"released": true}), 1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = version_release_yaml(&client, "100", Some("2026-06-01"))
+        let yaml = version_release_yaml(&client, "100", None, true)
             .await
             .unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(yaml, "status: ok\nunresolved_issues: 0\n");
+    }
+
+    #[tokio::test]
+    async fn version_release_yaml_requiring_resolution_refuses() {
+        let server = MockServer::start().await;
+        unresolved_count(2).mount(&server).await;
+        version_put(serde_json::json!({"released": true}), 0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = version_release_yaml(&client, "100", None, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Refusing to release version 100: 2 of its 5 issues are unresolved"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn version_get_yaml_returns_the_version_and_its_counts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "100", "name": "1.0", "projectId": 10001,
+                "released": false, "archived": false
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/100/relatedIssueCounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuesFixedCount": 5, "issuesAffectedCount": 1,
+                "issueCountWithCustomFieldsShowingVersion": 0, "customFieldUsage": []
+            })))
+            .mount(&server)
+            .await;
+        unresolved_count(2).mount(&server).await;
+        let client = mock_client(&server.uri());
+        let yaml = version_get_yaml(&client, "100").await.unwrap();
+        assert_eq!(
+            yaml,
+            "id: '100'\nname: '1.0'\ndescription: null\nproject_id: 10001\nreleased: false\n\
+             archived: false\nrelease_date: null\nstart_date: null\nissue_counts:\n  \
+             fixed: 5\n  affected: 1\n  in_custom_fields: 0\n  custom_fields: []\n  \
+             issues: 5\n  unresolved: 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn version_edit_yaml_sends_only_the_given_fields() {
+        let server = MockServer::start().await;
+        version_put(
+            serde_json::json!({
+                "name": "1.1", "description": "Patch",
+                "startDate": "2027-01-01", "releaseDate": "2027-01-31"
+            }),
+            1,
+        )
+        .mount(&server)
+        .await;
+        version_put(serde_json::json!({"description": "Only this"}), 1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = version_edit_yaml(
+            &client,
+            "100",
+            Some("1.1"),
+            Some("Patch"),
+            Some("2027-01-01"),
+            Some("2027-01-31"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(yaml, "status: ok\n");
+        version_edit_yaml(&client, "100", None, Some("Only this"), None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn version_edit_yaml_with_nothing_to_change_refuses() {
+        let client = mock_client("http://127.0.0.1:1");
+        let err = version_edit_yaml(&client, "100", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Nothing to change"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn version_unrelease_and_unarchive_yaml_clear_the_flag() {
+        let server = MockServer::start().await;
+        version_put(serde_json::json!({"released": false}), 1)
+            .mount(&server)
+            .await;
+        version_put(serde_json::json!({"archived": false}), 1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        assert_eq!(
+            version_unrelease_yaml(&client, "100").await.unwrap(),
+            "status: ok\n"
+        );
+        assert_eq!(
+            version_unarchive_yaml(&client, "100").await.unwrap(),
+            "status: ok\n"
+        );
     }
 
     #[tokio::test]
@@ -5591,7 +5989,7 @@ mod tests {
     #[tokio::test]
     async fn version_delete_yaml_without_confirm_refuses() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = version_delete_yaml(&client, "100", None, None, false)
+        let err = version_delete_yaml(&client, "100", None, None, &BTreeMap::new(), false)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -5602,16 +6000,22 @@ mod tests {
     #[tokio::test]
     async fn version_delete_yaml_with_confirm_deletes() {
         let server = MockServer::start().await;
-        Mock::given(method("DELETE"))
-            .and(path("/rest/api/3/version/100"))
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/version/100/removeAndSwap"))
+            .and(body_json(serde_json::json!({
+                "moveFixIssuesTo": 101,
+                "customFieldReplacementList": [{"customFieldId": 10010, "moveTo": 102}]
+            })))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let yaml = version_delete_yaml(&client, "100", None, None, true)
+        let moves = BTreeMap::from([("customfield_10010".to_string(), "102".to_string())]);
+        let yaml = version_delete_yaml(&client, "100", Some("101"), None, &moves, true)
             .await
             .unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(yaml, "status: ok\n");
     }
 
     // ── components ─────────────────────────────────────────────────
@@ -8136,11 +8540,21 @@ mod tests {
             )
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000/unresolvedIssueCount"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"issuesCount": 1, "issuesUnresolvedCount": 0}),
+                ),
+            )
+            .mount(&server)
+            .await;
         let (_g, _home) = handler_env(&server);
         let r = JiraiyaServer::new()
             .jira_version_release(Parameters(VersionReleaseParams {
                 version_id: "10000".to_string(),
                 release_date: Some("2026-06-01".to_string()),
+                require_resolved: true,
             }))
             .await
             .unwrap();
@@ -8192,8 +8606,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn jira_version_delete_handler_success() {
         let server = MockServer::start().await;
-        Mock::given(method("DELETE"))
-            .and(path("/rest/api/3/version/10000"))
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/version/10000/removeAndSwap"))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
@@ -8203,11 +8617,85 @@ mod tests {
                 version_id: "10000".to_string(),
                 move_fix_issues_to: None,
                 move_affected_issues_to: None,
+                move_custom_fields: BTreeMap::new(),
                 confirm: true,
             }))
             .await
             .unwrap();
         assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_version_get_handler_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "10000", "name": "1.0"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000/relatedIssueCounts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/version/10000/unresolvedIssueCount"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let r = JiraiyaServer::new()
+            .jira_version_get(Parameters(VersionGetParams {
+                version_id: "10000".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_version_edit_unrelease_and_unarchive_handlers_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/version/10000"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "10000"})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (_g, _home) = handler_env(&server);
+        let server_handle = JiraiyaServer::new();
+        let results = [
+            server_handle
+                .jira_version_edit(Parameters(VersionEditParams {
+                    version_id: "10000".to_string(),
+                    name: Some("1.1".to_string()),
+                    description: None,
+                    start_date: None,
+                    release_date: None,
+                }))
+                .await
+                .unwrap(),
+            server_handle
+                .jira_version_unrelease(Parameters(VersionUnreleaseParams {
+                    version_id: "10000".to_string(),
+                }))
+                .await
+                .unwrap(),
+            server_handle
+                .jira_version_unarchive(Parameters(VersionUnarchiveParams {
+                    version_id: "10000".to_string(),
+                }))
+                .await
+                .unwrap(),
+        ];
+        for r in results {
+            assert!(!r.is_error.unwrap_or(false));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

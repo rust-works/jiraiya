@@ -288,8 +288,10 @@ pub struct JiraSearchResult {
     pub issues: Vec<JiraIssue>,
 
     /// How many issues match. For a search the limit cut short this is
-    /// Jira's approximate count of every match, and for a board or sprint
-    /// listing the count Jira reports; otherwise it is the number returned.
+    /// Jira's approximate count of every match, and for a board, sprint or
+    /// backlog listing on Server or Data Center the count Jira reports;
+    /// otherwise (including those listings on Jira Cloud, whose API reports
+    /// no count) it is the number returned.
     pub total: u32,
 
     /// Whether more issues match than were returned: the limit cut the
@@ -1073,6 +1075,87 @@ pub struct JiraProjectVersionList {
     /// Number of versions returned. The listing is not paged or limited, so
     /// this is every version that matches the filters.
     pub total: u32,
+}
+
+/// One project version with its issue counts, from
+/// `GET /rest/api/3/version/{id}`, `.../relatedIssueCounts` and
+/// `.../unresolvedIssueCount`.
+#[derive(Debug, Clone, Serialize)]
+pub struct JiraVersionDetails {
+    /// Version ID.
+    pub id: String,
+    /// Version name (e.g., "1.0.0").
+    pub name: String,
+    /// Version description.
+    pub description: Option<String>,
+    /// ID of the owning project (Jira returns no key here).
+    pub project_id: Option<u64>,
+    /// Whether the version is released.
+    pub released: bool,
+    /// Whether the version is archived.
+    pub archived: bool,
+    /// Whether Jira considers the version overdue (unreleased past its
+    /// release date); absent when Jira does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overdue: Option<bool>,
+    /// Release date (ISO 8601, `YYYY-MM-DD`).
+    pub release_date: Option<String>,
+    /// Start date (ISO 8601, `YYYY-MM-DD`).
+    pub start_date: Option<String>,
+    /// How many issues reference the version.
+    pub issue_counts: JiraVersionIssueCounts,
+}
+
+/// How many issues reference a version, and how many of them are unresolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JiraVersionIssueCounts {
+    /// Issues whose Fix versions include the version.
+    pub fixed: u64,
+    /// Issues whose Affects versions include the version.
+    pub affected: u64,
+    /// Issues where a version-picker custom field holds the version.
+    pub in_custom_fields: u64,
+    /// The same, per custom field.
+    pub custom_fields: Vec<JiraVersionCustomFieldCount>,
+    /// Issues in the version, as Jira counts them for its unresolved count.
+    pub issues: u64,
+    /// Those of `issues` that are unresolved.
+    pub unresolved: u64,
+}
+
+/// How many issues hold a version in one version-picker custom field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraVersionCustomFieldCount {
+    /// Field ID (`customfield_<n>`).
+    pub field_id: String,
+    /// Field name.
+    pub field_name: String,
+    /// Issues where the field holds the version.
+    pub issues: u64,
+}
+
+/// A version's issue count and unresolved issue count
+/// (`GET /rest/api/3/version/{id}/unresolvedIssueCount`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct JiraVersionUnresolvedCount {
+    /// Issues in the version.
+    #[serde(rename = "issuesCount", default)]
+    pub issues: u64,
+    /// Those of them that are unresolved.
+    #[serde(rename = "issuesUnresolvedCount", default)]
+    pub unresolved: u64,
+}
+
+/// What releasing a version found about its unresolved issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JiraVersionRelease {
+    /// Unresolved issues left in the version, when Jira could count them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_issues: Option<u64>,
+    /// A warning for the caller: unresolved issues remain, or they could not
+    /// be counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// A project component (`GET /rest/api/3/project/{key}/components`,
@@ -1925,8 +2008,10 @@ pub(crate) struct JiraSearchResponse {
     pub(crate) next_page_token: Option<String>,
 }
 
-/// One page of `GET /rest/agile/1.0/{board,sprint}/{id}/issue`. `names` is
-/// present only when the request asked for `expand=names`.
+/// One page of an agile 1.0 issue listing
+/// (`GET /rest/agile/1.0/board/{id}/{issue,backlog}` or
+/// `GET /rest/agile/1.0/sprint/{id}/issue`), as Server and Data Center serve
+/// it. `names` is present only when the request asked for `expand=names`.
 #[derive(Deserialize)]
 pub(crate) struct AgileIssueListResponse {
     #[serde(default)]
@@ -2094,10 +2179,13 @@ pub(crate) struct AgileSprintEntry {
     pub(crate) goal: Option<String>,
 }
 
-/// One page of `GET /rest/software/1.0/board/{boardId}/backlog`, which pages
-/// by token rather than by offset.
+/// One page of a Jira Software API issue listing
+/// (`GET /rest/software/1.0/board/{boardId}/{issue,backlog}` or
+/// `GET /rest/software/1.0/sprint/{sprintId}/issue`), which pages by token
+/// rather than by offset and reports no `total`. `names` is present only
+/// when the request asked for `expand=names`.
 #[derive(Deserialize)]
-pub(crate) struct SoftwareBacklogPage {
+pub(crate) struct SoftwareIssuePage {
     #[serde(default)]
     pub(crate) issues: Vec<JiraIssueEnvelope>,
     #[serde(default)]
@@ -2215,6 +2303,34 @@ pub(crate) struct JiraProjectVersionEntry {
     pub(crate) release_date: Option<String>,
     #[serde(rename = "startDate", default)]
     pub(crate) start_date: Option<String>,
+    #[serde(rename = "projectId", default)]
+    pub(crate) project_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) overdue: Option<bool>,
+}
+
+/// `GET /rest/api/3/version/{id}/relatedIssueCounts`.
+#[derive(Deserialize)]
+pub(crate) struct JiraVersionRelatedCountsResponse {
+    #[serde(rename = "issuesFixedCount", default)]
+    pub(crate) fixed: u64,
+    #[serde(rename = "issuesAffectedCount", default)]
+    pub(crate) affected: u64,
+    #[serde(rename = "issueCountWithCustomFieldsShowingVersion", default)]
+    pub(crate) in_custom_fields: u64,
+    #[serde(rename = "customFieldUsage", default)]
+    pub(crate) custom_field_usage: Vec<JiraVersionCustomFieldUsageEntry>,
+}
+
+/// One entry of `customFieldUsage` in a version's related issue counts.
+#[derive(Deserialize)]
+pub(crate) struct JiraVersionCustomFieldUsageEntry {
+    #[serde(rename = "customFieldId", default)]
+    pub(crate) custom_field_id: u64,
+    #[serde(rename = "fieldName", default)]
+    pub(crate) field_name: String,
+    #[serde(rename = "issueCountWithVersionInCustomField", default)]
+    pub(crate) issues: u64,
 }
 
 #[derive(Deserialize)]

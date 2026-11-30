@@ -275,7 +275,10 @@ project's status names. The table shows key, status, assignee and summary. When
 the limit cuts the results short, `total` in YAML or JSON output is Jira's
 approximate count of every match, and the table says how many it shows of how
 many; otherwise `total` is the number of issues returned. For
-`jira board issues` and `jira sprint issues`, `total` is the count Jira reports.
+`jira board issues` and `jira sprint issues` with a Server or Data Center
+personal access token, `total` is the count Jira reports; on Jira Cloud their
+API reports no count, so `total` is the number returned and `has_more` (and the
+table's closing line) says when the limit cut the listing.
 For `jira board list`, `jira sprint list` and `jira project list` it is the
 count Jira reports when the limit cuts the list (the number returned if Jira
 reports none), and otherwise the number returned, which is then every match.
@@ -672,6 +675,12 @@ jiraiya jira sprint update --sprint-id 10 --state active
 jiraiya jira sprint delete --sprint-id 10
 ```
 
+On Jira Cloud, `board issues` and `sprint issues` read the Jira Software API
+(`/rest/software/1.0`), as the agile 1.0 listings are deprecated there; with a
+Server or Data Center personal access token they read the agile 1.0 listings,
+as only those exist there. The Cloud listings come from Jira's search index, so
+a change made a moment ago can take a few seconds to show.
+
 `sprint add` moves the issues into the sprint, out of any other active or
 future sprint. Like the backlog commands below, it sends at most 50 issues per
 request, lists each issue Jira did not add (exiting with status 1) and prints
@@ -769,15 +778,39 @@ jiraiya jira component update 10000 --name "Backend services"
 jiraiya jira component delete 10000 --move-issues-to 10001
 
 jiraiya jira version list --project PROJ --unreleased      # also --released, --archived, --unarchived
+jiraiya jira version show 10000                            # with its issue counts
 jiraiya jira version create --project PROJ --name 1.0.0 --release-date 2027-02-01
+jiraiya jira version edit 10000 --start-date 2027-01-04 --description "First release"
 jiraiya jira version release 10000 --release-date 2027-02-01
+jiraiya jira version release 10000 --require-resolved      # refuse while issues are unresolved
+jiraiya jira version unrelease 10000
 jiraiya jira version archive 10000
+jiraiya jira version unarchive 10000
 jiraiya jira version rename 10000 1.0.1 --description "Patch release"
 jiraiya jira version delete 10000 --move-fix-issues-to 10001
+jiraiya jira version delete 10000 --move-custom-field customfield_10010=10001
 ```
 
 `version create` also takes `--description`, `--start-date`, `--released` and
-`--archived`; `version delete` also takes `--move-affected-issues-to`.
+`--archived`. `version edit` takes any of `--name`, `--description`,
+`--start-date` and `--release-date`, and leaves the others as they are.
+
+`version show` lists how many issues have the version in Fix versions
+(`fixed`), in Affects versions (`affected`) and in version-picker custom fields
+(`in_custom_fields`, then one line per field), and how many of the version's
+issues are unresolved. `version release` counts the unresolved issues first:
+when some remain it releases the version and warns on stderr with the count,
+and with `--require-resolved` it refuses and changes nothing. If the count
+cannot be read, `release` warns and goes ahead, and `--require-resolved`
+refuses.
+
+`version delete` clears the version from the issues that hold it, unless you
+name a version to move them to: `--move-fix-issues-to`,
+`--move-affected-issues-to`, and `--move-custom-field FIELD=VERSION` (repeat it
+per field) for version-picker custom fields. On Jira Cloud it uses Jira's
+delete-and-replace endpoint. With a Server or Data Center personal access token
+it uses the older delete, which cannot move custom fields, so
+`--move-custom-field` is refused there.
 
 ### Watchers and worklogs
 
