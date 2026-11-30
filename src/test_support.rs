@@ -216,6 +216,40 @@ pub(crate) mod failing_io {
         }
     }
 
+    /// Writer that accepts its first `remaining` writes, then fails every
+    /// later one like [`FailingWriter`].
+    pub(crate) struct FailingAfter {
+        pub(crate) remaining: usize,
+    }
+
+    impl std::io::Write for FailingAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return FailingWriter.write(buf);
+            }
+            self.remaining -= 1;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `render` against a writer that fails at its first write, then
+    /// its second, and so on until `render` completes, asserting that every
+    /// failure reaches the caller instead of being swallowed.
+    pub(crate) fn assert_every_write_failure_propagates(
+        mut render: impl FnMut(&mut FailingAfter) -> anyhow::Result<()>,
+    ) {
+        let mut remaining = 0;
+        while let Err(e) = render(&mut FailingAfter { remaining }) {
+            let message = format!("{e:#}");
+            assert!(message.contains("simulated write failure"), "{message}");
+            remaining += 1;
+        }
+        assert!(remaining > 0, "rendering wrote nothing");
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -229,6 +263,15 @@ pub(crate) mod failing_io {
             let mut w = FailingWriter;
             let err = w.flush().unwrap_err();
             assert!(err.to_string().contains("simulated flush failure"));
+        }
+
+        #[test]
+        fn failing_after_fails_once_its_writes_run_out() {
+            let mut w = FailingAfter { remaining: 1 };
+            assert_eq!(w.write(b"ok").unwrap(), 2);
+            w.flush().unwrap();
+            let err = w.write(b"no").unwrap_err();
+            assert!(err.to_string().contains("simulated write failure"));
         }
     }
 }
