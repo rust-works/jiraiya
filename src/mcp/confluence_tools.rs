@@ -314,7 +314,8 @@ pub struct ConfluenceRestoreParams {
     #[serde(default)]
     pub detach_comments: bool,
     /// return the would-be request (method, path, body) without restoring
-    /// anything. Defaults to `false`.
+    /// anything, after the checks the restore makes, inline comments
+    /// included. Defaults to `false`.
     #[serde(default)]
     pub dry_run: bool,
 }
