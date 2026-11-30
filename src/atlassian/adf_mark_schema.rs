@@ -2,10 +2,12 @@
 //!
 //! Validates the `marks` array on each ADF node against:
 //!
-//! 1. **Allow-list by context.** Marks on an *inline* node (text, hardBreak,
-//!    mention, …) are checked against the *parent* container's inline-mark
-//!    allow-list — e.g. `code` on text inside `paragraph` is fine, on text
-//!    inside `heading` it is not. Marks on a *block* node (paragraph,
+//! 1. **Allow-list by node.** Marks on a `text` node are checked against
+//!    the *parent* container's text-mark allow-list — e.g. any text mark is
+//!    fine on text inside `paragraph` or `heading`, none on text inside
+//!    `codeBlock`. Marks on every other inline node (mention,
+//!    inlineExtension, hardBreak, …) are checked against that node type's
+//!    own list, whatever its parent. Marks on a *block* node (paragraph,
 //!    heading, tableCell, …) are checked against that node type's
 //!    block-mark allow-list.
 //!
@@ -61,26 +63,8 @@ const STD_INLINE_MARKS: &[&str] = &[
     "underline",
 ];
 
-/// Heading inline marks — same as STD_INLINE_MARKS minus `code` (upstream
-/// `heading` content model excludes code marks since the heading text is
-/// styled by the heading itself).
-const HEADING_INLINE_MARKS: &[&str] = &[
-    "annotation",
-    "backgroundColor",
-    "em",
-    "link",
-    "strike",
-    "strong",
-    "subsup",
-    "textColor",
-    "underline",
-];
-
 /// `codeBlock` text accepts no marks — code blocks are literal text.
 const CODE_BLOCK_INLINE_MARKS: &[&str] = &[];
-
-/// The marks of `mediaInline_node` that text may not have.
-const MEDIA_INLINE_MARKS: &[&str] = &["border", "dataConsumer"];
 
 /// Block-level marks per block node type.
 const PARAGRAPH_BLOCK_MARKS: &[&str] = &["alignment", "fontSize", "indentation"];
@@ -142,7 +126,10 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("caption", STD_INLINE_MARKS),
     ("codeBlock", CODE_BLOCK_INLINE_MARKS),
     ("decisionItem", STD_INLINE_MARKS),
-    ("heading", HEADING_INLINE_MARKS),
+    // `heading_node.content` is `inline_node`, the same as a paragraph's, so
+    // heading text takes `code` too. Confluence and Jira both store it
+    // (issue #119).
+    ("heading", STD_INLINE_MARKS),
     ("paragraph", STD_INLINE_MARKS),
     ("taskItem", STD_INLINE_MARKS),
 ];
@@ -160,21 +147,42 @@ static INLINE_MARKS: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
 static BLOCK_MARKS: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
     LazyLock::new(|| BLOCK_MARKS_ENTRIES.iter().copied().collect());
 
-/// Inline node types whose marks are validated against the *parent*'s
-/// inline-mark allow-list (rather than the node's own block-mark
-/// allow-list). Sorted alphabetically.
-const INLINE_NODE_TYPES: &[&str] = &[
-    "date",
-    "emoji",
-    "hardBreak",
-    "inlineCard",
-    "inlineExtension",
-    "mediaInline",
-    "mention",
-    "placeholder",
-    "status",
-    "text",
+/// Marks on an inline node that `full.json` gives no marks: an inline
+/// comment, which Confluence accepts on any inline node.
+const ANNOTATION_ONLY: &[&str] = &["annotation"];
+
+/// The marks of `inlineExtension_with_marks_node`, and an inline comment.
+const INLINE_EXTENSION_MARKS: &[&str] = &["annotation", "dataConsumer", "fragment"];
+
+/// The marks of `mediaInline_node`.
+const MEDIA_INLINE_MARKS: &[&str] = &["annotation", "border", "dataConsumer", "link"];
+
+/// The marks each inline node other than `text` may carry, whatever its
+/// parent. Sorted alphabetically.
+///
+/// Transcribed from the node definitions in `full.json`, where
+/// `inlineExtension` and `mediaInline` list their own marks and the other
+/// nodes list none, with one addition: every one of them takes an inline
+/// comment's `annotation`. Confluence accepts it on any inline node and
+/// stores it on a `date`, `emoji`, `inlineCard`, `mention` or `status`, and
+/// a comment that spans a line break is read with the mark on the
+/// `hardBreak`, so a page holding one must validate (Jira refuses the mark
+/// on all of them). Both products refuse or drop every other mark on these
+/// nodes (issue #141).
+const INLINE_NODE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
+    ("date", ANNOTATION_ONLY),
+    ("emoji", ANNOTATION_ONLY),
+    ("hardBreak", ANNOTATION_ONLY),
+    ("inlineCard", ANNOTATION_ONLY),
+    ("inlineExtension", INLINE_EXTENSION_MARKS),
+    ("mediaInline", MEDIA_INLINE_MARKS),
+    ("mention", ANNOTATION_ONLY),
+    ("placeholder", ANNOTATION_ONLY),
+    ("status", ANNOTATION_ONLY),
 ];
+
+static INLINE_NODE_MARKS: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
+    LazyLock::new(|| INLINE_NODE_MARKS_ENTRIES.iter().copied().collect());
 
 /// Returns the allowed inline marks under an inline-content container, or
 /// `None` if the container is not registered (permissive on unknown
@@ -191,12 +199,22 @@ pub fn allowed_block_marks(node_type: &str) -> Option<&'static [&'static str]> {
     BLOCK_MARKS.get(node_type).copied()
 }
 
-/// True when `node_type` is an inline node (whose marks should be checked
-/// against the parent's inline-mark allow-list, not its own block-mark
-/// allow-list).
+/// Returns the marks an inline node other than `text` may carry, or `None`
+/// for `text` (whose marks depend on its parent: see
+/// [`allowed_inline_marks`]) and for any type that is not an inline node.
+#[must_use]
+pub fn allowed_inline_node_marks(node_type: &str) -> Option<&'static [&'static str]> {
+    INLINE_NODE_MARKS.get(node_type).copied()
+}
+
+/// True when `node_type` is an inline node, whose marks are inline marks.
+///
+/// That is `text`, whose marks are checked against the parent's inline-mark
+/// allow-list, or a node with its own list in [`allowed_inline_node_marks`].
+/// Other nodes' marks are block marks.
 #[must_use]
 pub fn is_inline_node(node_type: &str) -> bool {
-    INLINE_NODE_TYPES.contains(&node_type)
+    node_type == "text" || INLINE_NODE_MARKS.contains_key(node_type)
 }
 
 /// True for the round-trip preservation wrapper. Accepted under any
@@ -370,8 +388,9 @@ pub fn mark_attr_schema(mark_type: &str) -> Option<&'static AttrSchema> {
 /// Mark validation is structured as:
 ///
 /// 1. Determine the active allow-list:
-///     - inline node → inline-marks for `parent_type`
-///     - block node  → block-marks for `node.node_type`
+///     - text node         → inline-marks for `parent_type`
+///     - other inline node → its own marks, whatever the parent
+///     - block node        → block-marks for `node.node_type`
 ///       Unknown contexts produce no allow-list and skip the check.
 ///
 /// 2. For each mark on the node:
@@ -395,10 +414,16 @@ pub fn validate_marks(
     }
 
     let node_type = node.node_type.as_str();
-    let allowed = if is_inline_node(node_type) {
-        allowed_inline_marks(parent_type)
+    let is_text = node_type == "text";
+    let inline = is_inline_node(node_type);
+    // The context that rejects a mark: the parent for text, otherwise the
+    // node itself.
+    let (allowed, context) = if is_text {
+        (allowed_inline_marks(parent_type), parent_type)
+    } else if inline {
+        (allowed_inline_node_marks(node_type), node_type)
     } else {
-        allowed_block_marks(node_type)
+        (allowed_block_marks(node_type), node_type)
     };
 
     for (mark_idx, mark) in marks.iter().enumerate() {
@@ -408,23 +433,12 @@ pub fn validate_marks(
             continue;
         }
 
-        // The marks `mediaInline` takes besides those of the text around it.
-        let own_mark = node_type == "mediaInline" && MEDIA_INLINE_MARKS.contains(&mark_type);
-
         if let Some(allowed) = allowed {
-            if !allowed.contains(&mark_type) && !own_mark {
+            if !allowed.contains(&mark_type) {
                 out.push(AdfSchemaViolation::DisallowedMark {
                     mark_type: mark_type.to_string(),
-                    parent_type: if is_inline_node(node_type) {
-                        parent_type.to_string()
-                    } else {
-                        node_type.to_string()
-                    },
-                    inline_index: if is_inline_node(node_type) {
-                        Some(*path.last().unwrap_or(&0))
-                    } else {
-                        None
-                    },
+                    parent_type: context.to_string(),
+                    inline_index: inline.then(|| *path.last().unwrap_or(&0)),
                     path: path.to_vec(),
                 });
                 // Don't validate attrs for a mark that isn't even allowed
@@ -446,10 +460,10 @@ pub fn validate_marks(
         }
     }
 
-    // Cross-mark combination check (issue #1047). Only inline text marks are
-    // partitioned into mutually-exclusive groups; block marks have no such
-    // constraint, so restrict the check to inline nodes.
-    if is_inline_node(node_type) {
+    // Cross-mark combination check (issue #1047). Only text marks are
+    // partitioned into mutually-exclusive groups; the other inline nodes'
+    // own lists and block marks have no such constraint.
+    if is_text {
         check_inline_mark_combination(parent_type, marks, path, out);
     }
 }
@@ -636,21 +650,32 @@ mod tests {
     }
 
     #[test]
-    fn heading_rejects_code_mark_on_text() {
-        let node = text_with_marks("hi", vec![mark("code", None)]);
-        let v = run_inline("heading", node);
-        assert_eq!(v.len(), 1, "got: {v:?}");
-        match &v[0] {
-            AdfSchemaViolation::DisallowedMark {
-                mark_type,
-                parent_type,
-                ..
-            } => {
-                assert_eq!(mark_type, "code");
-                assert_eq!(parent_type, "heading");
-            }
-            other => panic!("expected DisallowedMark, got {other:?}"),
+    fn heading_allows_code_mark_on_text() {
+        // `heading_node.content` is `inline_node`, as a paragraph's is, and
+        // Confluence and Jira both store `code` on heading text (issue #119).
+        for marks in [
+            vec![mark("code", None)],
+            vec![
+                mark("code", None),
+                mark("link", Some(serde_json::json!({"href": "https://x.com"}))),
+            ],
+        ] {
+            let node = text_with_marks("hi", marks);
+            assert_eq!(run_inline("heading", node), vec![]);
         }
+    }
+
+    #[test]
+    fn heading_text_keeps_the_mark_groups() {
+        // `code` with a styling mark is still the forbidden combination.
+        let node = text_with_marks("hi", vec![mark("code", None), mark("strong", None)]);
+        let v = run_inline("heading", node);
+        assert!(
+            matches!(v.as_slice(), [AdfSchemaViolation::ForbiddenMarkCombination {
+                mark_type, conflicts_with, parent_type, ..
+            }] if mark_type == "code" && conflicts_with == "strong" && parent_type == "heading"),
+            "got: {v:?}"
+        );
     }
 
     #[test]
@@ -710,22 +735,130 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn media_inline_takes_its_own_marks() {
-        let media = |mark_type: &str| {
-            let mut node = AdfNode::media_inline(serde_json::json!({"id": "i", "collection": "c"}));
-            node.marks = Some(vec![mark(
-                mark_type,
-                Some(serde_json::json!({"color": "#ff0000", "size": 1, "sources": ["s"]})),
-            )]);
-            node
+    /// Attributes that satisfy `mark_type`'s schema.
+    fn valid_mark(mark_type: &str) -> AdfMark {
+        let attrs = match mark_type {
+            "annotation" => {
+                Some(serde_json::json!({"id": "c-1", "annotationType": "inlineComment"}))
+            }
+            "border" => Some(serde_json::json!({"color": "#ff0000", "size": 1})),
+            "dataConsumer" => Some(serde_json::json!({"sources": ["s"]})),
+            "fragment" => Some(serde_json::json!({"localId": "f1", "name": "frag"})),
+            "link" => Some(serde_json::json!({"href": "https://x.com"})),
+            _ => None,
         };
-        for mark_type in MEDIA_INLINE_MARKS {
-            assert!(run_inline("paragraph", media(mark_type)).is_empty());
+        mark(mark_type, attrs)
+    }
+
+    /// An inline node of `node_type` carrying `marks`.
+    fn inline_node(node_type: &str, marks: Vec<AdfMark>) -> AdfNode {
+        let mut node = AdfNode::text("x");
+        node.node_type = node_type.to_string();
+        node.text = None;
+        node.marks = Some(marks);
+        node
+    }
+
+    #[test]
+    fn inline_nodes_take_their_own_marks_under_any_parent() {
+        // Issue #141: each inline node's marks are its own, not those of the
+        // text around it.
+        for (node_type, allowed) in INLINE_NODE_MARKS_ENTRIES {
+            for mark_type in *allowed {
+                for parent in ["paragraph", "heading", "taskItem", "madeUpParent"] {
+                    let node = inline_node(node_type, vec![valid_mark(mark_type)]);
+                    assert_eq!(
+                        run_inline(parent, node),
+                        vec![],
+                        "{mark_type} on {node_type} under {parent}"
+                    );
+                }
+            }
         }
-        let mut text = AdfNode::text("x");
-        text.marks = media("border").marks;
-        assert!(!run_inline("paragraph", text).is_empty());
+    }
+
+    #[test]
+    fn inline_extension_takes_fragment_and_data_consumer_together() {
+        let node = inline_node(
+            "inlineExtension",
+            vec![valid_mark("fragment"), valid_mark("dataConsumer")],
+        );
+        assert_eq!(run_inline("paragraph", node), vec![]);
+    }
+
+    #[test]
+    fn inline_node_rejects_text_marks_naming_the_node() {
+        // The node, not its parent, is what rejects the mark.
+        for (node_type, mark_type) in [
+            ("inlineExtension", "strong"),
+            ("inlineExtension", "link"),
+            ("mention", "strong"),
+            ("mention", "link"),
+            ("mention", "fragment"),
+            ("emoji", "em"),
+            ("date", "code"),
+            ("status", "strike"),
+            ("inlineCard", "link"),
+            ("hardBreak", "strong"),
+            ("hardBreak", "link"),
+            ("placeholder", "em"),
+            ("mediaInline", "strong"),
+        ] {
+            let node = inline_node(node_type, vec![valid_mark(mark_type)]);
+            let v = run_inline("paragraph", node);
+            assert!(
+                matches!(v.as_slice(), [AdfSchemaViolation::DisallowedMark {
+                    mark_type: m, parent_type, inline_index: Some(0), ..
+                }] if m == mark_type && parent_type == node_type),
+                "{mark_type} on {node_type}: {v:?}"
+            );
+            assert_eq!(
+                v[0].to_string(),
+                format!("ADF schema violation at /0: '{mark_type}' mark is not permitted on '{node_type}'")
+            );
+        }
+    }
+
+    #[test]
+    fn inline_node_marks_skip_the_text_mark_groups() {
+        // `annotation` and `link` are in both groups and `border` in neither,
+        // but the combination check is for text only.
+        let node = inline_node(
+            "mediaInline",
+            vec![
+                valid_mark("border"),
+                valid_mark("link"),
+                valid_mark("annotation"),
+                valid_mark("dataConsumer"),
+            ],
+        );
+        assert_eq!(run_inline("paragraph", node), vec![]);
+    }
+
+    #[test]
+    fn text_does_not_take_inline_node_marks() {
+        for mark_type in ["border", "dataConsumer", "fragment"] {
+            let node = text_with_marks("x", vec![valid_mark(mark_type)]);
+            assert!(
+                matches!(run_inline("paragraph", node).as_slice(),
+                    [AdfSchemaViolation::DisallowedMark { parent_type, .. }] if parent_type == "paragraph"),
+                "{mark_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_node_lookups() {
+        assert_eq!(allowed_inline_node_marks("text"), None);
+        assert_eq!(allowed_inline_node_marks("paragraph"), None);
+        assert_eq!(
+            allowed_inline_node_marks("inlineExtension"),
+            Some(INLINE_EXTENSION_MARKS)
+        );
+        assert!(is_inline_node("text"));
+        assert!(is_inline_node("hardBreak"));
+        assert!(!is_inline_node("paragraph"));
+        assert!(!is_inline_node("madeUpInline"));
     }
 
     #[test]
@@ -1073,17 +1206,17 @@ mod tests {
     }
 
     #[test]
-    fn heading_bold_code_flags_both_disallowed_and_combination() {
-        // In a heading, `code` is disallowed outright (DisallowedMark) AND the
-        // bold+code pairing is a forbidden combination — so the violation list
-        // mixes variants. `combos` must surface only the combination, ignoring
-        // the DisallowedMark.
+    fn code_block_bold_code_flags_both_disallowed_and_combination() {
+        // In a codeBlock, both marks are disallowed outright (DisallowedMark)
+        // AND the bold+code pairing is a forbidden combination — so the
+        // violation list mixes variants. `combos` must surface only the
+        // combination, ignoring the DisallowedMarks.
         let node = text_with_marks("hi", vec![mark("strong", None), mark("code", None)]);
-        let v = run_inline("heading", node);
+        let v = run_inline("codeBlock", node);
         assert!(
             v.iter()
                 .any(|x| matches!(x, AdfSchemaViolation::DisallowedMark { .. })),
-            "expected a DisallowedMark for code-on-heading too, got: {v:?}"
+            "expected DisallowedMarks too, got: {v:?}"
         );
         assert_eq!(combos(&v), vec![("strong", "code")], "got: {v:?}");
     }

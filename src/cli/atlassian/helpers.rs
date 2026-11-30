@@ -1121,15 +1121,14 @@ mod tests {
 
     #[test]
     fn print_dry_run_fails_on_disallowed_mark() {
-        // Per #733: code mark on heading text is not permitted.
+        // A mention takes no `strong` mark (issue #141).
         let adf_json = r#"{
             "version": 1,
             "type": "doc",
             "content": [{
-                "type": "heading",
-                "attrs": { "level": 2 },
+                "type": "paragraph",
                 "content": [
-                    { "type": "text", "text": "hi", "marks": [{"type": "code"}] }
+                    { "type": "mention", "attrs": { "id": "abc" }, "marks": [{"type": "strong"}] }
                 ]
             }]
         }"#;

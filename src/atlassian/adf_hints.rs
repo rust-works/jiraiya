@@ -154,8 +154,19 @@ fn invalid_attr_hint(
 
 fn disallowed_mark_hint(mark_type: &str, parent_type: &str) -> Option<&'static str> {
     match (mark_type, parent_type) {
-        ("code", "heading") => {
-            Some("headings cannot carry the `code` mark — use a paragraph if you need code styling")
+        // Marks on an inline node other than text: the node's own list.
+        (
+            _,
+            "date" | "emoji" | "hardBreak" | "inlineCard" | "mention" | "placeholder" | "status",
+        ) => Some(
+            "this inline node takes only an `annotation` mark (an inline comment); \
+             move the formatting or link to the text around it",
+        ),
+        (_, "inlineExtension") => {
+            Some("an inline macro takes only `annotation`, `dataConsumer` and `fragment` marks")
+        }
+        (_, "mediaInline") => {
+            Some("mediaInline takes only `annotation`, `border`, `dataConsumer` and `link` marks")
         }
         (_, "codeBlock") => Some("codeBlock text is literal and accepts no marks; remove the mark"),
         ("border" | "backgroundColor", _)
@@ -521,10 +532,31 @@ mod tests {
     }
 
     #[test]
-    fn disallowed_mark_hint_code_on_heading() {
-        assert!(hint_for(&dm("code", "heading"))
-            .unwrap()
-            .contains("headings cannot carry"));
+    fn disallowed_mark_hint_code_on_heading_is_gone() {
+        // Heading text takes `code` (issue #119); no hint claims otherwise.
+        assert!(hint_for(&dm("code", "heading")).is_none());
+    }
+
+    #[test]
+    fn disallowed_mark_hint_names_each_inline_node_family() {
+        for (mark, node, needle) in [
+            ("strong", "mention", "only an `annotation` mark"),
+            ("backgroundColor", "status", "only an `annotation` mark"),
+            ("link", "inlineCard", "only an `annotation` mark"),
+            ("em", "date", "only an `annotation` mark"),
+            ("strong", "emoji", "only an `annotation` mark"),
+            ("strong", "hardBreak", "only an `annotation` mark"),
+            ("em", "placeholder", "only an `annotation` mark"),
+            ("strong", "inlineExtension", "`dataConsumer` and `fragment`"),
+            (
+                "strong",
+                "mediaInline",
+                "`border`, `dataConsumer` and `link`",
+            ),
+        ] {
+            let hint = hint_for(&dm(mark, node)).unwrap();
+            assert!(hint.contains(needle), "{mark} on {node}: {hint}");
+        }
     }
 
     #[test]
