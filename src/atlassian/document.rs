@@ -1001,7 +1001,10 @@ pub(crate) fn is_adf_document(value: &serde_json::Value) -> bool {
 ///
 /// - Option/select objects (`{self, value, id}`) collapse to their
 ///   `value` string.
-/// - User-picker objects collapse to their `displayName`.
+/// - User objects with an `accountId` (a user picker) become
+///   `{name, account_id}`: the display name, when Jira gives one, and the
+///   account ID. A user object without an account ID (a Server or Data Center
+///   user) collapses to its `displayName`.
 /// - Issue objects (a parent or another issue-link value) collapse to their
 ///   `key`, the form a write takes.
 /// - Arrays recurse per element, dropping null/unknown entries.
@@ -1029,6 +1032,13 @@ pub(crate) fn extract_custom_field_scalar(
         J::Object(map) => {
             if let Some(v) = map.get("value").and_then(|v| v.as_str()) {
                 Some(serde_norway::Value::String(v.to_string()))
+            } else if let Some((account_id, name)) = user_account(value) {
+                let mut user = serde_norway::Mapping::new();
+                if let Some(name) = name {
+                    user.insert("name".into(), name.into());
+                }
+                user.insert("account_id".into(), account_id.into());
+                Some(serde_norway::Value::Mapping(user))
             } else if let Some(name) = map.get("displayName").and_then(|v| v.as_str()) {
                 Some(serde_norway::Value::String(name.to_string()))
             } else if let Some(key) = issue_reference_key(map) {
@@ -1038,6 +1048,16 @@ pub(crate) fn extract_custom_field_scalar(
             }
         }
     }
+}
+
+/// The account ID and display name of a user as Jira gives one in a field
+/// value: an object with a non-empty `accountId`. `None` for anything else,
+/// including a user that has no account ID.
+pub(crate) fn user_account(value: &serde_json::Value) -> Option<(&str, Option<&str>)> {
+    let map = value.as_object()?;
+    let account_id = map.get("accountId")?.as_str().filter(|id| !id.is_empty())?;
+    let name = map.get("displayName").and_then(serde_json::Value::as_str);
+    Some((account_id, name))
 }
 
 /// The key of an object that is an issue: one with an issue key and either the
@@ -1649,6 +1669,50 @@ mod tests {
     }
 
     #[test]
+    fn issue_to_jfm_gives_user_valued_custom_fields_with_their_account_ids() {
+        // Issue #361.
+        let mut issue = sample_issue();
+        issue.custom_fields.push(JiraCustomField {
+            id: "customfield_10100".to_string(),
+            name: "Reviewer".to_string(),
+            value: serde_json::json!({
+                "accountId": "123456:00000000-0000-0000-0000-00000000000c",
+                "displayName": "Carol"
+            }),
+        });
+        issue.custom_fields.push(JiraCustomField {
+            id: "customfield_10101".to_string(),
+            name: "Approvers".to_string(),
+            value: serde_json::json!([{
+                "accountId": "123456:00000000-0000-0000-0000-00000000000d",
+                "displayName": "Dan"
+            }]),
+        });
+        let rendered = issue_to_jfm_document(&issue, "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(
+            rendered.contains(
+                "custom_fields:\n  Approvers:\n  - name: Dan\n    \
+                 account_id: 123456:00000000-0000-0000-0000-00000000000d\n  \
+                 Reviewer:\n    name: Carol\n    \
+                 account_id: 123456:00000000-0000-0000-0000-00000000000c\n"
+            ),
+            "{rendered}"
+        );
+        let parsed = JfmDocument::parse(&rendered).unwrap();
+        let fm = serde_json::to_value(&parsed.frontmatter).unwrap();
+        assert_eq!(
+            fm["custom_fields"]["Reviewer"],
+            serde_json::json!({
+                "name": "Carol",
+                "account_id": "123456:00000000-0000-0000-0000-00000000000c"
+            })
+        );
+    }
+
+    #[test]
     fn issue_to_jfm_without_description() {
         let mut issue = sample_issue();
         issue.description_adf = None;
@@ -1853,16 +1917,69 @@ mod tests {
         );
     }
 
+    /// The YAML a frontmatter value renders as.
+    fn yaml_of(value: &serde_norway::Value) -> String {
+        serde_norway::to_string(value).unwrap()
+    }
+
     #[test]
-    fn extract_scalar_collapses_user_object_to_display_name() {
+    fn extract_scalar_gives_a_user_with_their_account_id() {
+        // Issue #361: a user picker reads as the name and the account ID.
         let value = serde_json::json!({
-            "accountId": "abc123",
+            "accountId": "123456:00000000-0000-0000-0000-00000000000a",
             "displayName": "Alice",
-            "emailAddress": "alice@example.com"
+            "emailAddress": "alice@example.com",
+            "active": true
         });
         assert_eq!(
-            extract_custom_field_scalar(&value),
-            Some(serde_norway::Value::String("Alice".to_string()))
+            yaml_of(&extract_custom_field_scalar(&value).unwrap()),
+            "name: Alice\naccount_id: 123456:00000000-0000-0000-0000-00000000000a\n"
+        );
+        // Without a display name, the account ID alone.
+        let unnamed =
+            serde_json::json!({"accountId": "123456:00000000-0000-0000-0000-00000000000b"});
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&unnamed).unwrap()),
+            "account_id: 123456:00000000-0000-0000-0000-00000000000b\n"
+        );
+        // An all-digit account ID stays text.
+        let digits =
+            serde_json::json!({"accountId": "123456789012345678901234", "displayName": "Bob"});
+        let extracted = extract_custom_field_scalar(&digits).unwrap();
+        assert_eq!(
+            extracted
+                .get("account_id")
+                .and_then(serde_norway::Value::as_str),
+            Some("123456789012345678901234")
+        );
+    }
+
+    #[test]
+    fn extract_scalar_collapses_a_user_without_an_account_id_to_display_name() {
+        // A Server or Data Center user has no account ID to carry; an empty
+        // one is no account ID either.
+        for value in [
+            serde_json::json!({"name": "alice", "key": "JIRAUSER10000", "displayName": "Alice"}),
+            serde_json::json!({"accountId": "", "displayName": "Alice"}),
+        ] {
+            assert_eq!(
+                extract_custom_field_scalar(&value),
+                Some(serde_norway::Value::String("Alice".to_string())),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_scalar_gives_each_user_of_a_multi_user_picker() {
+        let value = serde_json::json!([
+            {"accountId": "123456:00000000-0000-0000-0000-00000000000a", "displayName": "Alice"},
+            {"accountId": "123456:00000000-0000-0000-0000-00000000000b", "displayName": "Bob"}
+        ]);
+        assert_eq!(
+            yaml_of(&extract_custom_field_scalar(&value).unwrap()),
+            "- name: Alice\n  account_id: 123456:00000000-0000-0000-0000-00000000000a\n\
+             - name: Bob\n  account_id: 123456:00000000-0000-0000-0000-00000000000b\n"
         );
     }
 

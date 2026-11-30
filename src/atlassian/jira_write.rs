@@ -23,8 +23,8 @@ use crate::atlassian::custom_fields::{
     accepts_document_value, on_edit_screen, resolve_custom_fields,
 };
 use crate::atlassian::document::{
-    extract_custom_field_scalar, is_adf_document, split_frontmatter, CustomFieldSection,
-    JfmDocument, JfmFrontmatter, JiraFrontmatter,
+    extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
+    CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter,
 };
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{
@@ -1107,10 +1107,65 @@ fn same_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> bool {
                 .is_some_and(|current| current.trim_matches('\n') == markdown.trim_matches('\n'));
         }
     }
+    if let Some(same) = same_user_value(wanted, raw) {
+        return same;
+    }
     let wanted = as_read(wanted);
     match extract_custom_field_scalar(raw) {
         Some(current) => yaml_equal(&wanted, &current),
         None => wanted.is_null() || wanted.as_sequence().is_some_and(Vec::is_empty),
+    }
+}
+
+/// Whether a document value names the users a user-valued field holds, or
+/// `None` when `raw` is not a user with an account ID, or a list of them
+/// (issue #361).
+///
+/// A user written with an `account_id` matches by that ID alone, so a display
+/// name that changed since the read is not a change. A user written by name
+/// only (a plain string, as a read wrote it before account IDs were given, or
+/// a mapping without `account_id`) matches by display name. A list matches
+/// user by user, in order.
+fn same_user_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Option<bool> {
+    if let Some((account_id, name)) = user_account(raw) {
+        return Some(same_user(wanted, account_id, name));
+    }
+    let users = raw
+        .as_array()
+        .filter(|items| !items.is_empty())?
+        .iter()
+        .map(user_account)
+        .collect::<Option<Vec<_>>>()?;
+    let wanted = wanted.as_sequence();
+    Some(wanted.is_some_and(|wanted| {
+        wanted.len() == users.len()
+            && wanted
+                .iter()
+                .zip(users)
+                .all(|(wanted, (account_id, name))| same_user(wanted, account_id, name))
+    }))
+}
+
+/// Whether one document value names the user with `account_id` and display
+/// `name`; see [`same_user_value`].
+fn same_user(wanted: &serde_norway::Value, account_id: &str, name: Option<&str>) -> bool {
+    use serde_norway::Value as Y;
+    let named = |written: Option<&str>| written.is_some() && written == name;
+    match wanted {
+        Y::String(written) => named(Some(written)),
+        Y::Mapping(user) => {
+            // An all-digit ID written without quotes reads as a number.
+            let written_id = match user.get("account_id") {
+                Some(Y::String(id)) => Some(id.trim().to_string()),
+                Some(Y::Number(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            match written_id.filter(|id| !id.is_empty()) {
+                Some(id) => id == account_id,
+                None => named(user.get("name").and_then(Y::as_str)),
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1394,6 +1449,189 @@ mod tests {
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── user-valued custom fields (issue #361) ────────────────
+
+    const CAROL_ID: &str = "123456:00000000-0000-0000-0000-00000000000d";
+    const DAN_ID: &str = "123456:00000000-0000-0000-0000-00000000000e";
+    /// An older, all-digit account ID.
+    const ERIN_ID: &str = "123456789012345678901234";
+
+    fn user(account_id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"accountId": account_id, "displayName": name, "active": true})
+    }
+
+    /// The test issue with a user picker (`Reviewer`), a multi-user picker
+    /// (`Approvers`) and a user picker holding a Server-style user with no
+    /// account ID (`Owner`).
+    fn issue_with_users() -> JiraIssue {
+        let mut issue = issue();
+        issue.custom_fields.extend([
+            custom(
+                "customfield_20",
+                "Reviewer",
+                user(CAROL_ID, "Carol Example"),
+            ),
+            custom(
+                "customfield_21",
+                "Approvers",
+                serde_json::json!([user(DAN_ID, "Dan Example"), user(ERIN_ID, "Erin Example")]),
+            ),
+            custom(
+                "customfield_22",
+                "Owner",
+                serde_json::json!({"name": "frank", "displayName": "Frank Example"}),
+            ),
+        ]);
+        issue
+    }
+
+    async fn plan_against(
+        server: &MockServer,
+        doc: &JiraDocument,
+        current: &JiraIssue,
+    ) -> FieldPlan {
+        plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(doc, server),
+            current,
+            &BTreeMap::new(),
+            &mut None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_read_document_with_user_fields_writes_back_unchanged() {
+        let server = MockServer::start().await;
+        let current = issue_with_users();
+        let rendered = crate::atlassian::document::issue_to_jfm_document(&current, SITE)
+            .unwrap()
+            .render()
+            .unwrap();
+        assert!(
+            rendered.contains(&format!("account_id: {CAROL_ID}")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Owner: Frank Example"), "{rendered}");
+        let doc = JiraDocument::parse(&rendered).unwrap();
+        let plan = plan_against(&server, &doc, &current).await;
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_fields_written_by_name_or_with_a_stale_name_are_unchanged() {
+        let server = MockServer::start().await;
+        let current = issue_with_users();
+        // A display name changed since the read: the ID decides.
+        let renamed = format!(
+            "  Reviewer:\n    name: Carol Old Name\n    account_id: {CAROL_ID}\n  \
+             Approvers:\n  - name: Dan Example\n    account_id: ' {DAN_ID} '\n  \
+             - account_id: '{ERIN_ID}'\n"
+        );
+        for custom_fields in [
+            // As a read wrote them before account IDs were given.
+            "  Reviewer: Carol Example\n  Approvers:\n  - Dan Example\n  - Erin Example\n",
+            renamed.as_str(),
+            // A mapping without an ID, or with an emptied one, goes by name.
+            "  Reviewer:\n    name: Carol Example\n    account_id: ''\n  \
+             Approvers:\n  - name: Dan Example\n  - name: Erin Example\n",
+        ] {
+            let doc = document(
+                &format!("{UNCHANGED}custom_fields:\n{custom_fields}"),
+                "Body\n",
+            );
+            let plan = plan_against(&server, &doc, &current).await;
+            assert!(plan.fields.is_empty(), "{custom_fields}: {:?}", plan.fields);
+            assert!(
+                plan.warnings.is_empty(),
+                "{custom_fields}: {:?}",
+                plan.warnings
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_all_digit_account_id_matches_written_as_a_number() {
+        // A read quotes it; one typed without quotes reads as a number.
+        let raw = user("5570581234", "Erin Example");
+        let wanted: serde_norway::Value = serde_norway::from_str("account_id: 5570581234").unwrap();
+        assert!(wanted["account_id"].is_number());
+        assert!(same_value(&wanted, &raw));
+    }
+
+    #[test]
+    fn user_values_that_name_someone_else_are_changes() {
+        let reviewer = user(CAROL_ID, "Carol Example");
+        let approvers = serde_json::json!([user(DAN_ID, "Dan Example"), user(ERIN_ID, "Erin")]);
+        let yaml = |text: &str| serde_norway::from_str::<serde_norway::Value>(text).unwrap();
+        for (wanted, raw) in [
+            (
+                yaml(&format!("{{name: Carol Example, account_id: '{DAN_ID}'}}")),
+                &reviewer,
+            ),
+            (yaml("Somebody Else"), &reviewer),
+            (yaml("{name: Somebody Else}"), &reviewer),
+            (yaml("{}"), &reviewer),
+            (yaml("~"), &reviewer),
+            (yaml("[Carol Example]"), &reviewer),
+            // Reordered, shortened, or not a list.
+            (
+                yaml(&format!(
+                    "[{{account_id: '{ERIN_ID}'}}, {{account_id: '{DAN_ID}'}}]"
+                )),
+                &approvers,
+            ),
+            (yaml(&format!("[{{account_id: '{DAN_ID}'}}]")), &approvers),
+            (yaml("Dan Example"), &approvers),
+        ] {
+            assert!(!same_value(&wanted, raw), "{wanted:?} vs {raw}");
+        }
+        // An empty list and a list holding other things are not users.
+        assert_eq!(same_user_value(&yaml("[]"), &serde_json::json!([])), None);
+        assert_eq!(
+            same_user_value(&yaml("[a]"), &serde_json::json!([user(DAN_ID, "Dan"), "a"])),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_user_field_is_skipped_with_a_warning() {
+        // Writing a user from a document is not supported: a changed value is
+        // reported, not sent.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {
+                    "customfield_20": {"name": "Reviewer", "schema": {"type": "user"}}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let doc = document(
+            &format!(
+                "{UNCHANGED}custom_fields:\n  Reviewer:\n    name: Dan Example\n    \
+                 account_id: {DAN_ID}\n"
+            ),
+            "Body\n",
+        );
+        let plan = plan_against(&server, &doc, &issue_with_users()).await;
+        assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+        assert_eq!(
+            plan.warnings,
+            [
+                "`Reviewer` cannot be written from a document (field type `user`); the \
+              document's value was skipped"
+            ]
+        );
     }
 
     #[tokio::test]
