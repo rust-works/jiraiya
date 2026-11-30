@@ -1723,6 +1723,9 @@ Commands:
   transitions  Lists the transitions a set of issues can take in bulk (mirrors the `jira_bulk_transition_list` MCP tool)
   edit         Edits fields on many issues at once (mirrors the `jira_bulk_edit` MCP tool)
   fields       Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool)
+  delete       Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP tool)
+  watch        Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool)
+  unwatch      Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool)
   status       Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool)
   create       Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool)
   help         Print this message or the help of the given subcommand(s)
@@ -1746,6 +1749,26 @@ Options:
       --force    Skips the confirmation prompt
       --dry-run  Lists what would be created without creating it. Makes no API calls
   -h, --help     Print help
+
+
+================================================================================
+
+jiraiya jira bulk delete - Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP tool)
+
+Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP tool)
+
+Usage: delete [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --no-notify  Sends no bulk change notification email. Jira sends one by default
+      --wait       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --force      Skips the confirmation prompt
+      --dry-run    Prints the request that would be sent without sending it. It still runs `--jql` and reads what the command resolves names against
+  -h, --help       Print help
 
 
 ================================================================================
@@ -1800,7 +1823,7 @@ Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP 
 Usage: status [OPTIONS] <TASK_ID>
 
 Arguments:
-  <TASK_ID>  The task ID a bulk move, transition or edit printed
+  <TASK_ID>  The task ID a bulk move, transition, edit, delete, watch or unwatch printed
 
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -1843,6 +1866,42 @@ Options:
       --jql <JQL>        Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya jira bulk unwatch - Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool)
+
+Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool)
+
+Usage: unwatch [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --wait       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --dry-run    Prints the request that would be sent without sending it. It still runs `--jql`
+  -h, --help       Print help
+
+
+================================================================================
+
+jiraiya jira bulk watch - Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool)
+
+Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool)
+
+Usage: watch [OPTIONS] [KEY]...
+
+Arguments:
+  [KEY]...  Issue keys (e.g., PROJ-1 PROJ-2). At most 1,000. Omit them to use `--jql`
+
+Options:
+      --jql <JQL>  Acts on the issues this JQL query matches instead of named keys. It must match between 1 and 1,000 issues
+      --wait       Waits for the task to finish and prints its result, exiting non-zero unless it completed on every issue. Without it the command prints the task ID for `jira bulk status`
+      --dry-run    Prints the request that would be sent without sending it. It still runs `--jql`
+  -h, --help       Print help
 
 
 ================================================================================

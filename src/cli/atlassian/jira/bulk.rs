@@ -1,6 +1,6 @@
-//! CLI commands for Jira bulk operations: transitions and field edits applied
-//! to many issues at once, the asynchronous task they run as, and the
-//! sequential bulk create.
+//! CLI commands for Jira bulk operations: transitions, field edits, deletes,
+//! watches and unwatches applied to many issues at once, the asynchronous task
+//! they run as, and the sequential bulk create.
 //!
 //! `jira move` lives in [`super::move_issue`] but shares this module's issue
 //! selection, write flags and submission ([`submit_with_io`]).
@@ -13,10 +13,11 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_bulk::{
-    derive_edit_actions, describe_keys, edit_request_body, ensure_every_issue_grouped, issue_count,
-    parse_bulk_create_input, plan_bulk_transition, resolve_issue_selection, run_bulk_create,
-    transition_request_body, wait_for_bulk_task, BulkEditableField, BulkOperation,
-    BulkTaskProgress, BulkTransitionGroup, WAIT_INTERVAL, WAIT_TIMEOUT,
+    delete_request_body, derive_edit_actions, describe_keys, edit_request_body,
+    ensure_every_issue_grouped, issue_count, parse_bulk_create_input, plan_bulk_transition,
+    resolve_issue_selection, run_bulk_create, transition_request_body, wait_for_bulk_task,
+    watch_request_body, BulkEditableField, BulkOperation, BulkTaskProgress, BulkTransitionGroup,
+    WAIT_INTERVAL, WAIT_TIMEOUT,
 };
 use crate::atlassian::jira_bulk_edit::{parse_field_edits, resolve_field_edits};
 use crate::cli::atlassian::format::{write_scalar_jsonl, JsonlSerialize, OutputFormat};
@@ -43,6 +44,12 @@ pub enum BulkSubcommands {
     Edit(EditCommand),
     /// Lists the fields a set of issues can be bulk edited in (mirrors the `jira_bulk_fields` MCP tool).
     Fields(FieldsCommand),
+    /// Deletes many issues at once, permanently (mirrors the `jira_bulk_delete` MCP tool).
+    Delete(DeleteCommand),
+    /// Watches many issues at once (mirrors the `jira_bulk_watch` MCP tool).
+    Watch(WatchCommand),
+    /// Stops watching many issues at once (mirrors the `jira_bulk_unwatch` MCP tool).
+    Unwatch(UnwatchCommand),
     /// Shows the progress or result of a bulk task (mirrors the `jira_bulk_status` MCP tool).
     Status(StatusCommand),
     /// Creates issues and links from a YAML or JSON file (mirrors the `jira_bulk_create` MCP tool).
@@ -57,6 +64,9 @@ impl BulkCommand {
             BulkSubcommands::Transitions(cmd) => cmd.execute().await,
             BulkSubcommands::Edit(cmd) => cmd.execute().await,
             BulkSubcommands::Fields(cmd) => cmd.execute().await,
+            BulkSubcommands::Delete(cmd) => cmd.execute().await,
+            BulkSubcommands::Watch(cmd) => cmd.execute().await,
+            BulkSubcommands::Unwatch(cmd) => cmd.execute().await,
             BulkSubcommands::Status(cmd) => cmd.execute().await,
             BulkSubcommands::Create(cmd) => cmd.execute().await,
         }
@@ -606,12 +616,190 @@ fn write_fields(fields: &[BulkEditableField], writer: &mut (dyn Write + Send)) -
     Ok(())
 }
 
+// ── delete ─────────────────────────────────────────────────────────────────
+
+/// Deletes many issues at once. The issues cannot be restored.
+///
+/// The prompt says how many issues the keys or `--jql` selected and names
+/// them; `--dry-run` shows them and the request without deleting anything.
+#[derive(Parser)]
+pub struct DeleteCommand {
+    /// The issues to delete.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Notification, wait, confirmation and dry-run flags.
+    #[command(flatten)]
+    pub write: BulkWriteArgs,
+}
+
+impl DeleteCommand {
+    /// Executes the bulk delete.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        let mut reader = io::BufReader::new(io::stdin());
+        self.run_with_io(
+            &client,
+            WaitPolicy::default(),
+            &mut reader,
+            &mut io::stdout(),
+        )
+        .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        wait: WaitPolicy,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let keys = self.selection.resolve(client).await?;
+        let selected = if self.selection.jql.is_some() {
+            format!("the {} the JQL query matches", issue_count(keys.len()))
+        } else {
+            issue_count(keys.len())
+        };
+        let submission = Submission {
+            operation: BulkOperation::Delete,
+            summary: format!("permanently delete {selected} ({})", describe_keys(&keys)),
+            body: delete_request_body(&keys, !self.write.no_notify),
+        };
+        submit_with_io(client, &submission, &self.write, wait, reader, writer).await
+    }
+}
+
+// ── watch and unwatch ──────────────────────────────────────────────────────
+
+/// Flags `jira bulk watch` and `jira bulk unwatch` take. They change only
+/// your own watch and send no notification, so they do not ask first.
+#[derive(Args, Debug, Default)]
+pub struct WatchArgs {
+    /// Waits for the task to finish and prints its result, exiting non-zero
+    /// unless it completed on every issue. Without it the command prints the
+    /// task ID for `jira bulk status`.
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Prints the request that would be sent without sending it. It still
+    /// runs `--jql`.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Adds or removes the caller's watch on the selected issues.
+async fn watch_with_io(
+    operation: BulkOperation,
+    selection: &IssueSelectionArgs,
+    flags: &WatchArgs,
+    client: &AtlassianClient,
+    wait: WaitPolicy,
+    writer: &mut (dyn Write + Send),
+) -> Result<()> {
+    let keys = selection.resolve(client).await?;
+    let submission = Submission {
+        operation,
+        summary: format!(
+            "{} {} ({})",
+            operation.noun(),
+            issue_count(keys.len()),
+            describe_keys(&keys)
+        ),
+        body: watch_request_body(&keys),
+    };
+    // Nothing to confirm: `force` skips the prompt, so the reader is unused.
+    let flags = BulkWriteArgs {
+        no_notify: false,
+        wait: flags.wait,
+        force: true,
+        dry_run: flags.dry_run,
+    };
+    submit_with_io(client, &submission, &flags, wait, &mut io::empty(), writer).await
+}
+
+/// Watches many issues at once: you are added as a watcher of each.
+#[derive(Parser)]
+pub struct WatchCommand {
+    /// The issues to watch.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Wait and dry-run flags.
+    #[command(flatten)]
+    pub flags: WatchArgs,
+}
+
+impl WatchCommand {
+    /// Executes the bulk watch.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        self.run_with_io(&client, WaitPolicy::default(), &mut io::stdout())
+            .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        wait: WaitPolicy,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        watch_with_io(
+            BulkOperation::Watch,
+            &self.selection,
+            &self.flags,
+            client,
+            wait,
+            writer,
+        )
+        .await
+    }
+}
+
+/// Stops watching many issues at once: you are removed as a watcher of each.
+#[derive(Parser)]
+pub struct UnwatchCommand {
+    /// The issues to stop watching.
+    #[command(flatten)]
+    pub selection: IssueSelectionArgs,
+
+    /// Wait and dry-run flags.
+    #[command(flatten)]
+    pub flags: WatchArgs,
+}
+
+impl UnwatchCommand {
+    /// Executes the bulk unwatch.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _) = create_client()?;
+        self.run_with_io(&client, WaitPolicy::default(), &mut io::stdout())
+            .await
+    }
+
+    pub(crate) async fn run_with_io(
+        &self,
+        client: &AtlassianClient,
+        wait: WaitPolicy,
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        watch_with_io(
+            BulkOperation::Unwatch,
+            &self.selection,
+            &self.flags,
+            client,
+            wait,
+            writer,
+        )
+        .await
+    }
+}
+
 // ── status ─────────────────────────────────────────────────────────────────
 
 /// Shows the progress or result of a bulk task.
 #[derive(Parser)]
 pub struct StatusCommand {
-    /// The task ID a bulk move, transition or edit printed.
+    /// The task ID a bulk move, transition, edit, delete, watch or unwatch
+    /// printed.
     pub task_id: String,
 
     /// Output format.
@@ -1600,6 +1788,379 @@ pub(crate) mod tests {
         assert!(result.unwrap_err().to_string().contains("No client"));
     }
 
+    // ── delete ─────────────────────────────────────────────────────────────
+
+    fn delete_cmd(write: BulkWriteArgs) -> DeleteCommand {
+        DeleteCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            write,
+        }
+    }
+
+    /// A delete request that must never be sent.
+    async fn refuse_writes(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server)
+            .await;
+    }
+
+    /// Answers the JQL search with three issues.
+    async fn mount_jql(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"key": "P-1", "fields": {"summary": "a"}},
+                    {"key": "P-2", "fields": {"summary": "b"}},
+                    {"key": "P-3", "fields": {"summary": "c"}},
+                ],
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn run_with_input(
+        cmd: &DeleteCommand,
+        client: &AtlassianClient,
+        input: &[u8],
+    ) -> (Result<()>, String) {
+        let mut input = Cursor::new(input.to_vec());
+        let mut output = Vec::new();
+        let result = cmd.run_with_io(client, FAST, &mut input, &mut output).await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    #[tokio::test]
+    async fn delete_sends_the_keys_and_the_notification_flag() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1", "Q-1"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs {
+            no_notify: true,
+            ..forced()
+        });
+        let (result, out) = run_with_input(&cmd, &client, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Submitted bulk delete task 77. Check it with `jiraiya jira bulk status 77`.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_prompt_counts_and_names_the_issues_and_cancels() {
+        let server = MockServer::start().await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs::default());
+        let (result, out) = run_with_input(&cmd, &client, b"n\n").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Permanently delete 2 issues (P-1, Q-1)? [y/N] Cancelled.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_without_an_answer_fails_and_sends_nothing() {
+        let server = MockServer::start().await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs::default());
+        let (result, _) = run_with_input(&cmd, &client, b"").await;
+        assert!(
+            result.unwrap_err().to_string().contains("Not confirmed"),
+            "an unanswered prompt must not delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_proceeds_on_yes_and_sends_the_notification_by_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/delete"))
+            .and(body_json(serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1", "Q-1"],
+                "sendBulkNotification": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs::default());
+        let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
+        result.unwrap();
+        assert!(
+            out.starts_with("Permanently delete 2 issues (P-1, Q-1)? [y/N] Submitted bulk delete"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_dry_run_shows_how_many_issues_the_query_matched() {
+        let server = MockServer::start().await;
+        mount_jql(&server).await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            selection: IssueSelectionArgs {
+                keys: vec![],
+                jql: Some("project = P".to_string()),
+            },
+            write: BulkWriteArgs {
+                dry_run: true,
+                ..forced()
+            },
+        };
+        let (result, out) = run_with_input(&cmd, &client, b"").await;
+        result.unwrap();
+        assert!(
+            out.starts_with(
+                "Would permanently delete the 3 issues the JQL query matches (P-1, P-2, P-3).\n\n\
+                 POST /rest/api/3/bulk/issues/delete\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("\"sendBulkNotification\": true"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_an_empty_or_missing_selection() {
+        let server = MockServer::start().await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        for selection in [
+            selection(&[]),
+            selection(&[" ", ""]),
+            IssueSelectionArgs {
+                keys: vec![],
+                jql: Some("  ".to_string()),
+            },
+        ] {
+            let cmd = DeleteCommand {
+                selection,
+                write: forced(),
+            };
+            let (result, out) = run_with_input(&cmd, &client, b"").await;
+            assert!(
+                result.unwrap_err().to_string().contains("Name the issues"),
+                "{out}"
+            );
+            assert!(out.is_empty(), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_query_that_matches_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [],
+            })))
+            .mount(&server)
+            .await;
+        refuse_writes(&server).await;
+        let client = mock_client(&server.uri());
+        let cmd = DeleteCommand {
+            selection: IssueSelectionArgs {
+                keys: vec![],
+                jql: Some("project = NONE".to_string()),
+            },
+            write: forced(),
+        };
+        let (result, _) = run_with_input(&cmd, &client, b"").await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("matched no issues"));
+    }
+
+    #[tokio::test]
+    async fn delete_wait_reports_the_task_and_its_failures() {
+        let server = MockServer::start().await;
+        mount_task(&server, "delete", "COMPLETE").await;
+        let client = mock_client(&server.uri());
+        let cmd = delete_cmd(BulkWriteArgs {
+            wait: true,
+            ..forced()
+        });
+        let (result, out) = run_with_input(&cmd, &client, b"").await;
+        assert!(out.contains("Submitted bulk delete task 77.\n"), "{out}");
+        assert!(out.contains("Issue 2 failed: Not allowed"), "{out}");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("failed on 1 issue"));
+    }
+
+    #[test]
+    fn delete_needs_a_selection_and_takes_the_write_flags() {
+        use clap::Parser as _;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            bulk: BulkSubcommands,
+        }
+        assert!(Cli::try_parse_from(["t", "delete"]).is_err());
+        assert!(Cli::try_parse_from(["t", "delete", "P-1", "--jql", "x"]).is_err());
+        let cli = Cli::try_parse_from([
+            "t",
+            "delete",
+            "--jql",
+            "project = P",
+            "--force",
+            "--no-notify",
+            "--wait",
+            "--dry-run",
+        ])
+        .unwrap();
+        let BulkSubcommands::Delete(cmd) = cli.bulk else {
+            panic!("not a delete");
+        };
+        assert_eq!(cmd.selection.jql.as_deref(), Some("project = P"));
+        assert!(cmd.write.force && cmd.write.no_notify && cmd.write.wait && cmd.write.dry_run);
+        assert!(Cli::try_parse_from(["t", "watch", "P-1", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["t", "unwatch", "P-1", "--no-notify"]).is_err());
+    }
+
+    // ── watch and unwatch ──────────────────────────────────────────────────
+
+    async fn mount_clean_task(server: &MockServer, op: &str, keys: &[&str]) {
+        Mock::given(method("POST"))
+            .and(path(format!("/rest/api/3/bulk/issues/{op}")))
+            .and(body_json(
+                serde_json::json!({"selectedIssueIdsOrKeys": keys}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "88"})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/queue/88"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "taskId": "88",
+                "status": "COMPLETE",
+                "progressPercent": 100,
+                "totalIssueCount": keys.len(),
+                "processedAccessibleIssues": [10001, 10002],
+                "invalidOrInaccessibleIssueCount": 0,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn watch_sends_the_keys_without_asking() {
+        let server = MockServer::start().await;
+        mount_clean_task(&server, "watch", &["P-1", "Q-1"]).await;
+        let client = mock_client(&server.uri());
+        let cmd = WatchCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            flags: WatchArgs::default(),
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut out).await.unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Submitted bulk watch task 88. Check it with `jiraiya jira bulk status 88`.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwatch_waits_for_the_task() {
+        let server = MockServer::start().await;
+        mount_clean_task(&server, "unwatch", &["P-1", "Q-1"]).await;
+        let client = mock_client(&server.uri());
+        let cmd = UnwatchCommand {
+            selection: selection(&["P-1", "Q-1"]),
+            flags: WatchArgs {
+                wait: true,
+                dry_run: false,
+            },
+        };
+        let mut out = Vec::new();
+        cmd.run_with_io(&client, FAST, &mut out).await.unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Submitted bulk unwatch task 88.\n\
+             Bulk task 88: COMPLETE, 100% (2 of 2 issues processed).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_and_unwatch_dry_runs_print_the_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let flags = || WatchArgs {
+            wait: false,
+            dry_run: true,
+        };
+        let mut out = Vec::new();
+        WatchCommand {
+            selection: selection(&["P-1"]),
+            flags: flags(),
+        }
+        .run_with_io(&client, FAST, &mut out)
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Would watch 1 issue (P-1).\n\nPOST /rest/api/3/bulk/issues/watch\n{\n  \
+             \"selectedIssueIdsOrKeys\": [\n    \"P-1\"\n  ]\n}\n"
+        );
+        let mut out = Vec::new();
+        UnwatchCommand {
+            selection: selection(&["P-1"]),
+            flags: flags(),
+        }
+        .run_with_io(&client, FAST, &mut out)
+        .await
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.starts_with("Would unwatch 1 issue (P-1).\n\nPOST /rest/api/3/bulk/issues/unwatch"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unwatch_refuses_a_missing_selection() {
+        let client = mock_client("http://127.0.0.1:1");
+        let cmd = UnwatchCommand {
+            selection: selection(&[]),
+            flags: WatchArgs::default(),
+        };
+        let mut out = Vec::new();
+        let err = cmd.run_with_io(&client, FAST, &mut out).await.unwrap_err();
+        assert!(err.to_string().contains("Name the issues"), "{err}");
+    }
+
     // ── dispatch through `execute` ─────────────────────────────────────────
 
     #[tokio::test]
@@ -1709,6 +2270,47 @@ pub(crate) mod tests {
             })
             .count();
         assert_eq!(edit_posts, 1);
+    }
+
+    #[tokio::test]
+    async fn execute_delete_watch_and_unwatch_through_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = MockServer::start().await;
+        for op in ["delete", "watch", "unwatch"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/rest/api/3/bulk/issues/{op}")))
+                .respond_with(
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        BulkCommand {
+            command: BulkSubcommands::Delete(delete_cmd(forced())),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Watch(WatchCommand {
+                selection: selection(&["P-1"]),
+                flags: WatchArgs::default(),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+        BulkCommand {
+            command: BulkSubcommands::Unwatch(UnwatchCommand {
+                selection: selection(&["P-1"]),
+                flags: WatchArgs::default(),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
