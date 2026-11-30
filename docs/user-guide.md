@@ -307,7 +307,7 @@ jiraiya jira filter share add 10000 --project PROJ --role Developers
 jiraiya jira filter share add 10000 --group-id GROUP_ID             # or --group NAME, --user ACCOUNT_ID
 jiraiya jira filter share add 10000 --authenticated                 # every logged-in user; also --global
 jiraiya jira filter share remove 10000 20002
-jiraiya jira filter share default                                   # your default for new filters
+jiraiya jira filter share default                                   # your default for new filters and dashboards
 jiraiya jira filter share default --set private                     # or authenticated, global
 ```
 
@@ -326,7 +326,8 @@ jiraiya jira filter share default --set private                     # or authent
 - Jira renumbers all of a filter's share IDs whenever one is added or
   removed, and answers a removal of an ID the filter does not have as if it
   worked. So `share remove` reads the current shares first, refuses an ID that
-  is not among them, and names the share in its question. Run `share list`
+  is not among them, and names the share in its question. After you answer, it
+  checks the ID still names that share before removing it. Run `share list`
   again for the current IDs.
 - `show` lists the shares with their IDs, and who else can edit the filter.
   jiraiya does not grant or remove edit permissions.

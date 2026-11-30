@@ -33,7 +33,7 @@ pub enum ShareSubcommands {
     Add(ShareAddCommand),
     /// Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool).
     Remove(ShareRemoveCommand),
-    /// Shows or sets your default share scope for new filters (mirrors the `jira_filter_share_default` MCP tool).
+    /// Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool).
     Default(ShareDefaultCommand),
 }
 
@@ -260,6 +260,20 @@ impl ShareRemoveCommand {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
                 GuardOutcome::Proceed => {}
             }
+            // A change to the filter's shares while the prompt waited
+            // renumbers them, so the ID may now name another share.
+            let current = client
+                .find_filter_share_permission(&self.filter_id, &self.permission_id)
+                .await?;
+            if !current.same_share(&permission) {
+                anyhow::bail!(
+                    "Filter {}'s shares changed while waiting: share {} is now {}. Nothing was \
+                     removed; list them again for the current IDs.",
+                    self.filter_id,
+                    self.permission_id,
+                    current.describe()
+                );
+            }
         }
 
         client
@@ -299,12 +313,7 @@ impl ShareDefaultCommand {
         if output_as(&scope, &self.output)? {
             return Ok(());
         }
-        let verb = if self.set.is_some() { "is now" } else { "is" };
-        println!(
-            "Your default share scope for new filters {verb} {}.",
-            scope.scope
-        );
-        Ok(())
+        print_default_scope(&scope, self.set.is_some(), &mut std::io::stdout())
     }
 }
 
@@ -318,6 +327,21 @@ impl JsonlSerialize for DefaultShareScope {
     fn write_jsonl(&self, out: &mut dyn std::io::Write) -> Result<()> {
         write_scalar_jsonl(self, out)
     }
+}
+
+/// Prints the default share scope, saying whether it was just set.
+fn print_default_scope(
+    scope: &DefaultShareScope,
+    set: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let verb = if set { "is now" } else { "is" };
+    writeln!(
+        out,
+        "Your default share scope for new filters and dashboards {verb} {}.",
+        scope.scope
+    )?;
+    Ok(())
 }
 
 /// Prints share permissions as a table of ID and who they share with.
@@ -641,7 +665,7 @@ mod tests {
     #[tokio::test]
     async fn remove_prompt_yes_deletes_and_names_the_share() {
         let server = MockServer::start().await;
-        mount_list(&server, 1).await;
+        mount_list(&server, 2).await;
         mount_delete(&server, 1).await;
         let mut input = std::io::Cursor::new(b"y\n".to_vec());
         let mut output = Vec::<u8>::new();
@@ -661,6 +685,42 @@ mod tests {
                 "Removed share 20002 (project PROJ, role Developers) from filter 10000.\n"
             ),
             "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_when_the_id_names_another_share_after_the_prompt() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000/permission"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([role_share_json(20002)])),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000/permission"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([project_share_json(20002)])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_delete(&server, 0).await;
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        let err = remove_command("20002", false, false)
+            .execute_with_io(&mock_client(&server.uri()), &mut input, &mut output)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Filter 10000's shares changed while waiting: share 20002 is now project PROJ. \
+             Nothing was removed; list them again for the current IDs."
         );
     }
 
@@ -805,6 +865,23 @@ mod tests {
             .execute_with(client_for(&server))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn print_default_scope_says_whether_it_was_set() {
+        let scope = DefaultShareScope {
+            scope: "PRIVATE".to_string(),
+        };
+        let mut out = Vec::new();
+        print_default_scope(&scope, false, &mut out).unwrap();
+        print_default_scope(&scope, true, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Your default share scope for new filters and dashboards is PRIVATE.\n\
+             Your default share scope for new filters and dashboards is now PRIVATE.\n"
+        );
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        assert_every_write_failure_propagates(|out| print_default_scope(&scope, true, out));
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atlassian::client::AtlassianClient;
@@ -63,6 +63,18 @@ pub struct FilterSharePermission {
 }
 
 impl FilterSharePermission {
+    /// True when `other` shares with the same target, whatever its ID.
+    #[must_use]
+    pub fn same_share(&self, other: &Self) -> bool {
+        Self {
+            id: String::new(),
+            ..self.clone()
+        } == Self {
+            id: String::new(),
+            ..other.clone()
+        }
+    }
+
     /// Who the permission shares the filter with, in words: `project PROJ`,
     /// `project PROJ, role Developers`, `group NAME`, `user NAME`, `all
     /// logged-in users`, `everyone (public)`, or `a project you cannot see`.
@@ -254,28 +266,46 @@ impl From<SharePermissionEntry> for FilterSharePermission {
     }
 }
 
-/// The ID of `role` (a name, in any case, or an ID) in `project`, whose
-/// `roles` map names to role URLs.
+/// The ID of `role` in `project`, whose `roles` map names to role URLs.
+///
+/// `role` is a role name, matched exactly first and then in any case (an
+/// error when that matches more than one role), or else a numeric role ID,
+/// which Jira checks when the share is added.
 fn project_role_id(project: &ShareProjectEntry, project_label: &str, role: &str) -> Result<String> {
-    if !role.is_empty() && role.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(role.to_string());
-    }
-    let url = project
-        .roles
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(role))
-        .map(|(_, url)| url)
-        .ok_or_else(|| {
-            let names: Vec<&str> = project.roles.keys().map(String::as_str).collect();
-            anyhow!(
-                "Project {project_label} has no role named {role:?}. Its roles: {}.",
-                if names.is_empty() {
-                    "none visible".to_string()
-                } else {
+    let url = if let Some(url) = project.roles.get(role) {
+        url
+    } else {
+        let matches: Vec<(&String, &String)> = project
+            .roles
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(role))
+            .collect();
+        match matches.as_slice() {
+            [(_, url)] => *url,
+            [] if !role.is_empty() && role.bytes().all(|b| b.is_ascii_digit()) => {
+                return Ok(role.to_string());
+            }
+            [] => {
+                let names: Vec<&str> = project.roles.keys().map(String::as_str).collect();
+                bail!(
+                    "Project {project_label} has no role named {role:?}. Its roles: {}.",
+                    if names.is_empty() {
+                        "none visible".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                );
+            }
+            several => {
+                let names: Vec<&str> = several.iter().map(|(name, _)| name.as_str()).collect();
+                bail!(
+                    "Role {role:?} matches several roles of project {project_label} when case \
+                         is ignored: {}. Give the name in its exact case.",
                     names.join(", ")
-                }
-            )
-        })?;
+                );
+            }
+        }
+    };
     url.rsplit('/')
         .next()
         .filter(|id| !id.is_empty())
@@ -773,6 +803,39 @@ pub(crate) mod tests {
             "Jira returned no ID for role \"Devs\" of project P"
         );
         assert_eq!(project_role_id(&entry, "P", "42").unwrap(), "42");
+    }
+
+    #[test]
+    fn project_role_id_prefers_the_exact_case_and_refuses_an_ambiguous_name() {
+        let entry: ShareProjectEntry = serde_json::from_value(serde_json::json!({
+            "roles": {
+                "Admins": "https://example.atlassian.net/role/1",
+                "admins": "https://example.atlassian.net/role/2",
+                "7": "https://example.atlassian.net/role/3"
+            }
+        }))
+        .unwrap();
+        assert_eq!(project_role_id(&entry, "P", "Admins").unwrap(), "1");
+        assert_eq!(project_role_id(&entry, "P", "admins").unwrap(), "2");
+        let err = project_role_id(&entry, "P", "ADMINS").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Role \"ADMINS\" matches several roles of project P when case is ignored: Admins, \
+             admins. Give the name in its exact case."
+        );
+        assert_eq!(project_role_id(&entry, "P", "7").unwrap(), "3");
+        assert_eq!(project_role_id(&entry, "P", "8").unwrap(), "8");
+    }
+
+    #[test]
+    fn same_share_ignores_only_the_id() {
+        let mut a = permission("project");
+        a.project_key = Some("PROJ".to_string());
+        let mut b = a.clone();
+        b.id = "2".to_string();
+        assert!(a.same_share(&b));
+        b.role_name = Some("Developers".to_string());
+        assert!(!a.same_share(&b));
     }
 
     #[tokio::test]

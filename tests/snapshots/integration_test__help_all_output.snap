@@ -2297,7 +2297,7 @@ Commands:
   list     Lists who a filter is shared with (mirrors the `jira_filter_share_list` MCP tool)
   add      Shares a filter with a project, project role, group, user, every logged-in user or everyone (mirrors the `jira_filter_share_add` MCP tool)
   remove   Removes one of a filter's share permissions (mirrors the `jira_filter_share_remove` MCP tool)
-  default  Shows or sets your default share scope for new filters (mirrors the `jira_filter_share_default` MCP tool)
+  default  Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool)
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2329,9 +2329,9 @@ Options:
 
 ================================================================================
 
-jiraiya jira filter share default - Shows or sets your default share scope for new filters (mirrors the `jira_filter_share_default` MCP tool)
+jiraiya jira filter share default - Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool)
 
-Shows or sets your default share scope for new filters (mirrors the `jira_filter_share_default` MCP tool)
+Shows or sets your default share scope for new filters and dashboards (mirrors the `jira_filter_share_default` MCP tool)
 
 Usage: default [OPTIONS]
 
