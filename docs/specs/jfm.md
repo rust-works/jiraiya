@@ -106,7 +106,7 @@ written, unquoted too, even where YAML would read a number or a boolean:
 | `space_key`    | No       | Space key (e.g., `ENG`). A create needs it here or from `--space` (`space_key`)     |
 | `status`       | No       | Page status (`"current"` or `"draft"`)                                              |
 | `version`      | No       | Version the page was read at (for optimistic locking), a number or a numeric string |
-| `parent_id`    | No       | Parent page ID, a string or an integer. A blog post has none                        |
+| `parent_id`    | No       | Parent page or folder ID, a string or an integer. A blog post has none              |
 
 `read` writes every key, but a Confluence document needs only `type`. A create
 takes the space and title from `--space` and `--title` (the `space_key` and

@@ -178,7 +178,7 @@ refuses the release while any remain. `jira_version_delete` takes
 `move_custom_fields` (`{customfield_10010: "10001"}`) to move version-picker
 custom fields as well as fix and affected versions; that needs Jira Cloud.
 
-### Confluence (54 tools)
+### Confluence (57 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -189,6 +189,7 @@ custom fields as well as fix and affected versions; that needs Jira Cloud.
 | Comments     | `confluence_comment_list`, `confluence_comment_replies`, `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor` |
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                  |
 | Attachments  | `confluence_attachment_list`, `confluence_attachment_upload`, `confluence_attachment_update`, `confluence_attachment_download`, `confluence_attachment_delete`                                                                                                                                                                              |
+| Folders      | `confluence_folder_create`, `confluence_folder_get`, `confluence_folder_delete` (to the trash; children move up to its parent)                                                                                                                                                                                                              |
 | Spaces       | `confluence_space_list`, `confluence_space_pages`                                                                                                                                                                                                                                                                                           |
 | Users        | `confluence_user_search`, `confluence_user_get`                                                                                                                                                                                                                                                                                             |
 | Groups       | `confluence_group_search` (names and IDs; restriction tools take either)                                                                                                                                                                                                                                                                    |
@@ -441,8 +442,9 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
 `confluence_create`, `confluence_write`, `confluence_delete`,
 `confluence_publish`, `confluence_restore`, `confluence_blog_create`,
-`confluence_blog_write`, `confluence_blog_delete` and
-`confluence_comment_reanchor`.
+`confluence_blog_write`, `confluence_blog_delete`,
+`confluence_comment_reanchor`, `confluence_folder_create` and
+`confluence_folder_delete`.
 
 A dry run does all local resolution and ADF validation (so malformed JFM or
 ADF still errors) but changes nothing, returning the request it would have sent
@@ -451,8 +453,9 @@ run of a link removal, a page or blog post delete, or a bulk change does not
 need `confirm`.
 
 A delete can send two requests (a purge of a page not yet in the trash moves it
-there first), so the dry run of `confluence_delete` and `confluence_blog_delete`
-returns an `outcome` sentence and a list of `requests` instead:
+there first), so the dry run of `confluence_delete`, `confluence_blog_delete`
+and `confluence_folder_delete` returns an `outcome` sentence and a list of
+`requests` instead:
 
 ```yaml
 dry_run: true
@@ -465,8 +468,8 @@ requests:
 ```
 
 Where the delete would be refused (a trashed item without `purge`, a draft
-without `draft`, or `draft` on anything else), the dry run fails with
-`Deleting page 12345 would be refused` and the reason.
+without `draft`, `draft` on anything else, or a folder that is not current),
+the dry run fails with `Deleting page 12345 would be refused` and the reason.
 
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
@@ -491,6 +494,8 @@ where that call would fail before writing. These read from the site:
 | `confluence_blog_write`       | the blog post; the inline comments, when a commented span changes                                                                                   |
 | `confluence_blog_delete`      | the blog post's status                                                                                                                              |
 | `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
+| `confluence_folder_create`    | the space; the parent                                                                                                                               |
+| `confluence_folder_delete`    | the folder's status                                                                                                                                 |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
@@ -508,9 +513,9 @@ caller passes `confirm: true`:
   `jira_label_remove`, `jira_link_remove`, `jira_link_remote_delete`,
   `jira_worklog_delete`
 - Confluence: `confluence_delete`, `confluence_blog_delete`,
-  `confluence_comment_delete`, `confluence_attachment_delete`,
-  `confluence_label_remove`, `confluence_watcher_remove`,
-  `confluence_restriction_revoke`
+  `confluence_folder_delete`, `confluence_comment_delete`,
+  `confluence_attachment_delete`, `confluence_label_remove`,
+  `confluence_watcher_remove`, `confluence_restriction_revoke`
 
 The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
 `jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
