@@ -521,18 +521,6 @@ mod tests {
         );
         routes!(
             s,
-            |c| c.get_project_version_details("100"),
-            "GET",
-            "version/100"
-        );
-        routes!(
-            s,
-            |c| c.get_project_version_details("100"),
-            "GET",
-            "version/100/relatedIssueCounts"
-        );
-        routes!(
-            s,
             |c| c.get_version_unresolved_count("100"),
             "GET",
             "version/100/unresolvedIssueCount"
@@ -602,6 +590,52 @@ mod tests {
             assert_eq!(worklog.id, "20");
             assert_eq!(worklog.comment, None);
             assert_eq!(worklog.comment_unrendered, None);
+        }
+    }
+
+    /// Answers the three reads of version 100's details on either API
+    /// version.
+    async fn mount_version_details(server: &MockServer) {
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, ResponseTemplate};
+        for (suffix, body) in [
+            ("", serde_json::json!({"id": "100", "name": "1.0"})),
+            (
+                "/relatedIssueCounts",
+                serde_json::json!({"issuesFixedCount": 0, "issuesAffectedCount": 0}),
+            ),
+            (
+                "/unresolvedIssueCount",
+                serde_json::json!({"issuesUnresolvedCount": 0}),
+            ),
+        ] {
+            Mock::given(path_regex(format!("^/rest/api/[23]/version/100{suffix}$")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// The three concurrent reads of a version's details all go to the API
+    /// version in use. They are answered, since a failed one would cancel the
+    /// others before they are sent.
+    #[tokio::test]
+    async fn version_details_read_the_api_version_in_use() {
+        let s = MockServer::start().await;
+        for (client, version) in [(cloud(&s), 3), (pat(&s), 2)] {
+            s.reset().await;
+            mount_version_details(&s).await;
+            client.get_project_version_details("100").await.unwrap();
+            let mut paths = sent(&s).await;
+            paths.sort();
+            assert_eq!(
+                paths,
+                [
+                    format!("GET /rest/api/{version}/version/100"),
+                    format!("GET /rest/api/{version}/version/100/relatedIssueCounts"),
+                    format!("GET /rest/api/{version}/version/100/unresolvedIssueCount"),
+                ]
+            );
         }
     }
 
