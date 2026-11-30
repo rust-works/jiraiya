@@ -36,7 +36,8 @@
 //!   `extension.extensionKey`, `mention.id`, `date.timestamp`,
 //!   `emoji.shortName`, `embedCard.url`, `expand.title`,
 //!   `nestedExpand.title`, `orderedList.order`, `layoutColumn.width`,
-//!   `codeBlock.language`, `bodiedExtension.extensionType`/`.extensionKey`.
+//!   `codeBlock.language`, `bodiedExtension.extensionType`/`.extensionKey`,
+//!   `multiBodiedExtension.extensionType`/`.extensionKey`/`.layout`.
 //!
 //! Mark-attribute schemas (`link.href`, `textColor.color`, …) live in the
 //! mark-validation slice (PR #733-marks) and reuse the same `AttrType` /
@@ -491,6 +492,28 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
                     AttrPresence::Optional,
                 ),
                 ("accessLevel", AttrType::String, AttrPresence::Optional),
+            ],
+        },
+    ),
+    // multiBodiedExtension — definitions/multiBodiedExtension_node in
+    // stage-0.json (full.json does not have it; see
+    // `adf_schema::STAGE0_ENTRIES`)
+    // upstream: { extensionKey, extensionType, parameters?, text?, layout?,
+    //             localId? }
+    (
+        "multiBodiedExtension",
+        AttrSchema {
+            fields: &[
+                ("extensionType", AttrType::String, AttrPresence::Required),
+                ("extensionKey", AttrType::String, AttrPresence::Required),
+                (
+                    "layout",
+                    AttrType::Enum(ENUM_EXTENSION_LAYOUT),
+                    AttrPresence::Optional,
+                ),
+                ("parameters", AttrType::Object, AttrPresence::Optional),
+                ("text", AttrType::String, AttrPresence::Optional),
+                ("localId", AttrType::String, AttrPresence::Optional),
             ],
         },
     ),
@@ -1331,6 +1354,34 @@ mod tests {
         assert!(check_value(&ty, &json!({"k": "v"})).is_none());
         let p = check_value(&ty, &json!([1, 2])).expect("should reject");
         assert!(matches!(p, AttrProblem::WrongType { expected: "object" }));
+    }
+
+    #[test]
+    fn multi_bodied_extension_attrs_are_checked() {
+        let ok = json!({
+            "extensionType": "com.atlassian.confluence.macro.core",
+            "extensionKey": "tabs",
+            "layout": "default",
+            "parameters": {"macroParams": {}},
+            "localId": "a1b2c3"
+        });
+        assert!(run("multiBodiedExtension", ok).is_empty());
+
+        let violations = run(
+            "multiBodiedExtension",
+            json!({"extensionType": "com.atlassian.confluence.macro.core", "layout": "narrow"}),
+        );
+        assert!(
+            matches!(violations.as_slice(), [
+                AdfSchemaViolation::MissingAttr { attr_name: missing, .. },
+                AdfSchemaViolation::InvalidAttr {
+                    attr_name: invalid,
+                    problem: AttrProblem::NotInEnum { .. },
+                    ..
+                },
+            ] if missing == "extensionKey" && invalid == "layout"),
+            "got: {violations:?}"
+        );
     }
 
     #[test]

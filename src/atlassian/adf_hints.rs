@@ -98,11 +98,8 @@ fn arity_hint(parent: &str, expected: &Quantifier, actual: usize) -> Option<&'st
         ("tableRow", Quantifier::OneOrMore, 0) => {
             Some("a table row must contain at least one cell; add a tableCell or tableHeader")
         }
-        ("layoutSection", Quantifier::Range(2, 3), 0 | 1) => {
-            Some("layoutSection requires 2 or 3 columns; add layoutColumn nodes to reach the minimum")
-        }
-        ("layoutSection", Quantifier::Range(2, 3), _) => {
-            Some("layoutSection accepts at most 3 columns; remove the extra layoutColumn nodes")
+        ("layoutSection", Quantifier::OneOrMore, 0) => {
+            Some("a layoutSection must contain at least one column; add a layoutColumn or remove the empty layout")
         }
         _ => None,
     }
@@ -262,28 +259,16 @@ mod tests {
     }
 
     #[test]
-    fn returns_hint_for_layout_section_too_few_columns() {
+    fn returns_hint_for_layout_section_without_columns() {
         let v = AdfSchemaViolation::Arity {
             parent_type: "layoutSection".to_string(),
             atoms: vec!["layoutColumn"],
-            expected: Quantifier::Range(2, 3),
-            actual: 1,
-            path: vec![0],
-        };
-        assert!(hint_for(&v).is_some());
-    }
-
-    #[test]
-    fn returns_hint_for_layout_section_too_many_columns() {
-        let v = AdfSchemaViolation::Arity {
-            parent_type: "layoutSection".to_string(),
-            atoms: vec!["layoutColumn"],
-            expected: Quantifier::Range(2, 3),
-            actual: 4,
+            expected: Quantifier::OneOrMore,
+            actual: 0,
             path: vec![0],
         };
         let hint = hint_for(&v).expect("hint expected");
-        assert!(hint.contains("at most"), "got: {hint}");
+        assert!(hint.contains("at least one column"), "got: {hint}");
     }
 
     // ── disallowed_child_hint coverage ──────────────────────────────────
@@ -387,15 +372,9 @@ mod tests {
             ("tableRow", Quantifier::OneOrMore, 0, "at least one cell"),
             (
                 "layoutSection",
-                Quantifier::Range(2, 3),
-                1,
-                "2 or 3 columns",
-            ),
-            (
-                "layoutSection",
-                Quantifier::Range(2, 3),
-                4,
-                "at most 3 columns",
+                Quantifier::OneOrMore,
+                0,
+                "at least one column",
             ),
         ];
         for (parent, q, actual, needle) in cases {

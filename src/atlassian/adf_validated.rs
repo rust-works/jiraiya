@@ -621,8 +621,8 @@ mod tests {
 
     #[test]
     fn try_new_allows_expand_inside_layout_column() {
-        // layoutSection requires 2..=3 columns (Range quantifier) and the
-        // expand needs ≥1 child, so the document is composed accordingly.
+        // The expand needs ≥1 child, so the document is composed
+        // accordingly.
         let inner = || AdfNode::paragraph(vec![AdfNode::text("x")]);
         let column = || AdfNode::layout_column(50, vec![AdfNode::expand(None, vec![inner()])]);
         let d = doc(vec![AdfNode::layout_section(vec![column(), column()])]);
