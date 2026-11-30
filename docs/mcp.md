@@ -598,7 +598,10 @@ needs Jira's global bulk change permission.
   A `jql` selection is run again by the confirmed call, so check its
   `issue_count` when the matches may have changed.
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
-  watch on each issue. They send no email and need no `confirm`.
+  watch on each issue. They send no email and need no `confirm`. Jira's task
+  for them lists no `processed_issue_ids`, even when it changed every issue:
+  a `COMPLETE` task with no `failed_issues` and no invalid or inaccessible
+  issues succeeded.
 
 Each of the others requires `confirm: true` unless `dry_run` is set, and
 `send_notification` (default `true`; not on watch and unwatch) controls Jira's

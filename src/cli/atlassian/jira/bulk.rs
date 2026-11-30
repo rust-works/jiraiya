@@ -220,15 +220,27 @@ impl JsonlSerialize for BulkTaskProgress {
 }
 
 /// Writes a task's progress as text.
+///
+/// Jira lists no processed issue IDs for a finished watch or unwatch, so a
+/// task that completed without failures but lists none is reported as having
+/// no failures rather than as `0 of N processed`.
 fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
+    let total = issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX));
+    let counts = if progress.processed_issue_ids.is_empty()
+        && progress.status == "COMPLETE"
+        && progress.failure().is_none()
+    {
+        format!("{total}, none failed")
+    } else {
+        format!(
+            "{} of {total} processed",
+            progress.processed_issue_ids.len()
+        )
+    };
     writeln!(
         writer,
-        "Bulk task {}: {}, {}% ({} of {} processed).",
-        progress.task_id,
-        progress.status,
-        progress.progress_percent,
-        progress.processed_issue_ids.len(),
-        issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX)),
+        "Bulk task {}: {}, {}% ({counts}).",
+        progress.task_id, progress.status, progress.progress_percent,
     )?;
     for (issue, reasons) in &progress.failed_issues {
         writeln!(writer, "  Issue {issue} failed: {}", reasons.join("; "))?;
@@ -1174,6 +1186,40 @@ pub(crate) mod tests {
             updated: None,
         };
         assert_every_write_failure_propagates(|w| write_progress(&progress, w));
+    }
+
+    #[test]
+    fn write_progress_does_not_count_a_clean_task_that_lists_no_issues() {
+        let mut progress = BulkTaskProgress {
+            task_id: "88".to_string(),
+            status: "COMPLETE".to_string(),
+            progress_percent: 100,
+            total_issue_count: 2,
+            processed_issue_ids: vec![],
+            failed_issues: std::collections::BTreeMap::new(),
+            invalid_or_inaccessible_issue_count: 0,
+            created: None,
+            started: None,
+            updated: None,
+        };
+        let text = |progress: &BulkTaskProgress| {
+            let mut out = Vec::new();
+            write_progress(progress, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            text(&progress),
+            "Bulk task 88: COMPLETE, 100% (2 issues, none failed).\n"
+        );
+        progress.status = "RUNNING".to_string();
+        progress.progress_percent = 50;
+        assert_eq!(
+            text(&progress),
+            "Bulk task 88: RUNNING, 50% (0 of 2 issues processed).\n"
+        );
+        progress.status = "COMPLETE".to_string();
+        progress.invalid_or_inaccessible_issue_count = 1;
+        assert!(text(&progress).contains("(0 of 2 issues processed)"));
     }
 
     #[tokio::test]
