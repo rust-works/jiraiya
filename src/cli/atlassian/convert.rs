@@ -73,7 +73,8 @@ impl ToAdfCommand {
 ///
 /// A whole document (as `read` produces it) loses its frontmatter first. With
 /// `validate`, the result is checked against the ADF content model and any
-/// violation is reported with its `line:column` in the body.
+/// violation is reported with its `line:column` in the body (counted after
+/// the frontmatter, as by every surface that takes a body alone).
 ///
 /// # Errors
 ///

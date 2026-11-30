@@ -32,7 +32,8 @@ pub struct AtlassianConvertParams {
     pub compact: Option<bool>,
     /// When `direction = to-adf`, check the converted document against the
     /// ADF content model and fail with every violation (and its line:column
-    /// in the markdown) instead of returning ADF a write tool would refuse.
+    /// in the markdown body, counted after any frontmatter) instead of
+    /// returning ADF a write tool would refuse.
     /// Defaults to `true`; `false` returns the ADF unchecked, for inspection,
     /// like `jiraiya convert to-adf --no-validate`.
     #[serde(default)]
@@ -57,8 +58,9 @@ impl JiraiyaServer {
                        `{\"version\":1,\"type\":\"doc\",\"content\":[...]}`), or \"from-adf\" to \
                        render an ADF JSON document back into JFM markdown. Use it to preview or \
                        inspect the ADF a JIRA/Confluence write tool would send. to-adf checks \
-                       the result against the ADF content model, as the write tools do, and \
-                       fails listing every violation with its line:column; pass \
+                       the result against the ADF content model, as `jiraiya convert to-adf` \
+                       does, and fails listing every violation with its line:column in the \
+                       body (after any frontmatter); pass \
                        `validate: false` to get the ADF unchecked. Output is the converted \
                        document (JSON for to-adf, markdown for from-adf). Mirrors \
                        `jiraiya convert to-adf` / `from-adf`."
@@ -242,6 +244,9 @@ mod tests {
             err.contains("`blockquote` cannot be a child of `blockquote`"),
             "{err}"
         );
+        // Locations count from the body (the line after the closing `---`),
+        // as for every surface that drops frontmatter (`body_to_validated_adf`).
+        assert!(err.contains("at line 2, column 5"), "{err}");
     }
 
     #[test]
