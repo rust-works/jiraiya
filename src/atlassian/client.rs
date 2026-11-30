@@ -17,6 +17,7 @@ use tokio_util::io::ReaderStream;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::auth::{AtlassianAuth, AuthMode};
+use crate::atlassian::confluence_deployment::ConfluenceServerDcGap;
 use crate::atlassian::confluence_types::{
     ConfluenceCqlSearchEntry, ConfluenceCqlSearchResponse, ConfluenceSearchResult,
     ConfluenceSearchResults, ConfluenceUserGetEntry, ConfluenceUserGetResults,
@@ -15535,6 +15536,10 @@ impl AtlassianClient {
         limit: u32,
         excerpt: SearchExcerpt,
     ) -> Result<ConfluenceSearchResults> {
+        self.require_confluence_cloud(
+            "Searching Confluence",
+            ConfluenceServerDcGap::ResponseShape,
+        )?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
         let mut seen = HashSet::new();
@@ -15833,6 +15838,10 @@ impl AtlassianClient {
         query: &str,
         limit: u32,
     ) -> Result<ConfluenceUserSearchResults> {
+        self.require_confluence_cloud(
+            "Searching Confluence users",
+            ConfluenceServerDcGap::CloudOnly,
+        )?;
         let effective_limit = if limit == 0 { u32::MAX } else { limit } as usize;
         let mut all_results = Vec::new();
         let mut seen = HashSet::new();
@@ -15990,6 +15999,10 @@ impl AtlassianClient {
     /// object has no `active` flag, so [`ConfluenceUserRecord::active`] is
     /// always `None`; `displayName` falls back to `publicName`.
     pub async fn get_confluence_user(&self, account_id: &str) -> Result<ConfluenceUserRecord> {
+        self.require_confluence_cloud(
+            "Looking up a Confluence user by account ID",
+            ConfluenceServerDcGap::AccountIds,
+        )?;
         let base = format!("{}/wiki/rest/api/user", self.instance_url);
         let url = reqwest::Url::parse_with_params(&base, &[("accountId", account_id)])
             .context("Failed to build Confluence user get URL")?;
