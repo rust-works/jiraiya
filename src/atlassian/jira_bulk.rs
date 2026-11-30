@@ -887,15 +887,6 @@ pub fn watch_request_body(keys: &[String]) -> serde_json::Value {
 /// one JQL search.
 const SUBTASK_LOOKUP_CHUNK: usize = 100;
 
-/// A sub-task that a bulk delete removes with its parent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkSubtask {
-    /// The sub-task's key.
-    pub key: String,
-    /// The sub-task's summary.
-    pub summary: String,
-}
-
 /// `1 sub-task` or `N sub-tasks`.
 #[must_use]
 pub fn subtask_count(n: usize) -> String {
@@ -913,7 +904,7 @@ pub fn subtask_count(n: usize) -> String {
 /// and `has`. `selected` is the selection's own phrase, e.g. `2 issues` or
 /// `the 2 issues the JQL query matches`.
 #[must_use]
-pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[BulkSubtask]) -> String {
+pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[String]) -> String {
     let issues = format!("{selected} ({})", describe_keys(keys));
     let one = keys.len() == 1;
     if subtasks.is_empty() {
@@ -921,11 +912,10 @@ pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[BulkSubtask]
         return format!("{issues}, which {have} no sub-tasks");
     }
     let their = if one { "its" } else { "their" };
-    let subtask_keys: Vec<String> = subtasks.iter().map(|s| s.key.clone()).collect();
     format!(
         "{issues} and {their} {} ({})",
         subtask_count(subtasks.len()),
-        describe_keys(&subtask_keys)
+        describe_keys(subtasks)
     )
 }
 
@@ -943,14 +933,6 @@ struct SubtaskIssueRaw {
     #[serde(default)]
     id: String,
     key: String,
-    #[serde(default)]
-    fields: SubtaskFieldsRaw,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SubtaskFieldsRaw {
-    #[serde(default)]
-    summary: Option<String>,
 }
 
 // ── client methods ─────────────────────────────────────────────────────────
@@ -996,9 +978,9 @@ impl AtlassianClient {
         .await
     }
 
-    /// Lists the sub-tasks of `selected` (keys or IDs) that a bulk delete of
-    /// them would also delete, with one JQL search per 100 issues, following
-    /// its pages.
+    /// Lists the keys of the sub-tasks of `selected` (keys or IDs) that a bulk
+    /// delete of them would also delete, with one JQL search per 100 issues,
+    /// following its pages.
     ///
     /// The search is `parent in (…) AND issuetype in subTaskIssueTypes()
     /// ORDER BY key`:
@@ -1010,8 +992,9 @@ impl AtlassianClient {
     ///
     /// # Errors
     ///
-    /// When a search request fails.
-    pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<BulkSubtask>> {
+    /// When a search request fails, or the results run past the page guard,
+    /// since a count cut short would understate a permanent delete.
+    pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<String>> {
         let url = format!("{}/rest/api/3/search/jql", self.instance_url());
         let named: HashSet<String> = selected.iter().map(|k| k.to_ascii_uppercase()).collect();
         let mut subtasks = Vec::new();
@@ -1028,7 +1011,7 @@ impl AtlassianClient {
                 let mut body = serde_json::json!({
                     "jql": jql,
                     "maxResults": SUBTASK_LOOKUP_CHUNK,
-                    "fields": ["summary"],
+                    "fields": ["key"],
                 });
                 if let Some(token) = &token {
                     body["nextPageToken"] = serde_json::Value::String(token.clone());
@@ -1051,15 +1034,18 @@ impl AtlassianClient {
                         .filter(|i| {
                             !named.contains(&i.key.to_ascii_uppercase()) && !named.contains(&i.id)
                         })
-                        .map(|i| BulkSubtask {
-                            key: i.key,
-                            summary: i.fields.summary.unwrap_or_default(),
-                        }),
+                        .map(|i| i.key),
                 );
                 token = page.next_page_token.filter(|_| count > 0);
                 if token.is_none() {
                     break;
                 }
+            }
+            if token.is_some() {
+                bail!(
+                    "The issues have more sub-tasks than jiraiya reads ({MAX_PAGES} pages); \
+                     delete fewer issues at once"
+                );
             }
         }
         Ok(subtasks)
@@ -2396,11 +2382,8 @@ mod tests {
 
     // ── sub-tasks of a bulk delete ─────────────────────────────────────────
 
-    fn subtask(key: &str) -> BulkSubtask {
-        BulkSubtask {
-            key: key.to_string(),
-            summary: String::new(),
-        }
+    fn subtask(key: &str) -> String {
+        key.to_string()
     }
 
     #[test]
@@ -2430,7 +2413,7 @@ mod tests {
             describe_delete("1 issue", &one, &[subtask("P-2"), subtask("P-3")]),
             "1 issue (P-1) and its 2 sub-tasks (P-2, P-3)"
         );
-        let many: Vec<BulkSubtask> = (2..14).map(|n| subtask(&format!("P-{n}"))).collect();
+        let many: Vec<String> = (2..14).map(|n| format!("P-{n}")).collect();
         assert_eq!(
             describe_delete("the 2 issues the JQL query matches", &selected, &many),
             "the 2 issues the JQL query matches (P-1, Q-1) and their 12 sub-tasks \
@@ -2454,13 +2437,13 @@ mod tests {
             .and(body_json(serde_json::json!({
                 "jql": first_jql,
                 "maxResults": 100,
-                "fields": ["summary"],
+                "fields": ["key"],
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
-                    {"id": "201", "key": "P-200", "fields": {"summary": "First"}},
+                    {"id": "201", "key": "P-200"},
                     // In the selection by key, in another case: not counted.
-                    {"id": "202", "key": "p-2", "fields": {"summary": "Selected"}},
+                    {"id": "202", "key": "p-2"},
                 ],
                 "nextPageToken": "t2",
             })))
@@ -2472,11 +2455,11 @@ mod tests {
             .and(body_json(serde_json::json!({
                 "jql": first_jql,
                 "maxResults": 100,
-                "fields": ["summary"],
+                "fields": ["key"],
                 "nextPageToken": "t2",
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "issues": [{"id": "203", "key": "P-201", "fields": {}}],
+                "issues": [{"id": "203", "key": "P-201"}],
             })))
             .expect(1)
             .mount(&server)
@@ -2486,7 +2469,7 @@ mod tests {
             .and(body_json(serde_json::json!({
                 "jql": "parent in (\"P-101\") AND issuetype in subTaskIssueTypes() ORDER BY key",
                 "maxResults": 100,
-                "fields": ["summary"],
+                "fields": ["key"],
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 // A cursor with an empty page ends the search.
@@ -2500,16 +2483,7 @@ mod tests {
             .bulk_delete_subtasks(&selected)
             .await
             .unwrap();
-        assert_eq!(
-            found,
-            vec![
-                BulkSubtask {
-                    key: "P-200".to_string(),
-                    summary: "First".to_string(),
-                },
-                subtask("P-201"),
-            ]
-        );
+        assert_eq!(found, keys(&["P-200", "P-201"]));
     }
 
     #[tokio::test]
@@ -2519,8 +2493,8 @@ mod tests {
             .and(path("/rest/api/3/search/jql"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "issues": [
-                    {"id": "10001", "key": "P-2", "fields": {"summary": "a"}},
-                    {"id": "10002", "key": "P-3", "fields": {"summary": "b"}},
+                    {"id": "10001", "key": "P-2"},
+                    {"id": "10002", "key": "P-3"},
                 ],
             })))
             .expect(1)
@@ -2530,12 +2504,29 @@ mod tests {
             .bulk_delete_subtasks(&keys(&["P-1", "10001"]))
             .await
             .unwrap();
-        assert_eq!(
-            found,
-            vec![BulkSubtask {
-                key: "P-3".to_string(),
-                summary: "b".to_string(),
-            }]
+        assert_eq!(found, keys(&["P-3"]));
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_subtasks_refuses_a_count_the_page_guard_cut_short() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "1", "key": "P-2"}],
+                "nextPageToken": "again",
+            })))
+            .expect(u64::try_from(MAX_PAGES).unwrap())
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("more sub-tasks than jiraiya reads"),
+            "{err}"
         );
     }
 

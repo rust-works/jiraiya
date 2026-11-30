@@ -1468,7 +1468,7 @@ mod tests {
             .join(", ");
         let issues: Vec<serde_json::Value> = subtasks
             .iter()
-            .map(|k| serde_json::json!({"id": "1", "key": k, "fields": {"summary": "s"}}))
+            .map(|k| serde_json::json!({"id": "1", "key": k}))
             .collect();
         Mock::given(method("POST"))
             .and(path("/rest/api/3/search/jql"))
@@ -1477,7 +1477,7 @@ mod tests {
                     "parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key"
                 ),
                 "maxResults": 100,
-                "fields": ["summary"],
+                "fields": ["key"],
             })))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"issues": issues})),
