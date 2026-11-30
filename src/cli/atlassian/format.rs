@@ -17,6 +17,7 @@ pub use crate::cli::format::{
 };
 
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
+use crate::atlassian::confluence_template::ConfluenceTemplatePage;
 use crate::atlassian::confluence_types::{
     BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpaceDetails,
     ConfluenceSpacePage, PageSummaryPage,
@@ -211,6 +212,12 @@ impl JsonlSerialize for ConfluenceAttachmentPage {
 }
 
 impl JsonlSerialize for ConfluenceSpacePage {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceTemplatePage {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
     }
@@ -746,6 +753,26 @@ mod tests {
             next_cursor: None,
         };
         assert_eq!(jsonl_string(&page), "");
+    }
+
+    #[test]
+    fn confluence_template_page_jsonl() {
+        use crate::atlassian::confluence_template::{ConfluenceTemplate, ConfluenceTemplatePage};
+        let template = |id: &str| ConfluenceTemplate {
+            id: id.to_string(),
+            name: "T".to_string(),
+            description: String::new(),
+            template_type: "page".to_string(),
+            space_key: None,
+            labels: vec![],
+        };
+        let page = ConfluenceTemplatePage {
+            results: vec![template("1"), template("2")],
+            next_cursor: Some("2".to_string()),
+        };
+        let out = jsonl_string(&page);
+        assert_eq!(out.lines().count(), 2);
+        assert!(out.starts_with("{\"id\":\"1\""), "{out}");
     }
 
     #[test]

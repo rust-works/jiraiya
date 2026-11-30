@@ -127,6 +127,9 @@ use crate::atlassian::request_url::{
 };
 
 mod server_dc;
+mod templates;
+
+pub use templates::TemplatePage;
 
 /// Page size for the ancestors endpoint.
 const ANCESTOR_LIMIT: usize = 250;

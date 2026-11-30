@@ -1,22 +1,27 @@
 //! CLI command for creating Confluence pages.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::ValidatedAdfDocument;
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, TemplatePage};
 use crate::atlassian::confluence_links::{check_links, LinkWrite};
+use crate::atlassian::confluence_template::parse_variables;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
 use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
+use crate::atlassian::warnings;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
 
 /// Creates a new Confluence page.
 ///
 /// The page is published, unless the document's frontmatter says
-/// `status: draft`.
+/// `status: draft`. With `--template`, the page is created from a template's
+/// body instead of an input file, and given the template's labels.
 #[derive(Parser)]
 pub struct CreateCommand {
     /// Input file containing a JFM document, markdown without frontmatter, or ADF
@@ -26,6 +31,22 @@ pub struct CreateCommand {
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// ID of a template to create the page from (see `confluence template
+    /// list`), instead of an input file. Needs `--space` and `--title`; the
+    /// page is published and given the template's labels.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["file", "format"])]
+    pub template: Option<String>,
+
+    /// Fills the template variable NAME with VALUE (repeatable). A variable
+    /// given no value shows on the page as `{NAME}`, with a warning.
+    #[arg(
+        long = "var",
+        value_name = "NAME=VALUE",
+        requires = "template",
+        conflicts_with_all = ["file", "format"]
+    )]
+    pub vars: Vec<String>,
 
     /// Space key (e.g., "ENG"). Overrides frontmatter; required when the input
     /// has no `space_key`, as with `--format adf`.
@@ -42,9 +63,20 @@ pub struct CreateCommand {
     pub parent: Option<String>,
 
     /// Shows what would be sent without creating. Makes the create's checks:
-    /// reads the space, looks up the title in it, and reads the parent.
+    /// reads the space, looks up the title in it, and reads the parent (and
+    /// reads the template, with `--template`).
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// What a page created from a template is made from.
+#[derive(Debug)]
+struct TemplateCreate<'a> {
+    template_id: &'a str,
+    space: &'a str,
+    title: &'a str,
+    parent_id: Option<&'a str>,
+    values: BTreeMap<String, String>,
 }
 
 /// Parameters extracted for page or blog post creation.
@@ -89,6 +121,11 @@ impl CreateCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
+        if let Some(template_id) = self.template.as_deref() {
+            let create = self.resolve_template(template_id)?;
+            return run_template_create(&ConfluenceApi::new(make_client()?), &create, self.dry_run)
+                .await;
+        }
         let params = self.resolve_params_as(content_type)?;
 
         if self.dry_run {
@@ -98,6 +135,27 @@ impl CreateCommand {
         let client = make_client()?;
         check_site(&params, &client)?;
         run_create(&ConfluenceApi::new(client), &params).await
+    }
+
+    /// Resolves a create from template `template_id`, checking what can be
+    /// checked without a request.
+    fn resolve_template<'a>(&'a self, template_id: &'a str) -> Result<TemplateCreate<'a>> {
+        let space = self
+            .space
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--space is required with --template"))?;
+        let title = self
+            .title
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--title is required with --template"))?;
+        check_page_title(title)?;
+        Ok(TemplateCreate {
+            template_id,
+            space,
+            title,
+            parent_id: self.parent.as_deref(),
+            values: parse_variables(&self.vars)?,
+        })
     }
 
     /// Resolves page creation parameters from input file and CLI flags.
@@ -198,6 +256,64 @@ async fn run_create(api: &ConfluenceApi, params: &CreateParams) -> Result<()> {
     Ok(())
 }
 
+/// Creates a page from a template, or with `dry_run` shows the page that would
+/// be created after making the create's checks. A variable given no value is
+/// reported as a warning.
+async fn run_template_create(
+    api: &ConfluenceApi,
+    create: &TemplateCreate<'_>,
+    dry_run: bool,
+) -> Result<()> {
+    let page = api
+        .template_page(create.template_id, &create.values)
+        .await?;
+    if dry_run {
+        let check = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                create.space,
+                create.title,
+                create.parent_id,
+                PageStatus::Current,
+            )
+            .await?;
+        check.unchecked.into_iter().for_each(warnings::report);
+        print_template_dry_run(create, &page, &check.space_id)
+    } else {
+        let id = api
+            .create_from_template(&page, create.space, create.title, create.parent_id)
+            .await?;
+        println!("{id}");
+        Ok(())
+    }
+}
+
+/// Prints a dry-run summary of a page created from a template.
+fn print_template_dry_run(
+    create: &TemplateCreate<'_>,
+    page: &TemplatePage,
+    space_id: &str,
+) -> Result<()> {
+    println!(
+        "Dry run — would create page from template {} ({}):",
+        page.template.id, page.template.name
+    );
+    println!("  Space:      {} (ID {space_id})", create.space);
+    println!("  Title:      {}", create.title);
+    if let Some(parent) = create.parent_id {
+        println!("  Parent ID:  {parent}");
+    }
+    println!("  Status:     {}", PageStatus::Current.as_str());
+    if !page.template.labels.is_empty() {
+        println!("  Labels:     {}", page.template.labels.join(", "));
+    }
+    println!(
+        "\nADF body:\n{}",
+        serde_json::to_string_pretty(&page.adf).context("Failed to serialize ADF")?
+    );
+    Ok(())
+}
+
 /// Shows the page or blog post that would be created, after making the
 /// checks the create makes: its space, its title and, for a page, its parent.
 async fn dry_run<F>(params: &CreateParams, make_client: F) -> Result<()>
@@ -272,6 +388,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let params = cmd.resolve_params().unwrap();
@@ -294,6 +412,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let params = cmd.resolve_params().unwrap();
@@ -317,6 +437,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
         let err = cmd.resolve_params().unwrap_err();
         let msg = err.to_string();
@@ -338,6 +460,8 @@ mod tests {
             title: Some("New Title".to_string()),
             parent: Some("99999".to_string()),
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let params = cmd.resolve_params().unwrap();
@@ -360,6 +484,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let err = cmd.resolve_params().unwrap_err();
@@ -380,6 +506,8 @@ mod tests {
             title: Some("New Page".to_string()),
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let params = cmd.resolve_params().unwrap();
@@ -404,6 +532,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
         let (params, warnings) = crate::atlassian::warnings::collect_sync(|| cmd.resolve_params());
         params.unwrap();
@@ -436,6 +566,8 @@ mod tests {
                 title: Some("New Page".to_string()),
                 parent: None,
                 dry_run: false,
+                template: None,
+                vars: vec![],
             };
             let (params, warnings) =
                 crate::atlassian::warnings::collect_sync(|| cmd.resolve_params());
@@ -471,6 +603,8 @@ mod tests {
                 title: Some("New Page".to_string()),
                 parent: None,
                 dry_run: false,
+                template: None,
+                vars: vec![],
             };
             let err = cmd
                 .dispatch(|| unreachable!())
@@ -497,6 +631,8 @@ mod tests {
             title: Some("Title".to_string()),
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let err = cmd.resolve_params().unwrap_err();
@@ -516,6 +652,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
 
         let err = cmd.resolve_params().unwrap_err();
@@ -538,6 +676,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: true,
+            template: None,
+            vars: vec![],
         };
 
         // Without credentials the dry run still previews the input.
@@ -559,6 +699,8 @@ mod tests {
             title: Some("Test".to_string()),
             parent: None,
             dry_run: true,
+            template: None,
+            vars: vec![],
         };
 
         // Without credentials the dry run still previews the input.
@@ -608,6 +750,8 @@ mod tests {
             title: Some("Test".to_string()),
             parent: None,
             dry_run: true,
+            template: None,
+            vars: vec![],
         };
         adjust(&mut cmd);
         let client =
@@ -653,6 +797,8 @@ mod tests {
             title: Some("Test".to_string()),
             parent: None,
             dry_run: true,
+            template: None,
+            vars: vec![],
         }
         .execute()
         .await
@@ -786,6 +932,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
         assert!(cmd.file.is_none());
         assert!(cmd.space.is_none());
@@ -869,6 +1017,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
         let params = cmd.resolve_params().unwrap();
 
@@ -962,6 +1112,8 @@ mod tests {
             title: None,
             parent: None,
             dry_run: false,
+            template: None,
+            vars: vec![],
         };
         (temp_dir, cmd)
     }
@@ -1238,5 +1390,243 @@ mod tests {
             site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, Some("98765")).is_ok());
+    }
+
+    // ── --template ─────────────────────────────────────────────────
+
+    fn template_command(args: &[&str]) -> CreateCommand {
+        let mut argv = vec!["create"];
+        argv.extend_from_slice(args);
+        CreateCommand::try_parse_from(argv).unwrap()
+    }
+
+    #[test]
+    fn template_flags_parse_and_refuse_a_body() {
+        let cmd = template_command(&[
+            "--template",
+            "77",
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--var",
+            "a=1",
+            "--var",
+            "b=2",
+        ]);
+        assert_eq!(cmd.template.as_deref(), Some("77"));
+        assert_eq!(cmd.vars, ["a=1", "b=2"]);
+        for args in [
+            &["--template", "77", "page.md"][..],
+            &["--template", "77", "--format", "adf"],
+            &["--var", "a=1"],
+            &["--var", "a=1", "page.md"],
+        ] {
+            let mut argv = vec!["create"];
+            argv.extend_from_slice(args);
+            assert!(CreateCommand::try_parse_from(argv).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_template_needs_a_space_a_title_and_good_variables() {
+        let err = |args: &[&str]| {
+            let cmd = template_command(args);
+            cmd.resolve_template("77").unwrap_err().to_string()
+        };
+        assert_eq!(
+            err(&["--template", "77", "--title", "T"]),
+            "--space is required with --template"
+        );
+        assert_eq!(
+            err(&["--template", "77", "--space", "ENG"]),
+            "--title is required with --template"
+        );
+        let long = "x".repeat(300);
+        assert!(
+            err(&["--template", "77", "--space", "ENG", "--title", &long])
+                .starts_with("The title is too long")
+        );
+        assert_eq!(
+            err(&[
+                "--template",
+                "77",
+                "--space",
+                "ENG",
+                "--title",
+                "T",
+                "--var",
+                "x"
+            ]),
+            "Invalid template variable \"x\"; expected NAME=VALUE"
+        );
+        let cmd = template_command(&[
+            "--template",
+            "77",
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--parent",
+            "11",
+            "--var",
+            "a=1",
+        ]);
+        let create = cmd.resolve_template("77").unwrap();
+        assert_eq!(create.space, "ENG");
+        assert_eq!(create.title, "T");
+        assert_eq!(create.parent_id, Some("11"));
+        assert_eq!(create.values.get("a").map(String::as_str), Some("1"));
+    }
+
+    /// A site with template `77` (with variable `who` and label `meeting`)
+    /// and space `ENG` (ID `98765`), which accepts a page create (`54321`)
+    /// and a label add.
+    async fn template_site() -> wiremock::MockServer {
+        use serde_json::json;
+        let server = wiremock::MockServer::start().await;
+        let body = json!({"version": 1, "type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "By "},
+            {"type": "inlineExtension", "attrs": {
+                "extensionType": "com.atlassian.confluence.template", "extensionKey": "variable",
+                "parameters": {"name": "who", "type": "text"}
+            }}
+        ]}]});
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/template/77"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "templateId": "77", "name": "Notes", "labels": [{"name": "meeting"}],
+                "body": {"atlas_doc_format": {"value": body.to_string()}}
+            })))
+            .mount(&server)
+            .await;
+        crate::test_support::mount_title_lookup(&server, "98765", json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({"id": "54321"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/wiki/rest/api/content/54321/label",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        crate::test_support::mount_parent(&server, "11111", "current", 98765, "ENG").await;
+        server
+    }
+
+    /// The requests `server` received, as `METHOD path`, with the JSON body.
+    async fn sent(server: &wiremock::MockServer) -> Vec<(String, Option<serde_json::Value>)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (format!("{} {}", r.method, r.url.path()), r.body_json().ok()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn create_from_a_template_fills_it_and_adds_its_labels() {
+        let server = template_site().await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap();
+        let cmd = template_command(&[
+            "--template",
+            "77",
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--parent",
+            "11111",
+            "--var",
+            "who=Ann",
+        ]);
+        let (result, warnings) =
+            crate::atlassian::warnings::collect(cmd.dispatch(move || Ok(client))).await;
+        result.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let sent = sent(&server).await;
+        let (_, create) = sent
+            .iter()
+            .find(|(r, _)| r == "POST /wiki/api/v2/pages")
+            .unwrap();
+        let create = create.as_ref().unwrap();
+        assert_eq!(create["title"], "T");
+        assert_eq!(create["parentId"], "11111");
+        let body: serde_json::Value =
+            serde_json::from_str(create["body"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body["content"][0]["content"],
+            serde_json::json!([{"type": "text", "text": "By "}, {"type": "text", "text": "Ann"}])
+        );
+        let (_, labels) = sent
+            .iter()
+            .find(|(r, _)| r == "POST /wiki/rest/api/content/54321/label")
+            .unwrap();
+        assert_eq!(
+            labels.as_ref().unwrap(),
+            &serde_json::json!([{"prefix": "global", "name": "meeting"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_template_dry_run_creates_nothing_and_reports_unfilled_variables() {
+        let server = template_site().await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap(),
+        );
+        let cmd = template_command(&[
+            "--template",
+            "77",
+            "--space",
+            "ENG",
+            "--title",
+            "T",
+            "--parent",
+            "11111",
+            "--dry-run",
+        ]);
+        let create = cmd.resolve_template("77").unwrap();
+        let (result, warnings) =
+            crate::atlassian::warnings::collect(run_template_create(&api, &create, true)).await;
+        result.unwrap();
+        assert_eq!(
+            warnings,
+            ["template variable \"who\" was given no value, so the page shows {who} in its place"]
+        );
+        assert!(!sent(&server)
+            .await
+            .iter()
+            .any(|(r, _)| r.starts_with("POST")));
+    }
+
+    #[tokio::test]
+    async fn a_template_dry_run_summary_without_labels_or_parent() {
+        let server = template_site().await;
+        let api = ConfluenceApi::new(
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
+                .unwrap(),
+        );
+        let page = api.template_page("77", &BTreeMap::new()).await.unwrap();
+        let create = TemplateCreate {
+            template_id: "77",
+            space: "ENG",
+            title: "T",
+            parent_id: None,
+            values: BTreeMap::new(),
+        };
+        let mut unlabelled = page;
+        unlabelled.template.labels.clear();
+        print_template_dry_run(&create, &unlabelled, "98765").unwrap();
     }
 }

@@ -61,6 +61,7 @@ use crate::data::yaml::to_yaml;
 use crate::utils::download::{ensure_nothing_overwritten, save_download};
 use crate::utils::path::attachment_filename;
 
+use super::confluence_template_tools::{run_create_tool, ConfluenceCreateToolParams};
 use super::content_input::{require_content_input, resolve_content_input};
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
@@ -2557,8 +2558,15 @@ impl JiraiyaServer {
                        the space may have; the parent, which must be in the space), and returns \
                        the request that would be sent (method, path, body) without creating the \
                        page. \
+                       To create the page from a template (see `confluence_template_list`), \
+                       pass `template_id` with `space_key` and `title` (and `parent_id` if \
+                       wanted) and no `document` or `content`: the page gets the template's \
+                       body and labels. `variables` fills the template's variables by name, \
+                       as text; a variable given none shows on the page as `{name}`, with a \
+                       warning, and a name the template lacks is an error. \
                        Returns the new page's ID. \
-                       Mirrors `jiraiya confluence create` (and its `--dry-run`).",
+                       Mirrors `jiraiya confluence create` (and its `--dry-run` and \
+                       `--template`).",
         annotations(
             title = "Create Confluence page",
             read_only_hint = false,
@@ -2569,9 +2577,9 @@ impl JiraiyaServer {
     )]
     pub async fn confluence_create(
         &self,
-        Parameters(params): Parameters<ConfluenceCreateParams>,
+        Parameters(params): Parameters<ConfluenceCreateToolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let text = run_confluence_create(&params).await.map_err(tool_error)?;
+        let text = run_create_tool(&params).await.map_err(tool_error)?;
         Ok(build_truncated_result(text))
     }
 
@@ -4501,7 +4509,7 @@ async fn run_confluence_search(cql: &str, limit: u32, excerpt: SearchExcerpt) ->
 }
 
 /// Creates a Confluence page and returns the new page ID.
-async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String> {
+pub(super) async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String> {
     create_content(ConfluenceContentType::Page, params).await
 }
 
@@ -4700,7 +4708,7 @@ async fn confluence_create_dry_run(
 /// Builds the would-be `POST /wiki/api/v2/pages` (or `blogposts`) request for a
 /// create dry-run. `space` is the body's space property: the `spaceId` sent on
 /// the wire, or the `spaceKey` when the ID could not be looked up.
-fn confluence_create_dry_run_preview(
+pub(super) fn confluence_create_dry_run_preview(
     content_type: ConfluenceContentType,
     space: (&str, &str),
     title: &str,
@@ -8439,17 +8447,20 @@ mod tests {
     async fn confluence_create_handler_invalid_format_returns_tool_error() {
         let server = make_server();
         let result = server
-            .confluence_create(Parameters(ConfluenceCreateParams {
-                content_path: None,
-                document_path: None,
-                document: None,
-                space_key: Some("ENG".to_string()),
-                title: Some("T".to_string()),
-                content: Some("body".to_string()),
-                parent_id: None,
-                format: Some("xml".to_string()),
-                dry_run: false,
-            }))
+            .confluence_create(Parameters(
+                ConfluenceCreateParams {
+                    content_path: None,
+                    document_path: None,
+                    document: None,
+                    space_key: Some("ENG".to_string()),
+                    title: Some("T".to_string()),
+                    content: Some("body".to_string()),
+                    parent_id: None,
+                    format: Some("xml".to_string()),
+                    dry_run: false,
+                }
+                .into(),
+            ))
             .await;
         let err = result.unwrap_err();
         assert!(err.message.contains("Invalid format"));
@@ -8461,17 +8472,20 @@ mod tests {
         clear_env();
         let server = make_server();
         let result = server
-            .confluence_create(Parameters(ConfluenceCreateParams {
-                content_path: None,
-                document_path: None,
-                document: None,
-                space_key: Some("ENG".to_string()),
-                title: Some("T".to_string()),
-                content: Some("body".to_string()),
-                parent_id: None,
-                format: None,
-                dry_run: false,
-            }))
+            .confluence_create(Parameters(
+                ConfluenceCreateParams {
+                    content_path: None,
+                    document_path: None,
+                    document: None,
+                    space_key: Some("ENG".to_string()),
+                    title: Some("T".to_string()),
+                    content: Some("body".to_string()),
+                    parent_id: None,
+                    format: None,
+                    dry_run: false,
+                }
+                .into(),
+            ))
             .await;
         assert!(result.is_err());
     }
@@ -8486,10 +8500,13 @@ mod tests {
         let doc = "---\ntype: confluence\ntitle: Child\nspace_key: ENG\nparent: 42\n---\n\nBody\n";
         for dry_run in [false, true] {
             let err = make_server()
-                .confluence_create(Parameters(ConfluenceCreateParams {
-                    dry_run,
-                    ..confluence_create_doc_params(doc, None)
-                }))
+                .confluence_create(Parameters(
+                    ConfluenceCreateParams {
+                        dry_run,
+                        ..confluence_create_doc_params(doc, None)
+                    }
+                    .into(),
+                ))
                 .await
                 .unwrap_err();
             assert!(
@@ -8527,17 +8544,20 @@ mod tests {
 
         let server = make_server();
         let result = server
-            .confluence_create(Parameters(ConfluenceCreateParams {
-                content_path: None,
-                document_path: None,
-                document: None,
-                space_key: Some("ENG".to_string()),
-                title: Some("T".to_string()),
-                content: Some("Body".to_string()),
-                parent_id: None,
-                format: None,
-                dry_run: false,
-            }))
+            .confluence_create(Parameters(
+                ConfluenceCreateParams {
+                    content_path: None,
+                    document_path: None,
+                    document: None,
+                    space_key: Some("ENG".to_string()),
+                    title: Some("T".to_string()),
+                    content: Some("Body".to_string()),
+                    parent_id: None,
+                    format: None,
+                    dry_run: false,
+                }
+                .into(),
+            ))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
