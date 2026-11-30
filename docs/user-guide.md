@@ -1821,9 +1821,31 @@ These commands, and their MCP tools, work with a personal access token:
 
 | Area     | Commands                                                       |
 |----------|----------------------------------------------------------------|
-| Labels   | `label add`, `label remove`                                    |
+| Labels   | `label list`, `label add`, `label remove`                      |
+| Tree     | `children` (an ID or `--space`, and `--recursive`)             |
+| Spaces   | `space list`, `space get`, `space pages`                       |
+| History  | `history`                                                      |
 | Watchers | `watcher status/add/remove` on a page or a space, for yourself |
 | Other    | `auth status --service confluence`                             |
+
+Some of them answer differently there, because the v1 API does:
+
+- **Paging.** `space list` and `space pages` return the offset of the next
+  response as `next_cursor`. Pass that number back as the cursor; any other
+  cursor is refused.
+- **Users.** Server and Data Center have no account IDs, so the author that
+  `space pages` and `history` report is the user name (or the user key when
+  there is no name).
+- **Children.** Only pages hold pages there: no folders, whiteboards or
+  databases.
+- **`space get`** takes a space key (v1 has no lookup by space ID). It reports
+  no permitted operations, creator or creation date, since v1 has none to give.
+- **`space pages`** lists only current pages, in the server's order, so a
+  `--status` other than `current` and every `--sort` are refused before
+  anything is sent.
+- **`history`** sends one request per version, newest first, because v1 has no
+  version listing there. `--limit` (20 by default) and `--since` bound it.
+  A version deleted from the page's history is skipped.
 
 These are refused until each gets its Server/Data Center form:
 
@@ -1832,7 +1854,6 @@ These are refused until each gets its Server/Data Center form:
   `blog` command that reads or writes a body, and
   `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
 - **REST API v2, whose v1 form differs**: `delete`, `blog delete`, `blog list`,
-  `children`, `space list/get/pages`, `history`, `label list`,
   `comment delete` and every `attachment` command.
 - **Cloud-only endpoints**: `move`, `copy`, `restore --version`, every
   `folder` and `task` command, `comment resolve/reopen`,
