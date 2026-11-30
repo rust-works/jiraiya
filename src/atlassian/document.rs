@@ -69,7 +69,8 @@ pub struct JiraFrontmatter {
     pub project: Option<String>,
 
     /// Issue summary (title), read as written, even where YAML would read a
-    /// number (`summary: 0x10` is `0x10`), as every text field here is.
+    /// number (`summary: 0x10` is `0x10`), as is every field here but
+    /// `instance` and `custom_fields`.
     #[serde(deserialize_with = "deserialize_summary")]
     pub summary: String,
 
@@ -163,7 +164,8 @@ pub struct JiraCreateFrontmatter {
     pub project: Option<String>,
 
     /// Issue summary (title), read as written, even where YAML would read a
-    /// number (`summary: 0x10` is `0x10`), as every text field here is.
+    /// number (`summary: 0x10` is `0x10`), as is every field here but
+    /// `instance`, `type` and `custom_fields`.
     #[serde(deserialize_with = "deserialize_optional_summary")]
     pub summary: Option<String>,
 
@@ -251,15 +253,17 @@ fn deserialize_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Reads a Confluence `title` or `space_key`, or a JIRA `summary`: a string,
-/// or a scalar that YAML reads as a number or a boolean (`title: 2024`),
-/// stringified. A null reads as `None`.
+/// Reads a Confluence `title` or `space_key`, or a JIRA text field (`key`,
+/// `project`, `summary`, `status`, `issue_type`, `parent`, `assignee`,
+/// `priority`, or a label): a string, or a scalar that YAML reads as a number
+/// or a boolean (`title: 2024`), stringified. A null reads as `None`.
 ///
 /// A stringified number or boolean may differ from what was written
 /// (`title: 1.10` reads as `1.1`, `title: 0x10` as `16`), so a parse of the
 /// frontmatter then restores the text as written with
-/// [`ConfluenceFrontmatter::keep_text_as_written`] (or the JIRA
-/// frontmatter's).
+/// [`ConfluenceFrontmatter::keep_text_as_written`] (or
+/// [`JiraFrontmatter::keep_text_as_written`], through `WrittenJira`, which a
+/// new JIRA text field must join).
 struct TextVisitor {
     /// The key being read, named in errors.
     key: &'static str,
