@@ -1773,6 +1773,7 @@ async fn list_tools_includes_confluence_extensions() -> Result<()> {
         "confluence_folder_create",
         "confluence_folder_get",
         "confluence_folder_delete",
+        "confluence_folder_restore",
     ] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }

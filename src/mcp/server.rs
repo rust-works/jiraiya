@@ -658,6 +658,7 @@ mod tests {
             "confluence_folder_create",
             "confluence_folder_get",
             "confluence_folder_delete",
+            "confluence_folder_restore",
         ] {
             assert!(
                 server.tool_router.has_route(name),

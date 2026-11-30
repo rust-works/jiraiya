@@ -119,7 +119,7 @@ Commands:
   long-task    Shows Confluence long-running tasks, such as a page hierarchy copy
   label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
-  folder       Creates, reads and deletes Confluence folders
+  folder       Creates, reads, deletes and restores Confluence folders
   download     Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
   history      Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool)
@@ -832,17 +832,18 @@ Options:
 
 ================================================================================
 
-jiraiya confluence folder - Creates, reads and deletes Confluence folders
+jiraiya confluence folder - Creates, reads, deletes and restores Confluence folders
 
-Creates, reads and deletes Confluence folders
+Creates, reads, deletes and restores Confluence folders
 
 Usage: folder <COMMAND>
 
 Commands:
-  create  Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool)
-  get     Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool)
-  delete  Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
-  help    Print this message or the help of the given subcommand(s)
+  create   Creates a folder and prints its ID (mirrors the `confluence_folder_create` MCP tool)
+  get      Shows a folder: its title, status, space, parent and ancestors (mirrors the `confluence_folder_get` MCP tool)
+  delete   Moves a folder to the trash (mirrors the `confluence_folder_delete` MCP tool)
+  restore  Restores a folder from the trash (mirrors the `confluence_folder_restore` MCP tool)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -858,9 +859,9 @@ Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
 
 Options:
       --space <SPACE>    Space key (e.g., "ENG")
-      --title <TITLE>    Folder title. Must not be blank. Confluence refuses a title another folder of the space has, which `--dry-run` does not check
+      --title <TITLE>    Folder title. Must not be blank, nor held by another folder of the space (ignoring case), as Confluence refuses that
       --parent <PARENT>  ID of the page or folder to create the folder under (e.g., 12345678)
-      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, the folders that may hold the title, and the parent
   -h, --help             Print help (see more with '--help')
 
 
@@ -895,6 +896,23 @@ Arguments:
 Options:
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence folder restore - Restores a folder from the trash (mirrors the `confluence_folder_restore` MCP tool)
+
+Restores a folder from the trash (mirrors the `confluence_folder_restore` MCP tool)
+
+Usage: restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Folder ID (e.g., 12345678)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Shows what would be sent without restoring. Makes the restore's checks: reads the folder and the folders that may hold its title
+  -h, --help     Print help (see more with '--help')
 
 
 ================================================================================

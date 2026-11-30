@@ -453,6 +453,11 @@ impl ConfluenceFolder {
     /// Where the folder's pages and folders go when it is deleted: up to its
     /// parent.
     pub fn children_destination(&self) -> String {
+        self.location()
+    }
+
+    /// Where the folder sits: its parent, or the top level of the space.
+    pub fn location(&self) -> String {
         self.parent()
             .unwrap_or_else(|| "the top level of the space".to_string())
     }
@@ -482,8 +487,43 @@ pub(crate) struct ConfluenceFolderResponse {
     pub(crate) parent_id: Option<String>,
     #[serde(rename = "parentType", default)]
     pub(crate) parent_type: Option<String>,
+    #[serde(default)]
+    pub(crate) version: Option<ConfluenceVersion>,
     #[serde(rename = "_links", default)]
     pub(crate) links: Option<ConfluenceWebLinks>,
+}
+
+/// The checked request of a folder restore from the trash: the folder is
+/// trashed and no other current folder of its space holds its title. Made by
+/// `ConfluenceApi::plan_folder_restore`.
+///
+/// The v2 API has no folder update, so the restore is a v1 content update
+/// that makes the folder current.
+#[derive(Debug, Clone)]
+pub struct FolderRestore {
+    /// The folder as it was read, in the trash.
+    pub folder: ConfluenceFolder,
+    /// The version the request carries: the folder's own plus one.
+    /// Confluence ignores it, and keeps the folder at its old version.
+    pub version: u32,
+}
+
+impl FolderRestore {
+    /// The path the restore is sent to, relative to the instance URL.
+    pub fn path(&self) -> String {
+        format!("/wiki/rest/api/content/{}", self.folder.id)
+    }
+
+    /// The body of the restore request.
+    pub fn body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.folder.id,
+            "type": "folder",
+            "status": "current",
+            "title": self.folder.title,
+            "version": {"number": self.version},
+        })
+    }
 }
 
 /// The checked request of a folder create: every check a create makes has

@@ -1,7 +1,8 @@
-//! CLI commands for Confluence folders: create, get and delete.
+//! CLI commands for Confluence folders: create, get, delete and restore.
 //!
 //! A folder holds pages and other folders. Deleting one moves only the folder
 //! to the trash: Confluence moves its pages and folders up to its parent.
+//! Restoring it brings back the folder alone, under the space's home page.
 
 use std::io::{self, BufRead, Write};
 
@@ -15,7 +16,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
-/// Creates, reads and deletes Confluence folders.
+/// Creates, reads, deletes and restores Confluence folders.
 #[derive(Parser)]
 pub struct FolderCommand {
     /// The folder subcommand to execute.
@@ -40,6 +41,14 @@ pub enum FolderSubcommands {
     /// to its parent. A folder already in the trash is refused, as jiraiya
     /// does not purge folders.
     Delete(DeleteFolderCommand),
+    /// Restores a folder from the trash (mirrors the `confluence_folder_restore` MCP tool).
+    ///
+    /// Confluence puts the folder back under the space's home page, not
+    /// under its former parent, and empty: the pages and folders that moved
+    /// up when it was deleted stay where they are. A folder whose title
+    /// another current folder of the space has taken since is refused, as
+    /// Confluence would restore it and leave two folders with one title.
+    Restore(RestoreFolderCommand),
 }
 
 impl FolderCommand {
@@ -55,6 +64,9 @@ impl FolderCommand {
             FolderSubcommands::Delete(cmd) => {
                 cmd.run(&api, &instance_url, &mut reader, &mut writer).await
             }
+            FolderSubcommands::Restore(cmd) => {
+                cmd.run(&api, &instance_url, &mut reader, &mut writer).await
+            }
         }
     }
 }
@@ -66,8 +78,8 @@ pub struct CreateFolderCommand {
     #[arg(long)]
     pub space: String,
 
-    /// Folder title. Must not be blank. Confluence refuses a title another
-    /// folder of the space has, which `--dry-run` does not check.
+    /// Folder title. Must not be blank, nor held by another folder of the
+    /// space (ignoring case), as Confluence refuses that.
     #[arg(long)]
     pub title: String,
 
@@ -76,7 +88,7 @@ pub struct CreateFolderCommand {
     pub parent: Option<String>,
 
     /// Shows what would be sent without creating. Makes the create's checks:
-    /// reads the space and the parent.
+    /// reads the space, the folders that may hold the title, and the parent.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -242,13 +254,92 @@ impl DeleteFolderCommand {
     }
 }
 
+/// Restores a Confluence folder from the trash.
+#[derive(Parser)]
+pub struct RestoreFolderCommand {
+    /// Folder ID (e.g., 12345678).
+    pub id: String,
+
+    /// Skips the confirmation prompt.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Shows what would be sent without restoring. Makes the restore's
+    /// checks: reads the folder and the folders that may hold its title.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// What a folder restore leaves where it was.
+const RESTORE_LEAVES: &str = "Its former pages and folders stay where they moved when it was \
+                              deleted.";
+
+impl RestoreFolderCommand {
+    /// Asks first (unless `--force`), then restores the folder.
+    async fn run(
+        self,
+        api: &ConfluenceApi,
+        instance_url: &str,
+        reader: &mut (dyn BufRead + Send),
+        writer: &mut (dyn Write + Send),
+    ) -> Result<()> {
+        let id = &self.id;
+        if !self.force || self.dry_run {
+            let restore = api.plan_folder_restore(id).await.map_err(|e| {
+                if self.dry_run {
+                    e.context(format!("Restoring folder {id} would be refused"))
+                } else {
+                    e
+                }
+            })?;
+            let title = &restore.folder.title;
+            let body = serde_json::to_string_pretty(&restore.body())?;
+            let outcome = guard_destructive_with_io(
+                &GuardOptions {
+                    prompt: &format!(
+                        "Restore folder {id} ({title}) from the trash? Confluence puts it under \
+                         the space's home page. {RESTORE_LEAVES} [y/N] "
+                    ),
+                    dry_run_message: &format!(
+                        "Would restore folder {id} ({title}) from the trash, under the space's \
+                         home page. {RESTORE_LEAVES}\n\nPUT {}\n{body}",
+                        restore.path()
+                    ),
+                    force: self.force,
+                    dry_run: self.dry_run,
+                },
+                reader,
+                writer,
+            )?;
+            if outcome != GuardOutcome::Proceed {
+                return Ok(());
+            }
+        }
+
+        // The folder is read again just before the restore, so one restored
+        // while the question waited is not sent a second request.
+        let folder = api.restore_folder(id).await?;
+        let message = format!(
+            "Restored folder {id} ({}) from the trash on {instance_url}. It is under {}. \
+             {RESTORE_LEAVES}",
+            folder.title,
+            folder.location()
+        );
+        writeln!(writer, "{message}")?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_types::FolderAncestor;
-    use crate::test_support::{folder_json, mount_folder, mount_folder_space, mount_parent};
+    use crate::test_support::{
+        folder_json, mount_folder, mount_folder_restore, mount_folder_space, mount_folder_titles,
+        mount_parent, put_bodies,
+    };
     use std::io::Cursor;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -326,6 +417,32 @@ mod tests {
             assert!(out.contains("\"spaceId\": \"98765\""), "{out}");
             assert_eq!(posts(&server).await, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn create_dry_run_refuses_a_title_another_folder_holds() {
+        let server = MockServer::start().await;
+        mount_folder_space(&server).await;
+        mount_folder_titles(
+            &server,
+            serde_json::json!([{"id": "777", "type": "folder", "title": "PLANS", "status": "current"}]),
+        )
+        .await;
+
+        let mut out = Vec::new();
+        let err = create_command(None, true)
+            .run(&api(&server), &mut out)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(
+                "Folder title \"Plans\" is taken in space ENG: folder 777 is titled \"PLANS\""
+            ),
+            "{err}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(posts(&server).await, 0);
     }
 
     #[tokio::test]
@@ -419,8 +536,8 @@ mod tests {
     }
 
     /// Runs each subcommand through `execute`, the credential entry point,
-    /// against a mock site: a create and a delete as dry runs, so nothing
-    /// reads standard input, and a get.
+    /// against a mock site: a create, a delete and a restore as dry runs, so
+    /// nothing reads standard input, and a get.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn execute_dispatches_each_subcommand() {
@@ -433,6 +550,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = MockServer::start().await;
         mount_folder(&server, "555", "current").await;
+        mount_folder_restore(&server, "556", u64::MAX).await;
         std::env::set_var(ATLASSIAN_INSTANCE_URL, server.uri());
         std::env::set_var(ATLASSIAN_EMAIL, "user@test.com");
         std::env::set_var(ATLASSIAN_API_TOKEN, "fake-token");
@@ -442,6 +560,11 @@ mod tests {
             FolderSubcommands::Create(create_command(None, true)),
             FolderSubcommands::Get(get_command(OutputFormat::Json)),
             FolderSubcommands::Delete(delete_command(false, true)),
+            FolderSubcommands::Restore(RestoreFolderCommand {
+                id: "556".to_string(),
+                force: false,
+                dry_run: true,
+            }),
         ] {
             results.push(FolderCommand { command }.execute().await);
         }
@@ -453,6 +576,7 @@ mod tests {
             result.unwrap();
         }
         assert_eq!(posts(&server).await, 0);
+        assert!(put_bodies(&server).await.is_empty());
     }
 
     #[test]
@@ -619,6 +743,129 @@ mod tests {
         }
     }
 
+    fn restore_command(force: bool, dry_run: bool) -> RestoreFolderCommand {
+        RestoreFolderCommand {
+            id: "555".to_string(),
+            force,
+            dry_run,
+        }
+    }
+
+    /// Runs `command` against `server` with `input` on standard input;
+    /// returns its result, its output and the restores sent.
+    async fn run_restore_on(
+        server: &MockServer,
+        command: RestoreFolderCommand,
+        input: &[u8],
+    ) -> (Result<()>, String, usize) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut out = Vec::new();
+        let result = command
+            .run(
+                &api(server),
+                "https://example.atlassian.net",
+                &mut reader,
+                &mut out,
+            )
+            .await;
+        let restores = put_bodies(server).await.len();
+        (result, String::from_utf8(out).unwrap(), restores)
+    }
+
+    /// [`run_restore_on`] a site where folder 555 is in the trash and can be
+    /// restored.
+    async fn run_restore(
+        command: RestoreFolderCommand,
+        input: &[u8],
+    ) -> (Result<()>, String, usize) {
+        let server = MockServer::start().await;
+        mount_folder_restore(&server, "555", 2).await;
+        run_restore_on(&server, command, input).await
+    }
+
+    #[tokio::test]
+    async fn restore_asks_says_what_stays_and_restores_on_yes() {
+        let (result, out, restores) = run_restore(restore_command(false, false), b"y\n").await;
+
+        result.unwrap();
+        assert!(
+            out.contains(
+                "Restore folder 555 (Plans) from the trash? Confluence puts it under the space's \
+                 home page. Its former pages and folders stay where they moved when it was \
+                 deleted. [y/N] "
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "Restored folder 555 (Plans) from the trash on https://example.atlassian.net. It \
+                 is under page 200. Its former pages and folders stay where they moved when it \
+                 was deleted.\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(restores, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_answered_no_restores_nothing() {
+        let (result, out, restores) = run_restore(restore_command(false, false), b"n\n").await;
+
+        result.unwrap();
+        assert!(!out.contains("Restored folder"), "{out}");
+        assert_eq!(restores, 0);
+    }
+
+    #[tokio::test]
+    async fn restore_with_force_does_not_ask() {
+        let server = MockServer::start().await;
+        mount_folder_restore(&server, "555", 1).await;
+        let (result, out, restores) =
+            run_restore_on(&server, restore_command(true, false), b"").await;
+
+        result.unwrap();
+        assert!(out.starts_with("Restored folder 555 (Plans)"), "{out}");
+        assert_eq!(restores, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_dry_run_shows_the_request() {
+        for force in [false, true] {
+            let (result, out, restores) = run_restore(restore_command(force, true), b"").await;
+
+            result.unwrap();
+            assert!(
+                out.starts_with(
+                    "Would restore folder 555 (Plans) from the trash, under the space's home \
+                     page. Its former pages and folders stay where they moved when it was \
+                     deleted.\n\nPUT /wiki/rest/api/content/555\n{\n"
+                ),
+                "{out}"
+            );
+            assert!(out.contains("\"status\": \"current\""), "{out}");
+            assert_eq!(restores, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_of_a_current_folder_is_refused_and_its_dry_run_says_so() {
+        for (dry_run, force) in [(true, false), (false, false), (false, true)] {
+            let server = MockServer::start().await;
+            mount_folder(&server, "555", "current").await;
+            let (result, _, restores) =
+                run_restore_on(&server, restore_command(force, dry_run), b"y\n").await;
+
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("is current, not in the trash"), "{err}");
+            assert_eq!(
+                err.contains("Restoring folder 555 would be refused"),
+                dry_run,
+                "{err}"
+            );
+            assert_eq!(restores, 0);
+        }
+    }
+
     #[test]
     fn folder_subcommands_parse() {
         use clap::Parser;
@@ -651,6 +898,11 @@ mod tests {
         assert!(matches!(
             delete.folder,
             FolderSubcommands::Delete(DeleteFolderCommand { force: true, .. })
+        ));
+        let restore = Cli::try_parse_from(["x", "restore", "555", "--dry-run"]).unwrap();
+        assert!(matches!(
+            restore.folder,
+            FolderSubcommands::Restore(RestoreFolderCommand { dry_run: true, .. })
         ));
         assert!(Cli::try_parse_from(["x", "create", "--space", "ENG"]).is_err());
     }

@@ -186,9 +186,44 @@ pub(crate) async fn mount_parent(
 /// in: key `ENG`, ID `98765`.
 pub(crate) const FOLDER_SPACE_ID: &str = "98765";
 
+/// The query parameter the search for the folders holding a title is told
+/// apart by, and a part of its value.
+pub(crate) const FOLDER_TITLE_SEARCH: (&str, &str) = ("cql", "type=folder and space=");
+
+/// Mocks the CQL search for the folders of a space that hold a title, to
+/// answer with `results` (v1 content entries: `id`, `type`, `title`,
+/// `status`). It takes precedence over the empty answer of
+/// [`mount_folder_space`].
+pub(crate) async fn mount_folder_titles(server: &wiremock::MockServer, results: serde_json::Value) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+        .and(wiremock::matchers::query_param_contains(
+            FOLDER_TITLE_SEARCH.0,
+            FOLDER_TITLE_SEARCH.1,
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"results": results})),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// Mocks the lookups of space `ENG` (ID [`FOLDER_SPACE_ID`]): its ID by key,
-/// and its key by ID.
+/// and its key by ID. The search for the folders holding a title finds none.
 pub(crate) async fn mount_folder_space(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/wiki/rest/api/content/search"))
+        .and(wiremock::matchers::query_param_contains(
+            FOLDER_TITLE_SEARCH.0,
+            FOLDER_TITLE_SEARCH.1,
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+        )
+        .mount(server)
+        .await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
         .and(wiremock::matchers::path("/wiki/api/v2/spaces"))
         .and(wiremock::matchers::query_param("keys", "ENG"))
@@ -248,6 +283,63 @@ pub(crate) async fn mount_folder(server: &wiremock::MockServer, id: &str, status
         )
         .mount(server)
         .await;
+}
+
+/// Folder `id` ([`folder_json`]) in the trash at version 3, as the v2 folder
+/// API returns it: a trashed folder has no parent.
+pub(crate) fn trashed_folder_json(id: &str) -> serde_json::Value {
+    let mut folder = folder_json(id, "trashed");
+    let fields = folder.as_object_mut().unwrap();
+    fields.remove("parentId");
+    fields.remove("parentType");
+    fields.insert("version".to_string(), serde_json::json!({"number": 3}));
+    folder
+}
+
+/// Mocks a site where folder `id` is in the trash ([`trashed_folder_json`])
+/// and a restore of it succeeds: the first `reads` reads find it trashed,
+/// later ones current under page `200`, the space's home page; the v1 `PUT`
+/// that restores it answers 200. With [`mount_folder_space`]'s lookups, so
+/// no folder holds its title.
+pub(crate) async fn mount_folder_restore(server: &wiremock::MockServer, id: &str, reads: u64) {
+    mount_folder_space(server).await;
+    let path = format!("/wiki/api/v2/folders/{id}");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(path.as_str()))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(trashed_folder_json(id)))
+        .up_to_n_times(reads)
+        .with_priority(1)
+        .mount(server)
+        .await;
+    let mut restored = folder_json(id, "current");
+    restored["parentId"] = serde_json::json!("200");
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(path.as_str()))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(restored))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("PUT"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/rest/api/content/{id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id": id, "status": "current"})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// The bodies of the `PUT`s `server` received, in order.
+pub(crate) async fn put_bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "PUT")
+        .map(|r| r.body_json().unwrap())
+        .collect()
 }
 
 /// Mocks the read of page `id` that precedes its deletion, answering that the
