@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::catalogue_cache::CatalogueCache;
 use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
+use super::local_path::resolve_local_path;
 use super::server::JiraiyaServer;
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
@@ -90,9 +91,10 @@ pub struct AttachmentListParams {
 pub struct AttachmentDownloadParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Output directory. Defaults to a fresh temp directory whose path is
-    /// returned in the result so the assistant can read the files via its
-    /// filesystem tool.
+    /// Output directory. A leading `~` names the home directory and a
+    /// relative path resolves against the server's working directory.
+    /// Defaults to a fresh temp directory. The result reports the absolute
+    /// path, so the assistant can read the files via its filesystem tool.
     #[serde(default)]
     pub output_dir: Option<String>,
     /// Case-insensitive filename substring filter.
@@ -109,7 +111,9 @@ pub struct AttachmentDownloadParams {
 pub struct AttachmentImagesParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Output directory. Defaults to a fresh temp directory.
+    /// Output directory. A leading `~` names the home directory and a
+    /// relative path resolves against the server's working directory.
+    /// Defaults to a fresh temp directory.
     #[serde(default)]
     pub output_dir: Option<String>,
     /// Replaces files that already exist in `output_dir`. Without it nothing
@@ -123,9 +127,10 @@ pub struct AttachmentImagesParams {
 pub struct AttachmentUploadParams {
     /// JIRA issue key (e.g., `PROJ-123`).
     pub key: String,
-    /// Local filesystem path(s) to the file(s) to upload. Each is streamed
-    /// from disk (never fully buffered in memory) and rides a single
-    /// multipart request.
+    /// Local filesystem path(s) to the file(s) to upload. A leading `~` names
+    /// the home directory and a relative path resolves against the server's
+    /// working directory. Each is streamed from disk (never fully buffered in
+    /// memory) and rides a single multipart request.
     pub file_paths: Vec<String>,
 }
 
@@ -239,11 +244,11 @@ async fn download_to_yaml(
 }
 
 /// Resolves [`AttachmentDownloadParams::output_dir`] / [`AttachmentImagesParams::output_dir`]
-/// to a usable [`PathBuf`], creating a fresh tempdir when the caller did not
-/// supply a path.
+/// to an absolute [`PathBuf`] with [`resolve_local_path`], creating a fresh
+/// tempdir when the caller did not supply a path.
 fn resolve_output_dir(requested: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = requested {
-        Ok(PathBuf::from(dir))
+        resolve_local_path(dir, "output_dir")
     } else {
         let tmp = tempfile::Builder::new()
             .prefix("jiraiya-jira-attachment-")
@@ -254,13 +259,17 @@ fn resolve_output_dir(requested: Option<&str>) -> Result<PathBuf> {
 }
 
 /// Uploads the given files to an issue and returns YAML metadata for each
-/// created attachment.
+/// created attachment. Each path is resolved with [`resolve_local_path`], so a
+/// file that cannot be read is reported by its absolute path.
 pub(crate) async fn attachment_upload_yaml(
     client: &AtlassianClient,
     key: &str,
     file_paths: &[String],
 ) -> Result<String> {
-    let files: Vec<PathBuf> = file_paths.iter().map(PathBuf::from).collect();
+    let files = file_paths
+        .iter()
+        .map(|path| resolve_local_path(path, "file_paths"))
+        .collect::<Result<Vec<PathBuf>>>()?;
     let uploaded = client.upload_attachments(key, &files).await?;
     let result = UploadResult {
         key: key.to_string(),
@@ -2079,9 +2088,11 @@ impl JiraiyaServer {
     #[tool(
         description = "Download attachments on a JIRA issue to disk. Returns YAML metadata \
                        (id, filename, mime_type, size, on-disk path) for each downloaded file. \
-                       If `output_dir` is omitted, files are written to a fresh temp directory \
-                       whose path is in the result; the assistant can then read them via the \
-                       filesystem tool. Fails without downloading if a file is already there, \
+                       A leading `~` in `output_dir` names the home directory and a relative \
+                       path resolves against the server's working directory. If `output_dir` is \
+                       omitted, files are written to a fresh temp directory. The result gives \
+                       the absolute `output_dir`, so the assistant can then read the files via \
+                       the filesystem tool. Fails without downloading if a file is already there, \
                        unless `overwrite` is true. Mirrors `jiraiya jira attachment download`."
     )]
     pub async fn jira_attachment_download(
@@ -2109,8 +2120,9 @@ impl JiraiyaServer {
     /// metadata describing the files.
     #[tool(
         description = "Download image attachments (PNG, JPEG, GIF, SVG, WebP) on a JIRA issue \
-                       to disk. Returns YAML metadata for each downloaded image. If \
-                       `output_dir` is omitted, files are written to a fresh temp directory. \
+                       to disk. Returns YAML metadata for each downloaded image. `output_dir` \
+                       resolves as for `jira_attachment_download`; if it is omitted, files are \
+                       written to a fresh temp directory. \
                        Fails without downloading if a file is already there, unless `overwrite` \
                        is true. Mirrors `jiraiya jira attachment images`."
     )]
@@ -2132,8 +2144,10 @@ impl JiraiyaServer {
     /// Tool: upload one or more local files as attachments to an issue.
     #[tool(
         description = "Upload one or more local files as attachments to a JIRA issue. Provide \
-                       `file_paths` as absolute paths on the MCP server's filesystem; each is \
-                       streamed from disk and rides a single multipart request. Returns YAML \
+                       `file_paths` as paths on the MCP server's filesystem: a leading `~` names \
+                       the home directory and a relative path resolves against the server's \
+                       working directory. Each is streamed from disk and rides a single \
+                       multipart request. Returns YAML \
                        metadata (id, filename, mime_type, size, content_url) for each created \
                        attachment. Mirrors `jiraiya jira attachment upload`."
     )]
@@ -3764,6 +3778,89 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn resolve_output_dir_resolves_a_relative_path_against_the_working_directory() {
+        let dir = resolve_output_dir(Some("downloads/sub")).unwrap();
+        assert_eq!(dir, std::env::current_dir().unwrap().join("downloads/sub"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_output_dir_expands_a_leading_tilde() {
+        let home = crate::test_support::HomeGuard::new();
+        let dir = resolve_output_dir(Some("~/downloads")).unwrap();
+        assert_eq!(dir, home.path().join("downloads"));
+    }
+
+    #[test]
+    fn resolve_output_dir_names_the_parameter_of_an_invalid_path() {
+        let error = resolve_output_dir(Some("")).unwrap_err();
+        assert!(error.to_string().contains("Invalid output_dir"), "{error}");
+    }
+
+    /// The upload mock for `PROJ-1`, matching a multipart body that carries
+    /// `log.txt` with `contents`.
+    fn upload_log_txt_mock(contents: &str) -> Mock {
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/attachments"))
+            .and(wiremock::matchers::body_string_contains(
+                "filename=\"log.txt\"",
+            ))
+            .and(wiremock::matchers::body_string_contains(contents))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10001", "filename": "log.txt", "mimeType": "text/plain", "size": 9, "content": "https://example.com/10001"}
+            ])))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn attachment_upload_yaml_reads_a_tilde_path_from_the_home_directory() {
+        let home = crate::test_support::HomeGuard::new();
+        fs::write(home.path().join("log.txt"), b"from home").unwrap();
+        let server = MockServer::start().await;
+        upload_log_txt_mock("from home")
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let yaml = attachment_upload_yaml(&client, "PROJ-1", &["~/log.txt".to_string()])
+            .await
+            .unwrap();
+        assert!(yaml.contains("10001"), "{yaml}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn attachment_upload_yaml_reports_a_missing_tilde_file_by_its_absolute_path() {
+        let home = crate::test_support::HomeGuard::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let error = attachment_upload_yaml(&client, "PROJ-1", &["~/missing.txt".to_string()])
+            .await
+            .unwrap_err();
+        let expected = home.path().join("missing.txt");
+        assert!(
+            error.to_string().contains(&expected.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_upload_yaml_names_the_parameter_of_an_invalid_path() {
+        let client = mock_client("https://example.atlassian.net");
+        let error = attachment_upload_yaml(&client, "PROJ-1", &[String::new()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid file_paths"), "{error}");
+    }
+
     #[tokio::test]
     async fn attachment_upload_yaml_returns_created_attachments() {
         let server = MockServer::start().await;
@@ -3845,6 +3942,122 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_attachment_upload_handler_reads_a_tilde_path_from_the_home_directory() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        upload_log_txt_mock("from home")
+            .expect(1)
+            .mount(&server)
+            .await;
+        let home = guard.set_credentials(&server.uri());
+        fs::write(home.path().join("log.txt"), b"from home").unwrap();
+
+        let result = JiraiyaServer::new()
+            .jira_attachment_upload(Parameters(AttachmentUploadParams {
+                key: "PROJ-1".to_string(),
+                file_paths: vec!["~/log.txt".to_string()],
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    /// The text a tool returned, parsed as YAML.
+    fn result_yaml(result: &CallToolResult) -> serde_norway::Value {
+        serde_norway::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    /// Mounts `PROJ-1` with one PNG attachment, `shot.png`.
+    async fn mount_one_png(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"attachment": [{
+                    "id": "1", "filename": "shot.png", "mimeType": "image/png", "size": 3,
+                    "content": format!("{}/attachment/1", server.uri())
+                }]}
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/attachment/1"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PNG".as_slice()))
+            .mount(server)
+            .await;
+    }
+
+    /// `jira_attachment_download` and `jira_attachment_images` write under the
+    /// home directory for a `~` `output_dir` and report the absolute paths.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_attachment_download_handlers_expand_a_tilde_output_dir() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        mount_one_png(&server).await;
+        let home = guard.set_credentials(&server.uri());
+        let srv = JiraiyaServer::new();
+
+        let download = srv
+            .jira_attachment_download(Parameters(AttachmentDownloadParams {
+                key: "PROJ-1".to_string(),
+                output_dir: Some("~/all".to_string()),
+                filter: None,
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        let images = srv
+            .jira_attachment_images(Parameters(AttachmentImagesParams {
+                key: "PROJ-1".to_string(),
+                output_dir: Some("~/images".to_string()),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+
+        for (result, dir) in [(download, "all"), (images, "images")] {
+            let expected = std::path::absolute(home.path().join(dir)).unwrap();
+            let yaml = result_yaml(&result);
+            assert_eq!(yaml["output_dir"].as_str(), expected.to_str());
+            assert_eq!(
+                yaml["files"][0]["path"].as_str(),
+                expected.join("shot.png").to_str()
+            );
+            assert_eq!(fs::read(expected.join("shot.png")).unwrap(), b"PNG");
+        }
+    }
+
+    /// A `~` `output_dir` keeps the refusal to replace an existing file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_attachment_download_handler_refuses_an_existing_file_under_a_tilde_dir() {
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let server = MockServer::start().await;
+        mount_one_png(&server).await;
+        let home = guard.set_credentials(&server.uri());
+        let existing = home.path().join("all/shot.png");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"mine").unwrap();
+
+        let error = JiraiyaServer::new()
+            .jira_attachment_download(Parameters(AttachmentDownloadParams {
+                key: "PROJ-1".to_string(),
+                output_dir: Some("~/all".to_string()),
+                filter: None,
+                overwrite: None,
+            }))
+            .await
+            .unwrap_err();
+        let expected = std::path::absolute(&existing).unwrap();
+        assert!(
+            error.message.contains(&expected.display().to_string()),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"mine");
     }
 
     #[tokio::test(flavor = "current_thread")]
