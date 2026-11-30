@@ -37,7 +37,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_deployment::{JiraUserId, ServerDcGap};
 use crate::atlassian::jira_types::string_or_number;
@@ -591,7 +590,8 @@ impl<'a> ShareResolver<'a> {
             }
             FilterShareSpec::User(user) => match self.client.jira_user_id() {
                 JiraUserId::AccountId => {
-                    require_account_id("The user to share with", user)?;
+                    self.client
+                        .require_account_id("The user to share with", user)?;
                     ResolvedShare::User(user.clone())
                 }
                 JiraUserId::UserName => {

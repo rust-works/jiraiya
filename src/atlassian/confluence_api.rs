@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use tokio_util::io::ReaderStream;
 use tracing::debug;
 
-use crate::atlassian::account_id::require_account_id;
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_hints;
 use crate::atlassian::adf_schema;
@@ -2296,7 +2295,7 @@ impl ConfluenceApi {
     ) -> Result<String> {
         if let Some(id) = account_id {
             self.require_cloud("Naming a Confluence watcher by account ID", Gap::AccountIds)?;
-            require_account_id("The watcher", id)?;
+            self.client.require_account_id("The watcher", id)?;
         }
         if matches!(target, WatchTarget::Label(_)) {
             self.require_cloud("Watching a Confluence label", Gap::CloudOnly)?;
@@ -2418,7 +2417,7 @@ impl ConfluenceApi {
         let base = self.restriction_operation_url(content_id, operation)?;
         match (account_id, group) {
             (Some(acc), None) => {
-                require_account_id("The user", acc)?;
+                self.client.require_account_id("The user", acc)?;
                 Ok(ResolvedRestriction {
                     url: format!("{base}/user?accountId={}", query_value(acc)),
                     subject: RestrictionSubject::User(acc.to_string()),
