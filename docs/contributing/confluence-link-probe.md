@@ -65,8 +65,9 @@ site and a space the account may write to.
 
 The **Confluence Link Probe** workflow
 ([`.github/workflows/confluence-link-probe.yml`](../../.github/workflows/confluence-link-probe.yml))
-runs the same test on demand (Actions → Confluence Link Probe → Run workflow)
-and every Monday. It never runs on a pull request and is not a required check.
+runs the same test only when started by hand (Actions → Confluence Link Probe
+→ Run workflow, or `gh workflow run confluence-link-probe.yml`). It has no
+schedule, never runs on a pull request and is not a required check.
 It reads four repository secrets:
 
 | Secret                   | Value                                       |

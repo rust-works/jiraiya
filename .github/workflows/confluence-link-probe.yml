@@ -4,8 +4,9 @@ name: Confluence Link Probe
 # against a real site, to tell when Confluence changes what it stores for a
 # link (#304). See docs/contributing/confluence-link-probe.md.
 #
-# It writes to a live site, so it runs only on demand and weekly: never on a
-# pull request, and never as a required check. Each run creates one page
+# It writes to a live site, so it runs only when started by hand
+# (workflow_dispatch): never on a schedule or a pull request, and never as a
+# required check. Each run creates one page
 # titled `probe-links-<seconds>` and moves it to the trash when done; it never
 # purges anything.
 #
@@ -16,9 +17,6 @@ name: Confluence Link Probe
 # - JIRAIYA_PROBE_SPACE: the key of a space that account may write to.
 
 on:
-  schedule:
-    # Mondays at 03:17 UTC.
-    - cron: "17 3 * * 1"
   workflow_dispatch: {}
 
 permissions:
