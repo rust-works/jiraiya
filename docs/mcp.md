@@ -214,6 +214,14 @@ comment tools take a comment ID and work for a blog post's comments as they are.
 A blog post's `confluence_history` keeps its header under `page`, with
 `content_type: blogpost` added.
 
+`confluence_publish` publishes only a draft that has never been published. The
+unpublished changes of a published page live in its Confluence editor draft,
+which the API cannot publish reliably. Confluence also does not keep that draft
+in step with `confluence_write` or `confluence_restore`, so after either, the
+editor can show a stale title, doubled text or lost edits: check it there
+before publishing from it (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
+
 ### Shared and log (3 tools)
 
 | Tool                    | Purpose                                                                                                | CLI equivalent        |
