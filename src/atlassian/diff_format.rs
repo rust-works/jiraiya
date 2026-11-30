@@ -8,13 +8,15 @@
 //! - **Full** — embeds per-section deltas, budget-truncated with continuation.
 //!
 //! Cursors are stateless: an opaque base64url-encoded JSON record carrying
-//! `{page_id, from_v, to_v, section_path}` so `confluence_compare_section`
-//! can re-fetch both sides without server state.
+//! `{page_id, from_v, to_v, section_path}` (and `content_type` for a blog
+//! post) so `confluence_compare_section` can re-fetch both sides without
+//! server state.
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::diff::{
     aggregate_stats, ChangeKind, Diff, NodeDelta, NodeSnapshot, ParagraphDelta, SectionDiff,
 };
@@ -102,8 +104,11 @@ pub struct CompareOutput {
 /// Page identity header for the compare output.
 #[derive(Debug, Clone, Serialize)]
 pub struct PageHeader {
-    /// Page ID.
+    /// Page or blog post ID.
     pub id: String,
+    /// `blogpost` for a blog post; omitted for a page.
+    #[serde(skip_serializing_if = "ConfluenceContentType::is_page")]
+    pub content_type: ConfluenceContentType,
     /// Page title (the `to` version's title).
     pub title: String,
     /// Optional rendered URL.
@@ -230,8 +235,12 @@ pub struct Continuation {
 /// Opaque cursor payload carried in `cursor` and `continuation.next_cursor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cursor {
-    /// Confluence page ID.
+    /// Confluence page or blog post ID.
     pub page_id: String,
+    /// Whether the ID is a page's or a blog post's. Omitted for a page, so a
+    /// page's cursor is the same as before blog posts could be compared.
+    #[serde(default, skip_serializing_if = "ConfluenceContentType::is_page")]
+    pub content_type: ConfluenceContentType,
     /// `from` version number.
     pub from_v: u32,
     /// `to` version number.
@@ -265,8 +274,10 @@ impl Cursor {
 /// Side-channel data the renderer needs beyond the [`Diff`] itself.
 #[derive(Debug, Clone, Default)]
 pub struct CompareContext {
-    /// Confluence page ID.
+    /// Confluence page or blog post ID.
     pub page_id: String,
+    /// Whether the ID is a page's or a blog post's.
+    pub content_type: ConfluenceContentType,
     /// Page title (the `to` side's title).
     pub page_title: String,
     /// Optional rendered page URL.
@@ -453,6 +464,7 @@ fn build_section_records(
     for section in &diff.sections {
         let cursor = Cursor {
             page_id: ctx.page_id.clone(),
+            content_type: ctx.content_type,
             from_v: ctx.from_version.number,
             to_v: ctx.to_version.number,
             section_path: section.path.clone(),
@@ -612,6 +624,7 @@ fn build_compare_output(
     CompareOutput {
         page: PageHeader {
             id: ctx.page_id.clone(),
+            content_type: ctx.content_type,
             title: ctx.page_title.clone(),
             url: ctx.page_url.clone(),
         },
@@ -960,6 +973,7 @@ mod tests {
             from_labels: vec!["draft".to_string(), "wip".to_string()],
             to_labels: vec!["draft".to_string(), "approved".to_string()],
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         }
     }
 
@@ -971,6 +985,7 @@ mod tests {
             to_v: 5,
             section_path: "/h2#background".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let s = cur.encode().unwrap();
         let back = Cursor::decode(&s).unwrap();
@@ -1229,6 +1244,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#a".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let out = render_section(&diff, &cur, SectionFormat::Unified).unwrap();
         assert!(out.contains("- hello world"));
@@ -1247,6 +1263,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#a".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let out = render_section(&diff, &cur, SectionFormat::SideBySide).unwrap();
         assert!(out.contains("alpha"));
@@ -1265,6 +1282,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#a".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let out = render_section(&diff, &cur, SectionFormat::MarkdownInline).unwrap();
         assert!(out.contains("hello"));
@@ -1282,6 +1300,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#nope".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let err = render_section(&diff, &cur, SectionFormat::Unified).unwrap_err();
         assert!(err.to_string().contains("Section not found"));
@@ -1342,6 +1361,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#s".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         }
     }
 
@@ -1534,6 +1554,53 @@ mod tests {
     }
 
     #[test]
+    fn cursor_names_a_blog_post_and_leaves_a_page_as_it_was() {
+        let mut blog = cursor();
+        blog.content_type = ConfluenceContentType::BlogPost;
+        let json = serde_json::to_string(&blog).unwrap();
+        assert!(json.contains(r#""content_type":"blogpost""#), "{json}");
+        let decoded = Cursor::decode(&blog.encode().unwrap()).unwrap();
+        assert_eq!(decoded.content_type, ConfluenceContentType::BlogPost);
+
+        // A page's cursor, and one made before blog posts could be compared,
+        // has no content type and names a page.
+        let json = serde_json::to_string(&cursor()).unwrap();
+        assert!(!json.contains("content_type"), "{json}");
+        let old = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"page_id":"p","from_v":1,"to_v":2,"section_path":"/h2#a"}"#);
+        assert_eq!(
+            Cursor::decode(&old).unwrap().content_type,
+            ConfluenceContentType::Page
+        );
+    }
+
+    #[test]
+    fn the_header_and_cursors_of_a_blog_post_name_it() {
+        let mut blog = ctx();
+        blog.content_type = ConfluenceContentType::BlogPost;
+        let diff = diff_documents(
+            &doc(vec![h(2, "A"), p("x")]),
+            &doc(vec![h(2, "A"), p("y")]),
+            &DiffOptions::default(),
+        );
+        let out = render(
+            diff,
+            &blog,
+            Detail::Outline,
+            Includes::default(),
+            &Filter::default(),
+            DEFAULT_OUTPUT_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(out.page.content_type, ConfluenceContentType::BlogPost);
+        let section = out.sections.first().expect("a section");
+        assert_eq!(
+            Cursor::decode(&section.cursor).unwrap().content_type,
+            ConfluenceContentType::BlogPost
+        );
+    }
+
+    #[test]
     fn markdown_inline_uses_preamble_label_when_heading_empty() {
         let section = SectionDiff {
             heading: String::new(),
@@ -1556,6 +1623,7 @@ mod tests {
             to_v: 2,
             section_path: String::new(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let out = render_section(&diff, &cur, SectionFormat::MarkdownInline).unwrap();
         assert!(out.contains("Preamble"));
@@ -1834,6 +1902,7 @@ mod tests {
             to_v: 2,
             section_path: "/h2#missing".to_string(),
             exact_whitespace: false,
+            content_type: ConfluenceContentType::Page,
         };
         let err = render_section(&diff, &cur, SectionFormat::Unified).unwrap_err();
         assert!(err.to_string().contains("Section not found"));

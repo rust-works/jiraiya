@@ -87,13 +87,13 @@ pub enum ConfluenceSubcommands {
     Attachment(attachment::AttachmentCommand),
     /// Creates, reads, deletes and restores Confluence folders.
     Folder(folder::FolderCommand),
-    /// Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool).
+    /// Recursively downloads a Confluence page tree, or a blog post (mirrors the `confluence_download` MCP tool).
     Download(download::DownloadCommand),
     /// Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool).
     Children(children::ChildrenCommand),
     /// Lists version history (metadata) for a Confluence page or blog post (mirrors the `confluence_history` MCP tool).
     History(history::HistoryCommand),
-    /// Compares two versions of a Confluence page (structural diff).
+    /// Compares two versions of a Confluence page or blog post (structural diff).
     Compare(compare::CompareCommandGroup),
     /// Confluence user operations.
     User(user::UserCommand),
@@ -605,6 +605,7 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Download(download::DownloadCommand {
                 id: Some("12345".to_string()),
+                blog: false,
                 space: None,
                 output_dir: std::path::PathBuf::from("."),
                 format: ContentFormat::Jfm,
@@ -625,6 +626,7 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Download(download::DownloadCommand {
                 id: None,
+                blog: false,
                 space: Some("AD".to_string()),
                 output_dir: std::path::PathBuf::from("./AD"),
                 format: ContentFormat::Jfm,
@@ -660,6 +662,7 @@ mod tests {
             command: ConfluenceSubcommands::Compare(compare::CompareCommandGroup {
                 command: compare::CompareSubcommands::Run(compare::CompareCommand {
                     id: "12345".to_string(),
+                    blog: false,
                     from: "previous".to_string(),
                     to: "latest".to_string(),
                     detail: compare::DetailArg::Outline,

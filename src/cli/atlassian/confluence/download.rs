@@ -1,4 +1,5 @@
-//! CLI command for recursively downloading Confluence page trees.
+//! CLI command for recursively downloading Confluence page trees, and single
+//! blog posts.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,9 @@ use tokio::sync::Semaphore;
 
 use crate::atlassian::api::AtlassianApi;
 use crate::atlassian::confluence_api::ConfluenceApi;
-use crate::atlassian::confluence_types::{ChildPage, ConfluenceAttachment, PAGE_CONTENT_TYPE};
+use crate::atlassian::confluence_types::{
+    ChildPage, ConfluenceAttachment, ConfluenceContentType, PAGE_CONTENT_TYPE,
+};
 use crate::atlassian::document::content_item_to_document;
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::create_client;
@@ -42,7 +45,8 @@ pub enum OnConflict {
 ///
 /// Takes either a single root page or folder ID (positional) or a space key
 /// (`--space`), from which every top-level page in the space becomes
-/// a separate root in the download tree.
+/// a separate root in the download tree. With `--blog`, the ID is a blog
+/// post's, which is downloaded on its own: a blog post has no children.
 #[derive(Parser)]
 #[command(group(
     ArgGroup::new("source")
@@ -50,8 +54,13 @@ pub enum OnConflict {
         .args(["id", "space"]),
 ))]
 pub struct DownloadCommand {
-    /// Root Confluence page or folder ID to start from.
+    /// Root Confluence page or folder ID to start from, or a blog post ID with
+    /// `--blog`.
     pub id: Option<String>,
+
+    /// The ID is a blog post's.
+    #[arg(long, conflicts_with = "space")]
+    pub blog: bool,
 
     /// Space key — downloads every top-level page in the space.
     #[arg(long)]
@@ -169,6 +178,8 @@ struct LogEntry {
 pub struct DownloadParams {
     /// Root page ID to start downloading from.
     pub id: Option<String>,
+    /// The ID is a blog post's, downloaded on its own.
+    pub blog: bool,
     /// Space key — download all top-level pages in the space.
     pub space: Option<String>,
     /// Target directory for downloaded files.
@@ -196,6 +207,7 @@ impl DownloadParams {
     fn from_command(cmd: DownloadCommand, instance_url: String) -> Self {
         Self {
             id: cmd.id,
+            blog: cmd.blog,
             space: cmd.space,
             output_dir: cmd.output_dir,
             format: cmd.format,
@@ -259,7 +271,13 @@ pub async fn run_download(
     // Seed the queue. Either one explicit root page or every
     // top-level page in a space.
     let mut queue: VecDeque<PageTask> = VecDeque::new();
-    let roots = seed_roots(api, params.id.as_deref(), params.space.as_deref()).await?;
+    let roots = seed_roots(
+        api,
+        params.id.as_deref(),
+        params.space.as_deref(),
+        params.blog,
+    )
+    .await?;
     if roots.is_empty() {
         eprintln!("No pages to download.");
         return Ok(BTreeMap::new());
@@ -284,7 +302,7 @@ pub async fn run_download(
 
     while let Some(task) = queue.pop_front() {
         // Folders and the like have no page body, but pages can sit below them.
-        if task.content_type != PAGE_CONTENT_TYPE {
+        let Some(body_type) = body_type(&task.content_type) else {
             eprintln!(
                 "  Entering {}: {} - {}",
                 task.content_type, task.id, task.title
@@ -299,7 +317,7 @@ pub async fn run_download(
                 record_unlisted(&task, &problem, &stats, &log_entries, &mut unlisted).await;
             }
             continue;
-        }
+        };
 
         // Title filter: when present, non-matching pages are skipped
         // (not downloaded) but their children are still enumerated.
@@ -358,6 +376,7 @@ pub async fn run_download(
                     &config,
                     &log_entries,
                     &task,
+                    body_type,
                 );
             }
         } else {
@@ -393,6 +412,7 @@ pub async fn run_download(
                 &log_entries,
                 &manifest_entries,
                 &task,
+                body_type,
                 &relative_path,
             );
         }
@@ -506,13 +526,41 @@ struct RootPage {
     parent_id: Option<String>,
 }
 
+/// Refuses a blog post download that also names a space: a blog post is
+/// downloaded on its own, by its ID.
+pub fn check_blog_source(blog: bool, space: Option<&str>) -> Result<()> {
+    if blog && space.is_some() {
+        anyhow::bail!(
+            "A blog post is downloaded by its ID: a space cannot be given with a blog post"
+        );
+    }
+    Ok(())
+}
+
 /// Resolves the starting set of content. Either a single root page ID
-/// is given, or a space key from which everything top-level is used.
+/// is given, or a space key from which everything top-level is used, or
+/// (with `blog`) a single blog post ID.
 async fn seed_roots(
     api: &ConfluenceApi,
     id: Option<&str>,
     space: Option<&str>,
+    blog: bool,
 ) -> Result<Vec<RootPage>> {
+    if blog {
+        check_blog_source(blog, space)?;
+        let id = id.context("a blog post ID must be provided")?;
+        eprintln!("Fetching blog post {id}...");
+        let post = api
+            .content(ConfluenceContentType::BlogPost)
+            .get_content(id)
+            .await?;
+        return Ok(vec![RootPage {
+            content_type: ConfluenceContentType::BlogPost.as_str().to_string(),
+            id: post.id,
+            title: post.title,
+            parent_id: None,
+        }]);
+    }
     if let Some(space_key) = space {
         eprintln!("Listing the top level of space {space_key}...");
         let roots = api.get_space_roots(space_key).await?;
@@ -564,6 +612,14 @@ fn metadata_parent_id(metadata: &crate::atlassian::api::ContentMetadata) -> Opti
     }
 }
 
+/// The type of content whose body a task with `content_type` downloads, or
+/// `None` for a folder or other container, which has no body.
+fn body_type(content_type: &str) -> Option<ConfluenceContentType> {
+    [ConfluenceContentType::Page, ConfluenceContentType::BlogPost]
+        .into_iter()
+        .find(|known| known.as_str() == content_type)
+}
+
 /// Fetches an item's children and enqueues them.
 ///
 /// A failure is returned rather than raised, so that the rest of the tree is
@@ -575,6 +631,10 @@ async fn enqueue_children(
     queue: &mut VecDeque<PageTask>,
 ) -> Result<()> {
     if max_depth > 0 && task.depth >= max_depth {
+        return Ok(());
+    }
+    // A blog post has no children.
+    if body_type(&task.content_type) == Some(ConfluenceContentType::BlogPost) {
         return Ok(());
     }
     let children = api.get_children_of(&task.id, &task.content_type).await?;
@@ -614,7 +674,7 @@ fn title_matches(filter: &Option<String>, title: &str) -> bool {
     }
 }
 
-/// Spawns a download task for a page.
+/// Spawns a download task for a page or blog post.
 #[allow(clippy::too_many_arguments)]
 fn spawn_download(
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
@@ -625,6 +685,7 @@ fn spawn_download(
     log_entries: &Arc<Mutex<Vec<LogEntry>>>,
     manifest_entries: &Arc<Mutex<BTreeMap<String, ManifestEntry>>>,
     task: &PageTask,
+    content_type: ConfluenceContentType,
     relative_path: &str,
 ) {
     let api_clone = Arc::clone(api);
@@ -645,6 +706,7 @@ fn spawn_download(
         };
         let result = download_page(
             &api_clone,
+            content_type,
             &task_id,
             &task_title,
             &task_dir,
@@ -670,7 +732,8 @@ fn spawn_download(
 }
 
 /// Spawns a task that downloads whichever attachments of an already downloaded
-/// page are missing.
+/// page or blog post are missing.
+#[allow(clippy::too_many_arguments)]
 fn spawn_attachment_restore(
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
     api: &Arc<ConfluenceApi>,
@@ -679,6 +742,7 @@ fn spawn_attachment_restore(
     config: &Arc<DownloadConfig>,
     log_entries: &Arc<Mutex<Vec<LogEntry>>>,
     task: &PageTask,
+    content_type: ConfluenceContentType,
 ) {
     let api = Arc::clone(api);
     let semaphore = Arc::clone(semaphore);
@@ -693,6 +757,7 @@ fn spawn_attachment_restore(
         };
         let failures = download_page_attachments(
             &api,
+            content_type,
             &id,
             &title,
             &dir,
@@ -707,10 +772,12 @@ fn spawn_attachment_restore(
     }));
 }
 
-/// Downloads a single page. Returns true if successfully recorded (downloaded or clobbered).
+/// Downloads a single page or blog post. Returns true if successfully recorded
+/// (downloaded or clobbered).
 #[allow(clippy::too_many_arguments)]
 async fn download_page(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     title: &str,
     dir: &Path,
@@ -751,6 +818,7 @@ async fn download_page(
                 if config.include_attachments {
                     let failures = download_page_attachments(
                         api,
+                        content_type,
                         id,
                         title,
                         dir,
@@ -792,8 +860,8 @@ async fn download_page(
         }
     }
 
-    // Fetch page content
-    let item = match api.get_content(id).await {
+    // Fetch the content
+    let item = match api.content(content_type).get_content(id).await {
         Ok(item) => item,
         Err(e) => {
             stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -876,6 +944,7 @@ async fn download_page(
     if config.include_attachments {
         let failures = download_page_attachments(
             api,
+            content_type,
             id,
             title,
             dir,
@@ -899,12 +968,14 @@ fn write_meta(path: &Path, meta: &PageMeta) -> Result<()> {
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
-/// Downloads every attachment on a page into `dir/attachments/`, treating a
-/// file already there as `on_conflict` says.
+/// Downloads every attachment on a page or blog post into `dir/attachments/`,
+/// treating a file already there as `on_conflict` says.
 ///
 /// Every attachment is tried. Failures are logged, and their number returned.
+#[allow(clippy::too_many_arguments)]
 async fn download_page_attachments(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     title: &str,
     dir: &Path,
@@ -912,7 +983,7 @@ async fn download_page_attachments(
     on_conflict: &OnConflict,
     log_entries: &Mutex<Vec<LogEntry>>,
 ) -> usize {
-    let attachments = match drain_attachments(api, id).await {
+    let attachments = match drain_attachments(api, content_type, id).await {
         Ok(list) => list,
         Err(e) => {
             eprintln!("  WARNING: failed to list attachments of {id} - {title}: {e}");
@@ -1021,16 +1092,18 @@ fn backup_relative_path(config: &DownloadConfig, file: &Path) -> String {
         .into_owned()
 }
 
-/// Drains every page of a page's attachment list into one vector.
+/// Drains every page of a page's or blog post's attachment list into one
+/// vector.
 async fn drain_attachments(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     page_id: &str,
 ) -> Result<Vec<ConfluenceAttachment>> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let page = api
-            .list_attachments(page_id, cursor.as_deref(), 100)
+            .list_attachments_of(content_type, page_id, cursor.as_deref(), 100)
             .await?;
         all.extend(page.results);
         match page.next_cursor {
@@ -1433,6 +1506,7 @@ mod tests {
     fn download_command_defaults() {
         let cmd = DownloadCommand {
             id: Some("12345".to_string()),
+            blog: false,
             space: None,
             output_dir: PathBuf::from("."),
             format: ContentFormat::Jfm,
@@ -1499,6 +1573,7 @@ mod tests {
     fn from_command_copies_all_fields() {
         let cmd = DownloadCommand {
             id: Some("42".to_string()),
+            blog: false,
             space: Some("ENG".to_string()),
             output_dir: PathBuf::from("/tmp/out"),
             format: ContentFormat::Adf,
@@ -1554,6 +1629,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cmd = DownloadCommand {
             id: Some("99999".to_string()),
+            blog: false,
             space: None,
             output_dir: temp.path().to_path_buf(),
             format: ContentFormat::Jfm,
@@ -1645,7 +1721,7 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        let roots = seed_roots(&api, Some("12345"), None).await.unwrap();
+        let roots = seed_roots(&api, Some("12345"), None, false).await.unwrap();
 
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].id, "12345");
@@ -1686,7 +1762,7 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        let roots = seed_roots(&api, None, Some("AD")).await.unwrap();
+        let roots = seed_roots(&api, None, Some("AD"), false).await.unwrap();
 
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0].id, "111");
@@ -1710,7 +1786,9 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        let err = seed_roots(&api, None, Some("NOPE")).await.unwrap_err();
+        let err = seed_roots(&api, None, Some("NOPE"), false)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("NOPE"));
     }
 
@@ -1721,7 +1799,7 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "user@test.com", "token")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        let err = seed_roots(&api, None, None).await.unwrap_err();
+        let err = seed_roots(&api, None, None, false).await.unwrap_err();
         assert!(err.to_string().contains("page ID or --space"));
     }
 
@@ -1839,6 +1917,7 @@ mod tests {
     fn base_params(output_dir: &Path, instance_url: String) -> DownloadParams {
         DownloadParams {
             id: Some("12345".to_string()),
+            blog: false,
             space: None,
             output_dir: output_dir.to_path_buf(),
             format: ContentFormat::Jfm,
@@ -1987,7 +2066,17 @@ mod tests {
             backup_dir: dir.join(".backups"),
             include_attachments: true,
         };
-        download_page_attachments(api, id, title, dir, &config, &config.on_conflict, log).await
+        download_page_attachments(
+            api,
+            ConfluenceContentType::Page,
+            id,
+            title,
+            dir,
+            &config,
+            &config.on_conflict,
+            log,
+        )
+        .await
     }
 
     /// Mocks the v2 attachment-list endpoint for a page with a canned body.
@@ -2147,7 +2236,9 @@ mod tests {
             .await;
 
         let api = build_api(&server);
-        let all = drain_attachments(&api, "PAGED").await.unwrap();
+        let all = drain_attachments(&api, ConfluenceContentType::Page, "PAGED")
+            .await
+            .unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].id, "att-1");
         assert_eq!(all[1].id, "att-2");
@@ -2805,6 +2896,202 @@ mod tests {
         }
         let log = std::fs::read_to_string(at("download.log")).unwrap();
         assert!(log.contains("[missing]  12345"), "{log}");
+    }
+
+    // ── blog posts ─────────────────────────────────────────────────
+
+    /// Mocks blog post 777, its space, and its one attachment, whose content
+    /// is `DATA`.
+    async fn mock_blog_post(server: &wiremock::MockServer) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
+                    "status": "current",
+                    "spaceId": "98765",
+                    "version": {"number": 2},
+                    "body": {"atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Shipped\"}]}]}"
+                    }}
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/attachments",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{
+                        "id": "att-1",
+                        "title": "a.txt",
+                        "downloadLink": "/download/attachments/a.txt"
+                    }]
+                })),
+            )
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(ATTACHMENT_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("DATA"))
+            .mount(server)
+            .await;
+    }
+
+    /// Parameters downloading blog post 777 with its attachments.
+    fn blog_params(output_dir: &Path, instance_url: String) -> DownloadParams {
+        DownloadParams {
+            id: Some("777".to_string()),
+            blog: true,
+            include_attachments: true,
+            ..base_params(output_dir, instance_url)
+        }
+    }
+
+    const BLOG_FILE: &str = "777-release-notes/index.md";
+    const BLOG_ATTACHMENT: &str = "777-release-notes/attachments/a.txt";
+    const BLOG_PATH: &str = "/wiki/api/v2/blogposts/777";
+    const BLOG_ATTACHMENTS_PATH: &str = "/wiki/api/v2/blogposts/777/attachments";
+
+    #[tokio::test]
+    async fn run_download_of_a_blog_post_writes_it_and_its_attachments() {
+        let server = wiremock::MockServer::start().await;
+        mock_blog_post(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+
+        let manifest = run_download(&api, &blog_params(temp.path(), server.uri()))
+            .await
+            .unwrap();
+
+        let jfm = std::fs::read_to_string(at(BLOG_FILE)).unwrap();
+        assert!(jfm.contains("content_type: blogpost"), "{jfm}");
+        assert!(jfm.contains("Shipped"), "{jfm}");
+        assert_eq!(
+            std::fs::read_to_string(at(BLOG_ATTACHMENT)).unwrap(),
+            "DATA"
+        );
+        let meta = std::fs::read_to_string(at("777-release-notes/meta.json")).unwrap();
+        assert!(meta.contains("\"id\": \"777\""), "{meta}");
+        assert_eq!(manifest["777"].path, BLOG_FILE);
+        assert_eq!(manifest["777"].parent_id, None);
+        let requests = requested(&server).await;
+        // The blog post is read to seed the run and again for its body.
+        assert_eq!(times(&requests, BLOG_PATH), 2, "{requests:?}");
+        assert_eq!(times(&requests, BLOG_ATTACHMENTS_PATH), 1, "{requests:?}");
+        // A blog post has no children, and nothing is asked of the pages.
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.contains("/pages/") && !r.contains("children")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_restores_a_deleted_attachment_of_a_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mock_blog_post(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+        let mut params = blog_params(temp.path(), server.uri());
+        run_download(&api, &params).await.unwrap();
+
+        params.resume = true;
+        std::fs::remove_file(at(BLOG_ATTACHMENT)).unwrap();
+        std::fs::write(at(BLOG_FILE), "local edit").unwrap();
+        server.reset().await;
+        mock_blog_post(&server).await;
+        run_download(&api, &params).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(at(BLOG_ATTACHMENT)).unwrap(),
+            "DATA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(at(BLOG_FILE)).unwrap(),
+            "local edit"
+        );
+        let requests = requested(&server).await;
+        assert_eq!(times(&requests, BLOG_PATH), 1, "{requests:?}");
+        assert_eq!(times(&requests, BLOG_ATTACHMENTS_PATH), 1, "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn skip_on_conflict_downloads_the_missing_attachments_of_a_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        mock_blog_post(&server).await;
+        let api = build_arc_api(&server);
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| temp.path().join(path);
+        let mut params = blog_params(temp.path(), server.uri());
+        run_download(&api, &params).await.unwrap();
+
+        params.on_conflict = OnConflict::Skip;
+        std::fs::remove_file(at(BLOG_ATTACHMENT)).unwrap();
+        run_download(&api, &params).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(at(BLOG_ATTACHMENT)).unwrap(),
+            "DATA"
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_roots_refuses_a_blog_post_with_a_space_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let api = build_api(&server);
+        let err = seed_roots(&api, Some("777"), Some("ENG"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "A blog post is downloaded by its ID: a space cannot be given with a blog post"
+        );
+        let err = seed_roots(&api, None, None, true).await.unwrap_err();
+        assert_eq!(err.to_string(), "a blog post ID must be provided");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn seed_roots_fails_for_a_blog_post_that_cannot_be_read() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(BLOG_PATH))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let api = build_api(&server);
+        assert!(seed_roots(&api, Some("777"), None, true).await.is_err());
+        let requests = requested(&server).await;
+        assert_eq!(requests, [BLOG_PATH]);
+    }
+
+    #[test]
+    fn body_type_names_the_content_with_a_body() {
+        assert_eq!(body_type("page"), Some(ConfluenceContentType::Page));
+        assert_eq!(body_type("blogpost"), Some(ConfluenceContentType::BlogPost));
+        assert_eq!(body_type("folder"), None);
+    }
+
+    #[test]
+    fn the_blog_flag_takes_an_id_and_not_a_space() {
+        let cmd = DownloadCommand::try_parse_from(["download", "777", "--blog"]).unwrap();
+        assert!(cmd.blog);
+        assert!(DownloadCommand::try_parse_from(["download", "--space", "ENG", "--blog"]).is_err());
+        assert!(DownloadCommand::try_parse_from(["download", "--blog"]).is_err());
     }
 
     #[tokio::test]
