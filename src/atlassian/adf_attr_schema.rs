@@ -309,11 +309,12 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // decisionItem — definitions/decisionItem_node
+    // upstream requires `localId`; see `taskItem` for why it is optional here.
     (
         "decisionItem",
         AttrSchema {
             fields: &[
-                ("localId", AttrType::String, AttrPresence::Required),
+                ("localId", AttrType::String, AttrPresence::Optional),
                 (
                     "state",
                     AttrType::Enum(ENUM_DECISION_STATE),
@@ -323,10 +324,11 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // decisionList — definitions/decisionList_node
+    // upstream requires `localId`; see `taskItem` for why it is optional here.
     (
         "decisionList",
         AttrSchema {
-            fields: &[("localId", AttrType::String, AttrPresence::Required)],
+            fields: &[("localId", AttrType::String, AttrPresence::Optional)],
         },
     ),
     // embedCard — definitions/embedCard_node
@@ -605,11 +607,16 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // taskItem — definitions/taskItem_node
+    // upstream requires `localId`, but Confluence stores a task written in
+    // storage format without a task id as `"localId": null` and returns it so
+    // (issue rust-works/jiraiya#312). Confluence accepts a task or decision
+    // list or item whose `localId` is missing or null, and assigns one; Jira
+    // refuses it, so `ValidatedAdfDocument` fills in `""`, which both accept.
     (
         "taskItem",
         AttrSchema {
             fields: &[
-                ("localId", AttrType::String, AttrPresence::Required),
+                ("localId", AttrType::String, AttrPresence::Optional),
                 (
                     "state",
                     AttrType::Enum(ENUM_TASK_STATE),
@@ -619,10 +626,11 @@ const ATTR_ENTRIES: &[AttrEntry] = &[
         },
     ),
     // taskList — definitions/taskList_node
+    // upstream requires `localId`; see `taskItem` for why it is optional here.
     (
         "taskList",
         AttrSchema {
-            fields: &[("localId", AttrType::String, AttrPresence::Required)],
+            fields: &[("localId", AttrType::String, AttrPresence::Optional)],
         },
     ),
 ];
@@ -1132,6 +1140,55 @@ mod tests {
             }
             other => panic!("expected InvalidAttr, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn task_and_decision_nodes_accept_a_missing_or_null_local_id() {
+        // Issue rust-works/jiraiya#312: Confluence stores a task written in storage format
+        // without a task id as `"localId": null`, and accepts any of these
+        // four nodes without one.
+        for (node_type, state) in [
+            ("taskItem", Some("TODO")),
+            ("decisionItem", Some("DECIDED")),
+            ("taskList", None),
+            ("decisionList", None),
+        ] {
+            let mut absent = serde_json::Map::new();
+            if let Some(state) = state {
+                absent.insert("state".to_string(), json!(state));
+            }
+            let mut null = absent.clone();
+            null.insert("localId".to_string(), Value::Null);
+            let mut empty = absent.clone();
+            empty.insert("localId".to_string(), json!(""));
+            for attrs in [absent, null, empty] {
+                let attrs = Value::Object(attrs);
+                assert!(
+                    run(node_type, attrs.clone()).is_empty(),
+                    "{node_type} {attrs}"
+                );
+            }
+        }
+        assert!(run_no_attrs("taskList").is_empty());
+        assert!(run_no_attrs("decisionList").is_empty());
+    }
+
+    #[test]
+    fn task_and_decision_items_still_need_a_state_and_a_string_local_id() {
+        for node_type in ["taskItem", "decisionItem"] {
+            let v = run(node_type, json!({ "localId": null }));
+            assert!(
+                matches!(v.as_slice(), [AdfSchemaViolation::MissingAttr { attr_name, .. }]
+                    if attr_name == "state"),
+                "{node_type}: {v:?}"
+            );
+        }
+        let v = run("taskList", json!({ "localId": 7 }));
+        assert!(
+            matches!(v.as_slice(), [AdfSchemaViolation::InvalidAttr { attr_name, .. }]
+                if attr_name == "localId"),
+            "{v:?}"
+        );
     }
 
     #[test]

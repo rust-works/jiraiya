@@ -570,6 +570,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adf_with_task_items_confluence_stores_without_an_id_is_written_back() {
+        // Issue rust-works/jiraiya#312: Confluence returns a task written in
+        // storage format without a task id as `"localId": null`.
+        let adf_json = r#"{"version":1,"type":"doc","content":[{"type":"taskList","attrs":{"localId":""},"content":[{"type":"taskItem","attrs":{"state":"TODO","localId":null},"content":[{"type":"text","text":"one"}]},{"type":"taskItem","attrs":{"state":"DONE","localId":null},"content":[{"type":"text","text":"two"}]}]}]}"#;
+        let (result, sent) = write(adf_json, |cmd| cmd.format = ContentFormat::Adf).await;
+        result.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["body"]["representation"], "atlas_doc_format");
+        let body: serde_json::Value =
+            serde_json::from_str(sent[0]["body"]["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body["content"][0],
+            serde_json::json!({"type": "taskList", "attrs": {"localId": ""}, "content": [
+                {"type": "taskItem", "attrs": {"state": "TODO", "localId": ""},
+                 "content": [{"type": "text", "text": "one"}]},
+                {"type": "taskItem", "attrs": {"state": "DONE", "localId": ""},
+                 "content": [{"type": "text", "text": "two"}]},
+            ]})
+        );
+
+        let (result, sent) = write(adf_json, |cmd| {
+            cmd.format = ContentFormat::Adf;
+            cmd.dry_run = true;
+        })
+        .await;
+        result.unwrap();
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_control_character_confluence_refuses_is_refused_before_any_client_is_built() {
         // Issue #253, for either format and a dry run too.
         let temp_dir = tempfile::tempdir().unwrap();

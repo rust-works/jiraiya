@@ -2045,9 +2045,8 @@ mod tests {
     #[test]
     fn unsupported_inline_satisfies_inline_parent_arity() {
         // taskItem is `inline*` (lenient), so this is trivially OK; the
-        // assertion is that we don't reject the unsupportedInline. Both
-        // taskList and taskItem need a localId; taskItem also needs a
-        // state.
+        // assertion is that we don't reject the unsupportedInline. taskItem
+        // needs a state.
         let task_item = with_attrs(
             node("taskItem", vec![leaf("unsupportedInline")]),
             serde_json::json!({"localId": "ti1", "state": "TODO"}),

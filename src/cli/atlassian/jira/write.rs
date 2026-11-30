@@ -730,6 +730,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_adf_body_fills_the_task_ids_jira_requires() {
+        // Issue rust-works/jiraiya#312: Jira refuses a task or decision list
+        // or item without a `localId`, as Confluence returns some, so the
+        // write sends `""`, which both accept.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issue.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"state":"TODO","localId":null},"content":[{"type":"text","text":"t"}]}]},{"type":"decisionList","attrs":{"localId":"kept"},"content":[{"type":"decisionItem","attrs":{"state":"DECIDED"},"content":[{"type":"text","text":"d"}]}]}]}"#,
+        )
+        .unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut c = cmd("PROJ-1");
+        c.file = Some(path.to_str().unwrap().to_string());
+        c.format = ContentFormat::Adf;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let sent: serde_json::Value = requests[0].body_json().unwrap();
+        let content = &sent["fields"]["description"]["content"];
+        assert_eq!(content[0]["attrs"], serde_json::json!({"localId": ""}));
+        assert_eq!(
+            content[0]["content"][0]["attrs"],
+            serde_json::json!({"state": "TODO", "localId": ""})
+        );
+        assert_eq!(content[1]["attrs"], serde_json::json!({"localId": "kept"}));
+        assert_eq!(
+            content[1]["content"][0]["attrs"],
+            serde_json::json!({"state": "DECIDED", "localId": ""})
+        );
+    }
+
+    #[tokio::test]
     async fn execute_send_path_rejects_invalid_adf_nesting() {
         // Issue #714: when --dry-run is NOT set, the dispatch wraps body_adf
         // in `ValidatedAdfDocument::try_new(...)?` before reaching the API.
