@@ -228,6 +228,9 @@ pub async fn run_compare(
     // An unknown or refused include fails before any request.
     let includes = parse_includes(&cmd.include)?;
     let content_type = ConfluenceContentType::from_blog_flag(cmd.blog);
+    // The versions are listed first, and their bodies cannot be read on
+    // Server/Data Center.
+    api.require_bodies("Comparing Confluence versions")?;
 
     // 1. List versions (single fetch — feeds both `from` and `to` resolvers).
     //    The whole history is listed, so every selector reaches every
@@ -503,6 +506,28 @@ mod tests {
             budget: DEFAULT_OUTPUT_BUDGET,
             output: OutputFormat::Yaml,
         }
+    }
+
+    #[tokio::test]
+    async fn compare_is_refused_on_server_dc_before_any_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = crate::atlassian::client::AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+        let err = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Comparing Confluence versions is not supported"),
+            "{err}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

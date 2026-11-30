@@ -255,8 +255,13 @@ fn write_space_details(d: &ConfluenceSpaceDetails, out: &mut dyn std::io::Write)
         .collect::<Vec<_>>()
         .join(&format!("\n{:13}", ""));
     writeln!(out, "{:<13}{description}", "Description:")?;
+    // Server and Data Center report no operations: say nothing rather than
+    // seem to permit none.
+    let Some(operations) = &d.operations else {
+        return Ok(());
+    };
     writeln!(out, "Permitted operations:")?;
-    let groups = group_operations(&d.operations);
+    let groups = group_operations(operations);
     if groups.is_empty() {
         writeln!(out, "  -")?;
     }
@@ -978,12 +983,12 @@ mod tests {
                     prefix: "global".to_string(),
                 },
             ],
-            operations: vec![
+            operations: Some(vec![
                 operation("read", "space"),
                 operation("create", "page"),
                 operation("administer", "space"),
                 operation("create", "attachment"),
-            ],
+            ]),
         }
     }
 
@@ -1033,7 +1038,7 @@ mod tests {
         details.created_at = None;
         details.author_id = None;
         details.labels.clear();
-        details.operations.clear();
+        details.operations = Some(Vec::new());
         let out = written(&details);
         for line in [
             "Homepage:    -\n",
@@ -1045,6 +1050,14 @@ mod tests {
         ] {
             assert!(out.contains(line), "{line:?} not in {out}");
         }
+    }
+
+    #[test]
+    fn write_space_details_leaves_out_unreported_operations() {
+        let mut details = sample_details();
+        details.operations = None;
+        let out = written(&details);
+        assert!(out.ends_with("Description: Team space\n"), "{out}");
     }
 
     /// Mounts a space read of space 123456 answering with one operation.

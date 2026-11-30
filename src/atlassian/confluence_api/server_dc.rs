@@ -253,6 +253,15 @@ impl From<V1Space> for ConfluenceSpace {
     }
 }
 
+/// `space_key` without surrounding blanks, as Cloud's key lookup reads it.
+fn space_key_of(space_key: &str) -> Result<&str> {
+    let space_key = space_key.trim();
+    if space_key.is_empty() {
+        anyhow::bail!("Space key must not be empty");
+    }
+    Ok(space_key)
+}
+
 /// The offset a cursor names, for a v1 listing. A cursor that a Server/Data
 /// Center listing handed back is the offset of its next response.
 fn cursor_offset(cursor: Option<&str>) -> Result<Option<u64>> {
@@ -361,6 +370,7 @@ impl ConfluenceApi {
     /// [`Self::get_space_roots`] on Server and Data Center:
     /// `GET /rest/api/space/{key}/content/page?depth=root`, every response.
     pub(super) async fn v1_space_roots(&self, space_key: &str) -> Result<Vec<ChildPage>> {
+        let space_key = space_key_of(space_key)?;
         let url = self.client.confluence_rest_url(&format!(
             "space/{}/content/page?depth=root&limit={}",
             path_segment("space key", space_key)?,
@@ -425,10 +435,7 @@ impl ConfluenceApi {
     /// `GET /rest/api/space/{key}`. v1 looks a space up only by key, and
     /// reports no permitted operations, creator or creation date.
     pub(super) async fn v1_get_space(&self, space_key: &str) -> Result<ConfluenceSpaceDetails> {
-        let space_key = space_key.trim();
-        if space_key.is_empty() {
-            anyhow::bail!("Space key must not be empty");
-        }
+        let space_key = space_key_of(space_key)?;
         let url = self.client.confluence_rest_url(&format!(
             "space/{}?expand=description.plain,homepage,metadata.labels",
             path_segment("space key", space_key)?
@@ -453,19 +460,24 @@ impl ConfluenceApi {
             .and_then(|d| d.plain)
             .map(|p| p.value)
             .filter(|v| !v.is_empty());
-        let labels = space
-            .metadata
-            .take()
-            .and_then(|m| m.labels)
-            .map(|labels| labels.results.into_iter().map(Into::into).collect())
-            .unwrap_or_default();
+        let mut labels: Vec<ConfluenceLabel> = Vec::new();
+        if let Some(listing) = space.metadata.take().and_then(|m| m.labels) {
+            let next = listing.next().map(str::to_string);
+            labels.extend(listing.results.into_iter().map(ConfluenceLabel::from));
+            // The expansion holds only the first labels of many.
+            if let Some(next) = next {
+                let url = self.client.confluence_rest_next_url(&next);
+                let rest: Vec<V1Label> = self.drain_listing(url, "space labels").await?;
+                labels.extend(rest.into_iter().map(ConfluenceLabel::from));
+            }
+        }
         Ok(ConfluenceSpaceDetails {
             space: space.into(),
             description,
             created_at: None,
             author_id: None,
             labels,
-            operations: Vec::new(),
+            operations: None,
         })
     }
 
@@ -493,6 +505,7 @@ impl ConfluenceApi {
                  order {sort:?} is not supported there"
             );
         }
+        let space_key = space_key_of(space_key)?;
         let start = cursor_offset(cursor)?.unwrap_or(0);
         let mut url = self.client.confluence_rest_url(&format!(
             "space/{}/content/page?depth=all&expand=history,ancestors&limit={}",
@@ -552,12 +565,8 @@ impl ConfluenceApi {
         })
     }
 
-    /// [`Self::list_versions_of`] on Server and Data Center. v1 there has no
-    /// version listing, so this reads the current version and then each older
-    /// one, newest first, with
-    /// `GET /rest/api/content/{id}?status=historical&version={n}`: one
-    /// request per version, until `limit` or `since` stops it. A version that
-    /// answers 404 (deleted from the history) is skipped.
+    /// [`Self::list_versions_of`] on Server and Data Center. See
+    /// [`Self::v1_versions_from`].
     pub(super) async fn v1_versions(
         &self,
         content_type: ConfluenceContentType,
@@ -566,6 +575,41 @@ impl ConfluenceApi {
         limit: u32,
     ) -> Result<(Vec<PageVersion>, bool)> {
         let current = self.v1_current(content_type, id).await?;
+        self.v1_versions_from(current, since, limit).await
+    }
+
+    /// [`Self::get_history_of`] on Server and Data Center: the metadata and
+    /// the versions from one read of the current version.
+    pub(super) async fn v1_history(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        since: Option<&SinceFilter>,
+        limit: u32,
+    ) -> Result<(PageMetadata, Vec<PageVersion>, bool)> {
+        let mut current = self.v1_current(content_type, id).await?;
+        let metadata = PageMetadata {
+            id: current.id.clone(),
+            title: std::mem::take(&mut current.title),
+            current_version: current.version.as_ref().map(|v| v.number),
+        };
+        let (versions, truncated) = self.v1_versions_from(current, since, limit).await?;
+        Ok((metadata, versions, truncated))
+    }
+
+    /// The versions of `current`, newest first. v1 on Server and Data Center
+    /// has no version listing, so after the current version this reads each
+    /// older one with
+    /// `GET /rest/api/content/{id}?status=historical&version={n}`: one
+    /// request per version, until `limit` or `since` stops it. A version that
+    /// answers 404 (deleted from the history) is skipped.
+    async fn v1_versions_from(
+        &self,
+        current: V1Content,
+        since: Option<&SinceFilter>,
+        limit: u32,
+    ) -> Result<(Vec<PageVersion>, bool)> {
+        let id = current.id.as_str();
         let Some(latest) = current.version else {
             return Ok((Vec::new(), false));
         };
@@ -596,7 +640,12 @@ impl ConfluenceApi {
             }
             collected.push(version);
             if limit > 0 && collected.len() as u32 >= limit {
-                return Ok((collected, number > 1));
+                // An older version is left out, unless `since` stops before it.
+                let older = match since {
+                    Some(SinceFilter::Version(min)) => number > *min,
+                    _ => number > 1,
+                };
+                return Ok((collected, older));
             }
         }
         Ok((collected, false))
@@ -923,7 +972,7 @@ mod tests {
         assert_eq!(details.description.as_deref(), Some("About it"));
         let labels: Vec<_> = details.labels.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(labels, ["team"]);
-        assert!(details.operations.is_empty());
+        assert!(details.operations.is_none());
         assert_eq!((&details.created_at, &details.author_id), (&None, &None));
         assert_eq!(
             sent(&server).await,
@@ -932,6 +981,55 @@ mod tests {
         );
         let json = serde_json::to_value(&details).unwrap();
         assert!(json.get("operations").is_none(), "{json}");
+    }
+
+    #[tokio::test]
+    async fn space_labels_beyond_the_expansion_are_read_too() {
+        let server = MockServer::start().await;
+        let mut body = space(98306, "SPACE");
+        body["metadata"] = json!({"labels": listing(
+            json!([{"prefix": "global", "name": "team", "id": 5}]),
+            Some("/rest/api/space/SPACE/label?start=1"),
+        )});
+        answer(&server, "/rest/api/space/SPACE", None, body).await;
+        answer(
+            &server,
+            "/rest/api/space/SPACE/label",
+            Some("1"),
+            listing(json!([{"prefix": "global", "name": "docs", "id": 6}]), None),
+        )
+        .await;
+        let details = pat(&server).get_space("SPACE").await.unwrap();
+        let labels: Vec<_> = details.labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(labels, ["team", "docs"]);
+    }
+
+    #[tokio::test]
+    async fn space_keys_are_trimmed_and_must_not_be_blank() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "/rest/api/space/ENG/content/page",
+            None,
+            listing(json!([{"id": "1", "title": "Home"}]), None),
+        )
+        .await;
+        let api = pat(&server);
+        assert_eq!(api.get_space_roots(" ENG ").await.unwrap().len(), 1);
+        let page = api
+            .list_space_pages_by_key("ENG ", None, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.results.len(), 1);
+        for error in [
+            api.get_space_roots(" ").await.unwrap_err(),
+            api.list_space_pages_by_key("", None, None, None, 10)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "Space key must not be empty");
+        }
+        assert_eq!(sent(&server).await.len(), 2);
     }
 
     #[tokio::test]
@@ -1223,6 +1321,51 @@ mod tests {
 
         let (versions, truncated) = api.list_versions_of(Page, "12345", None, 1).await.unwrap();
         assert_eq!((numbers(&versions), truncated), (vec![4], true));
+    }
+
+    #[tokio::test]
+    async fn history_reads_the_current_version_once() {
+        let server = MockServer::start().await;
+        mount_history(&server).await;
+        let (metadata, versions, truncated) = pat(&server)
+            .get_history_of(Page, "12345", None, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                metadata.id.as_str(),
+                metadata.title.as_str(),
+                metadata.current_version
+            ),
+            ("12345", "Title", Some(4))
+        );
+        let numbers: Vec<_> = versions.iter().map(|v| v.number).collect();
+        assert_eq!((numbers, truncated), (vec![4, 3], true));
+        assert_eq!(
+            sent(&server).await,
+            [
+                "GET /confluence/rest/api/content/12345?expand=version",
+                "GET /confluence/rest/api/content/12345?status=historical&version=3&expand=version",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_meets_since_is_not_truncated() {
+        let server = MockServer::start().await;
+        mount_history(&server).await;
+        let since = SinceFilter::Version(3);
+        let (versions, truncated) = pat(&server)
+            .list_versions_of(Page, "12345", Some(&since), 2)
+            .await
+            .unwrap();
+        assert_eq!((versions.len(), truncated), (2, false));
+        let since = SinceFilter::Version(2);
+        let (versions, truncated) = pat(&server)
+            .list_versions_of(Page, "12345", Some(&since), 2)
+            .await
+            .unwrap();
+        assert_eq!((versions.len(), truncated), (2, true));
     }
 
     #[tokio::test]

@@ -153,9 +153,8 @@ pub async fn fetch_history(
         .transpose()
         .context("Invalid `since` value")?;
 
-    let metadata = api.get_metadata_of(content_type, id).await?;
-    let (versions, truncated) = api
-        .list_versions_of(content_type, id, parsed_since.as_ref(), limit)
+    let (metadata, versions, truncated) = api
+        .get_history_of(content_type, id, parsed_since.as_ref(), limit)
         .await?;
 
     Ok(HistoryOutput {
