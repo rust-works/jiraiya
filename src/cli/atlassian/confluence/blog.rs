@@ -300,8 +300,9 @@ impl EditBlogCommand {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         run_edit(
+            &api,
+            ConfluenceContentType::BlogPost,
             &self.id,
-            &api.content(ConfluenceContentType::BlogPost),
             &instance_url,
         )
         .await

@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::{create_client, run_edit};
 
 /// Interactive fetch-edit-push cycle for a Confluence page.
@@ -19,7 +20,7 @@ impl EditCommand {
         let (client, instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
 
-        run_edit(&self.id, &api, &instance_url).await
+        run_edit(&api, ConfluenceContentType::Page, &self.id, &instance_url).await
     }
 }
 

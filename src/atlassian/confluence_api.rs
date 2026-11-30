@@ -416,6 +416,48 @@ pub const WRITE_MCP: ContentTypeHint = ContentTypeHint {
     page: "use `confluence_write` for a page",
 };
 
+/// The hint of `confluence edit` and `confluence blog edit`.
+pub const EDIT_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence blog edit` for a blog post",
+    page: "use `confluence edit` for a page",
+};
+
+/// The hint of `confluence delete` and `confluence blog delete`.
+pub const DELETE_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence blog delete` for a blog post",
+    page: "use `confluence delete` for a page",
+};
+
+/// The hint of `confluence publish` and `confluence blog publish`.
+pub const PUBLISH_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence blog publish` for a blog post",
+    page: "use `confluence publish` for a page",
+};
+
+/// The hint of `confluence restore` and `confluence blog restore`.
+pub const RESTORE_CLI: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence blog restore` for a blog post",
+    page: "use `confluence restore` for a page",
+};
+
+/// The hint of the `confluence_delete` and `confluence_blog_delete` tools.
+pub const DELETE_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence_blog_delete` for a blog post",
+    page: "use `confluence_delete` for a page",
+};
+
+/// The hint of the `confluence_publish` and `confluence_blog_publish` tools.
+pub const PUBLISH_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence_blog_publish` for a blog post",
+    page: "use `confluence_publish` for a page",
+};
+
+/// The hint of the `confluence_restore` and `confluence_blog_restore` tools.
+pub const RESTORE_MCP: ContentTypeHint = ContentTypeHint {
+    blog_post: "use `confluence_blog_restore` for a blog post",
+    page: "use `confluence_restore` for a page",
+};
+
 /// Whether a failed request of one content type may have failed because its
 /// ID is the other's. Confluence answers a page request for a blog post's ID,
 /// and a blog post request for a page's, with a 404, or with a 400 ("Invalid
@@ -2722,11 +2764,19 @@ impl ConfluenceApi {
             .get_json(&self.content_v2_url(content_type, id)?)
             .await?;
         if response.status().as_u16() == 404 {
-            anyhow::bail!(
+            // The 404 stays beneath the message, so that
+            // [`Self::hint_content_type`] can tell the ID may be the other
+            // content type's.
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow::Error::from(AtlassianError::ApiRequestFailed {
+                status: 404,
+                body,
+            })
+            .context(format!(
                 "{} {id} not found or insufficient permissions. \
-                 Confluence returns 404 when the API user cannot see the {content_type}.",
+                         Confluence returns 404 when the API user cannot see the {content_type}.",
                 content_type.capitalized()
-            );
+            )));
         }
         let item: ConfluencePageStatus = AtlassianClient::parse_json(
             AtlassianClient::ensure_success(response).await?,
@@ -19060,7 +19110,7 @@ mod tests {
     }
 
     /// Every hint, with the request and the content type it is for.
-    const HINTS: [ContentTypeHint; 7] = [
+    const HINTS: [ContentTypeHint; 14] = [
         BLOG_FLAG_CLI,
         BLOG_FLAG_MCP,
         READ_CLI,
@@ -19068,6 +19118,13 @@ mod tests {
         READ_MCP,
         READ_TO_FILE_MCP,
         WRITE_MCP,
+        EDIT_CLI,
+        DELETE_CLI,
+        PUBLISH_CLI,
+        RESTORE_CLI,
+        DELETE_MCP,
+        PUBLISH_MCP,
+        RESTORE_MCP,
     ];
 
     #[tokio::test]
@@ -19133,6 +19190,34 @@ mod tests {
                 (
                     "use `confluence_blog_write` for a blog post",
                     "use `confluence_write` for a page"
+                ),
+                (
+                    "use `confluence blog edit` for a blog post",
+                    "use `confluence edit` for a page"
+                ),
+                (
+                    "use `confluence blog delete` for a blog post",
+                    "use `confluence delete` for a page"
+                ),
+                (
+                    "use `confluence blog publish` for a blog post",
+                    "use `confluence publish` for a page"
+                ),
+                (
+                    "use `confluence blog restore` for a blog post",
+                    "use `confluence restore` for a page"
+                ),
+                (
+                    "use `confluence_blog_delete` for a blog post",
+                    "use `confluence_delete` for a page"
+                ),
+                (
+                    "use `confluence_blog_publish` for a blog post",
+                    "use `confluence_publish` for a page"
+                ),
+                (
+                    "use `confluence_blog_restore` for a blog post",
+                    "use `confluence_restore` for a page"
                 ),
             ]
         );

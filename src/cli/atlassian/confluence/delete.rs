@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::api::{AtlassianApi, ContentMetadata};
-use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval};
+use crate::atlassian::confluence_api::{ConfluenceApi, ContentRemoval, DELETE_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -68,7 +68,14 @@ impl DeleteCommand {
         // The plan the question was asked about, when one was asked.
         let mut asked = None;
         if !self.force || self.dry_run {
-            let item = api.content(content_type).get_content(&self.id).await?;
+            let item = api
+                .hint_content_type(
+                    api.content(content_type).get_content(&self.id).await,
+                    content_type,
+                    &self.id,
+                    DELETE_CLI,
+                )
+                .await?;
             let status = match &item.metadata {
                 ContentMetadata::Confluence { status, .. } => status.as_deref(),
                 ContentMetadata::Jira { .. } => None,
@@ -108,9 +115,16 @@ impl DeleteCommand {
         }
 
         // Read the status again, so a change while the question waited is
-        // caught rather than acted on as if it had not happened.
+        // caught rather than acted on as if it had not happened. Under
+        // `--force` this is the first read.
         let removal = api
-            .plan_removal(content_type, &self.id, self.purge, self.draft)
+            .hint_content_type(
+                api.plan_removal(content_type, &self.id, self.purge, self.draft)
+                    .await,
+                content_type,
+                &self.id,
+                DELETE_CLI,
+            )
             .await?;
         if let Some(asked) = asked.filter(|asked| *asked != removal) {
             anyhow::bail!(
@@ -655,6 +669,42 @@ mod tests {
             )
             .await;
         (result, String::from_utf8(output).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_other_content_types_id_names_the_command_that_deletes_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            // Asked, a dry run, forced (whose first read is the status), and
+            // a draft's discard.
+            for (force, dry_run, draft) in [
+                (false, false, false),
+                (true, true, false),
+                (true, false, false),
+                (true, false, true),
+            ] {
+                let server = MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap(),
+                );
+                let cmd = DeleteCommand {
+                    id: "777".to_string(),
+                    force,
+                    dry_run,
+                    purge: false,
+                    draft,
+                };
+                let (result, out) = run_as(asked, &api, cmd, b"y\n").await;
+                let err = result.unwrap_err();
+                assert_eq!(err.to_string(), other_type_hint("777", asked, DELETE_CLI));
+                assert_eq!(out, "");
+                assert!(deletes(&server).await.is_empty());
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
     }
 
     async fn deletes(server: &MockServer) -> Vec<Option<String>> {

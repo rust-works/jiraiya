@@ -13,6 +13,7 @@ use crate::atlassian::adf_validated::{
 use crate::atlassian::api::{AtlassianApi, ContentItem, ContentMetadata};
 use crate::atlassian::auth;
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::confluence_api::{ConfluenceApi, EDIT_CLI};
 use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus};
 use crate::atlassian::confluence_write::{
     plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -598,12 +599,25 @@ pub fn print_jira_offline_dry_run(
     print_adf_and_validation(adf, Some(&document.body))
 }
 
-/// Interactive fetch-edit-push cycle for a Confluence page. Applies the title
-/// and body, and rejects frontmatter changes a write cannot make.
-pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> Result<()> {
+/// Interactive fetch-edit-push cycle for Confluence page or blog post `id`,
+/// as `content_type` says. Applies the title and body, and rejects
+/// frontmatter changes a write cannot make. When the ID is the other type's,
+/// the error names the command that edits it.
+pub async fn run_edit(
+    confluence: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    instance_url: &str,
+) -> Result<()> {
+    println!("Fetching {id}...");
+    let api = confluence.content(content_type);
+    let item = confluence
+        .hint_content_type(api.get_content(id).await, content_type, id, EDIT_CLI)
+        .await?;
     run_edit_with(
         id,
-        api,
+        &api,
+        item,
         instance_url,
         &mut read_stdin_line,
         &mut open_editor,
@@ -611,17 +625,16 @@ pub async fn run_edit(id: &str, api: &dyn AtlassianApi, instance_url: &str) -> R
     .await
 }
 
-/// [`run_edit`] with the terminal injected.
+/// [`run_edit`] of `item`, the content already read as `id`, with the
+/// terminal injected.
 async fn run_edit_with(
     id: &str,
     api: &dyn AtlassianApi,
+    item: ContentItem,
     instance_url: &str,
     read_line: &mut ReadLine<'_>,
     editor: &mut OpenEditor<'_>,
 ) -> Result<()> {
-    // 1. Fetch the content
-    println!("Fetching {id}...");
-    let item = api.get_content(id).await?;
     // Refuse a page that cannot be written before any work is put into it.
     if let ContentMetadata::Confluence {
         content_type,
@@ -632,11 +645,11 @@ async fn run_edit_with(
         PageStatus::of_content(*content_type, id, status.as_deref())?;
     }
 
-    // 2. Convert to JFM document
+    // Convert to a JFM document
     let doc = content_item_to_document(&item, instance_url)?;
     let original_content = doc.render()?;
 
-    // 3. Let the user edit it, and push what they accept
+    // Let the user edit it, and push what they accept
     let item = &item;
     edit_and_apply(
         id,
@@ -2109,11 +2122,22 @@ mod tests {
         if let ContentMetadata::Confluence { status, .. } = &mut api.content.metadata {
             *status = Some("trashed".to_string());
         }
-        let err = run_edit("12345", &api, "https://example.atlassian.net")
-            .await
-            .unwrap_err();
+        let err = edit_unanswered(&api).await.unwrap_err();
         assert!(err.to_string().contains("is trashed"), "{err}");
         assert!(!api.was_update_called());
+    }
+
+    /// Edits the mock content with a terminal that must not be used.
+    async fn edit_unanswered(api: &MockApi) -> Result<()> {
+        run_edit_with(
+            "12345",
+            api,
+            api.content.clone(),
+            "https://example.atlassian.net",
+            &mut |_| panic!("the menu was shown"),
+            &mut |_| panic!("the editor was opened"),
+        )
+        .await
     }
 
     /// The mock page, as a blog post.
@@ -2134,9 +2158,7 @@ mod tests {
     #[tokio::test]
     async fn blog_edit_refuses_a_trashed_blog_post_by_name() {
         let api = mock_blog_post("trashed");
-        let err = run_edit("12345", &api, "https://example.atlassian.net")
-            .await
-            .unwrap_err();
+        let err = edit_unanswered(&api).await.unwrap_err();
         assert!(
             err.to_string().starts_with("Blog post 12345 is trashed"),
             "{err}"
@@ -2153,6 +2175,25 @@ mod tests {
         assert!(api.was_update_called());
     }
 
+    #[tokio::test]
+    async fn edit_of_the_other_content_types_id_names_the_command_that_edits_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let server = wiremock::MockServer::start().await;
+            mount_read_as_the_other_type(&server, "777", asked).await;
+            let api =
+                ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "t").unwrap());
+            // It fails before the terminal is used.
+            let err = run_edit(&api, asked, "777", &server.uri())
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), other_type_hint("777", asked, EDIT_CLI));
+            assert_other_type_probed(&server, "777", asked).await;
+        }
+    }
+
     /// Drives `confluence edit` of the mock page: the menu is answered with
     /// `input` and each use of the editor applies the next replacement.
     async fn drive_page_edit(
@@ -2166,6 +2207,7 @@ mod tests {
         let result = run_edit_with(
             "12345",
             api,
+            api.content.clone(),
             "https://example.atlassian.net",
             &mut |line| io::BufRead::read_line(&mut input, line),
             &mut |path| {

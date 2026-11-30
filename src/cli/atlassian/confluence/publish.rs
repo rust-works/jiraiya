@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use clap::Parser;
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, PUBLISH_CLI};
 use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -55,7 +55,14 @@ impl PublishCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
-        let update = api.plan_publish_of(content_type, &self.id).await?;
+        let update = api
+            .hint_content_type(
+                api.plan_publish_of(content_type, &self.id).await,
+                content_type,
+                &self.id,
+                PUBLISH_CLI,
+            )
+            .await?;
         print_write_warnings(update.unchecked.as_slice());
         let what = format!(
             "{content_type} {} ({}) as version {}",
@@ -147,6 +154,37 @@ mod tests {
             .filter(|r| r.method.as_str() == "PUT")
             .map(|r| r.body_json().unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_other_content_types_id_names_the_command_that_publishes_it() {
+        use crate::test_support::{
+            assert_other_type_probed, mount_read_as_the_other_type, other_type_hint,
+        };
+        for asked in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            for (force, dry_run) in [(false, false), (true, true), (true, false)] {
+                let server = MockServer::start().await;
+                mount_read_as_the_other_type(&server, "777", asked).await;
+                let api = ConfluenceApi::new(
+                    AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap(),
+                );
+                let cmd = PublishCommand {
+                    id: "777".to_string(),
+                    force,
+                    dry_run,
+                };
+                let mut reader = Cursor::new(b"y\n".to_vec());
+                let mut output = Vec::<u8>::new();
+                let err = cmd
+                    .execute_with_io(asked, &api, &mut reader, &mut output)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.to_string(), other_type_hint("777", asked, PUBLISH_CLI));
+                assert!(output.is_empty());
+                assert!(puts(&server).await.is_empty());
+                assert_other_type_probed(&server, "777", asked).await;
+            }
+        }
     }
 
     #[tokio::test]
