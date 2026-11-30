@@ -174,7 +174,8 @@ fn print_options(options: &[JiraFieldOption]) {
 
 /// Formats field options as a table. A disabled option's value ends with
 /// `(disabled)`, and a `PARENT` column, holding a cascading-select child's
-/// parent value, appears when any option has a parent.
+/// parent value (or `id <ID>` for a parent not in the listing), appears
+/// when any option has a parent.
 fn format_options(options: &[JiraFieldOption]) -> String {
     if options.is_empty() {
         return "No options found.\n".to_string();
@@ -183,7 +184,7 @@ fn format_options(options: &[JiraFieldOption]) -> String {
     let parent_of = |o: &JiraFieldOption| -> String {
         o.parent_value
             .clone()
-            .or_else(|| o.parent_id.clone())
+            .or_else(|| o.parent_id.as_ref().map(|id| format!("id {id}")))
             .unwrap_or_else(|| "-".to_string())
     };
     let with_parents = options.iter().any(|o| o.parent_id.is_some());
@@ -386,7 +387,7 @@ mod tests {
              --  ---------  -----\n\
              1   -          Australia\n\
              11  Australia  Sydney\n\
-             12  9          Lyon (disabled)\n"
+             12  id 9       Lyon (disabled)\n"
         );
     }
 
