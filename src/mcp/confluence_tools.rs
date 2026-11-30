@@ -4756,6 +4756,79 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_takes_what_the_document_leaves_out_from_parameters() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_space_and_page(&server, "54321").await;
+        crate::test_support::mount_parent(&server, "42", "current", 98765, "ENG").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        for document in [
+            "---\ntype: confluence\n---\n\nBody from document\n",
+            "---\ntype: confluence\ninstance: https://org.atlassian.net\nparent_id: 42\n---\n\nBody from document\n",
+            "Body from document\n",
+        ] {
+            let params = ConfluenceCreateParams {
+                title: Some("New page".to_string()),
+                ..confluence_create_doc_params(document, Some("ENG"))
+            };
+            let id = run_confluence_create(&params).await.unwrap();
+            assert_eq!(id, "54321", "{document:?}");
+        }
+        let posted: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(posted.len(), 3);
+        for body in &posted {
+            assert_eq!(body["title"], "New page");
+            assert_eq!(body["spaceId"], "98765");
+            assert!(body["body"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Body from document"));
+        }
+        // An integer `parent_id` is sent as the ID it names.
+        assert_eq!(posted[1]["parentId"], "42");
+
+        // Missing from both, the value is named.
+        let err = run_confluence_create(&confluence_create_doc_params(
+            "---\ntype: confluence\nspace_key: ENG\n---\n\nBody\n",
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("`title` parameter"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_takes_a_partial_document() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mock_page(&server, "12345").await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let partial =
+            "---\ntype: confluence\ntitle: T\npage_id: 12345\nversion: '1'\n---\n\nbody\n";
+        let yaml = run_confluence_write("12345", partial, ContentFormat::Jfm, false, false, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("title: T"), "{yaml}");
+
+        // A document naming another site is still refused.
+        let other_site =
+            "---\ntype: confluence\ninstance: https://other.example.net\npage_id: 12345\n---\n\nbody\n";
+        let err = run_confluence_write("12345", other_site, ContentFormat::Jfm, false, false, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("other.example.net"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn run_confluence_create_reads_content_from_path() {
         // Issue #1093: the page body may come from `content_path` on disk.
         let _lock = env_lock();

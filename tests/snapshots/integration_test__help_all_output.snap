@@ -278,12 +278,12 @@ Creates a new blog post (mirrors the `confluence_blog_create` MCP tool)
 Usage: create [OPTIONS] [FILE]
 
 Arguments:
-  [FILE]  Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-")
+  [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter
-      --title <TITLE>    Blog post title. Overrides frontmatter
+      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`
+      --title <TITLE>    Blog post title. Overrides frontmatter; required when the input has no `title`
       --dry-run          Shows what would be sent without creating. Reads the space to check that it exists
   -h, --help             Print help (see more with '--help')
 
@@ -712,12 +712,12 @@ Creates a new Confluence page (mirrors the `confluence_create` MCP tool)
 Usage: create [OPTIONS] [FILE]
 
 Arguments:
-  [FILE]  Input file containing JFM markdown or ADF JSON (reads from stdin if omitted or "-")
+  [FILE]  Input file containing a JFM document, markdown without frontmatter, or ADF JSON (reads from stdin if omitted or "-")
 
 Options:
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
-      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter
-      --title <TITLE>    Page title. Overrides frontmatter
+      --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter; required when the input has no `space_key`
+      --title <TITLE>    Page title. Overrides frontmatter; required when the input has no `title`
       --parent <PARENT>  Parent page ID for nesting under an existing page
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent
   -h, --help             Print help (see more with '--help')

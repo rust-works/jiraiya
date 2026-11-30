@@ -506,6 +506,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_document_may_leave_out_instance_title_and_space_key() {
+        // As the issue's example has it: no `instance` or `space_key`, and an
+        // unquoted page ID.
+        let partial = "---\ntype: confluence\ntitle: T\npage_id: 12345\n---\n\nbody\n";
+        let (result, sent) = write(partial, |cmd| cmd.dry_run = true).await;
+        result.unwrap();
+        assert!(sent.is_empty());
+        let (result, sent) = write(partial, |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent[0]["title"], "T");
+
+        // Without a `title`, the page keeps its own.
+        let (result, sent) = write("---\ntype: confluence\n---\n\nbody\n", |_| {}).await;
+        result.unwrap();
+        assert_eq!(sent[0]["title"], "Old");
+        assert!(sent[0]["body"]["value"].as_str().unwrap().contains("body"));
+    }
+
+    #[tokio::test]
+    async fn a_document_without_a_space_key_is_still_checked_for_its_site() {
+        let other_site = "---\ntype: confluence\ninstance: https://other.example.net\npage_id: 12345\n---\n\nbody\n";
+        let (result, sent) = write(other_site, |_| {}).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("other.example.net"), "{message}");
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_dry_run_works_without_credentials() {
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("page.md");
