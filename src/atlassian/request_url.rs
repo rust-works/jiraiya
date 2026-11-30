@@ -382,7 +382,17 @@ mod builder_tests {
             c.get_changelog(RAW, 1),
             format!("GET {issue}/changelog?maxResults=1&startAt=0")
         );
-        sends!(s, c.delete_issue(RAW), format!("DELETE {issue}"));
+        sends!(s, c.delete_issue(RAW, false), format!("DELETE {issue}"));
+        sends!(
+            s,
+            c.delete_issue(RAW, true),
+            format!("DELETE {issue}?deleteSubtasks=true")
+        );
+        sends!(
+            s,
+            c.get_issue_subtasks(RAW),
+            format!("GET {issue}?fields=summary,subtasks")
+        );
         sends!(s, c.get_watchers(RAW), format!("GET {issue}/watchers"));
         sends!(
             s,
@@ -440,7 +450,8 @@ mod builder_tests {
             rejects!(s, bad, c.get_attachments(bad));
             rejects!(s, bad, c.upload_attachments(bad, &files));
             rejects!(s, bad, c.get_changelog(bad, 1));
-            rejects!(s, bad, c.delete_issue(bad));
+            rejects!(s, bad, c.delete_issue(bad, false));
+            rejects!(s, bad, c.get_issue_subtasks(bad));
             rejects!(s, bad, c.get_watchers(bad));
             rejects!(s, bad, c.add_watcher(bad, "abc"));
             rejects!(s, bad, c.remove_watcher(bad, "abc"));

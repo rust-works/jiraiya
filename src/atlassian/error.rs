@@ -125,6 +125,27 @@ pub enum AtlassianError {
     },
 }
 
+/// Explains a failed issue delete that Jira may have refused because the
+/// issue has sub-tasks.
+///
+/// Jira answers HTTP 400 when an issue with sub-tasks is deleted without
+/// `deleteSubtasks=true`, in its own API terms. `option` names how the caller
+/// asks for them to be deleted too (`--delete-subtasks` on the command line,
+/// `delete_subtasks: true` over MCP). Other errors are returned unchanged.
+pub fn with_subtask_delete_hint(err: anyhow::Error, key: &str, option: &str) -> anyhow::Error {
+    let refused = matches!(
+        err.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 400, .. })
+    );
+    if refused {
+        err.context(format!(
+            "Jira refused to delete {key}. If it has sub-tasks, pass {option} to delete them with it"
+        ))
+    } else {
+        err
+    }
+}
+
 /// The most characters of a response body that an error message quotes.
 const MAX_BODY_CHARS: usize = 2000;
 
@@ -318,6 +339,37 @@ fn format_jira_adf_field_required(fields: &[String], original_message: &str) -> 
 mod tests {
     use super::*;
     use crate::atlassian::adf_schema::Quantifier;
+
+    #[test]
+    fn subtask_delete_hint_explains_a_400() {
+        let err = anyhow::Error::from(AtlassianError::ApiRequestFailed {
+            status: 400,
+            body: "An issue cannot be deleted if it has one or more subtasks.".to_string(),
+        });
+        let msg = format!(
+            "{:#}",
+            with_subtask_delete_hint(err, "PROJ-1", "--delete-subtasks")
+        );
+        assert!(msg.starts_with(
+            "Jira refused to delete PROJ-1. If it has sub-tasks, pass --delete-subtasks"
+        ));
+        assert!(msg.contains("HTTP 400"));
+    }
+
+    #[test]
+    fn subtask_delete_hint_leaves_other_errors_alone() {
+        let err = anyhow::Error::from(AtlassianError::ApiRequestFailed {
+            status: 403,
+            body: "Forbidden".to_string(),
+        });
+        let msg = format!(
+            "{:#}",
+            with_subtask_delete_hint(err, "PROJ-1", "--delete-subtasks")
+        );
+        assert!(!msg.contains("sub-tasks"));
+        let other = with_subtask_delete_hint(anyhow::anyhow!("boom"), "PROJ-1", "x");
+        assert_eq!(other.to_string(), "boom");
+    }
 
     fn failed(status: u16, body: &str) -> String {
         AtlassianError::ApiRequestFailed {

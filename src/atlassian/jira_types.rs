@@ -2019,6 +2019,98 @@ pub(crate) struct JiraIssueIdResponse {
     pub(crate) id: String,
 }
 
+// ── Issue sub-tasks (for deletion) ─────────────────────────────────
+
+/// An issue's summary and sub-tasks, read before deleting it.
+///
+/// Jira refuses to delete an issue that has sub-tasks unless asked to
+/// delete them too, so the delete command reads them to name them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JiraIssueSubtasks {
+    /// Issue key (e.g., "PROJ-123").
+    pub key: String,
+    /// Issue summary.
+    pub summary: String,
+    /// The issue's sub-tasks, in Jira's order.
+    pub subtasks: Vec<JiraSubtask>,
+}
+
+/// One sub-task of an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JiraSubtask {
+    /// Sub-task key (e.g., "PROJ-124").
+    pub key: String,
+    /// Sub-task summary.
+    pub summary: String,
+}
+
+impl JiraIssueSubtasks {
+    /// Names the sub-tasks as `PROJ-2 (First), PROJ-3 (Second)`.
+    #[must_use]
+    pub fn subtask_list(&self) -> String {
+        self.subtasks
+            .iter()
+            .map(|s| format!("{} ({})", s.key, s.summary))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// `1 sub-task` or `N sub-tasks`.
+    #[must_use]
+    pub fn subtask_count(&self) -> String {
+        match self.subtasks.len() {
+            1 => "1 sub-task".to_string(),
+            n => format!("{n} sub-tasks"),
+        }
+    }
+}
+
+/// Wire shape of `GET /rest/api/3/issue/{key}?fields=summary,subtasks`.
+#[derive(Deserialize)]
+pub(crate) struct JiraIssueSubtasksResponse {
+    pub(crate) key: String,
+    pub(crate) fields: JiraIssueSubtasksFields,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraIssueSubtasksFields {
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) subtasks: Vec<JiraSubtaskEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct JiraSubtaskEntry {
+    pub(crate) key: String,
+    #[serde(default)]
+    pub(crate) fields: JiraSubtaskEntryFields,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct JiraSubtaskEntryFields {
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+}
+
+impl From<JiraIssueSubtasksResponse> for JiraIssueSubtasks {
+    fn from(resp: JiraIssueSubtasksResponse) -> Self {
+        Self {
+            key: resp.key,
+            summary: resp.fields.summary.unwrap_or_default(),
+            subtasks: resp
+                .fields
+                .subtasks
+                .into_iter()
+                .map(|s| JiraSubtask {
+                    key: s.key,
+                    summary: s.fields.summary.unwrap_or_default(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct DevStatusResponse {
     #[serde(default)]

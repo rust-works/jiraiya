@@ -1954,9 +1954,10 @@ Arguments:
   <KEY>  JIRA issue key (e.g., PROJ-123)
 
 Options:
-      --force    Skips the confirmation prompt
-      --dry-run  Prints what would be deleted without deleting it. Reads the issue to name it
-  -h, --help     Print help
+      --force            Skips the confirmation prompt
+      --dry-run          Prints what would be deleted without deleting it. Reads the issue to name it and its sub-tasks
+      --delete-subtasks  Deletes the issue's sub-tasks with it. Jira refuses to delete an issue that has sub-tasks without this
+  -h, --help             Print help
 
 
 ================================================================================
