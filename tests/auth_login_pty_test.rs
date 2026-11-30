@@ -3,6 +3,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::process::{Child, Command, Stdio};
@@ -12,9 +14,6 @@ use nix::pty::openpty;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::termios::{tcgetattr, LocalFlags};
 use nix::unistd::Pid;
-
-/// How long the command may take to reach the token prompt, and to exit.
-const DEADLINE: Duration = Duration::from_secs(30);
 
 fn echoes(fd: &OwnedFd) -> bool {
     tcgetattr(fd)
@@ -33,11 +32,13 @@ impl Drop for Reaped {
     }
 }
 
-/// Polls `condition` until it holds, failing with `what` at the deadline.
+/// Polls `condition` until it holds, failing with `what` at
+/// [`common::deadline`].
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = common::deadline();
     let start = Instant::now();
     while !condition() {
-        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        assert!(start.elapsed() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
