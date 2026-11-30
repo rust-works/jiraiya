@@ -1045,7 +1045,7 @@ pub struct JiraWorklog {
     pub time_spent_seconds: u64,
     /// ISO 8601 timestamp when the work was started.
     pub started: String,
-    /// Comment text (plain text, extracted from ADF).
+    /// Comment as JFM markdown, rendered from its ADF.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }

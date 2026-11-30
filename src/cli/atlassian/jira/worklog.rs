@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraWorklogList;
 use crate::atlassian::request_url::path_segment;
@@ -87,7 +88,8 @@ pub struct AddCommand {
     #[arg(long)]
     pub started: Option<String>,
 
-    /// Comment describing the work performed.
+    /// Comment describing the work performed, in JFM markdown (as `comment add`
+    /// takes; `worklog list` shows it in the same form).
     #[arg(long)]
     pub comment: Option<String>,
 }
@@ -95,19 +97,39 @@ pub struct AddCommand {
 impl AddCommand {
     /// Posts the worklog entry.
     pub async fn execute(self) -> Result<()> {
+        // Convert before building the client, so a bad comment sends nothing.
+        let comment = comment_adf(self.comment.as_deref())?;
         let (client, _instance_url) = create_client()?;
-        client
-            .add_worklog(
-                &self.key,
-                &self.time_spent,
-                self.started.as_deref(),
-                self.comment.as_deref(),
-            )
-            .await?;
-
-        println!("Worklog added to {} ({}).", self.key, self.time_spent);
-        Ok(())
+        run_add_worklog(
+            &client,
+            &self.key,
+            &self.time_spent,
+            self.started.as_deref(),
+            comment.as_ref(),
+        )
+        .await
     }
+}
+
+/// Converts a JFM worklog comment to validated ADF, as `comment add` does. An
+/// empty comment converts to an empty document, which clears it on an edit.
+fn comment_adf(comment: Option<&str>) -> Result<Option<ValidatedAdfDocument>> {
+    comment.map(body_to_validated_adf).transpose()
+}
+
+/// Posts a worklog entry to an issue.
+async fn run_add_worklog(
+    client: &AtlassianClient,
+    key: &str,
+    time_spent: &str,
+    started: Option<&str>,
+    comment: Option<&ValidatedAdfDocument>,
+) -> Result<()> {
+    client
+        .add_worklog(key, time_spent, started, comment)
+        .await?;
+    println!("Worklog added to {key} ({time_spent}).");
+    Ok(())
 }
 
 /// Edits an existing worklog entry on a JIRA issue.
@@ -127,7 +149,9 @@ pub struct EditCommand {
     #[arg(long)]
     pub started: Option<String>,
 
-    /// New comment describing the work performed.
+    /// New comment describing the work performed, in JFM markdown (as
+    /// `comment add` takes; `worklog list` shows it in the same form). An empty
+    /// string clears the comment.
     #[arg(long)]
     pub comment: Option<String>,
 }
@@ -140,20 +164,34 @@ impl EditCommand {
                 "Nothing to update: pass at least one of --time-spent, --started, or --comment."
             );
         }
+        let comment = comment_adf(self.comment.as_deref())?;
         let (client, _instance_url) = create_client()?;
-        client
-            .update_worklog(
-                &self.key,
-                &self.worklog_id,
-                self.time_spent.as_deref(),
-                self.started.as_deref(),
-                self.comment.as_deref(),
-            )
-            .await?;
-
-        println!("Worklog {} updated on {}.", self.worklog_id, self.key);
-        Ok(())
+        run_edit_worklog(
+            &client,
+            &self.key,
+            &self.worklog_id,
+            self.time_spent.as_deref(),
+            self.started.as_deref(),
+            comment.as_ref(),
+        )
+        .await
     }
+}
+
+/// Updates a worklog entry on an issue.
+async fn run_edit_worklog(
+    client: &AtlassianClient,
+    key: &str,
+    worklog_id: &str,
+    time_spent: Option<&str>,
+    started: Option<&str>,
+    comment: Option<&ValidatedAdfDocument>,
+) -> Result<()> {
+    client
+        .update_worklog(key, worklog_id, time_spent, started, comment)
+        .await?;
+    println!("Worklog {worklog_id} updated on {key}.");
+    Ok(())
 }
 
 /// Deletes a worklog entry from a JIRA issue.
@@ -278,7 +316,11 @@ fn render_worklogs(result: &JiraWorklogList) -> String {
 
     for worklog in &result.worklogs {
         let started = format_date(&worklog.started);
-        let comment = worklog.comment.as_deref().unwrap_or("-");
+        let comment = worklog
+            .comment
+            .as_deref()
+            .map_or_else(|| "-".to_string(), one_line);
+        let comment = comment.as_str();
         // Truncate long comments for table display.
         let comment_display = if comment.chars().count() > COMMENT_WIDTH {
             let head: String = comment.chars().take(COMMENT_WIDTH - 3).collect();
@@ -302,6 +344,16 @@ fn render_worklogs(result: &JiraWorklogList) -> String {
         );
     }
     out
+}
+
+/// Joins a multi-line comment into one line, so it stays on its table row.
+fn one_line(comment: &str) -> String {
+    comment
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Formats an ISO date string to just the date portion.
@@ -468,6 +520,171 @@ mod tests {
         assert!(render_worklogs(&result).contains(&expected));
     }
 
+    /// A comment of several paragraphs stays on its row.
+    #[test]
+    fn multi_line_comments_are_shown_on_one_row() {
+        let result = JiraWorklogList {
+            worklogs: vec![sample_worklog(
+                "1",
+                "Alice",
+                "1h",
+                3600,
+                "2026-04-16",
+                Some("First  part\n\nsecond\n- item"),
+            )],
+            total: 1,
+        };
+        assert!(render_worklogs(&result).ends_with("First  part second - item\n"));
+    }
+
+    // ── comment conversion ─────────────────────────────────────────
+
+    /// A JFM comment and the ADF `comment` it is sent as.
+    const JFM_COMMENT: &str = "Fixed `a_b` in *main* [link](https://example.com)";
+
+    fn jfm_comment_adf() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "type": "doc",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "Fixed "},
+                    {"type": "text", "text": "a_b", "marks": [{"type": "code"}]},
+                    {"type": "text", "text": " in "},
+                    {"type": "text", "text": "main", "marks": [{"type": "em"}]},
+                    {"type": "text", "text": " "},
+                    {"type": "text", "text": "link", "marks": [
+                        {"type": "link", "attrs": {"href": "https://example.com"}}
+                    ]}
+                ]
+            }]
+        })
+    }
+
+    /// JFM that converts but fails ADF validation.
+    const BAD_ADF_JFM: &str = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
+
+    #[test]
+    fn comment_adf_converts_jfm() {
+        let adf = comment_adf(Some(JFM_COMMENT)).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&adf).unwrap(), jfm_comment_adf());
+        assert!(comment_adf(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn comment_adf_converts_an_empty_comment_to_an_empty_document() {
+        let adf = comment_adf(Some("")).unwrap().unwrap();
+        assert!(adf.content.is_empty());
+    }
+
+    #[test]
+    fn comment_adf_rejects_invalid_nesting() {
+        let err = comment_adf(Some(BAD_ADF_JFM)).unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_add_worklog_sends_the_comment_as_adf() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "15m",
+                "comment": jfm_comment_adf()
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let comment = comment_adf(Some(JFM_COMMENT)).unwrap();
+        run_add_worklog(&client, "PROJ-1", "15m", None, comment.as_ref())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_edit_worklog_sends_the_comment_as_adf() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/100",
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"comment": jfm_comment_adf()}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let comment = comment_adf(Some(JFM_COMMENT)).unwrap();
+        run_edit_worklog(&client, "PROJ-1", "100", None, None, comment.as_ref())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_edit_worklog_propagates_api_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/worklog/100",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = run_edit_worklog(&client, "PROJ-1", "100", Some("1h"), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_add_worklog_propagates_api_errors() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = run_add_worklog(&client, "PROJ-1", "1h", None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("400"), "{err}");
+    }
+
+    /// An invalid comment fails before credentials are read or a request is
+    /// sent: the conversion runs first, so its error is the one returned.
+    #[tokio::test]
+    async fn add_and_edit_reject_an_invalid_comment_before_any_request() {
+        let err = AddCommand {
+            key: "PROJ-1".to_string(),
+            time_spent: "1h".to_string(),
+            started: None,
+            comment: Some(BAD_ADF_JFM.to_string()),
+        }
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+
+        let err = EditCommand {
+            key: "PROJ-1".to_string(),
+            worklog_id: "100".to_string(),
+            time_spent: None,
+            started: None,
+            comment: Some(BAD_ADF_JFM.to_string()),
+        }
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid ADF nesting"), "{err}");
+    }
+
     // ── dispatch ───────────────────────────────────────────────────
 
     #[test]
@@ -575,10 +792,15 @@ mod tests {
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/worklog/100",
             ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "3h",
+                "comment": jfm_comment_adf()
+            })))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"id": "100"})),
             )
+            .expect(1)
             .mount(&server)
             .await;
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
@@ -588,7 +810,36 @@ mod tests {
                 worklog_id: "100".to_string(),
                 time_spent: Some("3h".to_string()),
                 started: None,
-                comment: Some("Revised".to_string()),
+                comment: Some(JFM_COMMENT.to_string()),
+            }),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worklog_command_execute_add_drives_create_client() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "timeSpent": "2h",
+                "started": "2026-04-16T09:00:00.000+0000",
+                "comment": jfm_comment_adf()
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        WorklogCommand {
+            command: WorklogSubcommands::Add(AddCommand {
+                key: "PROJ-1".to_string(),
+                time_spent: "2h".to_string(),
+                started: Some("2026-04-16T09:00:00.000+0000".to_string()),
+                comment: Some(JFM_COMMENT.to_string()),
             }),
         }
         .execute()
