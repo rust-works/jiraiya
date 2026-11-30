@@ -1312,6 +1312,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn numeric_text_fields_and_labels_are_written_as_written() {
+        // Issue #299: also when an emptied list makes the frontmatter be read
+        // again from its values.
+        for extra in ["", "custom_fields:\n"] {
+            let doc = document(
+                &format!(
+                    "summary: S\nlabels: [2024, 0x10]\nissue_type: 10001\npriority: 1\n\
+                     assignee: 2024\nparent: 0x10\n{extra}"
+                ),
+                "Body\n",
+            );
+            let fm = &doc.frontmatter;
+            assert_eq!(fm.labels, ["2024", "0x10"], "{extra:?}");
+            assert_eq!(fm.issue_type.as_deref(), Some("10001"), "{extra:?}");
+            assert_eq!(fm.priority.as_deref(), Some("1"), "{extra:?}");
+            assert_eq!(fm.assignee.as_deref(), Some("2024"), "{extra:?}");
+            assert_eq!(fm.parent.as_deref(), Some("0x10"), "{extra:?}");
+        }
+        // An emptied `labels:` stays empty beside the other fields.
+        let doc = document("summary: S\nlabels:\npriority: 0x10\n", "Body\n");
+        assert!(doc.frontmatter.labels.is_empty());
+        assert_eq!(doc.frontmatter.priority.as_deref(), Some("0x10"));
+    }
+
     #[tokio::test]
     async fn emptied_fields_clear_labels_and_assignee() {
         let server = MockServer::start().await;

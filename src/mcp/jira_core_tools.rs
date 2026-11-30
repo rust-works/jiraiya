@@ -3161,13 +3161,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_jira_create_sends_a_numeric_summary_as_written() {
-        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`".
+    async fn run_jira_create_sends_numeric_text_fields_as_written() {
+        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`",
+        // and issue #299: so did the labels and the issue type.
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))
             .and(body_partial_json(serde_json::json!({
-                "fields": {"summary": "0x10"}
+                "fields": {
+                    "summary": "0x10",
+                    "issuetype": {"name": "10001"},
+                    "labels": ["2024", "0x10"]
+                }
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "id": "100", "key": "PROJ-100",
@@ -3177,11 +3182,13 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let doc = "---\ntype: jira\nproject: PROJ\nsummary: 0x10\n---\n\nBody\n";
+        let doc = "---\ntype: jira\nproject: PROJ\nsummary: 0x10\nissue_type: 10001\n\
+                   labels: [2024, 0x10]\n---\n\nBody\n";
         let mut params = jira_create_doc_params(doc, None);
         params.dry_run = true;
         let preview = run_jira_create(&client, &params).await.unwrap();
         assert!(preview.contains("0x10"), "{preview}");
+        assert!(preview.contains("10001"), "{preview}");
         params.dry_run = false;
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"), "{yaml}");

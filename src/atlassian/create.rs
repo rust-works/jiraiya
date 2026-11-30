@@ -1527,6 +1527,28 @@ mod tests {
     }
 
     #[test]
+    fn jira_create_reads_numeric_text_fields_and_labels_as_written() {
+        // Issue #299: these failed with "invalid type: integer".
+        let doc = "---\ntype: jira\nproject: 0x10\nsummary: S\nlabels: [2024, 0x10]\n\
+                   issue_type: 10001\npriority: 1\nassignee: 2024\nparent: 1.10\n---\n\nB\n";
+        let r = resolve_jira_create(doc, None, None, None, vec![]).unwrap();
+        assert_eq!(r.project, "0x10");
+        assert_eq!(r.labels, ["2024", "0x10"]);
+        assert_eq!(r.issue_type, "10001");
+        assert_eq!(r.priority.as_deref(), Some("1"));
+        assert_eq!(r.assignee.as_deref(), Some("2024"));
+        assert_eq!(r.parent.as_deref(), Some("1.10"));
+        // A numeric key is read as written too, and gives the project.
+        let doc = "---\ntype: jira\nkey: 0x10\nsummary: S\n---\n\nB\n";
+        let r = resolve_jira_create(doc, None, None, None, vec![]).unwrap();
+        assert_eq!(r.project, "0x10");
+        // A null label is empty, which the label check refuses.
+        let doc = "---\ntype: jira\nproject: P\nsummary: S\nlabels: [a, ~]\n---\n\nB\n";
+        let err = resolve_jira_create(doc, None, None, None, vec![]).unwrap_err();
+        assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
+    }
+
+    #[test]
     fn confluence_create_reads_a_numeric_title_and_space_key_as_written() {
         // Issue #277: these failed with "invalid type: integer", and must not
         // read as other digits.

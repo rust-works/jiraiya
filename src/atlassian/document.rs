@@ -57,41 +57,69 @@ pub struct JiraFrontmatter {
     pub instance: String,
 
     /// JIRA issue key (e.g., "PROJ-123"). Empty when creating a new issue.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_key")]
     pub key: String,
 
     /// Project key (e.g., "PROJ"). Used when creating issues without an existing key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_project"
+    )]
     pub project: Option<String>,
 
     /// Issue summary (title), read as written, even where YAML would read a
-    /// number (`summary: 0x10` is `0x10`).
+    /// number (`summary: 0x10` is `0x10`), as every text field here is.
     #[serde(deserialize_with = "deserialize_summary")]
     pub summary: String,
 
     /// Issue status name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_status"
+    )]
     pub status: Option<String>,
 
     /// Issue type name (Bug, Story, Task, etc.).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_issue_type"
+    )]
     pub issue_type: Option<String>,
 
     /// Key of the parent issue: the epic of a story, or the issue a sub-task
     /// belongs to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_parent"
+    )]
     pub parent: Option<String>,
 
     /// Assignee display name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_assignee"
+    )]
     pub assignee: Option<String>,
 
     /// Priority name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_priority"
+    )]
     pub priority: Option<String>,
 
-    /// Labels applied to the issue.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Labels applied to the issue, each read as written (`labels: [2024]`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_labels"
+    )]
     pub labels: Vec<String>,
 
     /// Scalar custom field values keyed by human-readable field name.
@@ -127,32 +155,40 @@ pub struct JiraCreateFrontmatter {
 
     /// JIRA issue key (e.g., "PROJ-123"). The project is derived from it when
     /// no explicit project is given.
+    #[serde(deserialize_with = "deserialize_key")]
     pub key: String,
 
     /// Project key (e.g., "PROJ").
+    #[serde(deserialize_with = "deserialize_project")]
     pub project: Option<String>,
 
     /// Issue summary (title), read as written, even where YAML would read a
-    /// number (`summary: 0x10` is `0x10`).
+    /// number (`summary: 0x10` is `0x10`), as every text field here is.
     #[serde(deserialize_with = "deserialize_optional_summary")]
     pub summary: Option<String>,
 
     /// Issue type name (Bug, Story, Task, etc.).
+    #[serde(deserialize_with = "deserialize_issue_type")]
     pub issue_type: Option<String>,
 
     /// Key of the parent issue.
+    #[serde(deserialize_with = "deserialize_parent")]
     pub parent: Option<String>,
 
     /// Status name, which a create cannot set.
+    #[serde(deserialize_with = "deserialize_status")]
     pub status: Option<String>,
 
     /// Assignee display name or email.
+    #[serde(deserialize_with = "deserialize_assignee")]
     pub assignee: Option<String>,
 
     /// Priority name.
+    #[serde(deserialize_with = "deserialize_priority")]
     pub priority: Option<String>,
 
-    /// Labels applied to the issue.
+    /// Labels applied to the issue, each read as written.
+    #[serde(deserialize_with = "deserialize_labels")]
     pub labels: Vec<String>,
 
     /// Scalar custom field values keyed by human-readable field name.
@@ -233,7 +269,12 @@ impl serde::de::Visitor<'_> for TextVisitor {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "a {}, as text", self.key)
+        let article = if self.key.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        write!(formatter, "{article} {}, as text", self.key)
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -325,45 +366,144 @@ impl ConfluenceFrontmatter {
     }
 }
 
-/// The `summary` of the JIRA frontmatter `yaml`, as written (see
-/// [`WrittenVisitor`]). `None` when it has none, or a null one.
-fn written_summary(yaml: &str) -> Option<String> {
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct Written {
-        #[serde(deserialize_with = "deserialize_written")]
-        summary: Option<String>,
+/// A scalar read as written (see [`WrittenVisitor`]), `None` when null.
+struct Written(Option<String>);
+
+impl<'de> Deserialize<'de> for Written {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_written(deserializer).map(Self)
     }
-    // The frontmatter has been parsed, so this does not fail.
-    serde_norway::from_str::<Written>(yaml).ok()?.summary
+}
+
+/// The text fields of a JIRA frontmatter, as written (see
+/// [`WrittenVisitor`]). A field is `None` when the frontmatter has none, or a
+/// null one.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WrittenJira {
+    #[serde(deserialize_with = "deserialize_written")]
+    key: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    summary: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    project: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    status: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    issue_type: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    parent: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    assignee: Option<String>,
+    #[serde(deserialize_with = "deserialize_written")]
+    priority: Option<String>,
+    labels: Option<Vec<Written>>,
+}
+
+impl WrittenJira {
+    /// Gives each of `fields` (`key`, `summary`, `project`, `status`,
+    /// `issue_type`, `parent`, `assignee` and `priority`, in that order) and
+    /// of `labels` the text `yaml`, the frontmatter they were parsed from,
+    /// writes it with. A field that is absent or empty is left alone, and so
+    /// is every field when `yaml` does not parse.
+    fn restore(yaml: &str, fields: [Option<&mut String>; 8], labels: &mut [String]) {
+        // The frontmatter has been parsed, so this does not fail.
+        let Ok(written) = serde_norway::from_str::<Self>(yaml) else {
+            return;
+        };
+        let texts = [
+            written.key,
+            written.summary,
+            written.project,
+            written.status,
+            written.issue_type,
+            written.parent,
+            written.assignee,
+            written.priority,
+        ];
+        let written_labels = written.labels.unwrap_or_default();
+        let pairs = fields.into_iter().zip(texts).chain(
+            labels
+                .iter_mut()
+                .map(Some)
+                .zip(written_labels.into_iter().map(|label| label.0)),
+        );
+        for (value, written) in pairs {
+            if let (Some(value), Some(written)) = (value.filter(|value| !value.is_empty()), written)
+            {
+                *value = written;
+            }
+        }
+    }
 }
 
 impl JiraFrontmatter {
-    /// Gives `summary` the text `yaml`, the frontmatter it was parsed from,
-    /// writes it with (issue #291), as
-    /// [`ConfluenceFrontmatter::keep_text_as_written`] does for a title. An
-    /// empty summary is left alone.
+    /// Gives `summary`, `labels` and the other text fields the text `yaml`,
+    /// the frontmatter they were parsed from, writes them with (issues #291
+    /// and #299), as [`ConfluenceFrontmatter::keep_text_as_written`] does for
+    /// a title. An empty value is left alone.
     pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
-        if self.summary.is_empty() {
-            return;
-        }
-        if let Some(written) = written_summary(yaml) {
-            self.summary = written;
-        }
+        WrittenJira::restore(
+            yaml,
+            [
+                Some(&mut self.key),
+                Some(&mut self.summary),
+                self.project.as_mut(),
+                self.status.as_mut(),
+                self.issue_type.as_mut(),
+                self.parent.as_mut(),
+                self.assignee.as_mut(),
+                self.priority.as_mut(),
+            ],
+            &mut self.labels,
+        );
     }
 }
 
 impl JiraCreateFrontmatter {
-    /// Gives `summary` the text `yaml`, the frontmatter it was parsed from,
-    /// writes it with (see [`JiraFrontmatter::keep_text_as_written`]).
+    /// Gives the text fields the text `yaml`, the frontmatter they were
+    /// parsed from, writes them with (see
+    /// [`JiraFrontmatter::keep_text_as_written`]).
     pub(crate) fn keep_text_as_written(&mut self, yaml: &str) {
-        if self.summary.as_deref().is_none_or(str::is_empty) {
-            return;
-        }
-        if let Some(written) = written_summary(yaml) {
-            self.summary = Some(written);
-        }
+        WrittenJira::restore(
+            yaml,
+            [
+                Some(&mut self.key),
+                self.summary.as_mut(),
+                self.project.as_mut(),
+                self.status.as_mut(),
+                self.issue_type.as_mut(),
+                self.parent.as_mut(),
+                self.assignee.as_mut(),
+                self.priority.as_mut(),
+            ],
+            &mut self.labels,
+        );
     }
+}
+
+/// Defines, for each `name => "key"`, a deserializer of the JIRA text field
+/// `key` (see [`TextVisitor`]) that reads `None` when null.
+macro_rules! jira_text_deserializers {
+    ($($name:ident => $key:literal),* $(,)?) => {$(
+        #[doc = concat!("Deserializes a JIRA `", $key, "` (see [`TextVisitor`]), `None` when null.")]
+        fn $name<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<String>, D::Error> {
+            deserializer.deserialize_any(TextVisitor { key: $key })
+        }
+    )*};
+}
+
+jira_text_deserializers! {
+    deserialize_optional_summary => "summary",
+    deserialize_optional_key => "key",
+    deserialize_project => "project",
+    deserialize_status => "status",
+    deserialize_issue_type => "issue_type",
+    deserialize_parent => "parent",
+    deserialize_assignee => "assignee",
+    deserialize_priority => "priority",
 }
 
 /// Deserializes a JIRA `summary` (see [`TextVisitor`]), empty when null.
@@ -373,11 +513,28 @@ fn deserialize_summary<'de, D: serde::Deserializer<'de>>(
     Ok(deserialize_optional_summary(deserializer)?.unwrap_or_default())
 }
 
-/// Deserializes a JIRA `summary` (see [`TextVisitor`]), `None` when null.
-fn deserialize_optional_summary<'de, D: serde::Deserializer<'de>>(
+/// Deserializes a JIRA `key` (see [`TextVisitor`]), empty when null.
+fn deserialize_key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(deserialize_optional_key(deserializer)?.unwrap_or_default())
+}
+
+/// A JIRA label (see [`TextVisitor`]), empty when null, which the label
+/// check then refuses.
+struct Label(String);
+
+impl<'de> Deserialize<'de> for Label {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = deserializer.deserialize_any(TextVisitor { key: "label" })?;
+        Ok(Self(label.unwrap_or_default()))
+    }
+}
+
+/// Deserializes JIRA `labels`, each read as text (see [`Label`]).
+fn deserialize_labels<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    deserializer.deserialize_any(TextVisitor { key: "summary" })
+) -> Result<Vec<String>, D::Error> {
+    let labels = Vec::<Label>::deserialize(deserializer)?;
+    Ok(labels.into_iter().map(|label| label.0).collect())
 }
 
 /// Deserializes `title` (see [`TextVisitor`]), empty when null.
@@ -2377,6 +2534,99 @@ mod tests {
         assert_eq!(create.summary.as_deref(), Some("16"));
         create.keep_text_as_written("summary: 0x10\n");
         assert_eq!(create.summary.as_deref(), Some("0x10"));
+    }
+
+    #[test]
+    fn jira_text_fields_and_labels_read_as_written() {
+        // Issue #299: these failed with "invalid type: integer", and a number
+        // or boolean must not read otherwise than it is written.
+        let fields = [
+            "key",
+            "project",
+            "status",
+            "issue_type",
+            "parent",
+            "assignee",
+            "priority",
+        ];
+        for (written, wanted) in [
+            ("2024", "2024"),
+            ("1.10", "1.10"),
+            ("0x10", "0x10"),
+            ("+1", "+1"),
+            ("True", "True"),
+            ("'0x10'", "0x10"),
+            ("Task", "Task"),
+        ] {
+            let yaml = fields.map(|field| format!("{field}: {written}\n")).concat();
+            let fm =
+                jira_frontmatter(&format!("summary: S\n{yaml}labels: [{written}, 7]\n")).unwrap();
+            let read = [
+                Some(fm.key.as_str()),
+                fm.project.as_deref(),
+                fm.status.as_deref(),
+                fm.issue_type.as_deref(),
+                fm.parent.as_deref(),
+                fm.assignee.as_deref(),
+                fm.priority.as_deref(),
+            ];
+            assert_eq!(read, [Some(wanted); 7], "{written:?}");
+            assert_eq!(fm.labels, [wanted, "7"], "{written:?}");
+        }
+        // The acceptance criteria of the issue, as such.
+        let fm = jira_frontmatter(
+            "summary: S\nlabels: [2024, 0x10]\nissue_type: 10001\npriority: 1\nassignee: 2024\n",
+        )
+        .unwrap();
+        assert_eq!(fm.labels, ["2024", "0x10"]);
+        assert_eq!(fm.issue_type.as_deref(), Some("10001"));
+        assert_eq!(fm.priority.as_deref(), Some("1"));
+        assert_eq!(fm.assignee.as_deref(), Some("2024"));
+        // A null is none (and an empty key, or an empty label, which the
+        // label check refuses); a list or a map is still refused, naming the
+        // field.
+        let fm = jira_frontmatter("summary: S\nkey: ~\npriority: ~\nlabels: [~]\n").unwrap();
+        assert_eq!((fm.key.as_str(), fm.priority), ("", None));
+        assert_eq!(fm.labels, [""]);
+        for (yaml, expected) in [
+            ("priority: [1]\n", "a priority, as text"),
+            ("issue_type: {a: 1}\n", "an issue_type, as text"),
+            ("labels: [[1]]\n", "a label, as text"),
+            ("key: [1]\n", "a key, as text"),
+        ] {
+            let err = jira_frontmatter(&format!("summary: S\n{yaml}")).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{yaml:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn keeping_the_written_text_leaves_empty_jira_fields_alone() {
+        let yaml =
+            "key: 0x10\nsummary: 0x10\nproject: 0x10\npriority: 0x10\nlabels: [0x10, 0x10]\n";
+        let mut fm = jira_frontmatter("summary: S\n").unwrap();
+        fm.summary = "16".to_string();
+        fm.project = Some("16".to_string());
+        fm.labels = vec![String::new(), "16".to_string()];
+        fm.keep_text_as_written(yaml);
+        assert_eq!(fm.key, "");
+        assert_eq!(fm.summary, "0x10");
+        assert_eq!(fm.project.as_deref(), Some("0x10"));
+        assert_eq!(fm.priority, None);
+        assert_eq!(fm.labels, ["", "0x10"]);
+
+        let mut create = JiraCreateFrontmatter {
+            key: "16".to_string(),
+            priority: Some("16".to_string()),
+            labels: vec!["16".to_string()],
+            ..JiraCreateFrontmatter::default()
+        };
+        create.keep_text_as_written("priority: [");
+        assert_eq!(create.priority.as_deref(), Some("16"));
+        create.keep_text_as_written(yaml);
+        assert_eq!(create.key, "0x10");
+        assert_eq!(create.summary, None);
+        assert_eq!(create.priority.as_deref(), Some("0x10"));
+        assert_eq!(create.labels, ["0x10"]);
     }
 
     #[test]
