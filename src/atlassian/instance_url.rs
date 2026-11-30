@@ -25,20 +25,28 @@ pub(crate) fn allow_insecure_http(env: &impl EnvSource) -> bool {
     truthy_var(env, ALLOW_INSECURE_HTTP_ENV)
 }
 
-/// Checks an instance URL and returns it without surrounding whitespace or
-/// trailing slashes.
+/// Checks an instance URL and returns it as the `url` crate normalises it,
+/// without trailing slashes: the form requests are built from.
 ///
 /// Refuses, with a message that says how to fix it:
 /// - a URL without a scheme, or with a scheme other than `https` or `http`;
 /// - a URL without a host, or with a user name or password;
 /// - a query string or fragment;
-/// - a path on an Atlassian Cloud (`*.atlassian.net`) host, which has none
-///   (other hosts keep theirs: it is the Server/Data Center context path);
+/// - a path on an Atlassian Cloud (`*.atlassian.net`, `*.jira.com`) host, which
+///   has none (other hosts keep theirs: it is the Server/Data Center context
+///   path);
 /// - `http://` on a Cloud host, always, and on any other host unless
 ///   `allow_insecure_http` is set. A loopback host (`localhost`, `127.0.0.0/8`,
 ///   `::1`) may use `http://`: the request does not leave the machine.
 pub fn validate_instance_url(raw: &str, allow_insecure_http: bool) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
+    // Messages echo the URL without its query or fragment, which may carry
+    // a secret (`?access_token=...`), since errors reach the request log.
+    let shown = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("Instance URL is required, e.g. https://example.atlassian.net");
     }
@@ -51,25 +59,26 @@ pub fn validate_instance_url(raw: &str, allow_insecure_http: bool) -> Result<Str
     }
     if !trimmed.contains("://") {
         bail!(
-            "Instance URL `{trimmed}` has no scheme; use \
-             `https://{trimmed}`"
+            "Instance URL `{shown}` does not start with https://; use \
+             `https://{}`",
+            without_malformed_scheme(shown)
         );
     }
     let url = Url::parse(trimmed)
-        .map_err(|e| anyhow::anyhow!("Instance URL `{trimmed}` is invalid: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Instance URL `{shown}` is invalid: {e}"))?;
     let Some(host) = url.host() else {
-        bail!("Instance URL `{trimmed}` has no host");
+        bail!("Instance URL `{shown}` has no host");
     };
     let scheme = url.scheme();
     if scheme != "https" && scheme != "http" {
         bail!(
-            "Instance URL `{trimmed}` must start with https:// \
+            "Instance URL `{shown}` must start with https:// \
              (found `{scheme}://`)"
         );
     }
     if url.query().is_some() || url.fragment().is_some() {
         bail!(
-            "Instance URL `{trimmed}` has a query string or fragment; \
+            "Instance URL `{shown}` has a query string or fragment; \
              use the site address only, e.g. `{}`",
             site_root(&url, scheme)
         );
@@ -77,7 +86,7 @@ pub fn validate_instance_url(raw: &str, allow_insecure_http: bool) -> Result<Str
     let cloud = is_cloud_host(&host);
     if cloud && !matches!(url.path(), "" | "/") {
         bail!(
-            "Instance URL `{trimmed}` has a path (`{}`), but Atlassian \
+            "Instance URL `{shown}` has a path (`{}`), but Atlassian \
              Cloud sites have none; use `{}`",
             url.path(),
             site_root(&url, "https")
@@ -86,20 +95,35 @@ pub fn validate_instance_url(raw: &str, allow_insecure_http: bool) -> Result<Str
     if scheme == "http" {
         if cloud {
             bail!(
-                "Instance URL `{trimmed}` uses http://, which would send \
+                "Instance URL `{shown}` uses http://, which would send \
                  your credentials unencrypted; use `{}`",
                 site_root(&url, "https")
             );
         }
         if !allow_insecure_http && !is_loopback(&host) {
             bail!(
-                "Instance URL `{trimmed}` uses http://, which would send \
+                "Instance URL `{shown}` uses http://, which would send \
                  your credentials unencrypted; use https://, or set \
                  {ALLOW_INSECURE_HTTP_ENV}=1 for a site on a trusted private network"
             );
         }
     }
-    Ok(trimmed.to_string())
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// `s` without a leading `http`/`https` scheme that lacks its `://`, as in
+/// `https:/host` or `https//host`; otherwise `s` itself.
+fn without_malformed_scheme(s: &str) -> &str {
+    let lower = s.to_ascii_lowercase();
+    for scheme in ["https", "http"] {
+        if lower.starts_with(scheme) {
+            let rest = &s[scheme.len()..];
+            if rest.starts_with([':', '/']) {
+                return rest.trim_start_matches(':').trim_start_matches('/');
+            }
+        }
+    }
+    s
 }
 
 /// Whether the authority of `s` (after any `scheme://`, up to the first `/`,
@@ -120,12 +144,21 @@ fn site_root(url: &Url, scheme: &str) -> String {
     root
 }
 
-/// Whether `host` is an Atlassian Cloud site (`*.atlassian.net`).
+/// Domains whose sites are all Atlassian Cloud: `atlassian.net`, and the
+/// legacy `jira.com`.
+const CLOUD_DOMAINS: [&str; 2] = ["atlassian.net", "jira.com"];
+
+/// Whether `host` is an Atlassian Cloud site (in [`CLOUD_DOMAINS`]).
 fn is_cloud_host(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(domain) => {
             let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            domain == "atlassian.net" || domain.ends_with(".atlassian.net")
+            CLOUD_DOMAINS.iter().any(|cloud| {
+                domain == *cloud
+                    || domain
+                        .strip_suffix(cloud)
+                        .is_some_and(|sub| sub.ends_with('.'))
+            })
         }
         Host::Ipv4(_) | Host::Ipv6(_) => false,
     }
@@ -173,11 +206,26 @@ mod tests {
     #[test]
     fn refuses_a_url_without_a_scheme_and_shows_the_fix() {
         let msg = err("example.atlassian.net", false);
-        assert!(msg.contains("has no scheme"), "{msg}");
+        assert!(msg.contains("does not start with https://"), "{msg}");
         assert!(msg.contains("`https://example.atlassian.net`"), "{msg}");
         // `host:port` parses as a scheme in the URL grammar; still no scheme.
         let msg = err("localhost:8080", false);
         assert!(msg.contains("`https://localhost:8080`"), "{msg}");
+        // A query string is never echoed: it may hold a secret.
+        let msg = err("example.atlassian.net/?access_token=hunter2", false);
+        assert!(!msg.contains("hunter2"), "{msg}");
+        assert!(msg.contains("use `https://example.atlassian.net`"), "{msg}");
+        // A mistyped scheme is replaced, not prefixed.
+        for raw in [
+            "https:/example.atlassian.net",
+            "https//example.atlassian.net",
+            "HTTP:example.atlassian.net",
+        ] {
+            let msg = err(raw, false);
+            assert!(msg.contains("use `https://example.atlassian.net`"), "{msg}");
+        }
+        let msg = err("httpbin.example.com", false);
+        assert!(msg.contains("use `https://httpbin.example.com`"), "{msg}");
     }
 
     #[test]
@@ -214,6 +262,7 @@ mod tests {
             false,
         );
         assert!(msg.contains("query string or fragment"), "{msg}");
+        assert!(!msg.contains("focusedCommentId"), "{msg}");
         assert!(msg.contains("`https://example.atlassian.net`"), "{msg}");
         assert!(err("https://jira.example.com/jira#top", false).contains("fragment"));
     }
@@ -230,6 +279,8 @@ mod tests {
         );
         assert!(msg.contains("use `https://example.atlassian.net`"), "{msg}");
         assert!(err("https://EXAMPLE.Atlassian.NET/wiki", false).contains("has a path"));
+        assert!(err("https://example.jira.com/secure", false).contains("has a path"));
+        assert!(err("http://example.jira.com", true).contains("unencrypted"));
         // The fix for an http:// Cloud address with a path is https.
         let msg = err("http://example.atlassian.net/wiki", true);
         assert!(msg.contains("use `https://example.atlassian.net`"), "{msg}");
@@ -245,6 +296,25 @@ mod tests {
         assert_eq!(
             ok("https://notatlassian.net/jira"),
             "https://notatlassian.net/jira"
+        );
+        assert_eq!(ok("https://myjira.com/jira"), "https://myjira.com/jira");
+    }
+
+    #[test]
+    fn returns_the_url_as_requests_will_use_it() {
+        // A trailing backslash is a path separator to the parser: the Cloud
+        // check sees no path, so the base must not keep it either.
+        assert_eq!(
+            ok("https://example.atlassian.net\\"),
+            "https://example.atlassian.net"
+        );
+        assert_eq!(
+            ok("https://EXAMPLE.atlassian.net:443/"),
+            "https://example.atlassian.net"
+        );
+        assert_eq!(
+            ok("https://jira.example.com/my\tjira/"),
+            "https://jira.example.com/myjira"
         );
     }
 

@@ -26,7 +26,8 @@ impl JiraiyaServer {
                        token, PAT, or any other secret. The instance URL (non-secret) is the one \
                        requests go to, and instance_source says whether `JIRAIYA_INSTANCE` or \
                        `ATLASSIAN_INSTANCE_URL` supplied it; instance_url_error, when present, says why \
-                       that URL would be refused (no scheme, a path on a Cloud site, or http://). Checks local configuration only; it does NOT call the Atlassian \
+                       that URL would be refused (no scheme, a path on a Cloud site, or http://); \
+                       configuration_state reports presence only and does not reflect it. Checks local configuration only; it does NOT call the Atlassian \
                        API, read secret files, or run credential helpers to validate the credentials (unlike `jiraiya auth status`, \
                        which signs in and prints the authenticated user). Takes no arguments. \
                        Read-only. Output is YAML."
