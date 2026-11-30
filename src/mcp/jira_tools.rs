@@ -301,10 +301,13 @@ pub(crate) async fn attachment_delete_yaml(
 /// Parameters for the `jira_board_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BoardListParams {
-    /// Filter by project key or numeric project ID (e.g. `PROJ` or `10000`).
+    /// List the boards relevant to this project, by key or numeric ID (e.g.
+    /// `PROJ` or `10000`): Jira's `projectKeyOrId`, which includes boards
+    /// located in another project whose filter covers this one.
     #[serde(default)]
     pub project: Option<String>,
-    /// Filter by board type (e.g., `scrum`, `kanban`).
+    /// Filter by board type: `scrum`, `kanban`, or a comma-separated list
+    /// (e.g. `scrum,kanban`).
     #[serde(default)]
     pub board_type: Option<String>,
     /// Maximum number of boards to return. `0` means unlimited (default 50).
@@ -331,6 +334,26 @@ pub struct BoardIssuesParams {
     pub fields: Option<Vec<String>>,
 }
 
+/// Splits a `board_type` filter on commas, as `jira board list --type` does,
+/// trimming each item and dropping empty ones.
+fn board_types(board_type: Option<&str>) -> Vec<&str> {
+    board_type
+        .map(|t| {
+            t.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Lists boards as `jira board list` does.
+///
+/// A `project` filter goes to Jira as `projectKeyOrId`, which returns the
+/// boards *relevant* to the project (their filter references it), not only
+/// the boards located in it; the cached catalogue (ADR-0024) knows only each
+/// board's location, so it cannot answer that. Other calls filter the cached
+/// catalogue by type.
 pub(crate) async fn board_list_yaml(
     client: &AtlassianClient,
     cache: &CatalogueCache,
@@ -338,33 +361,36 @@ pub(crate) async fn board_list_yaml(
     board_type: Option<&str>,
     limit: u32,
 ) -> Result<String> {
-    let cached = cache.boards(client).await?;
-    let effective_limit = if limit == 0 {
-        usize::MAX
+    let types = board_types(board_type);
+    let view = if let Some(project) = project {
+        let types = (!types.is_empty()).then(|| types.join(","));
+        client
+            .get_boards(Some(project), types.as_deref(), limit)
+            .await?
     } else {
-        limit as usize
-    };
-    let matching: Vec<&AgileBoard> = cached
-        .boards
-        .iter()
-        .filter(|b| {
-            project.is_none_or(|p| {
-                b.project_key.as_deref() == Some(p) || b.project_id.as_deref() == Some(p)
-            })
-        })
-        .filter(|b| board_type.is_none_or(|t| b.board_type == t))
-        .collect();
-    let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
-    let has_more = matching.len() > effective_limit;
-    let boards: Vec<AgileBoard> = matching
-        .into_iter()
-        .take(effective_limit)
-        .cloned()
-        .collect();
-    let view = crate::atlassian::jira_types::AgileBoardList {
-        boards,
-        total,
-        has_more,
+        let cached = cache.boards(client).await?;
+        let effective_limit = if limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        let matching: Vec<&AgileBoard> = cached
+            .boards
+            .iter()
+            .filter(|b| types.is_empty() || types.contains(&b.board_type.as_str()))
+            .collect();
+        let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
+        let has_more = matching.len() > effective_limit;
+        let boards: Vec<AgileBoard> = matching
+            .into_iter()
+            .take(effective_limit)
+            .cloned()
+            .collect();
+        crate::atlassian::jira_types::AgileBoardList {
+            boards,
+            total,
+            has_more,
+        }
     };
     serde_norway::to_string(&view).context("Failed to serialize boards as YAML")
 }
@@ -2198,9 +2224,11 @@ impl JiraiyaServer {
 
     /// Tool: list agile boards.
     #[tool(
-        description = "List JIRA agile boards, optionally filtered by project key or ID and/or \
-                       board type (`scrum`/`kanban`). Returns YAML: `boards`, `total` (how many \
-                       boards match) and `has_more` (the limit cut the list). Mirrors \
+        description = "List JIRA agile boards, optionally only those relevant to a project (key \
+                       or ID; Jira's `projectKeyOrId`, which includes boards located elsewhere \
+                       whose filter covers the project) and/or of a board type (`scrum`, \
+                       `kanban`, or a comma-separated list). Returns YAML: `boards`, `total` \
+                       (how many boards match) and `has_more` (the limit cut the list). Mirrors \
                        `jiraiya jira board list`."
     )]
     pub async fn jira_board_list(
@@ -4135,100 +4163,28 @@ mod tests {
         assert!(yaml.contains("projectKey: PROJ") || yaml.contains("project_key: PROJ"));
     }
 
-    #[tokio::test]
-    async fn board_list_yaml_limit_zero_returns_all_filtered_clientside() {
-        // limit=0 hits the unlimited branch in `effective_limit`; the cache
-        // fetches with limit=0, and the helper applies the project +
-        // board_type filters client-side against the cached full list.
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/board"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "values": [
-                    {"id": 1, "name": "Alpha",  "type": "scrum",  "location": {"projectKey": "PROJ"}},
-                    {"id": 2, "name": "Beta",   "type": "kanban", "location": {"projectKey": "PROJ"}},
-                    {"id": 3, "name": "Gamma",  "type": "scrum",  "location": {"projectKey": "OTHER"}}
-                ],
-                "isLast": true
-            })))
-            .mount(&server)
-            .await;
-        let client = mock_client(&server.uri());
-        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-
-        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), Some("scrum"), 0)
-            .await
-            .unwrap();
-        // Only Alpha matches both filters.
-        assert!(yaml.contains("Alpha"));
-        assert!(!yaml.contains("Beta"));
-        assert!(!yaml.contains("Gamma"));
-
-        // Project-only filter exercises the project-Some lambda body.
-        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, 0)
-            .await
-            .unwrap();
-        assert!(yaml.contains("Alpha"));
-        assert!(yaml.contains("Beta"));
-        assert!(!yaml.contains("Gamma"));
-
-        // Board-type-only filter exercises the board_type-Some lambda body.
-        let yaml = board_list_yaml(&client, &cache, None, Some("kanban"), 0)
-            .await
-            .unwrap();
-        assert!(!yaml.contains("Alpha"));
-        assert!(yaml.contains("Beta"));
-        assert!(!yaml.contains("Gamma"));
+    #[test]
+    fn board_types_split_on_commas_trimmed() {
+        assert!(board_types(None).is_empty());
+        assert_eq!(board_types(Some("scrum")), ["scrum"]);
+        assert_eq!(board_types(Some("scrum,kanban")), ["scrum", "kanban"]);
+        assert_eq!(board_types(Some(" scrum , kanban ")), ["scrum", "kanban"]);
+        assert!(board_types(Some(" , ,")).is_empty());
     }
 
     #[tokio::test]
-    async fn board_list_yaml_counts_every_match_when_the_limit_cuts() {
+    async fn board_list_yaml_filters_the_cached_catalogue_by_any_listed_type() {
+        // Without a project, every call is served from one unfiltered fetch.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param_is_missing("projectKeyOrId"))
+            .and(wiremock::matchers::query_param_is_missing("type"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "values": [
                     {"id": 1, "name": "Alpha", "type": "scrum",  "location": {"projectKey": "PROJ"}},
-                    {"id": 2, "name": "Beta",  "type": "scrum",  "location": {"projectKey": "PROJ"}},
-                    {"id": 3, "name": "Gamma", "type": "scrum",  "location": {"projectKey": "PROJ"}},
-                    {"id": 4, "name": "Delta", "type": "scrum",  "location": {"projectKey": "OTHER"}}
-                ],
-                "total": 4,
-                "isLast": true
-            })))
-            .mount(&server)
-            .await;
-        let client = mock_client(&server.uri());
-        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
-
-        // Three boards match the project; the limit shows two of them.
-        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, 2)
-            .await
-            .unwrap();
-        assert!(yaml.contains("Alpha") && yaml.contains("Beta"), "{yaml}");
-        assert!(!yaml.contains("Gamma"), "{yaml}");
-        assert!(yaml.contains("total: 3\nhas_more: true"), "{yaml}");
-
-        // A limit that shows every match has no more.
-        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), None, 3)
-            .await
-            .unwrap();
-        assert!(yaml.contains("total: 3\nhas_more: false"), "{yaml}");
-    }
-
-    #[tokio::test]
-    async fn board_list_yaml_matches_a_project_id_like_a_key() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/rest/agile/1.0/board"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "values": [
-                    {"id": 1, "name": "Alpha", "type": "scrum",
-                     "location": {"projectKey": "PROJ", "projectId": 10010}},
-                    {"id": 2, "name": "Beta",  "type": "kanban",
-                     "location": {"projectKey": "PROJ", "projectId": 10010}},
-                    {"id": 3, "name": "Gamma", "type": "scrum",
-                     "location": {"projectKey": "OTHER", "projectId": 10020}},
+                    {"id": 2, "name": "Beta",  "type": "kanban", "location": {"projectKey": "PROJ"}},
+                    {"id": 3, "name": "Gamma", "type": "simple", "location": {"projectKey": "OTHER"}},
                     {"id": 4, "name": "Delta", "type": "scrum"}
                 ],
                 "isLast": true
@@ -4239,50 +4195,121 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
 
-        // The ID lists the project's boards, counted as for its key.
-        let by_id = board_list_yaml(&client, &cache, Some("10010"), None, 1)
+        // One type.
+        let yaml = board_list_yaml(&client, &cache, None, Some("kanban"), 0)
             .await
             .unwrap();
-        assert!(
-            by_id.contains("Alpha") && !by_id.contains("Beta"),
-            "{by_id}"
-        );
-        assert!(
-            !by_id.contains("Gamma") && !by_id.contains("Delta"),
-            "{by_id}"
-        );
-        assert!(by_id.contains("project_id: '10010'"), "{by_id}");
-        assert!(by_id.contains("total: 2\nhas_more: true"), "{by_id}");
-        let by_key = board_list_yaml(&client, &cache, Some("PROJ"), None, 1)
-            .await
-            .unwrap();
-        assert_eq!(by_id, by_key);
+        assert!(yaml.contains("Beta"), "{yaml}");
+        assert!(!yaml.contains("Alpha") && !yaml.contains("Gamma"), "{yaml}");
+        assert!(yaml.contains("total: 1\nhas_more: false"), "{yaml}");
 
-        // The ID combines with the board type filter.
-        let yaml = board_list_yaml(&client, &cache, Some("10010"), Some("kanban"), 0)
-            .await
-            .unwrap();
-        assert!(yaml.contains("Beta") && !yaml.contains("Alpha"), "{yaml}");
+        // A comma-separated list matches any listed type, spaces or not.
+        for types in ["scrum,kanban", " scrum , kanban "] {
+            let yaml = board_list_yaml(&client, &cache, None, Some(types), 0)
+                .await
+                .unwrap();
+            assert!(
+                yaml.contains("Alpha") && yaml.contains("Beta") && yaml.contains("Delta"),
+                "{yaml}"
+            );
+            assert!(!yaml.contains("Gamma"), "{yaml}");
+            assert!(yaml.contains("total: 3\nhas_more: false"), "{yaml}");
+        }
 
-        // A board without a project shows neither, both as null.
-        let yaml = board_list_yaml(&client, &cache, None, None, 0)
+        // The limit cuts the list but not the count.
+        let yaml = board_list_yaml(&client, &cache, None, Some("scrum,kanban"), 2)
             .await
             .unwrap();
+        assert!(yaml.contains("Alpha") && yaml.contains("Beta"), "{yaml}");
+        assert!(!yaml.contains("Delta"), "{yaml}");
+        assert!(yaml.contains("total: 3\nhas_more: true"), "{yaml}");
+
+        // No listed type is no type filter; a board without a project shows
+        // neither its key nor its ID, both as null.
+        let yaml = board_list_yaml(&client, &cache, None, Some(" , "), 0)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Gamma"), "{yaml}");
+        assert!(yaml.contains("total: 4\nhas_more: false"), "{yaml}");
         assert!(
             yaml.contains(
                 "name: Delta\n  board_type: scrum\n  project_key: null\n  project_id: null"
             ),
             "{yaml}"
         );
+    }
 
-        // An ID no board's project has matches nothing.
-        let yaml = board_list_yaml(&client, &cache, Some("99999"), None, 0)
+    #[tokio::test]
+    async fn board_list_yaml_asks_jira_for_the_boards_relevant_to_a_project() {
+        // A project goes to Jira as projectKeyOrId, as `jira board list
+        // --project` sends it, so a board located in another project whose
+        // filter covers this one is listed. The cached catalogue is not used.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("projectKeyOrId", "PROJ"))
+            .and(wiremock::matchers::query_param("type", "scrum,kanban"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "Alpha", "type": "scrum",
+                     "location": {"projectKey": "PROJ", "projectId": 10010}},
+                    {"id": 5, "name": "Cross", "type": "kanban",
+                     "location": {"projectKey": "OTHER", "projectId": 10020}}
+                ],
+                "total": 2,
+                "isLast": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param_is_missing("projectKeyOrId"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        let yaml = board_list_yaml(&client, &cache, Some("PROJ"), Some("scrum, kanban"), 0)
             .await
             .unwrap();
-        assert!(
-            yaml.contains("boards: []\ntotal: 0\nhas_more: false"),
-            "{yaml}"
-        );
+        assert!(yaml.contains("Alpha") && yaml.contains("Cross"), "{yaml}");
+        assert!(yaml.contains("project_key: OTHER"), "{yaml}");
+        assert!(yaml.contains("total: 2\nhas_more: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn board_list_yaml_reports_jiras_count_for_a_project_id() {
+        // A numeric ID goes to Jira as given; with no type, none is sent. The
+        // limit asks for one board and Jira's total says how many match.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("projectKeyOrId", "10010"))
+            .and(wiremock::matchers::query_param("maxResults", "1"))
+            .and(wiremock::matchers::query_param_is_missing("type"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": 1, "name": "Alpha", "type": "scrum",
+                     "location": {"projectKey": "PROJ", "projectId": 10010}}
+                ],
+                "total": 3,
+                "isLast": false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
+
+        let yaml = board_list_yaml(&client, &cache, Some("10010"), Some(","), 1)
+            .await
+            .unwrap();
+        assert!(yaml.contains("Alpha"), "{yaml}");
+        assert!(yaml.contains("project_id: '10010'"), "{yaml}");
+        assert!(yaml.contains("total: 3\nhas_more: true"), "{yaml}");
     }
 
     #[tokio::test]
@@ -4296,6 +4323,10 @@ mod tests {
         let client = mock_client(&server.uri());
         let cache = CatalogueCache::new(std::time::Duration::from_secs(60));
         let err = board_list_yaml(&client, &cache, None, None, 50)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"));
+        let err = board_list_yaml(&client, &cache, Some("PROJ"), None, 50)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));

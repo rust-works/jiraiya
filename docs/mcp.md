@@ -157,6 +157,13 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create`, `jira_filter_update`, `jira_filter_delete`, `jira_filter_favourite` (saved filters; `favourite: false` removes)                                                                          |
 | Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`                                        |
 
+`jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
+an ID) lists the boards relevant to the project, which Jira decides: those whose
+filter references it, including boards located in another project. That call goes
+to Jira each time; calls without a project are served from the cached board list
+([ADR-0024](adrs/adr-0024.md)). `board_type` takes one type or a comma-separated
+list, such as `scrum,kanban`.
+
 ### Confluence (52 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
