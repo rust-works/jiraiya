@@ -689,8 +689,9 @@ a change made a moment ago can take a few seconds to show.
 
 `board config` names each column's statuses, as `To Do (10010)`, from Jira's
 status list; JSON and YAML give each as `{id, name, category}`, where `category`
-is `new`, `indeterminate` or `done`. A status the list does not hold, or every
-status if the list cannot be read, shows its ID alone. `board epics` lists the
+is Jira's status category key: `new`, `indeterminate`, `done` or `undefined`. A
+status the list does not hold, or every status if the list cannot be read (a
+warning is logged), shows its ID alone. `board epics` lists the
 epics on a board, with whether each is done; `--done true` or `--done false`
 keeps only those that are or are not. A team-managed project's epics have no
 name, so the table shows their summary.

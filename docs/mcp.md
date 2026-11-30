@@ -169,9 +169,9 @@ takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such
 `scrum,kanban`; any other type is an error, as it is from Jira.
 
 `jira_board_config` gives each column's statuses as `{id, name, category}`,
-naming them from Jira's status list (`GET /rest/api/3/status`); a status that
-list does not hold, or every status if the list cannot be read, has its `id`
-alone. `jira_board_epics` lists a board's epics with `done` on each, and takes
+naming them from Jira's status list; `category` is Jira's status category key
+(`new`, `indeterminate`, `done` or `undefined`). A status that list does not
+hold, or every status if the list cannot be read, has its `id` alone. `jira_board_epics` lists a board's epics with `done` on each, and takes
 `done: true` or `false` to keep only those; a team-managed project's epics have
 no `name`, so their title is the `summary`.
 
