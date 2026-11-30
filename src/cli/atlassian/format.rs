@@ -416,6 +416,7 @@ mod tests {
         JiraWorklog {
             id: id.to_string(),
             author: "alice".to_string(),
+            author_account_id: None,
             time_spent: "1h".to_string(),
             time_spent_seconds: 3600,
             started: "2025-01-01T00:00:00Z".to_string(),

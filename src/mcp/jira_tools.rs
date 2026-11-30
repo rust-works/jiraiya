@@ -3835,7 +3835,9 @@ impl JiraiyaServer {
     /// Tool: list worklog entries for an issue.
     #[tool(
         description = "List worklog entries on a JIRA issue. Returns YAML. Mirrors `jiraiya \
-                       jira worklog list`. Each `comment` is JFM, the form \
+                       jira worklog list`. Each worklog gives its author by display name \
+                       (`author`) and account ID (`author_account_id`). Each `comment` is \
+                       JFM, the form \
                        `jira_worklog_update` takes back. A worklog whose comment cannot be \
                        rendered as JFM has `comment_unrendered` (why) instead of `comment`, \
                        and is named in the result's `warnings`: it has a comment, and \
@@ -7178,7 +7180,10 @@ mod tests {
                 "total": 1,
                 "worklogs": [{
                     "id": "w1",
-                    "author": {"displayName": "Alice"},
+                    "author": {
+                        "displayName": "Alice",
+                        "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+                    },
                     "timeSpent": "1h",
                     "timeSpentSeconds": 3600,
                     "started": "2026-04-21T00:00:00.000+0000"
@@ -7188,7 +7193,13 @@ mod tests {
             .await;
         let client = mock_client(&server.uri());
         let yaml = worklog_list_yaml(&client, "PROJ-1", 50).await.unwrap();
-        assert!(yaml.contains("Alice"));
+        // Issue #361: the author comes with their account ID.
+        assert!(
+            yaml.contains(
+                "author: Alice\n  author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n"
+            ),
+            "{yaml}"
+        );
         assert!(yaml.contains("1h"));
     }
 
@@ -7280,6 +7291,7 @@ mod tests {
             "status: ok\n\
              id: '10010'\n\
              author: Alice\n\
+             author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n\
              time_spent: 2h\n\
              time_spent_seconds: 7200\n\
              started: 2026-04-16T09:00:00.000+0000\n\
@@ -7378,6 +7390,7 @@ mod tests {
             "status: ok\n\
              id: '10010'\n\
              author: Alice\n\
+             author_account_id: 123456:00000000-0000-0000-0000-00000000000a\n\
              time_spent: 2h\n\
              time_spent_seconds: 7200\n\
              started: 2026-04-16T09:00:00.000+0000\n"

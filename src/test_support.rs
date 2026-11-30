@@ -894,7 +894,10 @@ pub(crate) fn worklog_reply(
 ) -> wiremock::ResponseTemplate {
     let mut worklog = serde_json::json!({
         "id": "10010",
-        "author": {"displayName": "Alice"},
+        "author": {
+            "displayName": "Alice",
+            "accountId": "123456:00000000-0000-0000-0000-00000000000a"
+        },
         "timeSpent": "2h",
         "timeSpentSeconds": 7200,
         "started": "2026-04-16T09:00:00.000+0000"
