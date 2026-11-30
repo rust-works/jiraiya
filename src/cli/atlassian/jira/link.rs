@@ -31,7 +31,7 @@ pub enum LinkSubcommands {
     Create(CreateLinkCommand),
     /// Removes an issue link by ID (mirrors the `jira_link_remove` MCP tool).
     Remove(RemoveLinkCommand),
-    /// Sets an issue's parent — Epic → Story or Story → Sub-task (mirrors the `jira_link_parent` MCP tool).
+    /// Sets or removes an issue's parent — Epic → Story or Story → Sub-task (mirrors the `jira_link_parent` MCP tool).
     #[command(alias = "epic")]
     Parent(ParentLinkCommand),
     /// Manages remote (external URL) issue links.
@@ -170,23 +170,34 @@ impl RemoveLinkCommand {
     }
 }
 
-/// Sets an issue's parent (e.g., Epic → Story or Story → Sub-task).
+/// Sets or removes an issue's parent (e.g., Epic → Story or Story → Sub-task).
 #[derive(Parser)]
 pub struct ParentLinkCommand {
     /// Parent issue key (e.g., the epic). Accepts `--epic` as an alias.
-    #[arg(long, alias = "epic")]
-    pub parent: String,
+    /// Required unless `--remove` is given.
+    #[arg(
+        long,
+        alias = "epic",
+        required_unless_present = "remove",
+        conflicts_with = "remove"
+    )]
+    pub parent: Option<String>,
 
     /// Child issue key to place under the parent. Accepts `--issue` as an alias.
     #[arg(long, alias = "issue")]
     pub child: String,
+
+    /// Removes the child's parent instead of setting one, taking a story out
+    /// of its epic. A sub-task's parent cannot be removed.
+    #[arg(long)]
+    pub remove: bool,
 }
 
 impl ParentLinkCommand {
-    /// Sets the parent of the child issue.
+    /// Sets or removes the parent of the child issue.
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
-        run_parent_link(&client, &self.parent, &self.child).await
+        run_parent_link(&client, self.parent.as_deref(), &self.child).await
     }
 }
 
@@ -416,10 +427,19 @@ async fn run_create_link(
     Ok(())
 }
 
-/// Sets the parent of an issue.
-async fn run_parent_link(client: &AtlassianClient, parent: &str, child: &str) -> Result<()> {
-    client.set_issue_parent(child, parent).await?;
-    println!("Set parent of {child} to {parent}.");
+/// Sets the parent of an issue, or removes it when `parent` is `None`.
+async fn run_parent_link(
+    client: &AtlassianClient,
+    parent: Option<&str>,
+    child: &str,
+) -> Result<()> {
+    if let Some(parent) = parent {
+        client.set_issue_parent(child, parent).await?;
+        println!("Set parent of {child} to {parent}.");
+    } else {
+        client.remove_issue_parent(child).await?;
+        println!("Removed the parent of {child}.");
+    }
     Ok(())
 }
 
@@ -718,8 +738,9 @@ mod tests {
     fn link_command_parent_variant() {
         let cmd = LinkCommand {
             command: LinkSubcommands::Parent(ParentLinkCommand {
-                parent: "EPIC-1".to_string(),
+                parent: Some("EPIC-1".to_string()),
                 child: "PROJ-2".to_string(),
+                remove: false,
             }),
         };
         assert!(matches!(cmd.command, LinkSubcommands::Parent(_)));
@@ -742,11 +763,39 @@ mod tests {
     #[test]
     fn parent_link_command_fields() {
         let cmd = ParentLinkCommand {
-            parent: "EPIC-1".to_string(),
+            parent: Some("EPIC-1".to_string()),
             child: "STORY-1".to_string(),
+            remove: false,
         };
-        assert_eq!(cmd.parent, "EPIC-1");
+        assert_eq!(cmd.parent.as_deref(), Some("EPIC-1"));
         assert_eq!(cmd.child, "STORY-1");
+    }
+
+    /// Parses `jira link parent` arguments the way the CLI does.
+    fn parse_parent(args: &[&str]) -> Result<ParentLinkCommand, clap::Error> {
+        ParentLinkCommand::try_parse_from(std::iter::once("parent").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn parent_link_takes_a_parent_or_remove_but_not_both() {
+        // Issue #215: `--remove` takes the place of `--parent`.
+        let set = parse_parent(&["--epic", "EPIC-1", "--issue", "PROJ-2"]).unwrap();
+        assert_eq!(set.parent.as_deref(), Some("EPIC-1"));
+        assert!(!set.remove);
+        let removed = parse_parent(&["--remove", "--child", "PROJ-2"]).unwrap();
+        assert_eq!(removed.parent, None);
+        assert!(removed.remove);
+        assert_eq!(removed.child, "PROJ-2");
+
+        let error_kind = |args: &[&str]| parse_parent(args).map(|_| ()).unwrap_err().kind();
+        assert_eq!(
+            error_kind(&["--child", "PROJ-2"]),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            error_kind(&["--parent", "EPIC-1", "--remove", "--child", "PROJ-2"]),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     // ── run_* link functions ───────────────────────────────────────
@@ -985,7 +1034,43 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(run_parent_link(&client, "EPIC-1", "PROJ-2").await.is_ok());
+        assert!(run_parent_link(&client, Some("EPIC-1"), "PROJ-2")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_parent_link_removes_the_parent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-2"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {"parent": null}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        run_parent_link(&client, None, "PROJ-2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_parent_link_remove_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-3"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_string("You can not remove a subtask's parent"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_parent_link(&client, None, "PROJ-3").await.unwrap_err();
+        assert!(err.to_string().contains("400"), "{err}");
     }
 
     #[tokio::test]
@@ -998,7 +1083,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let err = run_parent_link(&client, "EPIC-1", "PROJ-2")
+        let err = run_parent_link(&client, Some("EPIC-1"), "PROJ-2")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -1022,8 +1107,9 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let cmd = LinkCommand {
             command: LinkSubcommands::Parent(ParentLinkCommand {
-                parent: "EPIC-1".to_string(),
+                parent: Some("EPIC-1".to_string()),
                 child: "PROJ-2".to_string(),
+                remove: false,
             }),
         };
         cmd.execute().await.unwrap();
