@@ -24,6 +24,7 @@ use crate::atlassian::confluence_task::{
     TaskQuery, TaskStatus, TaskStatusChange,
 };
 use crate::atlassian::confluence_types::{
+    check_page_title,
     parse_version_date,
     BlogPostSummary,
     BlogPostSummaryPage,
@@ -61,6 +62,7 @@ use crate::atlassian::confluence_types::{
     // (ConfluenceCommentDetail reuses ConfluenceCommentVersion/ConfluenceCommentBody)
     ConfluencePageResponse,
     ConfluencePageStatus,
+    ConfluenceParentResponse,
     ConfluenceSpaceEntry,
     ConfluenceSpacePage,
     ConfluenceSpacePageEntry,
@@ -222,6 +224,21 @@ fn is_version_conflict(status: u16, body: &str) -> bool {
     status == 409 && body.to_ascii_lowercase().contains("version")
 }
 
+/// The error for `title`, which `holder` already has in space `space_key`.
+fn title_taken(title: &str, space_key: &str, holder: &PageSummary) -> anyhow::Error {
+    let archived = if holder.status == "archived" {
+        "archived "
+    } else {
+        ""
+    };
+    anyhow::anyhow!(
+        "The title {title:?} is taken in space {space_key}: {archived}page {} is titled {:?}, and \
+         Confluence allows one page per title in a space, ignoring case. Choose another title",
+        holder.id,
+        holder.title
+    )
+}
+
 /// The content types of the page tree, each with the v2 collection serving it.
 const TREE_COLLECTIONS: [(&str, &str); 6] = [
     ("page", "pages"),
@@ -333,6 +350,18 @@ impl ConfluenceContent<'_> {
     /// The type of content this reads and writes.
     pub fn content_type(&self) -> ConfluenceContentType {
         self.content_type
+    }
+
+    /// [`ConfluenceApi::check_title_change`] for this type of content.
+    pub async fn check_title_change(
+        &self,
+        id: &str,
+        current: &ContentItem,
+        title: Option<&str>,
+    ) -> Result<()> {
+        self.api
+            .check_title_change(self.content_type, id, current, title)
+            .await
     }
 }
 
@@ -494,7 +523,6 @@ impl ConfluenceApi {
             ContentMetadata::Jira { .. } => (1, None),
         };
         let status = PageStatus::of_content(content_type, id, current_status)?;
-        let current_title = current.title;
 
         if let Some(based_on) = base_version.filter(|v| *v != current_version) {
             return Err(AtlassianError::VersionConflict {
@@ -505,6 +533,9 @@ impl ConfluenceApi {
             }
             .into());
         }
+        self.check_title_change(content_type, id, &current, title)
+            .await?;
+        let current_title = current.title;
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -830,10 +861,9 @@ impl ConfluenceApi {
         parent_id: Option<&str>,
         status: PageStatus,
     ) -> Result<String> {
-        if content_type == ConfluenceContentType::BlogPost && parent_id.is_some() {
-            anyhow::bail!("A blog post has no parent page: create it without a parent");
-        }
-        let space_id = self.resolve_space_id(space_key).await?;
+        let space_id = self
+            .check_new_content(content_type, space_key, title, parent_id, status)
+            .await?;
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -874,6 +904,172 @@ impl ConfluenceApi {
             .context("Failed to parse Confluence create response")?;
 
         Ok(resp.id)
+    }
+
+    /// Makes every check a create of a page or blog post makes before sending
+    /// it, and returns the ID of the space: the title's length, the space, and
+    /// for a page the title against the pages of the space and the parent. The
+    /// create dry runs use it to reject the same input.
+    ///
+    /// A draft does not hold its title, so only a published page is checked
+    /// against the titles of the space. A blog post's title is checked only
+    /// for its length: Confluence compares it with the blog posts of the same
+    /// date, which is not looked up here.
+    pub async fn check_new_content(
+        &self,
+        content_type: ConfluenceContentType,
+        space_key: &str,
+        title: &str,
+        parent_id: Option<&str>,
+        status: PageStatus,
+    ) -> Result<String> {
+        if content_type == ConfluenceContentType::BlogPost && parent_id.is_some() {
+            anyhow::bail!("A blog post has no parent page: create it without a parent");
+        }
+        check_page_title(title)?;
+        let space_id = self.resolve_space_id(space_key).await?;
+        if content_type == ConfluenceContentType::Page && status == PageStatus::Current {
+            if let Some(holder) = self.title_holder(&space_id, title, None).await? {
+                return Err(title_taken(title, space_key, &holder));
+            }
+        }
+        if let Some(parent_id) = parent_id {
+            self.check_parent(parent_id, space_key, &space_id).await?;
+        }
+        Ok(space_id)
+    }
+
+    /// Fails when writing `title` to `page_id`, as `current` stands, would be
+    /// refused for the title: one that is too long, or, for a page, one
+    /// another page of the space holds. Reads the site only when a published
+    /// page's title changes. A blog post's title is checked only for its
+    /// length (see [`Self::check_new_content`]).
+    pub async fn check_title_change(
+        &self,
+        content_type: ConfluenceContentType,
+        page_id: &str,
+        current: &ContentItem,
+        title: Option<&str>,
+    ) -> Result<()> {
+        let Some(title) = title.filter(|title| *title != current.title) else {
+            return Ok(());
+        };
+        check_page_title(title)?;
+        if content_type != ConfluenceContentType::Page {
+            return Ok(());
+        }
+        let ContentMetadata::Confluence {
+            space_key, status, ..
+        } = &current.metadata
+        else {
+            return Ok(());
+        };
+        // A draft may take a title that another page holds.
+        if status.as_deref().and_then(PageStatus::parse) == Some(PageStatus::Draft) {
+            return Ok(());
+        }
+        let space_id = self.resolve_space_id(space_key).await?;
+        match self.title_holder(&space_id, title, Some(page_id)).await? {
+            Some(holder) => Err(title_taken(title, space_key, &holder)),
+            None => Ok(()),
+        }
+    }
+
+    /// The page of space `space_id`, other than `except`, that holds `title`.
+    ///
+    /// Confluence keeps one title to a space among its current and archived
+    /// pages, comparing them without case and trailing space; drafts and
+    /// trashed pages hold none. Its title filter ignores case but not space,
+    /// so the title is trimmed first.
+    async fn title_holder(
+        &self,
+        space_id: &str,
+        title: &str,
+        except: Option<&str>,
+    ) -> Result<Option<PageSummary>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let url = format!(
+            "{}/wiki/api/v2/spaces/{}/pages?title={}&status=current,archived",
+            self.client.instance_url(),
+            path_segment("space ID", space_id)?,
+            query_value(title)
+        );
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to look up the title in the Confluence space")?;
+        let pages: ConfluenceSpacePagesSummaryResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence space pages response",
+        )
+        .await?;
+        Ok(pages
+            .results
+            .into_iter()
+            .map(PageSummary::from)
+            .find(|page| Some(page.id.as_str()) != except))
+    }
+
+    /// Fails when a page could not be created under `parent_id` in space
+    /// `space_key` (ID `space_id`): the parent is missing, trashed or archived,
+    /// or in another space. Reads it with the v1 content resource, which
+    /// serves folders as well as pages.
+    async fn check_parent(&self, parent_id: &str, space_key: &str, space_id: &str) -> Result<()> {
+        // Without a status, v1 finds neither drafts, which can be parents, nor
+        // trashed pages, which are worth naming.
+        let url = format!("{}?expand=space&status=any", self.content_url(parent_id)?);
+        let response = self
+            .client
+            .get_json(&url)
+            .await
+            .context("Failed to fetch the parent page")?;
+        let status = response.status().as_u16();
+        if matches!(status, 403 | 404) {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Parent {parent_id} not found, or you may not view it (HTTP {status}). \
+                 Confluence response: {}",
+                summarize_body(&body)
+            );
+        }
+        let parent: ConfluenceParentResponse = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence parent response",
+        )
+        .await?;
+
+        // Only what Confluence is known to refuse is refused here; anything
+        // else is left to the create.
+        let parent_status = parent.status.as_deref().unwrap_or_default().trim();
+        if ["trashed", "archived", "deleted"]
+            .iter()
+            .any(|refused| parent_status.eq_ignore_ascii_case(refused))
+        {
+            anyhow::bail!(
+                "Parent {parent_id} is {parent_status}: a page can be created only under a \
+                 current or draft page or folder"
+            );
+        }
+        let Some(space) = parent.space else {
+            return Ok(());
+        };
+        let same_space = match space.id() {
+            Some(id) => id == space_id,
+            None => space.key.eq_ignore_ascii_case(space_key),
+        };
+        if !same_space {
+            anyhow::bail!(
+                "Parent {parent_id} is in space {}, not {space_key}: a page is created in its \
+                 parent's space. Name a parent in {space_key}, or create the page in {}",
+                space.key,
+                space.key
+            );
+        }
+        Ok(())
     }
 
     /// Fetches a blog post with its ADF body.
@@ -1146,6 +1342,7 @@ impl ConfluenceApi {
         if new_title.trim().is_empty() {
             anyhow::bail!("Invalid title {new_title:?}: it must not be empty. Nothing was copied.");
         }
+        check_page_title(new_title).context("Nothing was copied")?;
 
         let body = serde_json::json!({
             "destination": { "type": "parent_page", "value": dest_parent_id },
@@ -5294,6 +5491,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let adf = ValidatedAdfDocument::empty();
         let result = api
             .update_content("12345", &adf, Some("New Title"), None)
@@ -6089,6 +6287,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
@@ -6159,6 +6358,8 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "current", 98765, "ENG").await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
@@ -6194,6 +6395,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
@@ -6225,6 +6427,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::trust(adf_with_panel_expand());
@@ -6994,6 +7197,576 @@ mod tests {
             let error = api.copy_page("12345", "456", title).await.unwrap_err();
             assert!(error.to_string().contains("Nothing was copied"), "{error}");
         }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    // ── check_new_content / check_title_change ──────────────────────
+
+    /// A Confluence API backed by a fresh mock server.
+    async fn mock_api() -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    /// The paths and queries of the requests `server` received.
+    async fn requested(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let query = r.url.query().map(|q| format!("?{q}"));
+                format!("{} {}{}", r.method, r.url.path(), query.unwrap_or_default())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn check_new_content_looks_up_the_trimmed_title_among_current_and_archived_pages() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+
+        let space_id = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "New Page ",
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap();
+        assert_eq!(space_id, "98765");
+        assert_eq!(
+            requested(&server).await,
+            [
+                "GET /wiki/api/v2/spaces?limit=1&keys=ENG",
+                "GET /wiki/api/v2/spaces/98765/pages?title=New%20Page&status=current,archived",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_names_the_page_that_holds_the_title() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "new page", "status": "current"}]),
+        )
+        .await;
+
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "New Page",
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The title \"New Page\" is taken in space ENG: page 555 is titled \"new page\", and \
+             Confluence allows one page per title in a space, ignoring case. Choose another title"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_names_an_archived_holder() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "Old", "status": "archived"}]),
+        )
+        .await;
+
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Old",
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("archived page 555"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn check_new_content_of_a_draft_does_not_look_up_the_title() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "Taken", "status": "current"}]),
+        )
+        .await;
+
+        api.check_new_content(
+            ConfluenceContentType::Page,
+            "ENG",
+            "Taken",
+            None,
+            PageStatus::Draft,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            requested(&server).await,
+            ["GET /wiki/api/v2/spaces?limit=1&keys=ENG"]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_refuses_a_title_too_long_without_a_request() {
+        let (server, api) = mock_api().await;
+        // 128 emoji are 256 UTF-16 code units.
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                &"😀".repeat(128),
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("this one has 256"), "{error}");
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_new_content_ignores_a_blank_title_in_the_lookup() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        api.check_new_content(
+            ConfluenceContentType::Page,
+            "ENG",
+            "  ",
+            None,
+            PageStatus::Current,
+        )
+        .await
+        .unwrap();
+        assert_eq!(requested(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn check_new_content_reads_the_parent_with_any_status() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "draft", 98765, "ENG").await;
+
+        api.check_new_content(
+            ConfluenceContentType::Page,
+            "ENG",
+            "Child",
+            Some("11111"),
+            PageStatus::Current,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            requested(&server).await.last().unwrap(),
+            "GET /wiki/rest/api/content/11111?expand=space&status=any"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_refuses_a_parent_in_another_space() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_parent(&server, "11111", "current", 4242, "OPS").await;
+
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Child",
+                Some("11111"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Parent 11111 is in space OPS, not ENG: a page is created in its parent's space. \
+             Name a parent in ENG, or create the page in OPS"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_refuses_a_trashed_or_archived_parent() {
+        for status in ["trashed", "archived", "deleted"] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent(&server, "11111", status, 98765, "ENG").await;
+
+            let error = api
+                .check_new_content(
+                    ConfluenceContentType::Page,
+                    "ENG",
+                    "Child",
+                    Some("11111"),
+                    PageStatus::Current,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Parent 11111 is {status}: a page can be created only under a current or \
+                     draft page or folder"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_refuses_a_missing_parent() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/11111"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("No content"))
+            .mount(&server)
+            .await;
+
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Child",
+                Some("11111"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("Parent 11111 not found, or you may not view it (HTTP 404)"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_new_content_compares_the_space_key_when_the_parent_gives_no_space_id() {
+        for (key, accepted) in [("eng", true), ("OPS", false)] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/rest/api/content/11111"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"type": "folder", "space": {"key": key}}),
+                    ),
+                )
+                .mount(&server)
+                .await;
+            let result = api
+                .check_new_content(
+                    ConfluenceContentType::Page,
+                    "ENG",
+                    "Child",
+                    Some("11111"),
+                    PageStatus::Current,
+                )
+                .await;
+            assert_eq!(result.is_ok(), accepted, "{key}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_leaves_a_parent_of_another_status_to_the_create() {
+        for status in ["current", "draft", "historical", ""] {
+            let (server, api) = mock_api().await;
+            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+            crate::test_support::mount_parent(&server, "11111", status, 98765, "ENG").await;
+            api.check_new_content(
+                ConfluenceContentType::Page,
+                "ENG",
+                "Child",
+                Some("11111"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_leaves_a_parent_without_a_space_to_the_create() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/11111"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"status": "current"})),
+            )
+            .mount(&server)
+            .await;
+        api.check_new_content(
+            ConfluenceContentType::Page,
+            "ENG",
+            "Child",
+            Some("11111"),
+            PageStatus::Current,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_new_content_checks_only_the_length_of_a_blog_posts_title() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "Taken", "status": "current"}]),
+        )
+        .await;
+        api.check_new_content(
+            ConfluenceContentType::BlogPost,
+            "ENG",
+            "Taken",
+            None,
+            PageStatus::Current,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            requested(&server).await,
+            ["GET /wiki/api/v2/spaces?limit=1&keys=ENG"]
+        );
+
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::BlogPost,
+                "ENG",
+                &"x".repeat(256),
+                None,
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("at most 255"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn check_new_content_refuses_a_blog_post_parent_without_a_request() {
+        let (server, api) = mock_api().await;
+        let error = api
+            .check_new_content(
+                ConfluenceContentType::BlogPost,
+                "ENG",
+                "Post",
+                Some("11111"),
+                PageStatus::Current,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no parent page"), "{error}");
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_blog_post_checks_only_the_length() {
+        let (server, api) = mock_api().await;
+        let post = page_item("current");
+        api.check_title_change(
+            ConfluenceContentType::BlogPost,
+            "12345",
+            &post,
+            Some("Other"),
+        )
+        .await
+        .unwrap();
+        assert!(requested(&server).await.is_empty());
+        let error = api
+            .check_title_change(
+                ConfluenceContentType::BlogPost,
+                "12345",
+                &post,
+                Some(&"x".repeat(256)),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("at most 255"), "{error}");
+    }
+
+    /// Page 12345 titled "Test Page" in space ENG, with `status`.
+    fn page_item(status: &str) -> ContentItem {
+        ContentItem {
+            id: "12345".to_string(),
+            title: "Test Page".to_string(),
+            body_adf: None,
+            metadata: ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::Page,
+                space_key: "ENG".to_string(),
+                status: Some(status.to_string()),
+                version: Some(3),
+                parent_id: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn check_title_change_reads_nothing_when_the_title_stays() {
+        let (server, api) = mock_api().await;
+        let page = page_item("current");
+        api.check_title_change(ConfluenceContentType::Page, "12345", &page, None)
+            .await
+            .unwrap();
+        api.check_title_change(
+            ConfluenceContentType::Page,
+            "12345",
+            &page,
+            Some("Test Page"),
+        )
+        .await
+        .unwrap();
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_draft_reads_nothing() {
+        let (server, api) = mock_api().await;
+        api.check_title_change(
+            ConfluenceContentType::Page,
+            "12345",
+            &page_item("draft"),
+            Some("Taken"),
+        )
+        .await
+        .unwrap();
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_title_change_refuses_a_title_too_long_without_a_request() {
+        let (server, api) = mock_api().await;
+        let error = api
+            .check_title_change(
+                ConfluenceContentType::Page,
+                "12345",
+                &page_item("draft"),
+                Some(&"x".repeat(256)),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("at most 255"), "{error}");
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_title_change_ignores_the_page_itself() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "12345", "title": "Test Page", "status": "current"}]),
+        )
+        .await;
+        // Only the case changes, and the only holder is the page.
+        api.check_title_change(
+            ConfluenceContentType::Page,
+            "12345",
+            &page_item("current"),
+            Some("TEST PAGE"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requested(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn check_title_change_refuses_a_title_another_page_holds() {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([
+                {"id": "12345", "title": "Test Page", "status": "current"},
+                {"id": "555", "title": "Other", "status": "current"}
+            ]),
+        )
+        .await;
+        let error = api
+            .check_title_change(
+                ConfluenceContentType::Page,
+                "12345",
+                &page_item("current"),
+                Some("Other"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("page 555"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn check_title_change_of_a_jira_item_reads_nothing() {
+        let (server, api) = mock_api().await;
+        let mut item = page_item("current");
+        item.metadata = ContentMetadata::Jira {
+            status: None,
+            issue_type: None,
+            assignee: None,
+            priority: None,
+            labels: Vec::new(),
+            parent: None,
+        };
+        api.check_title_change(ConfluenceContentType::Page, "12345", &item, Some("Other"))
+            .await
+            .unwrap();
+        assert!(requested(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_content_refuses_a_title_another_page_holds_and_sends_nothing() {
+        use crate::atlassian::api::AtlassianApi;
+
+        let (server, api) = setup_confluence_mock().await;
+        crate::test_support::mount_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([{"id": "555", "title": "Other", "status": "current"}]),
+        )
+        .await;
+
+        let error = api
+            .update_content("12345", &ValidatedAdfDocument::empty(), Some("Other"), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("page 555"), "{error}");
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::GET));
+    }
+
+    #[tokio::test]
+    async fn copy_page_refuses_a_title_too_long_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let api = ConfluenceApi::new(client);
+
+        let error = api
+            .copy_page("12345", "456", &"x".repeat(256))
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("Nothing was copied"), "{message}");
+        assert!(message.contains("at most 255"), "{message}");
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 

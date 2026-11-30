@@ -698,7 +698,7 @@ Options:
       --space <SPACE>    Space key (e.g., "ENG"). Overrides frontmatter
       --title <TITLE>    Page title. Overrides frontmatter
       --parent <PARENT>  Parent page ID for nesting under an existing page
-      --dry-run          Shows what would be sent without creating. Reads the space to check that it exists
+      --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space, looks up the title in it, and reads the parent
   -h, --help             Print help (see more with '--help')
 
 

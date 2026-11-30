@@ -17,7 +17,9 @@ use anyhow::{bail, Result};
 
 use crate::atlassian::adf::{AdfDocument, AdfNode};
 use crate::atlassian::api::{ContentItem, ContentMetadata};
-use crate::atlassian::confluence_types::{ConfluenceContentType, PageStatus, HISTORICAL_STATUS};
+use crate::atlassian::confluence_types::{
+    check_page_title, ConfluenceContentType, PageStatus, HISTORICAL_STATUS,
+};
 use crate::atlassian::convert::markdown_to_adf;
 use crate::atlassian::document::{
     split_frontmatter, ConfluenceFrontmatter, JfmDocument, JfmFrontmatter,
@@ -202,6 +204,9 @@ impl PageWritePlan {
 /// other than the page or blog post `page_id` (as `target` says) on the site at
 /// `instance_url`. Returns the differences that were allowed.
 ///
+/// Fails too when the title the document asks for is longer than Confluence
+/// allows.
+///
 /// Needs no request, so callers run it before making any. `instance_url` is
 /// `None` while it is not yet known, which leaves the site unchecked.
 pub fn check_target(
@@ -227,7 +232,12 @@ pub fn check_target(
                 hint.unwrap_or_default()
             )
         }
-        _ => Ok(mismatches),
+        _ => {
+            if let Some(title) = content.title() {
+                check_page_title(title)?;
+            }
+            Ok(mismatches)
+        }
     }
 }
 
@@ -522,6 +532,49 @@ mod tests {
     fn content(from: &str, to: &str) -> PageContent {
         assert!(DOCUMENT.contains(from), "{from:?}");
         PageContent::from_document(&DOCUMENT.replacen(from, to, 1)).unwrap()
+    }
+
+    #[test]
+    fn a_title_too_long_is_refused_before_a_request() {
+        let long = content("title: Old Title", &format!("title: {}", "x".repeat(256)));
+        for on_mismatch in [OnMismatch::Refuse(None), OnMismatch::Allow] {
+            let error = check_target(
+                &long,
+                "12345",
+                ConfluenceContentType::Page,
+                None,
+                on_mismatch,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("at most 255"), "{error}");
+        }
+        // A mismatch is reported first.
+        let other = PageContent::from_document(
+            &DOCUMENT
+                .replace("'12345'", "'999'")
+                .replace("Old Title", &"x".repeat(256)),
+        )
+        .unwrap();
+        let error = check_target(
+            &other,
+            "12345",
+            ConfluenceContentType::Page,
+            None,
+            OnMismatch::Refuse(None),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("`page_id` is 999"), "{error}");
+        // The planner makes the same check.
+        let error = plan_page_write(
+            &long,
+            "12345",
+            &page(),
+            SITE,
+            OnMismatch::Refuse(None),
+            OnStaleVersion::Refuse(None),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("at most 255"), "{error}");
     }
 
     fn plan(content: &PageContent, on_mismatch: OnMismatch) -> Result<PageWritePlan> {
