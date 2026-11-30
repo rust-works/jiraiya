@@ -664,7 +664,9 @@ pub struct ConfluenceLabelAddParams {
     pub blog: bool,
     /// Labels to add. A label cannot contain a space or a comma
     /// (Confluence would split it), any of `! # & ( ) * . : ; < > ? @ [ ] ^`,
-    /// or other whitespace; such labels are refused before anything is sent.
+    /// NUL, or other whitespace, and cannot be longer than 255 characters
+    /// (one outside the Basic Multilingual Plane, such as an emoji, counts as
+    /// two); such labels are refused before anything is sent.
     pub labels: Vec<String>,
 }
 
@@ -8641,6 +8643,33 @@ mod tests {
             ),
             "{err}"
         );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_labels_result_refuses_a_long_or_nul_label_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let long = "😀".repeat(128);
+        let labels = ["good", long.as_str(), "a\0b"].map(String::from);
+
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let err = add_labels_result(&phase2d_mock_api(&server), content_type, "12345", &labels)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                err.starts_with("Invalid label name \"a\\0b\" (has '\\0'): "),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!(
+                    "Invalid label name \"{long}\" (256 long): Confluence allows at most 255"
+                )),
+                "{err}"
+            );
+            assert!(err.ends_with("Nothing was added."), "{err}");
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 

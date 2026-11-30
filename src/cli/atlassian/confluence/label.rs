@@ -506,6 +506,37 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn run_add_refuses_a_long_or_nul_label_before_sending() {
+        let server = wiremock::MockServer::start().await;
+        let client =
+            crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
+                .unwrap();
+        let api = ConfluenceApi::new(client);
+        let long = "日".repeat(256);
+        let labels = ["good", long.as_str(), "a\0b"].map(String::from);
+
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let error = run_add(&api, content_type, "12345", &labels)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                error.starts_with("Invalid label name \"a\\0b\" (has '\\0'): "),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!(
+                    "Invalid label name \"{long}\" (256 long): Confluence allows at most 255"
+                )),
+                "{error}"
+            );
+            assert!(error.ends_with("Nothing was added."), "{error}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     // ── run_remove (wiremock) ─────────────────────────────────
 
     fn label_api(server: &wiremock::MockServer) -> ConfluenceApi {
