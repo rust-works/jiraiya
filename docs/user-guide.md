@@ -330,13 +330,23 @@ jiraiya jira comment list PROJ-123
 jiraiya jira comment add PROJ-123 comment.md
 echo "Looks good" | jiraiya jira comment add PROJ-123
 jiraiya jira comment add PROJ-123 body.json --format adf
+jiraiya jira comment add PROJ-123 note.md \
+  --visibility-type role --visibility-value Administrators
 jiraiya jira comment edit PROJ-123 10010 revised.md
 jiraiya jira comment edit PROJ-123 10010 revised.md \
-  --visibility-type role --visibility-value Administrators
+  --visibility-type group --visibility-id 00000000-0000-0000-0000-000000000000
 jiraiya jira comment delete PROJ-123 10010
 ```
 
-`comment list` shows the IDs that `edit` and `delete` take.
+`comment list` shows the IDs that `edit` and `delete` take, and the group or
+role a restricted comment is limited to.
+
+`--visibility-type role|group` restricts a comment to a project role or a group
+as it is added, or changes the restriction on `edit`. Name the role or group
+with `--visibility-value`, or give a group's ID with `--visibility-id`
+(Atlassian prefers IDs for groups, since a group can be renamed). Jira refuses
+a role you do not hold, and a group restriction when the site has turned off
+group-level comment visibility.
 
 ### Deleting issues
 
