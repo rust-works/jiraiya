@@ -1906,8 +1906,9 @@ Some of them answer differently there, because the v1 API does:
   it reports is the space's numeric ID.
 - **Deleting.** v1 deletes content of any type by ID, so `delete`,
   `blog delete`, `attachment delete` and `comment delete` first read the ID
-  and refuse it, with nothing deleted, when it names another type (or, for
-  `comment delete`, a comment of the other `--kind`). `--purge` sends a
+  and refuse it, with nothing deleted, when it names another type, when the
+  server does not say its type, or (for `comment delete`) when it names a
+  comment of the other `--kind`. `--purge` sends a
   second request, `DELETE ...?status=trashed`, which purges the item from the
   trash. `--draft` (discarding a draft) is refused.
 - **Attachments.** One v1 listing serves pages and blog posts alike, and the

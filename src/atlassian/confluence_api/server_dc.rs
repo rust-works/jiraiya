@@ -202,7 +202,7 @@ impl From<V1Content> for BlogPostSummary {
         Self {
             id: content.id,
             title: content.title,
-            status: content.status.unwrap_or_default(),
+            status: content.status.unwrap_or_else(|| "current".to_string()),
             space_id: content.space.map(|space| space.id),
             author_id,
             created_at,
@@ -282,12 +282,39 @@ impl From<V1Space> for ConfluenceSpace {
     }
 }
 
-/// How an error names content of v1 type `found`.
-fn type_noun(found: &str) -> &str {
-    if found == ConfluenceContentType::BlogPost.as_str() {
+/// How an error names content of v1 type `found`, with its article.
+fn type_noun(found: &str) -> String {
+    let noun = if found == ConfluenceContentType::BlogPost.as_str() {
         ConfluenceContentType::BlogPost.noun()
     } else {
         found
+    };
+    let article = if noun.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
+    format!("{article} {noun}")
+}
+
+/// Fails, ending with `outcome` ("nothing was deleted"), unless content `id`
+/// is of v1 type `wanted`, which `wanted_noun` names with its article.
+/// Content whose type Confluence does not give fails too: v1 deletes content
+/// of any type by ID, so a delete must know what it deletes.
+fn ensure_type(
+    id: &str,
+    found: Option<&str>,
+    wanted: &str,
+    wanted_noun: &str,
+    outcome: &str,
+) -> Result<()> {
+    match found {
+        Some(found) if found == wanted => Ok(()),
+        Some(found) => anyhow::bail!(
+            "Confluence content {id} is {}, not {wanted_noun}, so {outcome}",
+            type_noun(found)
+        ),
+        None => anyhow::bail!("Confluence did not say what content {id} is, so {outcome}"),
     }
 }
 
@@ -525,8 +552,8 @@ impl ConfluenceApi {
 
     /// [`Self::list_blog_posts_by_key`] on Server and Data Center:
     /// `GET /rest/api/content?type=blogpost`, in one space with `spaceKey`.
-    /// Each status goes in its own `status` parameter, and `draft` is refused
-    /// as on Cloud. v1 cannot sort the listing, so a sort is refused before
+    /// Each status, `current` or `trashed`, goes in its own `status`
+    /// parameter. v1 cannot sort the listing, so a sort is refused before
     /// anything is sent. The cursor is an offset.
     pub(super) async fn v1_blog_posts(
         &self,
@@ -536,12 +563,14 @@ impl ConfluenceApi {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<BlogPostSummaryPage> {
-        if status.is_some_and(|s| {
-            s.split(',')
-                .any(|one| one.trim().eq_ignore_ascii_case("draft"))
-        }) {
+        let statuses = list_items(status.unwrap_or_default().split(','));
+        if let Some(other) = statuses
+            .iter()
+            .find(|s| !matches!(s.to_ascii_lowercase().as_str(), "current" | "trashed"))
+        {
             anyhow::bail!(
-                "Confluence cannot list draft blog posts: the status must be current or trashed"
+                "Confluence Server/Data Center list blog posts by the status current or trashed, \
+                 so the status {other:?} is not supported there"
             );
         }
         if let Some(sort) = sort {
@@ -560,7 +589,7 @@ impl ConfluenceApi {
             url.push_str("&spaceKey=");
             url.push_str(&query_value(key));
         }
-        for status in list_items(status.unwrap_or_default().split(',')) {
+        for status in statuses {
             url.push_str("&status=");
             url.push_str(&query_value(status));
         }
@@ -641,7 +670,7 @@ impl ConfluenceApi {
         };
         match content.content_type.as_deref() {
             Some(found) if found != content_type.as_str() => anyhow::bail!(
-                "Confluence content {id} is a {}, not a {content_type}",
+                "Confluence content {id} is {}, not a {content_type}",
                 type_noun(found)
             ),
             _ => Ok(content),
@@ -1314,7 +1343,7 @@ mod tests {
                 old.space_id.as_deref(),
                 old.author_id.as_deref()
             ),
-            ("", None, None)
+            ("current", None, None)
         );
         assert_eq!(
             sent(&server).await,
@@ -1371,7 +1400,14 @@ mod tests {
                 Some("current,Draft"),
                 None,
                 None,
-                "cannot list draft blog posts",
+                "the status \"Draft\" is not supported",
+            ),
+            (
+                None,
+                Some("deleted"),
+                None,
+                None,
+                "the status \"deleted\" is not supported",
             ),
             (
                 None,
