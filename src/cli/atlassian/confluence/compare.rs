@@ -179,7 +179,7 @@ impl CompareCommand {
         let output = self.output.clone();
         let compare = api
             .hint_content_type(
-                run_compare(api, instance_url, &self).await,
+                run_compare(api, instance_url, &self, COMPARE_FLAGS_CLI).await,
                 ConfluenceContentType::from_blog_flag(self.blog),
                 &self.id,
                 BLOG_FLAG_CLI,
@@ -201,12 +201,29 @@ impl JsonlSerialize for CompareOutput {
     }
 }
 
+/// How a caller names the two versions a compare is given, for its errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionSelectors {
+    /// The name of the older version's selector.
+    pub from: &'static str,
+    /// The name of the newer version's selector.
+    pub to: &'static str,
+}
+
+/// The `compare run` flags.
+pub const COMPARE_FLAGS_CLI: VersionSelectors = VersionSelectors {
+    from: "--from",
+    to: "--to",
+};
+
 /// Builds a [`CompareOutput`] for the given page or blog post and version
-/// pair. Used by both the CLI and the MCP tool so the schema stays in lockstep.
+/// pair. Used by both the CLI and the MCP tool so the schema stays in lockstep;
+/// its errors name the version selectors as `selectors` does.
 pub async fn run_compare(
     api: &ConfluenceApi,
     instance_url: &str,
     cmd: &CompareCommand,
+    selectors: VersionSelectors,
 ) -> Result<CompareOutput> {
     // An unknown or refused include fails before any request.
     let includes = parse_includes(&cmd.include)?;
@@ -229,13 +246,14 @@ pub async fn run_compare(
 
     // 2. Resolve `to` first (with anchor = latest), then `from` relative to `to`.
     let latest = versions[0].number;
+    let VersionSelectors { from, to } = selectors;
     let to_v = resolve_version(&cmd.to, &versions, latest)
-        .with_context(|| format!("Failed to resolve --to \"{}\"", cmd.to))?;
+        .with_context(|| format!("Failed to resolve {to} \"{}\"", cmd.to))?;
     let from_v = resolve_version(&cmd.from, &versions, to_v)
-        .with_context(|| format!("Failed to resolve --from \"{}\"", cmd.from))?;
+        .with_context(|| format!("Failed to resolve {from} \"{}\"", cmd.from))?;
     if from_v == to_v {
         anyhow::bail!(
-            "--from and --to resolved to the same version ({from_v}); nothing to compare"
+            "{from} and {to} resolved to the same version ({from_v}); nothing to compare"
         );
     }
 
@@ -520,7 +538,9 @@ mod tests {
         for (ignore_whitespace, change) in [(true, "unchanged"), (false, "modified")] {
             let mut command = cmd("12");
             command.ignore_whitespace = ignore_whitespace;
-            let out = run_compare(&api, &server.uri(), &command).await.unwrap();
+            let out = run_compare(&api, &server.uri(), &command, COMPARE_FLAGS_CLI)
+                .await
+                .unwrap();
             assert_eq!(
                 out.summary.by_kind.sections_modified,
                 u32::from(!ignore_whitespace)
@@ -572,7 +592,9 @@ mod tests {
 
         let mut command = cmd("12");
         command.from = "1".to_string();
-        let out = run_compare(&api, &server.uri(), &command).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &command, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
         let versions = out.versions.unwrap();
         assert_eq!(versions.from.number, 1);
         assert_eq!(versions.to.number, 205);
@@ -620,7 +642,9 @@ mod tests {
         mount_page(&server, "12", 2, "Page v2", "version 14").await;
         mount_space(&server).await;
 
-        let out = run_compare(&api, &server.uri(), &cmd("12")).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
         assert_eq!(out.page.id, "12");
         assert_eq!(out.page.title, "Page v2");
         assert_eq!(
@@ -655,7 +679,9 @@ mod tests {
         let mut c = cmd("12");
         c.from = "5".to_string();
         c.to = "latest".to_string();
-        let err = run_compare(&api, &server.uri(), &c).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("same version"));
     }
 
@@ -663,7 +689,7 @@ mod tests {
     async fn run_compare_no_versions_errors() {
         let (server, api) = setup_api().await;
         mount_versions(&server, "12", json!([])).await;
-        let err = run_compare(&api, &server.uri(), &cmd("12"))
+        let err = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no version history"));
@@ -710,7 +736,9 @@ mod tests {
 
         let mut c = cmd("12");
         c.detail = DetailArg::Full;
-        let out = run_compare(&api, &server.uri(), &c).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
         let bg = out
             .sections
             .iter()
@@ -737,7 +765,9 @@ mod tests {
 
         let mut c = cmd("12");
         c.detail = DetailArg::Summary;
-        let out = run_compare(&api, &server.uri(), &c).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
         assert!(out.sections.is_empty());
         assert!(out.summary.total_changes >= 1);
     }
@@ -955,7 +985,9 @@ mod tests {
 
         let mut blog = cmd("777");
         blog.blog = true;
-        let out = run_compare(&api, &server.uri(), &blog).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &blog, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
 
         assert_eq!(out.page.content_type, ConfluenceContentType::BlogPost);
         assert_eq!(
@@ -992,7 +1024,9 @@ mod tests {
         mount_page(&server, "12", 2, "T", "version 14").await;
         mount_space(&server).await;
 
-        let out = run_compare(&api, &server.uri(), &cmd("12")).await.unwrap();
+        let out = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
+            .await
+            .unwrap();
         let yaml = to_yaml(&out).unwrap();
         assert!(!yaml.contains("content_type"), "{yaml}");
         let section = out.sections.first().expect("a section");
@@ -1011,7 +1045,9 @@ mod tests {
         mount_blog_versions(&server, "777", json!([])).await;
         let mut blog = cmd("777");
         blog.blog = true;
-        let err = run_compare(&api, &server.uri(), &blog).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &blog, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "Blog post 777 has no version history");
     }
 
@@ -1027,7 +1063,9 @@ mod tests {
             .await;
         let mut blog = cmd("777");
         blog.blog = true;
-        let err = run_compare(&api, &server.uri(), &blog).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &blog, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "Failed to list blog post versions");
     }
 
@@ -1074,7 +1112,7 @@ mod tests {
             .await;
         let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
         let api = ConfluenceApi::new(client);
-        let err = run_compare(&api, &server.uri(), &cmd("12"))
+        let err = run_compare(&api, &server.uri(), &cmd("12"), COMPARE_FLAGS_CLI)
             .await
             .unwrap_err();
         // The error from list_page_versions is wrapped in a context.
@@ -1103,7 +1141,9 @@ mod tests {
         mount_space(&server).await;
         let mut c = cmd("12");
         c.include = "body,bogus".to_string();
-        let err = run_compare(&api, &server.uri(), &c).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Unknown include flag"));
     }
 
@@ -1122,8 +1162,65 @@ mod tests {
         .await;
         let mut c = cmd("12");
         c.to = "garbage".to_string();
-        let err = run_compare(&api, &server.uri(), &c).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Failed to resolve --to"));
+    }
+
+    // ── run_compare errors: each caller's names for the versions ──
+
+    #[tokio::test]
+    async fn run_compare_errors_name_the_versions_as_the_caller_does() {
+        for (selectors, from, to) in [
+            (COMPARE_FLAGS_CLI, "--from", "--to"),
+            (
+                VersionSelectors {
+                    from: "`from`",
+                    to: "`to`",
+                },
+                "`from`",
+                "`to`",
+            ),
+        ] {
+            // One version: "previous" has nothing before it.
+            let (server, api) = setup_api().await;
+            mount_versions(
+                &server,
+                "12",
+                json!([
+                    {"number": 1, "createdAt": "2026-05-07T10:00:00Z", "authorId": "b", "message": "", "minorEdit": false},
+                ]),
+            )
+            .await;
+            let err = run_compare(&api, &server.uri(), &cmd("12"), selectors)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Failed to resolve {from} \"previous\"")
+            );
+
+            let mut c = cmd("12");
+            c.to = "garbage".to_string();
+            let err = run_compare(&api, &server.uri(), &c, selectors)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Failed to resolve {to} \"garbage\"")
+            );
+
+            let mut c = cmd("12");
+            c.from = "1".to_string();
+            let err = run_compare(&api, &server.uri(), &c, selectors)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{from} and {to} resolved to the same version (1); nothing to compare")
+            );
+        }
     }
 
     // ── run_compare error: bad from ───────────────────────────────
@@ -1142,7 +1239,9 @@ mod tests {
         .await;
         let mut c = cmd("12");
         c.from = "garbage".to_string();
-        let err = run_compare(&api, &server.uri(), &c).await.unwrap_err();
+        let err = run_compare(&api, &server.uri(), &c, COMPARE_FLAGS_CLI)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("Failed to resolve --from"));
     }
 

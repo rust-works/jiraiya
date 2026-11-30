@@ -1403,7 +1403,15 @@ pub async fn fetch_compare_yaml(
     params: &ConfluenceCompareParams,
 ) -> Result<String> {
     use crate::atlassian::diff_format::DEFAULT_OUTPUT_BUDGET;
-    use crate::cli::atlassian::confluence::compare::{run_compare, CompareCommand, DetailArg};
+    use crate::cli::atlassian::confluence::compare::{
+        run_compare, CompareCommand, DetailArg, VersionSelectors,
+    };
+
+    // The tool's parameters, which its errors name.
+    const COMPARE_PARAMS: VersionSelectors = VersionSelectors {
+        from: "`from`",
+        to: "`to`",
+    };
     use crate::cli::atlassian::format::OutputFormat;
 
     let detail = match params.detail.as_deref() {
@@ -1436,7 +1444,7 @@ pub async fn fetch_compare_yaml(
     };
     let out = api
         .hint_content_type(
-            run_compare(api, instance_url, &cmd).await,
+            run_compare(api, instance_url, &cmd, COMPARE_PARAMS).await,
             ConfluenceContentType::from_blog_flag(cmd.blog),
             &cmd.id,
             BLOG_FLAG_MCP,
@@ -11316,6 +11324,40 @@ mod tests {
         assert!(yaml.contains("/h2#background"));
         assert!(yaml.contains("number: 1"));
         assert!(yaml.contains("number: 2"));
+    }
+
+    #[tokio::test]
+    async fn fetch_compare_yaml_errors_name_the_from_and_to_parameters() {
+        let params = |from: Option<&str>, to: Option<&str>| ConfluenceCompareParams {
+            id: "12".to_string(),
+            blog: false,
+            from: from.map(str::to_string),
+            to: to.map(str::to_string),
+            detail: None,
+            include: None,
+            ignore_whitespace: None,
+            min_change_chars: None,
+            filter_sections: None,
+            budget: None,
+        };
+        let server = wiremock::MockServer::start().await;
+        mount_compare_endpoints(&server).await;
+        let api =
+            ConfluenceApi::new(AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap());
+        for (from, to, expected) in [
+            (Some("v-5"), None, "Failed to resolve `from` \"v-5\""),
+            (None, Some("garbage"), "Failed to resolve `to` \"garbage\""),
+            (
+                Some("2"),
+                Some("2"),
+                "`from` and `to` resolved to the same version (2); nothing to compare",
+            ),
+        ] {
+            let err = fetch_compare_yaml(&api, &server.uri(), &params(from, to))
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
     }
 
     #[tokio::test]
