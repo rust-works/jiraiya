@@ -571,8 +571,9 @@ Public helpers expose the model:
 - `adf_schema::content_model(parent)` — returns the full sequence of
   quantified content terms for a parent (preserves ordering and arity).
 - `adf_schema::permits_child(parent, child)` — `true` if `child` is permitted
-  as a direct child of `parent`. Permissive on unknown parents (returns
-  `true`) so that future Atlassian node types do not break round-trips.
+  as a direct child of `parent`. Permissive on unknown parents and on
+  unknown children (returns `true`) so that future Atlassian node types do
+  not break round-trips.
 - `adf_schema::validate_document(&doc)` — depth-first walker that returns
   every nesting **and** arity violation in document order, with
   `parent_type`, `child_type` (or quantifier diagnostic), and an index path
