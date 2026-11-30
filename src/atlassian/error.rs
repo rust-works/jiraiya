@@ -598,16 +598,16 @@ mod tests {
         let err = AtlassianError::ApiRequestFailedWithDiagnosis {
             body: String::new(),
             diagnosis: AdfSchemaViolation::DisallowedMark {
-                mark_type: "code".to_string(),
-                parent_type: "heading".to_string(),
+                mark_type: "strong".to_string(),
+                parent_type: "mention".to_string(),
                 inline_index: Some(0),
                 path: vec![0],
             },
             hint: None,
         };
         let msg = err.to_string();
-        assert!(msg.contains("`code` mark"), "got: {msg}");
-        assert!(msg.contains("`heading`"), "got: {msg}");
+        assert!(msg.contains("`strong` mark"), "got: {msg}");
+        assert!(msg.contains("`mention`"), "got: {msg}");
         assert!(msg.contains("not permitted"), "got: {msg}");
     }
 

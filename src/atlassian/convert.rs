@@ -2700,12 +2700,23 @@ fn split_emphasis_code_marks(nodes: &mut [AdfNode]) -> usize {
 /// so `**a`, a hard break and `b**` would give the `hardBreak` a `strong`
 /// mark, and `[:mention[X]{id=a}](url)` the `mention` a `link`. Confluence
 /// drops such marks on save and Jira refuses the whole document
-/// (issue #141), so the construct leaves them off the node. A node's own
-/// marks, such as those of one restored from `:adf-unsupported[]`, are
-/// never filtered.
+/// (rust-works/jiraiya#141), so the construct leaves them off the node. A
+/// node's own marks, such as those of one restored from
+/// `:adf-unsupported[]`, are never filtered.
+///
+/// Leaving off a `link` loses where the author meant the node to point, so
+/// that is logged as a warning; formatting on such a node shows nowhere.
 fn takes_mark(node: &AdfNode, mark: &AdfMark) -> bool {
-    crate::atlassian::adf_mark_schema::allowed_inline_node_marks(&node.node_type)
-        .is_none_or(|allowed| allowed.contains(&mark.mark_type.as_str()))
+    let takes = crate::atlassian::adf_mark_schema::allowed_inline_node_marks(&node.node_type)
+        .is_none_or(|allowed| allowed.contains(&mark.mark_type.as_str()));
+    if !takes && mark.mark_type == "link" {
+        warn!(
+            "Left the link off a `{}` (ADF does not allow a link on it); link the text \
+             beside it instead",
+            node.node_type
+        );
+    }
+    takes
 }
 
 /// Prepends a mark before existing marks to preserve outside-in ordering,
@@ -5926,7 +5937,7 @@ mod tests {
         }
     }
 
-    // ── inline `code` in headings is kept (issue #119) ──────────────
+    // ── inline `code` in headings is kept (rust-works/jiraiya#119) ──────
 
     #[test]
     fn heading_inline_code_mark_kept() {
@@ -5953,7 +5964,7 @@ mod tests {
 
     #[test]
     fn heading_with_code_passes_validation_and_round_trips() {
-        // Issue #119: an unchanged read then write keeps the formatting.
+        // Issue rust-works/jiraiya#119: an unchanged read then write keeps the formatting.
         let md = "## Run `cargo build` or [`make`](https://e.com) first";
         let doc = markdown_to_adf(md).unwrap();
         let violations = crate::atlassian::adf_schema::validate_document(&doc);
@@ -6077,7 +6088,7 @@ mod tests {
     #[test]
     fn split_applies_in_headings() {
         // Heading text is split as paragraph text is: the code run drops the
-        // bold, which Confluence drops too and Jira refuses (issue #119).
+        // bold, which Confluence drops too and Jira refuses (issue rust-works/jiraiya#119).
         let doc = markdown_to_adf("# **a `x` b**").unwrap();
         let content = doc.content[0].content.as_ref().unwrap();
         let marks: Vec<_> = content.iter().map(mark_types).collect();
@@ -25697,7 +25708,7 @@ C
 
     #[test]
     fn emphasis_across_a_hard_break_leaves_the_break_unmarked() {
-        // Issue #141: Jira refuses a `hardBreak` with any mark.
+        // Issue rust-works/jiraiya#141: Jira refuses a `hardBreak` with any mark.
         let doc = markdown_to_adf("**a  \nb**").unwrap();
         assert_eq!(
             inline_marks(&doc),
@@ -25712,7 +25723,7 @@ C
 
     #[test]
     fn formatting_and_links_skip_inline_nodes_that_cannot_carry_them() {
-        // Confluence drops these marks and Jira refuses them (issue #141).
+        // Confluence drops these marks and Jira refuses them (issue rust-works/jiraiya#141).
         for md in [
             "**:mention[Some One]{id=abc}**",
             "*:status[DONE]{color=green}*",
@@ -25758,7 +25769,7 @@ C
 
     #[test]
     fn inline_macro_marks_round_trip() {
-        // Issue #141: an inline macro's `fragment` and `dataConsumer` marks.
+        // Issue rust-works/jiraiya#141: an inline macro's `fragment` and `dataConsumer` marks.
         let adf = serde_json::json!({"version": 1, "type": "doc", "content": [
             {"type": "paragraph", "content": [
                 {"type": "inlineExtension",

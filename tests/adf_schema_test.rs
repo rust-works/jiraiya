@@ -221,7 +221,7 @@ fn missing_panel_type_flagged_via_public_api() {
 #[test]
 fn code_mark_on_heading_text_validates_via_public_api() {
     // Heading text takes `code`, alone or with `link`, as the schema says
-    // and Confluence and Jira store it (issue #119).
+    // and Confluence and Jira store it (issue rust-works/jiraiya#119).
     let json = r#"{
         "version": 1,
         "type": "doc",
@@ -246,7 +246,7 @@ fn code_mark_on_heading_text_validates_via_public_api() {
 
 #[test]
 fn inline_macro_marks_validate_via_public_api() {
-    // Issue #141: an inline macro's own `fragment` and `dataConsumer` marks.
+    // Issue rust-works/jiraiya#141: an inline macro's own `fragment` and `dataConsumer` marks.
     let json = r#"{
         "version": 1,
         "type": "doc",

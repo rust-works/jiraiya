@@ -128,7 +128,7 @@ const INLINE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("decisionItem", STD_INLINE_MARKS),
     // `heading_node.content` is `inline_node`, the same as a paragraph's, so
     // heading text takes `code` too. Confluence and Jira both store it
-    // (issue #119).
+    // (issue rust-works/jiraiya#119).
     ("heading", STD_INLINE_MARKS),
     ("paragraph", STD_INLINE_MARKS),
     ("taskItem", STD_INLINE_MARKS),
@@ -168,7 +168,7 @@ const MEDIA_INLINE_MARKS: &[&str] = &["annotation", "border", "dataConsumer", "l
 /// a comment that spans a line break is read with the mark on the
 /// `hardBreak`, so a page holding one must validate (Jira refuses the mark
 /// on all of them). Both products refuse or drop every other mark on these
-/// nodes (issue #141).
+/// nodes (issue rust-works/jiraiya#141).
 const INLINE_NODE_MARKS_ENTRIES: &[(&str, &[&str])] = &[
     ("date", ANNOTATION_ONLY),
     ("emoji", ANNOTATION_ONLY),
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn heading_allows_code_mark_on_text() {
         // `heading_node.content` is `inline_node`, as a paragraph's is, and
-        // Confluence and Jira both store `code` on heading text (issue #119).
+        // Confluence and Jira both store `code` on heading text (issue rust-works/jiraiya#119).
         for marks in [
             vec![mark("code", None)],
             vec![
@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn inline_nodes_take_their_own_marks_under_any_parent() {
-        // Issue #141: each inline node's marks are its own, not those of the
+        // Issue rust-works/jiraiya#141: each inline node's marks are its own, not those of the
         // text around it.
         for (node_type, allowed) in INLINE_NODE_MARKS_ENTRIES {
             for mark_type in *allowed {
