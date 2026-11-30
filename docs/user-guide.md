@@ -1294,22 +1294,27 @@ blog post whose title another post of its date has taken since, leaving two;
 goes out of date after a write or restore as a page's does (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
-The history, comment and label commands take `--blog` to work on a blog post
-instead of a page; `attachment list` finds a blog post's attachments by itself:
+The history, compare, comment, label and download commands take `--blog` to
+work on a blog post instead of a page; `attachment list` finds a blog post's
+attachments by itself:
 
 ```bash
 jiraiya confluence history 23456789 --blog
+jiraiya confluence compare run 23456789 --blog
 jiraiya confluence comment list 23456789 --blog
 jiraiya confluence comment add 23456789 note.md --blog
 jiraiya confluence comment add-inline 23456789 note.md --blog --anchor-text "release"
+jiraiya confluence comment audit 23456789 --blog
+jiraiya confluence comment reanchor 23456789 --blog --comment 555 --anchor-text "release"
 jiraiya confluence label add 23456789 --blog --labels news
+jiraiya confluence download 23456789 --blog --include-attachments
 ```
 
 Replies, edits, deletes, `resolve` and `reopen` take a comment ID, so they need
-no `--blog`. `label add` and `label remove` send the same request for a page or
-a blog post, so for them `--blog` only changes what the output calls the
-content. `compare`, `restore`, `comment audit`, `comment reanchor` and
-`download` work on pages only.
+no `--blog`, and neither does `compare section`: its cursor says whether it
+came from a blog post. `label add` and `label remove` send the same request for
+a page or a blog post, so for them `--blog` only changes what the output calls
+the content. A blog post is restored with `blog restore`.
 
 ### Searching
 
@@ -1432,7 +1437,8 @@ title and current version) for a blog post too; a blog post's record also says
 `content_type: blogpost`.
 
 `confluence compare` compares two versions section by section (headings divide
-the page), so it reports which sections changed and how.
+the page), so it reports which sections changed and how. `--blog` compares two
+versions of a blog post; its `page` record then says `content_type: blogpost`.
 
 ```bash
 jiraiya confluence compare run 12345678                          # previous against latest
@@ -1526,7 +1532,7 @@ jiraiya confluence comment reopen 555
   version (shown by `comment list -o yaml`).
 
 Edits to a page can leave an inline comment's anchor behind. `audit` reports
-anchors that drifted, and `reanchor` moves one:
+anchors that drifted, and `reanchor` moves one (`--blog` for a blog post's):
 
 ```bash
 jiraiya confluence comment audit 12345678
@@ -1634,7 +1640,8 @@ name, ignoring case.
 ### Bulk download
 
 `confluence download` saves a page or folder and everything under it, or a whole
-space.
+space. With `--blog` it saves one blog post (which has nothing under it), and
+its JFM file says `content_type: blogpost`, so `blog write` takes it back.
 
 ```bash
 jiraiya confluence download 12345678 --output-dir ./pages
