@@ -3198,8 +3198,10 @@ mod tests {
         let yaml = run_jira_create(&client, &params).await.unwrap();
 
         let (preview, warnings) = parse_with_warnings(&yaml);
-        assert_eq!(warnings.len(), 1, "{yaml}");
-        assert!(warnings[0].starts_with("`status` is read-only"), "{yaml}");
+        let read_only = "`status` is read-only here: the new issue starts in its workflow's \
+                         first status; use `jira transition` (MCP: `jira_transition`) to move \
+                         it to \"Done\"";
+        assert_eq!(warnings, [read_only], "{yaml}");
         assert_eq!(
             preview["body"]["fields"]["priority"]["name"].as_str(),
             Some("Major"),
@@ -4013,7 +4015,13 @@ mod tests {
             .unwrap();
         assert!(report.contains("changes:"), "{report}");
         assert!(report.contains("warnings:"), "{report}");
-        assert!(report.contains("`status` is read-only"), "{report}");
+        assert!(
+            report.contains(
+                "`status` is read-only here and stays \"To Do\"; use `jira transition` (MCP: \
+                 `jira_transition`) to move the issue to \"Done\""
+            ),
+            "{report}"
+        );
     }
 
     #[tokio::test]
@@ -6277,6 +6285,29 @@ mod tests {
         run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0, None)
             .await
             .unwrap();
+    }
+
+    /// Jira added the comment but its answer cannot be read: the error says to
+    /// check before adding it again, naming the MCP tool (#358).
+    #[tokio::test]
+    async fn run_jira_comment_add_unreadable_answer_names_the_mcp_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("created"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("(MCP: `jira_comment` with `action: list`) before adding it again"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

@@ -4899,7 +4899,8 @@ impl ConfluenceApi {
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!(
                 "Folder {folder_id} not found, or you may not view it (HTTP 404). A page's ID \
-                 is not a folder's: `confluence children` gives the type of each item. \
+                 is not a folder's: `confluence children` (MCP: `confluence_children`) gives \
+                 the type of each item. \
                  Confluence response: {}",
                 summarize_body(&body)
             );
@@ -17651,7 +17652,10 @@ mod tests {
             let message = err.to_string();
             assert!(message.contains("Folder 12345 not found"), "{message}");
             assert!(
-                message.contains("A page's ID is not a folder's"),
+                message.contains(
+                    "A page's ID is not a folder's: `confluence children` (MCP: \
+                     `confluence_children`) gives the type of each item."
+                ),
                 "{message}"
             );
         }

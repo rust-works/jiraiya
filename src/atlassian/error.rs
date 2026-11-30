@@ -242,11 +242,14 @@ pub(crate) fn summarize_body(body: &str) -> Cow<'_, str> {
 fn restore_advice(content_type: ConfluenceContentType, id: &str) -> String {
     match content_type {
         ConfluenceContentType::Page => {
-            format!("Restore the page (`jiraiya confluence restore {id}` restores a trashed page)")
+            format!(
+                "Restore the page (`jiraiya confluence restore {id}` or the `confluence_restore` \
+                 tool restores a trashed page)"
+            )
         }
         ConfluenceContentType::BlogPost => format!(
-            "Restore the blog post (`jiraiya confluence blog restore {id}` restores a trashed \
-             blog post)"
+            "Restore the blog post (`jiraiya confluence blog restore {id}` or the \
+             `confluence_blog_restore` tool restores a trashed blog post)"
         ),
     }
 }
@@ -331,7 +334,8 @@ fn failure_hint(status: u16, body: &str) -> &'static str {
         }
         404 if is_bare_confluence_not_found(body) => {
             "\nConfluence also answers this way when it does not accept the credentials: check \
-             them with `jiraiya auth status --service confluence`"
+             them with `jiraiya auth status --service confluence` (MCP: \
+             `atlassian_auth_status` shows which are configured)"
         }
         401 => "\nCheck the credentials, and that the account has access to this product",
         // Confluence's answers to credentials it does not accept.
@@ -437,7 +441,7 @@ mod tests {
     use crate::atlassian::adf_schema::Quantifier;
 
     #[test]
-    fn an_unwritable_item_names_the_command_that_restores_it() {
+    fn an_unwritable_item_names_the_cli_command_and_the_mcp_tool_that_restore_it() {
         let message = |content_type| {
             AtlassianError::PageNotWritable {
                 content_type,
@@ -447,13 +451,19 @@ mod tests {
             .to_string()
         };
         assert_eq!(
+            message(ConfluenceContentType::Page),
+            "Page 777 is trashed, so nothing was written: only current and draft pages can be \
+             written. Restore the page (`jiraiya confluence restore 777` or the \
+             `confluence_restore` tool restores a trashed page), then read it again and reapply \
+             your change"
+        );
+        assert_eq!(
             message(ConfluenceContentType::BlogPost),
             "Blog post 777 is trashed, so nothing was written: only current and draft blog \
              posts can be written. Restore the blog post (`jiraiya confluence blog restore 777` \
-             restores a trashed blog post), then read it again and reapply your change"
+             or the `confluence_blog_restore` tool restores a trashed blog post), then read it \
+             again and reapply your change"
         );
-        assert!(message(ConfluenceContentType::Page)
-            .contains("`jiraiya confluence restore 777` restores a trashed page"));
     }
 
     #[test]
@@ -632,7 +642,11 @@ mod tests {
             r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}"#,
         );
         assert!(
-            rejected.contains("auth status --service confluence"),
+            rejected.ends_with(
+                "\nConfluence also answers this way when it does not accept the credentials: \
+                 check them with `jiraiya auth status --service confluence` (MCP: \
+                 `atlassian_auth_status` shows which are configured)"
+            ),
             "{rejected}"
         );
         let missing = failed(

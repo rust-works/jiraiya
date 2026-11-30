@@ -401,7 +401,7 @@ fn match_field_id(fields: &[JiraField], entry: &str) -> Result<String> {
         [field] => Ok(field.id.clone()),
         [] => Err(anyhow::anyhow!(
             "Unknown field `{entry}`: it is neither a field ID nor a field name on this site \
-             (see `jiraiya jira field list`)"
+             (see `jiraiya jira field list`, MCP: `jira_field_list`)"
         )),
         several => {
             let ids: Vec<_> = several.iter().map(|f| f.id.as_str()).collect();
@@ -1784,7 +1784,11 @@ mod tests {
     async fn named_field_selection_reports_ambiguous_and_unknown_names() {
         for (name, expected) in [
             ("Team", "matches customfield_2, customfield_3"),
-            ("Nonsense", "Unknown field `Nonsense`"),
+            (
+                "Nonsense",
+                "Unknown field `Nonsense`: it is neither a field ID nor a field name on this \
+                 site (see `jiraiya jira field list`, MCP: `jira_field_list`)",
+            ),
         ] {
             let server = wiremock::MockServer::start().await;
             mount_field_list(&server, 1).await;
@@ -3556,7 +3560,12 @@ mod tests {
             .add_comment("PROJ-1", &ValidatedAdfDocument::empty(), None)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Jira added the comment"));
+        assert_eq!(
+            err.to_string(),
+            "Jira added the comment, but its response could not be read; check with \
+             `jira comment list` (MCP: `jira_comment` with `action: list`) before adding it \
+             again"
+        );
     }
 
     /// An unrestricted comment's body has no `visibility` key at all.
@@ -12814,22 +12823,20 @@ mod tests {
             .add_worklog("PROJ-1", "2h", None, None, &options)
             .await
             .unwrap_err();
-        assert!(
-            err.to_string().starts_with(
-                "Jira added the worklog, but its response could not be read; check with \
-                 `jira worklog list` before adding it again"
-            ),
+        assert_eq!(
+            err.to_string(),
+            "Jira added the worklog, but its response could not be read; check with \
+             `jira worklog list` (MCP: `jira_worklog_list`) before adding it again",
             "{err:#}"
         );
         let err = client
             .update_worklog("PROJ-1", "10010", Some("2h"), None, None, &options)
             .await
             .unwrap_err();
-        assert!(
-            err.to_string().starts_with(
-                "Jira updated the worklog, but its response could not be read; check it with \
-                 `jira worklog list`"
-            ),
+        assert_eq!(
+            err.to_string(),
+            "Jira updated the worklog, but its response could not be read; check it with \
+             `jira worklog list` (MCP: `jira_worklog_list`)",
             "{err:#}"
         );
     }
@@ -14740,7 +14747,8 @@ impl AtlassianClient {
         let entry: JiraCommentEntry = Self::parse_json(
             Self::ensure_success(response).await?,
             "Jira added the comment, but its response could not be read; check with \
-             `jira comment list` before adding it again",
+             `jira comment list` (MCP: `jira_comment` with `action: list`) before adding it \
+             again",
         )
         .await?;
 
@@ -14917,7 +14925,7 @@ impl AtlassianClient {
         let entry: JiraWorklogEntry = Self::parse_json(
             Self::ensure_success(response).await?,
             "Jira added the worklog, but its response could not be read; check with \
-             `jira worklog list` before adding it again",
+             `jira worklog list` (MCP: `jira_worklog_list`) before adding it again",
         )
         .await?;
 
@@ -15053,7 +15061,7 @@ impl AtlassianClient {
         let entry: JiraWorklogEntry = Self::parse_json(
             Self::ensure_success(response).await?,
             "Jira updated the worklog, but its response could not be read; check it with \
-             `jira worklog list`",
+             `jira worklog list` (MCP: `jira_worklog_list`)",
         )
         .await?;
 

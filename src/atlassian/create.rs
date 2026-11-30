@@ -334,7 +334,7 @@ pub fn resolve_jira_create(
     if let Some(status) = non_blank(fm.status) {
         notices.push(format!(
             "`status` is read-only here: the new issue starts in its workflow's first status; use \
-             `jira transition` to move it to {status:?}"
+             `jira transition` (MCP: `jira_transition`) to move it to {status:?}"
         ));
     }
     let reporter: Vec<&str> = [
@@ -347,7 +347,8 @@ pub fn resolve_jira_create(
     if !reporter.is_empty() {
         notices.push(format!(
             "{} {} not applied: Jira gives the new issue its default reporter; change it \
-             afterwards with `jira write --reporter <account ID>`",
+             afterwards with `jira write --reporter <account ID>` (MCP: the `reporter` parameter \
+             of `jira_write`)",
             reporter.join(" and "),
             if reporter.len() == 1 { "is" } else { "are" }
         ));
@@ -1729,9 +1730,10 @@ mod tests {
             lines[0].starts_with("`key: PROJ-9` is not applied"),
             "{lines:?}"
         );
-        assert!(
-            lines[1].contains("`status` is read-only") && lines[1].contains("\"Done\""),
-            "{lines:?}"
+        assert_eq!(
+            lines[1],
+            "`status` is read-only here: the new issue starts in its workflow's first status; \
+             use `jira transition` (MCP: `jira_transition`) to move it to \"Done\""
         );
     }
 

@@ -323,7 +323,7 @@ pub async fn wait_for_bulk_task(
         if tokio::time::Instant::now() >= deadline {
             bail!(
                 "Bulk task {task_id} has not finished after {} s (status {}, {}%); check it later \
-                 with `jiraiya jira bulk status {task_id}`",
+                 with `jiraiya jira bulk status {task_id}` (MCP: `jira_bulk_status`)",
                 timeout.as_secs(),
                 progress.status,
                 progress.progress_percent
@@ -1801,7 +1801,12 @@ mod tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("has not finished after 0 s"), "{msg}");
-        assert!(msg.contains("jiraiya jira bulk status 45752"), "{msg}");
+        assert!(
+            msg.ends_with(
+                "check it later with `jiraiya jira bulk status 45752` (MCP: `jira_bulk_status`)"
+            ),
+            "{msg}"
+        );
     }
 
     // ── move ───────────────────────────────────────────────────────────────
