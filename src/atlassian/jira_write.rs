@@ -104,9 +104,14 @@ impl JiraDocument {
 
         let doc = if emptied {
             let (_, body) = split_frontmatter(input)?;
-            let frontmatter =
+            let mut frontmatter =
                 serde_norway::from_value(serde_norway::Value::Mapping(mapping.clone()))
                     .context("Failed to parse JFM frontmatter YAML")?;
+            // Issue #291: as `JfmDocument::parse` does, so that a `summary:
+            // 0x10` is not read as 16.
+            if let (JfmFrontmatter::Jira(jira), Some(yaml)) = (&mut frontmatter, yaml) {
+                jira.keep_text_as_written(yaml);
+            }
             JfmDocument { frontmatter, body }
         } else {
             JfmDocument::parse(input)?
@@ -1282,6 +1287,16 @@ mod tests {
         let doc = document("summary: Old summary\n", "Body\n");
         let plan = plan(&server, &doc).await.unwrap();
         assert!(plan.fields.is_empty(), "{:?}", plan.fields);
+    }
+
+    #[test]
+    fn a_numeric_summary_is_written_as_written() {
+        // Issue #291: also when an emptied list makes the frontmatter be read
+        // again from its values.
+        for extra in ["", "labels:\n", "custom_fields:\n"] {
+            let doc = document(&format!("summary: 0x10\n{extra}"), "Body\n");
+            assert_eq!(doc.frontmatter.summary, "0x10", "{extra:?}");
+        }
     }
 
     #[tokio::test]
