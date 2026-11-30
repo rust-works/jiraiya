@@ -451,6 +451,36 @@ mod tests {
     }
 
     #[test]
+    fn agile_board_config_jsonl_single_line() {
+        let config = AgileBoardConfig {
+            id: 3,
+            name: "Team board".into(),
+            board_type: Some("scrum".into()),
+            location: None,
+            filter_id: Some("10002".into()),
+            sub_query: None,
+            columns: vec![],
+            constraint_type: None,
+            estimation: None,
+            rank_field_id: Some(10019),
+        };
+        let out = jsonl_string(&config);
+        assert_eq!(out.lines().count(), 1);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["id"], 3);
+        assert_eq!(json["rank_field_id"], 10019);
+    }
+
+    #[test]
+    fn agile_sprint_jsonl_single_line() {
+        let out = jsonl_string(&sample_sprint(37, "Sprint 37"));
+        assert_eq!(out.lines().count(), 1);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["id"], 37);
+        assert_eq!(json["name"], "Sprint 37");
+    }
+
+    #[test]
     fn jira_search_result_jsonl() {
         let result = JiraSearchResult {
             issues: vec![sample_issue("A-1"), sample_issue("A-2")],

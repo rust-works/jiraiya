@@ -920,6 +920,36 @@ mod tests {
         assert_eq!(json["goal"], "Ship checkout");
     }
 
+    #[test]
+    fn write_sprint_leaves_out_a_missing_or_empty_goal() {
+        for goal in [None, Some("")] {
+            let sprint = sample_sprint(
+                4,
+                "Sprint 4",
+                "future",
+                None,
+                Some("2027-01-18T00:00:00.000Z"),
+                goal,
+            );
+            let mut out = Vec::new();
+            write_sprint(&sprint, &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "Sprint 4: Sprint 4\n\
+                 State: future\n\
+                 Start: -\n\
+                 End:   2027-01-18T00:00:00.000Z\n"
+            );
+        }
+    }
+
+    #[test]
+    fn write_sprint_propagates_every_write_failure() {
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        let sprint = sample_sprint(4, "Sprint 4", "active", None, None, Some("Ship it"));
+        assert_every_write_failure_propagates(|out| write_sprint(&sprint, out));
+    }
+
     #[tokio::test]
     async fn run_read_sprint_reports_a_missing_sprint() {
         let server = wiremock::MockServer::start().await;

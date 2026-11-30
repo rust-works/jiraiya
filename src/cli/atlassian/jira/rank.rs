@@ -306,6 +306,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn run_rank_before_an_issue_says_so() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/issue/rank"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "issues": ["PROJ-3"],
+                "rankBeforeIssue": "PROJ-1"
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut out = Vec::new();
+        run_rank(
+            &mock_client(&server.uri()),
+            &["PROJ-3".into()],
+            &RankPosition::Before("PROJ-1".into()),
+            &OutputFormat::Table,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1 issue(s) ranked before PROJ-1.\n"
+        );
+    }
+
     #[test]
     fn rank_command_requires_a_position() {
         use clap::Parser as _;
