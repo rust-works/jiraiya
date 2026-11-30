@@ -846,10 +846,10 @@ jiraiya confluence comment reopen 555
   `replies` and `reply` need the `--kind`.
 - `add`, `add-inline` and `reply` print the new comment's ID.
 - `replies` lists the replies of a footer comment at every depth, each followed
-  by its own replies, and names the comment each reply answers.
-  `--max-depth 1` lists direct replies only; each deeper level costs a request
-  per reply. Inline replies all join the thread's first comment, so an inline
-  thread has one level.
+  by its own replies, and names the comment each reply answers. Listing a
+  reply's own replies costs a request per reply, so the walk stops at
+  `--limit`, and `--max-depth 1` lists direct replies only. Inline replies all
+  join the thread's first comment, so an inline thread has one level.
 - `reply` refuses a comment that is not of the `--kind` given before posting
   anything. A footer reply to a reply nests under it, while an inline reply to
   a reply joins the thread's first comment. A reply to a resolved inline thread

@@ -447,7 +447,7 @@ Arguments:
 
 Options:
       --kind <KIND>            Whether the parent is a footer or inline comment (the Confluence API requires this to pick the right endpoint) [possible values: footer, inline]
-      --max-depth <MAX_DEPTH>  Levels of footer replies to list (0 = every level, 1 = direct replies only). Each level below the first costs a request per reply [default: 0]
+      --max-depth <MAX_DEPTH>  Levels of footer replies to list (0 = every level, 1 = direct replies only). Listing a reply's own replies costs a request per reply. Inline threads have one level [default: 0]
       --limit <LIMIT>          Maximum number of replies to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>        Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                   Print help (see more with '--help')

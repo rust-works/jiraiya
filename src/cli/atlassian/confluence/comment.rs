@@ -19,6 +19,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
+use crate::cli::format::write_output;
 
 /// Manages comments on a Confluence page.
 #[derive(Parser)]
@@ -225,7 +226,8 @@ pub struct RepliesCommand {
     pub kind: CommentKindArg,
 
     /// Levels of footer replies to list (0 = every level, 1 = direct replies
-    /// only). Each level below the first costs a request per reply.
+    /// only). Listing a reply's own replies costs a request per reply. Inline
+    /// threads have one level.
     #[arg(long, default_value_t = 0)]
     pub max_depth: u32,
 
@@ -250,6 +252,7 @@ impl RepliesCommand {
             self.max_depth,
             self.limit,
             &self.output,
+            &mut io::stdout(),
         )
         .await
     }
@@ -696,7 +699,7 @@ fn print_limited_comments(
 }
 
 /// Fetches and displays the replies of a single comment, `max_depth` levels
-/// deep (0 for all).
+/// deep (0 for all), with a note on stderr when some are left out.
 async fn run_list_replies(
     api: &ConfluenceApi,
     comment_id: &str,
@@ -704,11 +707,27 @@ async fn run_list_replies(
     max_depth: u32,
     limit: usize,
     output: &OutputFormat,
+    writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let replies = api
-        .get_comment_reply_tree(comment_id, kind, max_depth)
+    let (replies, more) = api
+        .get_comment_reply_tree(comment_id, kind, max_depth, limit)
         .await?;
-    print_limited_comments(replies, limit, output)
+    if !write_output(&replies, output, writer)? {
+        write!(writer, "{}", render_comments(&replies))?;
+    }
+    if more {
+        eprintln!(
+            "{}; pass --limit 0 for all of them.",
+            replies_left_out(limit)
+        );
+    }
+    Ok(())
+}
+
+/// The note on a replies listing that stopped at `limit`: the walk stops
+/// there, so how many more there are is not known.
+pub(crate) fn replies_left_out(limit: usize) -> String {
+    format!("Showing the first {limit} replies")
 }
 
 /// Posts a footer comment to a page and reports the new comment's ID.
@@ -719,7 +738,11 @@ async fn run_add_comment(
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     let comment_id = api.add_page_comment(id, adf).await?;
-    writeln!(writer, "{}", describe_added_comment(&comment_id, id))?;
+    writeln!(
+        writer,
+        "{}",
+        describe_added_comment(comment_id.as_deref(), id)
+    )?;
     Ok(())
 }
 
@@ -735,29 +758,43 @@ async fn run_add_inline_comment(
     writeln!(
         writer,
         "{}",
-        describe_added_inline_comment(&comment_id, id, anchor)
+        describe_added_inline_comment(comment_id.as_deref(), id, anchor)
     )?;
     Ok(())
 }
 
-/// What `comment add` reports: the new footer comment's ID.
-pub(crate) fn describe_added_comment(comment_id: &str, page_id: &str) -> String {
-    format!("Added footer comment {comment_id} to page {page_id}.")
+/// What `comment add` reports: the new footer comment's ID, or that
+/// Confluence did not name it.
+pub(crate) fn describe_added_comment(comment_id: Option<&str>, page_id: &str) -> String {
+    describe_added("footer", comment_id, page_id, String::new())
 }
 
-/// What `comment add-inline` reports: the new inline comment's ID and the
-/// text it is anchored to.
+/// What `comment add-inline` reports: the new inline comment's ID, or that
+/// Confluence did not name it, and the text it is anchored to.
 pub(crate) fn describe_added_inline_comment(
-    comment_id: &str,
+    comment_id: Option<&str>,
     page_id: &str,
     anchor: &InlineAnchor,
 ) -> String {
-    format!(
-        "Added inline comment {comment_id} to page {page_id}, anchored to {:?} (occurrence {} of {}).",
+    let anchored = format!(
+        ", anchored to {:?} (occurrence {} of {})",
         anchor.text,
         anchor.match_index + 1,
         anchor.match_count
-    )
+    );
+    describe_added("inline", comment_id, page_id, anchored)
+}
+
+/// `Added <kind> comment <ID> to page <PAGE><detail>.`, saying so when the
+/// ID is unknown.
+fn describe_added(kind: &str, comment_id: Option<&str>, page_id: &str, detail: String) -> String {
+    match comment_id {
+        Some(comment_id) => format!("Added {kind} comment {comment_id} to page {page_id}{detail}."),
+        None => format!(
+            "Added {kind} comment to page {page_id}{detail}. Confluence did not return its ID; \
+             `comment list` shows it."
+        ),
+    }
 }
 
 /// Posts a reply to a comment and reports the new comment's ID.
@@ -1633,16 +1670,19 @@ mod tests {
             .await;
 
         let api = mock_api(&server);
-        assert!(run_list_replies(
+        let mut output = Vec::new();
+        run_list_replies(
             &api,
             "abc",
             CommentKind::Inline,
             0,
             25,
-            &OutputFormat::Table
+            &OutputFormat::Table,
+            &mut output,
         )
         .await
-        .is_ok());
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "No comments.\n");
     }
 
     #[tokio::test]
@@ -2515,9 +2555,89 @@ mod tests {
         }
 
         let api = mock_api(&server);
-        run_list_replies(&api, "555", CommentKind::Footer, 0, 0, &OutputFormat::Json)
-            .await
-            .unwrap();
+        let mut output = Vec::new();
+        run_list_replies(
+            &api,
+            "555",
+            CommentKind::Footer,
+            0,
+            0,
+            &OutputFormat::Table,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let headers: Vec<String> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("---"))
+            .map(|l| l.split(" | ").last().unwrap().to_string())
+            .collect();
+        assert_eq!(headers, ["reply to 555 ---", "reply to r1 ---"]);
+    }
+
+    #[tokio::test]
+    async fn run_list_replies_stops_at_the_limit() {
+        let server = wiremock::MockServer::start().await;
+        for (parent, children, expect) in [
+            ("555", serde_json::json!([{"id": "r1"}, {"id": "r2"}]), 1),
+            ("r1", serde_json::json!([]), 1),
+            ("r2", serde_json::json!([]), 0),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/footer-comments/{parent}/children"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": children})),
+                )
+                .expect(expect)
+                .mount(&server)
+                .await;
+        }
+
+        let api = mock_api(&server);
+        let mut output = Vec::new();
+        run_list_replies(
+            &api,
+            "555",
+            CommentKind::Footer,
+            0,
+            1,
+            &OutputFormat::Json,
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let listed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], "r1");
+        assert_eq!(listed[0]["parent_comment_id"], "555");
+    }
+
+    #[test]
+    fn replies_left_out_says_the_total_is_unknown() {
+        assert_eq!(replies_left_out(25), "Showing the first 25 replies");
+    }
+
+    #[test]
+    fn describe_added_comment_says_when_the_id_is_unknown() {
+        assert_eq!(
+            describe_added_comment(None, "12345"),
+            "Added footer comment to page 12345. Confluence did not return its ID; \
+             `comment list` shows it."
+        );
+        let anchor = InlineAnchor {
+            text: "plan".to_string(),
+            match_index: 0,
+            match_count: 1,
+        };
+        assert_eq!(
+            describe_added_inline_comment(None, "12345", &anchor),
+            "Added inline comment to page 12345, anchored to \"plan\" (occurrence 1 of 1). \
+             Confluence did not return its ID; `comment list` shows it."
+        );
     }
 
     #[tokio::test]
