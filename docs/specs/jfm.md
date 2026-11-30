@@ -298,7 +298,7 @@ from it is sent in the same request as the description.
 | `summary`                       | Applied. An empty summary is reported and the current one kept              |
 | `labels`                        | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all   |
 | `priority`, `issue_type`        | Applied by name. They cannot be cleared; Jira may refuse an issue type      |
-| `parent`                        | Applied by key when on the edit screen (moves the issue); cannot be cleared |
+| `parent`                        | Applied by key when on the edit screen (moves the issue); `''` removes it   |
 | `assignee`                      | A display name matching exactly one active user; `''` unassigns             |
 | `custom_fields`, body sections  | Changed values are resolved against the edit screen; `null` clears a field  |
 | `status`, `project`             | Read-only: a changed value produces a warning                               |
@@ -308,7 +308,11 @@ from it is sent in the same request as the description.
 | any other key                   | Rejected; put other fields under `custom_fields:`                           |
 
 A key that is **omitted** leaves the field alone, so deleting a line never
-clears anything. `instance` is compared as for a
+clears anything. An emptied `parent` (`parent: ''`, or a bare `parent:`) removes
+the parent, taking a story out of its epic, as `jira link parent --remove` does;
+the dry run lists it as `parent: "PROJ-37" -> (none)`. A sub-task must keep its
+parent: when the edit screen marks the field required, the removal is reported
+and the parent kept. `instance` is compared as for a
 [Confluence write](#writing-a-confluence-document-back). A changed
 `custom_fields` value for a field that is not on the edit screen, or whose type a
 document cannot express (comments, worklogs, attachments, issue links, users,
