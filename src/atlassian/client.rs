@@ -14904,7 +14904,9 @@ impl AtlassianClient {
     /// `GET /rest/api/2/priority/page?projectIds=`, with the project's ID
     /// read first. Only newer Data Center (9.x) serves it; elsewhere Jira
     /// answers 404, which is explained. A page is a bare array or a page
-    /// object (see [`JiraListPage`]).
+    /// object (see [`JiraListPage`]). A bare array says nothing about the
+    /// end, and the server may cap `maxResults`, so those pages are read
+    /// until one is empty or brings no priority not seen before.
     async fn get_project_priorities_page(
         &self,
         project_key: &str,
@@ -14912,11 +14914,12 @@ impl AtlassianClient {
         let project = self.get_project(project_key).await?;
         let mut values: Vec<JiraListValueEntry> = Vec::new();
         let mut seen = HashSet::new();
+        // Entries received, repeats included, for the next `startAt`.
+        let mut fetched = 0;
         loop {
             let url = self.jira_api_url(&format!(
-                "priority/page?projectIds={}&startAt={}&maxResults={PAGE_SIZE}",
+                "priority/page?projectIds={}&startAt={fetched}&maxResults={PAGE_SIZE}",
                 query_value(&project.id),
-                values.len()
             ));
             let response = self.get_json(&url).await?;
             if response.status().as_u16() == 404 {
@@ -14932,17 +14935,14 @@ impl AtlassianClient {
             )
             .await?;
             let (page_values, last) = match page {
-                JiraListPage::Values(page_values) => {
-                    let short = page_values.len() < PAGE_SIZE as usize;
-                    (page_values, short)
-                }
+                JiraListPage::Values(page_values) => (page_values, false),
                 JiraListPage::Page(page) => {
                     let page_count = page.values.len();
                     let last = match page.is_last {
                         Some(is_last) => is_last || page_count == 0,
                         None => is_last_counted_page(
                             page_count,
-                            values.len() + page_count,
+                            fetched + page_count,
                             page.total,
                             page.max_results,
                         ),
@@ -14950,6 +14950,7 @@ impl AtlassianClient {
                     (page.values, last)
                 }
             };
+            fetched += page_values.len();
             // A page with no priority not seen before ends it too, so a server
             // that ignores `startAt` is not asked forever.
             let before = values.len();
@@ -20808,6 +20809,14 @@ mod server_dc_user_tests {
             .expect(1)
             .mount(&server)
             .await;
+        // A bare array does not say it is the last, so the next is read.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority/page"))
+            .and(query_param("startAt", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
         let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
@@ -20857,6 +20866,34 @@ mod server_dc_user_tests {
         let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(priority_starts(&server).await, ["0"]);
+    }
+
+    /// A server that caps `maxResults` sends short bare arrays; the next
+    /// page starts after every entry received, and an empty one ends it.
+    #[tokio::test]
+    async fn one_projects_priorities_read_short_pages_to_an_empty_one() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        let ids = |range: std::ops::Range<usize>| {
+            serde_json::Value::Array(range.map(|i| priority(&i.to_string())).collect())
+        };
+        for (start, body) in [
+            ("0", ids(0..50)),
+            ("50", ids(50..60)),
+            ("60", serde_json::json!([])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/rest/api/2/priority/page"))
+                .and(query_param("startAt", start))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let list = pat(&server).get_priorities(Some("PROJ")).await.unwrap();
+        assert_eq!(list.len(), 60);
+        assert_eq!(priority_starts(&server).await, ["0", "50", "60"]);
     }
 
     #[tokio::test]

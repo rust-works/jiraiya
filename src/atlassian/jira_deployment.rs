@@ -147,11 +147,12 @@ impl JiraUserId {
 
     /// Whether `returned`, the ID of a user Jira returned, names the user
     /// `wanted` names. User names are compared ignoring ASCII case, as
-    /// Server and Data Center compare them.
+    /// Server and Data Center compare them. Neither is trimmed: `wanted` is
+    /// compared as it is sent.
     pub(crate) fn matches(self, returned: &str, wanted: &str) -> bool {
         match self {
             Self::AccountId => returned == wanted,
-            Self::UserName => !returned.is_empty() && returned.eq_ignore_ascii_case(wanted.trim()),
+            Self::UserName => !returned.is_empty() && returned.eq_ignore_ascii_case(wanted),
         }
     }
 }
@@ -909,6 +910,17 @@ mod tests {
     async fn account_id_calls_are_refused_with_a_pat() {
         let s = MockServer::start().await;
         let gap = ServerDcGap::AccountIds;
+        // Resolving an `assignee:` name works in account IDs.
+        refused!(
+            s,
+            |c| crate::atlassian::jira_write::resolve_assignee(
+                c,
+                "Fred",
+                &AssignableScope::Issue("PROJ-1".to_string()),
+                "give an account ID"
+            ),
+            gap
+        );
         // A transition that sets a user field by account ID (issue #374).
         for user in [
             serde_json::json!({"accountId": "abc1"}),

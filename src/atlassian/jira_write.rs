@@ -27,6 +27,7 @@ use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
     CustomFieldSection, JfmDocument, JfmFrontmatter, JiraFrontmatter,
 };
+use crate::atlassian::jira_deployment::ServerDcGap;
 use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{
     AssignableScope, EditMeta, FieldSelection, JiraIssue, JiraUserSearchResult,
@@ -781,6 +782,8 @@ pub(crate) async fn resolve_assignee(
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
+    // This works in account IDs, which Server and Data Center do not have.
+    client.require_jira_cloud("Looking up an assignee by name", ServerDcGap::AccountIds)?;
     let lookup = || format!("Failed to look up assignee `{assignee}`");
     let found = client
         .search_assignable_jira_users(scope, Some(assignee), None, 0)
