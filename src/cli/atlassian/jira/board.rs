@@ -54,7 +54,7 @@ impl BoardCommand {
 /// Lists agile boards.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Filter by project key.
+    /// Filter by project key or ID.
     #[arg(long)]
     pub project: Option<String>,
 
@@ -470,6 +470,7 @@ mod tests {
             name: name.to_string(),
             board_type: board_type.to_string(),
             project_key: project.map(String::from),
+            project_id: None,
         }
     }
 

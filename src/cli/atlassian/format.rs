@@ -314,6 +314,7 @@ mod tests {
             name: name.to_string(),
             board_type: "scrum".to_string(),
             project_key: None,
+            project_id: None,
         }
     }
 
