@@ -87,18 +87,39 @@ fn is_refused(c: char) -> bool {
 pub fn check_control_characters(doc: &AdfDocument) -> Result<()> {
     let mut found = Vec::new();
     refused_in(&doc.content, &mut found);
-    let Some((_, first)) = found.first() else {
+    if found.is_empty() {
         return Ok(());
+    }
+    let places: Vec<&str> = found.iter().map(|refused| refused.place.as_str()).collect();
+    let hint = match found.iter().find(|refused| refused.in_address) {
+        Some(refused) => format!(
+            "; in an address, percent-encode it instead ({} is `%{:02X}`)",
+            code_point(refused.c),
+            u32::from(refused.c)
+        ),
+        None => String::new(),
     };
-    let encoded = format!("%{:02X}", u32::from(*first));
-    let places: Vec<&str> = found.iter().map(|(place, _)| place.as_str()).collect();
     bail!(
         "Confluence refuses a body with a control character other than a tab or a line break in \
-         an attribute: {}. Remove the character; in an address, percent-encode it instead ({} is \
-         `{encoded}`)",
-        places.join("; "),
-        code_point(*first)
+         an attribute: {}. Remove the character{hint}",
+        places.join("; ")
     )
+}
+
+/// The attributes that hold an address, which may percent-encode a character.
+const ADDRESS_ATTRS: [&str; 2] = ["href", "url"];
+
+/// At most this many characters either side of a refused one are quoted.
+const CONTEXT_CHARS: usize = 30;
+
+/// An attribute holding a character Confluence refuses.
+struct Refused {
+    /// What holds it, the attribute and the character, for the message.
+    place: String,
+    /// The character.
+    c: char,
+    /// Whether the attribute holds an address.
+    in_address: bool,
 }
 
 /// `c` as `U+XXXX`.
@@ -106,40 +127,70 @@ fn code_point(c: char) -> String {
     format!("U+{:04X}", u32::from(c))
 }
 
-/// The first refused character in a string anywhere in `value`, with that
-/// string.
+/// The first refused character in `text`, with `text`.
+fn refused_in_str(text: &str) -> Option<(char, &str)> {
+    text.chars().find(|&c| is_refused(c)).map(|c| (c, text))
+}
+
+/// The first refused character in a string anywhere in `value`, an object's
+/// keys included, with that string.
 fn refused_char(value: &serde_json::Value) -> Option<(char, &str)> {
     match value {
-        serde_json::Value::String(text) => text
-            .chars()
-            .find(|&c| is_refused(c))
-            .map(|c| (c, text.as_str())),
+        serde_json::Value::String(text) => refused_in_str(text),
         serde_json::Value::Array(items) => items.iter().find_map(refused_char),
-        serde_json::Value::Object(map) => map.values().find_map(refused_char),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .find_map(|(key, value)| refused_in_str(key).or_else(|| refused_char(value))),
         _ => None,
     }
 }
 
-/// The attributes of `attrs` that hold a refused character, in order, each
-/// with the character and the string holding it.
+/// The attributes of `attrs` that hold a refused character, in their name or
+/// value, in order, each with the character and the string holding it.
 fn refused_attrs(attrs: Option<&serde_json::Value>) -> Vec<(&str, char, &str)> {
     let Some(serde_json::Value::Object(map)) = attrs else {
         return Vec::new();
     };
     map.iter()
-        .filter_map(|(name, value)| refused_char(value).map(|(c, text)| (name.as_str(), c, text)))
+        .filter_map(|(name, value)| {
+            refused_in_str(name)
+                .or_else(|| refused_char(value))
+                .map(|(c, text)| (name.as_str(), c, text))
+        })
         .collect()
 }
 
-/// Describes one attribute holding a refused character.
-fn refused_place(owner: &str, name: &str, c: char, text: &str) -> String {
-    format!("{owner} holds {} in its `{name}` ({text:?})", code_point(c))
+/// One attribute holding a refused character.
+fn refused_place(owner: &str, name: &str, c: char, text: &str) -> Refused {
+    Refused {
+        place: format!(
+            "{owner} holds {} in its `{}` ({})",
+            code_point(c),
+            name.escape_debug(),
+            excerpt(text, c)
+        ),
+        c,
+        in_address: ADDRESS_ATTRS.contains(&name),
+    }
+}
+
+/// `text` quoted and escaped, cut to [`CONTEXT_CHARS`] either side of the
+/// first `c`.
+fn excerpt(text: &str, c: char) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let at = chars.iter().position(|&x| x == c).unwrap_or(0);
+    let start = at.saturating_sub(CONTEXT_CHARS);
+    let end = (at + CONTEXT_CHARS + 1).min(chars.len());
+    let window: String = chars[start..end].iter().collect();
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < chars.len() { "…" } else { "" };
+    format!("{before}{window:?}{after}")
 }
 
 /// Walks `nodes` and everything under them, adding to `found` each attribute
 /// that holds a refused character, with that character. Neighbouring nodes
 /// that carry the same link, such as `[**a** b](x)`, are one link.
-fn refused_in(nodes: &[AdfNode], found: &mut Vec<(String, char)>) {
+fn refused_in(nodes: &[AdfNode], found: &mut Vec<Refused>) {
     let mut previous_link: Option<&AdfMark> = None;
     for (index, node) in nodes.iter().enumerate() {
         let owner = format!("{} `{}`", article(&node.node_type), node.node_type);
@@ -153,7 +204,7 @@ fn refused_in(nodes: &[AdfNode], found: &mut Vec<(String, char)>) {
             own.push(("parameters", c, text));
         }
         for (name, c, text) in own {
-            found.push((refused_place(&owner, name, c, text), c));
+            found.push(refused_place(&owner, name, c, text));
         }
 
         let link = node.marks.iter().flatten().find(|m| m.mark_type == "link");
@@ -173,11 +224,11 @@ fn refused_in(nodes: &[AdfNode], found: &mut Vec<(String, char)>) {
                 if text.trim().is_empty() {
                     "a link".to_string()
                 } else {
-                    format!("the link \"{}\"", text.trim())
+                    format!("the link {:?}", text.trim())
                 }
             };
             for (name, c, text) in refused {
-                found.push((refused_place(&owner, name, c, text), c));
+                found.push(refused_place(&owner, name, c, text));
             }
         }
         previous_link = link;
@@ -824,6 +875,63 @@ mod tests {
             "{}",
             refusal(&doc)
         );
+    }
+
+    #[test]
+    fn a_key_holding_a_control_character_is_refused() {
+        let doc = doc_of(serde_json::json!([
+            {"type": "extension", "attrs": {"extensionKey": "k", "extensionType": "t",
+             "parameters": {"macroParams": {"a\u{1}": {"value": "v"}}}}},
+            {"type": "paragraph", "attrs": {"x\u{2}": "y"}}
+        ]));
+        let message = refusal(&doc);
+        assert!(
+            message.contains("an `extension` holds U+0001 in its `parameters` (\"a\\u{1}\")"),
+            "{message}"
+        );
+        assert!(
+            message.contains("a `paragraph` holds U+0002 in its `x\\u{2}` (\"x\\u{2}\")"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_percent_encoding_hint_is_for_the_first_address() {
+        let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "t", "marks": [
+                {"type": "link", "attrs": {"href": "x\u{1b}", "title": "a\u{1}"}}
+            ]}
+        ]}]));
+        assert!(
+            refusal(&doc).ends_with("(U+001B is `%1B`)"),
+            "{}",
+            refusal(&doc)
+        );
+
+        let doc = doc_of(serde_json::json!([
+            {"type": "codeBlock", "attrs": {"language": "py\u{1}"}}
+        ]));
+        assert!(
+            refusal(&doc).ends_with("Remove the character"),
+            "{}",
+            refusal(&doc)
+        );
+    }
+
+    #[test]
+    fn link_text_is_escaped_and_a_long_value_cut_short() {
+        let long = format!("{}\u{1}{}", "a".repeat(100), "b".repeat(100));
+        let doc = doc_of(serde_json::json!([{"type": "paragraph", "content": [
+            {"type": "text", "text": "\u{1b}[2J\"x\"", "marks": [{"type": "link", "attrs": {"href": long}}]}
+        ]}]));
+        let message = refusal(&doc);
+        assert!(
+            message.contains("the link \"\\u{1b}[2J\\\"x\\\"\" holds"),
+            "{message}"
+        );
+        let window = format!("…\"{}\\u{{1}}{}\"…", "a".repeat(30), "b".repeat(30));
+        assert!(message.contains(&window), "{message}");
+        assert!(!message.contains(&"a".repeat(31)), "{message}");
     }
 
     #[test]

@@ -616,7 +616,8 @@ written, so a page as Confluence stored it writes back. These are, as observed
 on Confluence Cloud:
 
 - an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
-  character such as U+0085, U+2028 or U+2029, or `<`, `>`, `|` or a backtick;
+  character such as U+0085, the separator U+2028 or U+2029, or `<`, `>`, `|`
+  or a backtick;
 - a scheme other than `http`, `https`, `mailto`, `ftp`, `ftps`, `file`, `news`,
   `nntp`, `irc`, `smb`, `ssh`, `git`, `svn`, `feed`, `itms`, `skype`, `notes`,
   `facetime`, `urn` and `mvn` (so `tel:`, `javascript:`, `data:`, `sftp:` and
@@ -888,9 +889,11 @@ U+001F. Observed on Confluence Cloud:
   holds one.
 
 So a Confluence page write, create or comment (CLI and MCP) refuses a body
-that holds one of them in any attribute of a node or mark, at any depth, before
-any request. The message names each attribute: a link by its text, any other
-node or mark by its type. Text is not checked. Jira stores all of these as
+that holds one of them in any attribute of a node or mark (its name or value),
+at any depth, before any request. The message names each attribute: a link by
+its text, any other node or mark by its type. Text is not checked, but a bare
+URL in text becomes a smart link (see [Smart Link Cards](#smart-link-cards)),
+so a control character inside one is refused as the smart link's `url`. Jira stores all of these as
 written, in text and in attributes, so a Jira write is not checked.
 
 ### Nesting depth limit
