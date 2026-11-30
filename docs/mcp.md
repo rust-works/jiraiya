@@ -154,7 +154,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Worklogs    | `jira_worklog_list`, `jira_worklog_add`, `jira_worklog_update`, `jira_worklog_delete` (`adjust_estimate`, `notify_users`; `visibility` on add and update; `clear_visibility` on update)                                                               |
 | Versions    | `jira_version_list`, `jira_version_create`, `jira_version_release`, `jira_version_archive`, `jira_version_rename`, `jira_version_delete`                                                                                                              |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
-| Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).                                                                   |
+| Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).       |
 | Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create`, `jira_filter_update`, `jira_filter_delete`, `jira_filter_favourite` (saved filters; `favourite: false` removes)                                                                          |
 | Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`                                        |
 
@@ -425,7 +425,8 @@ These tools accept `dry_run`, mirroring the CLI's `--dry-run`:
 `jira_create`, `jira_write`, `jira_edit`, `jira_link_create`,
 `jira_link_parent`, `jira_link_remove`, `jira_link_remote_create`,
 `jira_link_remote_delete`, `jira_move`, `jira_bulk_transition`,
-`jira_bulk_edit`, `confluence_create`, `confluence_write`, `confluence_delete`,
+`jira_bulk_edit`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`,
+`confluence_create`, `confluence_write`, `confluence_delete`,
 `confluence_publish`, `confluence_restore`, `confluence_blog_create`,
 `confluence_blog_write`, `confluence_blog_delete` and
 `confluence_comment_reanchor`.
@@ -465,6 +466,9 @@ where that call would fail before writing. These read from the site:
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
 | `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps                                                      |
+| `jira_bulk_delete`            | the issues `jql` matches                                                                                                                            |
+| `jira_bulk_watch`             | the issues `jql` matches                                                                                                                            |
+| `jira_bulk_unwatch`           | the issues `jql` matches                                                                                                                            |
 | `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
 | `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))                                                         |
 | `confluence_delete`           | the page's status                                                                                                                                   |
@@ -495,8 +499,10 @@ caller passes `confirm: true`:
   `confluence_label_remove`, `confluence_watcher_remove`,
   `confluence_restriction_revoke`
 
-The bulk changes `jira_move`, `jira_bulk_transition` and `jira_bulk_edit`,
-which act on up to 1,000 issues, require it too, except for a dry run.
+The bulk changes `jira_move`, `jira_bulk_transition`, `jira_bulk_edit` and
+`jira_bulk_delete`, which act on up to 1,000 issues, require it too, except for
+a dry run. `jira_bulk_watch` and `jira_bulk_unwatch` do not: they change only
+the caller's own watch.
 
 Without it they return an error such as ``Refusing to delete PROJ-1: pass
 `confirm: true` to authorise this irreversible operation.`` This guards
@@ -532,9 +538,10 @@ exactly what succeeded, so a retry can send only the remainder.
 
 ### Bulk changes (`jira_move`, `jira_bulk_*`)
 
-`jira_move`, `jira_bulk_transition` and `jira_bulk_edit` use Jira's bulk
-operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
-1,000 of them, and needs Jira's global bulk change permission.
+`jira_move`, `jira_bulk_transition`, `jira_bulk_edit`, `jira_bulk_delete`,
+`jira_bulk_watch` and `jira_bulk_unwatch` use Jira's bulk operations. Each acts
+on the issues named in `keys`, or matched by `jql`, 1 to 1,000 of them, and
+needs Jira's global bulk change permission.
 
 - **`jira_move`** moves the issues to `project` as `issue_type` (a name or ID
   the destination offers), under `parent` when given; a subtask type needs one.
@@ -570,8 +577,32 @@ operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
   `{"labelsFields": [{"fieldId": "labels", "bulkEditMultiSelectFieldOption": "ADD", "labels": [{"name": "triaged"}]}]}`,
   with the fields to change (`actions`) taken from it unless given.
 
-Each requires `confirm: true` unless `dry_run` is set, and
-`send_notification` (default `true`) controls Jira's bulk change email. Jira runs
+- **`jira_bulk_delete`** deletes the issues permanently; they cannot be
+  restored. Its dry run returns `issue_count` and an `outcome` sentence naming
+  up to ten of the issues the selection matched, beside the request:
+
+  ```yaml
+  dry_run: true
+  outcome: '3 issues would be deleted permanently: PROJ-1, PROJ-2, PROJ-3.'
+  issue_count: 3
+  method: POST
+  path: /rest/api/3/bulk/issues/delete
+  body:
+    selectedIssueIdsOrKeys:
+    - PROJ-1
+    - PROJ-2
+    - PROJ-3
+    sendBulkNotification: true
+  ```
+
+  A `jql` selection is run again by the confirmed call, so check its
+  `issue_count` when the matches may have changed.
+- **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
+  watch on each issue. They send no email and need no `confirm`.
+
+Each of the others requires `confirm: true` unless `dry_run` is set, and
+`send_notification` (default `true`; not on watch and unwatch) controls Jira's
+bulk change email. Jira runs
 the change as a background task: the tool returns `{operation, issue_count,
 task_id}`, and `jira_bulk_status` reports the task's `status`,
 `progress_percent`, processed issue IDs and per-issue `failed_issues`. With

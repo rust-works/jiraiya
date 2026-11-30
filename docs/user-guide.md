@@ -76,6 +76,7 @@ These commands ask for confirmation:
 | `jira bulk transition`     |                                 |
 | `jira bulk edit`           |                                 |
 | `jira bulk create`         |                                 |
+| `jira bulk delete`         |                                 |
 | `jira filter delete`       |                                 |
 | `jira filter share remove` |                                 |
 
@@ -93,7 +94,8 @@ Delete PROJ-123 (Fix login)? [y/N]
   name it (and `confluence delete` to check its status), and dry runs of
   `jira write`, `confluence write` and `confluence comment reanchor` read from
   the site where there is something to check. So do dry runs of `jira move`,
-  `jira bulk transition` and `jira bulk edit`, which run `--jql` and read the
+  `jira bulk transition`, `jira bulk edit` and `jira bulk delete`, which run
+  `--jql` and read the
   issue types, transitions, fields or statuses they resolve names against, and
   a dry run of `confluence restriction revoke` for a group, which looks the
   group up. The other commands in the table preview without calling the API.
@@ -473,6 +475,14 @@ jiraiya jira bulk edit PROJ-1 PROJ-2 --set-field Priority=High --add-field Label
 jiraiya jira bulk edit --jql "project = PROJ AND labels = stale" --remove-field Labels=stale
 jiraiya jira bulk edit PROJ-1 PROJ-2 --edits labels.yaml --no-notify
 
+# Watch or stop watching many issues (no prompt: only your own watch changes)
+jiraiya jira bulk watch --jql "project = PROJ AND component = API"
+jiraiya jira bulk unwatch PROJ-1 PROJ-2 --wait
+
+# Delete many issues, permanently
+jiraiya jira bulk delete --jql "project = PROJ AND labels = obsolete" --dry-run
+jiraiya jira bulk delete PROJ-1 PROJ-2 --no-notify
+
 # Follow a task
 jiraiya jira bulk status 45752
 
@@ -500,6 +510,14 @@ jiraiya jira bulk create batch.yaml
 - `jira bulk transition` offers only transitions that need no field input;
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
+- `jira bulk delete` deletes the issues permanently: they cannot be restored.
+  It asks first, saying how many issues the keys or the query selected and
+  naming up to ten (`Permanently delete the 3 issues the JQL query matches
+  (PROJ-1, PROJ-2, PROJ-3)? [y/N]`); `--force` skips the question, and
+  `--dry-run` shows the same count and the request without deleting anything.
+  `--no-notify` sends no bulk change email.
+- `jira bulk watch` and `jira bulk unwatch` add or remove your own watch on
+  each issue. They send no email and do not ask; `--dry-run` shows the request.
 - `jira bulk edit` names fields by name (any case) or ID, as `jira bulk fields`
   lists them for the issues:
   - `--set-field NAME=VALUE` sets a field. VALUE is text read by the field's
