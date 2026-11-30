@@ -2344,15 +2344,16 @@ mod tests {
     fn status_lists_every_profile_without_resolving_secrets() {
         let marker = tempfile::tempdir().unwrap();
         let ran = marker.path().join("ran");
-        let settings = settings(&format!(
-            r#"{{"profiles": {{
-                "work": {{"env": {{"ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
-                                  "ATLASSIAN_EMAIL": "work@example.com",
-                                  "ATLASSIAN_API_TOKEN_COMMAND": "touch {}"}}}},
-                "half": {{"env": {{"ATLASSIAN_EMAIL": "half@example.com"}}}}
-            }}}}"#,
-            ran.display()
-        ));
+        // Built as JSON, so a Windows path's backslashes are escaped.
+        let settings = settings(
+            &serde_json::json!({"profiles": {
+                "work": {"env": {"ATLASSIAN_INSTANCE_URL": "https://work.atlassian.net",
+                                 "ATLASSIAN_EMAIL": "work@example.com",
+                                 "ATLASSIAN_API_TOKEN_COMMAND": format!("touch {}", ran.display())}},
+                "half": {"env": {"ATLASSIAN_EMAIL": "half@example.com"}}
+            }})
+            .to_string(),
+        );
         let status = status_with(&settings, &MapEnv::new(), &CallTarget::default());
         assert!(!ran.exists(), "listing ran a secret command");
         let names: Vec<_> = status.profiles.iter().map(|p| p.name.as_str()).collect();
