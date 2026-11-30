@@ -169,6 +169,8 @@ pub struct JiraCreateParams {
     /// fields such as `Parent` (sent as `{"key": ...}`). Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
+    /// The description belongs in `description`: a `Description` entry here
+    /// together with `description` (or `description_path`) is rejected.
     #[serde(default)]
     pub custom_fields: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// When true, validate and return the would-be request (method, path,
@@ -657,7 +659,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
                 &resolved.project,
                 &resolved.issue_type,
                 &resolved.summary,
-                Some(&resolved.adf),
+                resolved.description_adf(&plan.fields),
                 &resolved.labels,
                 &plan.fields,
             )?
@@ -689,9 +691,22 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         Some(fields) => json_fields_to_yaml_scalars(fields),
         None => std::collections::BTreeMap::new(),
     };
+    // Issue #200: one of the two would be silently lost. The plain name is
+    // caught before anything is read, a localized one once it is resolved.
+    let description_twice = |names: Vec<&String>| {
+        if adf.is_some() && names.iter().any(|n| n.eq_ignore_ascii_case("description")) {
+            anyhow::bail!(
+                "`custom_fields` sets the description, which `description` (or \
+                 `description_path`) already supplies; supply the description once"
+            );
+        }
+        Ok(())
+    };
+    description_twice(custom_scalars.keys().collect())?;
 
     let resolved =
         resolve_create_custom_fields(client, project, issue_type, &custom_scalars, &[]).await?;
+    description_twice(resolved.keys().collect())?;
 
     if params.dry_run {
         return jira_create_dry_run_preview(
@@ -2876,6 +2891,66 @@ mod tests {
         params.dry_run = false;
         let yaml = run_jira_create(&client, &params).await.unwrap();
         assert!(yaml.contains("PROJ-100"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_rejects_description_and_a_description_custom_field() {
+        // Issue #200: the field used to replace `description` silently.
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let params = |name: &str, dry_run: bool| JiraCreateParams {
+            custom_fields: Some(std::collections::BTreeMap::from([(
+                name.to_string(),
+                serde_json::json!("From the field"),
+            )])),
+            dry_run,
+            ..jira_create_params(Some("PROJ"), Some("S"), Some("The body"), None)
+        };
+        for name in ["Description", "description"] {
+            for dry_run in [false, true] {
+                let err = run_jira_create(&client, &params(name, dry_run))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("supply the description once"),
+                    "{name}, dry_run={dry_run}: {err}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A localized name is caught once the create screen resolves it.
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "description": {
+                    "name": "Beschreibung",
+                    "schema": {"type": "string", "system": "description"}
+                }
+            }),
+        )
+        .await;
+        for dry_run in [false, true] {
+            let err = run_jira_create(&client, &params("Beschreibung", dry_run))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("supply the description once"),
+                "{err}"
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+
+        // The field alone is the description.
+        mount_create_ok(&server).await;
+        let alone = JiraCreateParams {
+            description: None,
+            ..params("Beschreibung", false)
+        };
+        run_jira_create(&client, &alone).await.unwrap();
     }
 
     #[tokio::test]

@@ -96,7 +96,9 @@ pub struct CreateCommand {
     /// the accepted fields; for option fields a value outside the allowed set
     /// is rejected up front. Run `jiraiya jira project create-meta`
     /// to list accepted fields, their types, and allowed values. Overrides the
-    /// frontmatter `custom_fields:` entry of the same name.
+    /// frontmatter `custom_fields:` entry of the same name. Setting the
+    /// description this way needs an empty body, since the body is the
+    /// description.
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
@@ -1187,6 +1189,90 @@ mod tests {
             .unwrap();
         // Nothing but the create: the parent needs no lookup.
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_and_a_set_field_description_are_rejected_before_any_request() {
+        // Issue #200: the field used to replace the body silently.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(
+            &file_path,
+            "---\nproject: PROJ\nsummary: S\n---\n\nThe body\n",
+        )
+        .unwrap();
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let client = mock_client(&server.uri());
+            let err = create_cmd(&file_path, &["Description=From the flag"], dry_run)
+                .dispatch(move || Ok(client))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("which the document body already supplies"),
+                "dry_run={dry_run}: {err}"
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+        // Offline too.
+        let err = create_cmd(&file_path, &["description=From the flag"], true)
+            .dispatch(|| anyhow::bail!("no credentials configured"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which the document body already supplies"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_field_description_without_a_body_is_sent_alone() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({
+                "description": {"name": "Description", "schema": {"type": "string", "system": "description"}}
+            }),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "fields": {
+                    "project": {"key": "PROJ"},
+                    "issuetype": {"name": "Task"},
+                    "summary": "S",
+                    "description": {
+                        "version": 1,
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "From the flag"}]
+                        }]
+                    }
+                }
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "100", "key": "PROJ-100", "self": "https://x/rest/api/3/issue/100"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("issue.md");
+        fs::write(&file_path, "---\nproject: PROJ\nsummary: S\n---\n").unwrap();
+
+        let client = mock_client(&server.uri());
+        create_cmd(&file_path, &["Description=From the flag"], false)
+            .dispatch(move || Ok(client))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
