@@ -560,16 +560,14 @@ mod tests {
 
         for tool in &tools {
             let name = tool.name.as_ref();
-            let annotations = tool
-                .annotations
-                .as_ref()
-                .unwrap_or_else(|| panic!("{name} has no annotations"));
-            let title = annotations
-                .title
-                .as_deref()
-                .unwrap_or_else(|| panic!("{name} has no title"));
-            assert!(!title.trim().is_empty(), "{name} has an empty title");
-            assert!(titles.insert(title), "{name} repeats the title {title:?}");
+            // A tool without annotations fails the title check below.
+            let annotations = tool.annotations.clone().unwrap_or_default();
+            let title = annotations.title.as_deref().unwrap_or_default();
+            assert!(!title.trim().is_empty(), "{name} has no title");
+            assert!(
+                titles.insert(title.to_owned()),
+                "{name} repeats the title {title:?}"
+            );
             let hint = |value: Option<bool>, field: &str| {
                 value.unwrap_or_else(|| panic!("{name} does not set {field}"))
             };
