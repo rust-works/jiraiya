@@ -292,12 +292,8 @@ fn bodies_enabled_with(env: &impl EnvSource) -> bool {
     truthy_var(env, "JIRAIYA_LOG_BODIES")
 }
 
-/// Whether (redacted) headers may be recorded (`JIRAIYA_LOG_HEADERS=1`).
-pub fn headers_enabled() -> bool {
-    headers_enabled_with(&SystemEnv)
-}
-
-/// [`headers_enabled`], reading through an injected [`EnvSource`] (STYLE-0028).
+/// Whether (redacted) headers may be recorded (`JIRAIYA_LOG_HEADERS=1`), read
+/// through an injected [`EnvSource`] (STYLE-0028).
 fn headers_enabled_with(env: &impl EnvSource) -> bool {
     truthy_var(env, "JIRAIYA_LOG_HEADERS")
 }
