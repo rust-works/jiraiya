@@ -986,21 +986,15 @@ fn redact_body(body: String) -> String {
 fn redact_json(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
-            let mut redacted = false;
-            // A key can name a URL too. It is renamed before the values are
-            // looked at, so the secret-key rule sees the redacted key.
-            let renamed: Vec<(String, String)> = map
-                .keys()
-                .filter_map(|key| {
-                    let new = redact_urls_in_text(key);
-                    (new != *key).then(|| (key.clone(), new))
-                })
-                .collect();
-            for (old, new) in renamed {
-                if let Some(field) = map.remove(&old) {
-                    map.insert(new, field);
-                    redacted = true;
-                }
+            // A key can name a URL too. The keys are redacted before the
+            // values are looked at, so the secret-key rule sees the redacted
+            // key. The map is rebuilt only when a key changes.
+            let mut redacted = map.keys().any(|key| redact_urls_in_text(key) != *key);
+            if redacted {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, field)| (redact_urls_in_text(&key), field))
+                    .collect();
             }
             for (key, field) in map.iter_mut() {
                 if sensitive_body_key(key) {
