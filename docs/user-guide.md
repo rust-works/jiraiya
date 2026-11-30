@@ -357,8 +357,10 @@ jiraiya jira create issue.md --dry-run
 
 Prints the new issue key. Frontmatter is optional. The project and summary are
 required, from flags or frontmatter (the project can also come from the prefix
-of `key:`); the issue type defaults to `Task`. A `summary` reads as it is
-written, unquoted too: `summary: 2024` is `2024`, and `summary: 0x10` is `0x10`.
+of `key:`); the issue type defaults to `Task`. The `summary`, the `labels` and
+the other text fields read as they are written, unquoted too: `summary: 2024` is
+`2024`, `summary: 0x10` is `0x10`, and `labels: [2024, 0x10]` is `2024` and
+`0x10`.
 
 The frontmatter `instance` never chooses the site. A document whose `instance`
 names another site than the one the issue is created on is refused when it

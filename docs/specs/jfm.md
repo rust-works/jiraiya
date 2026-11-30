@@ -81,13 +81,18 @@ Blog post body here.
 | `instance`   | Yes      | Atlassian Cloud instance URL (informational; see note below)              |
 | `key`        | No       | JIRA issue key (e.g., `PROJ-123`). Absent when creating a new issue.      |
 | `project`    | No       | Project key (e.g., `PROJ`). Used for issue creation when `key` is absent. |
-| `summary`    | Yes      | Issue title/summary, read as written (`summary: 2024` is `2024`)          |
+| `summary`    | Yes      | Issue title/summary                                                       |
 | `status`     | No       | Issue status (read-only; change it with a transition)                     |
 | `issue_type` | No       | Issue type (Bug, Story, Task, etc.)                                       |
 | `parent`     | No       | Key of the parent issue: a story's epic, or a sub-task's parent           |
 | `assignee`   | No       | Assigned user display name                                                |
 | `priority`   | No       | Issue priority level                                                      |
 | `labels`     | No       | List of issue labels                                                      |
+
+Every field above but `type` and `instance`, and each label, reads as it is
+written, unquoted too, even where YAML would read a number or a boolean:
+`summary: 2024` is `2024`, `labels: [2024, 0x10]` is `2024` and `0x10`, and
+`priority: 1.10` is `1.10`.
 
 ### Confluence Frontmatter Fields
 
