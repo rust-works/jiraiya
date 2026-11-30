@@ -56,9 +56,10 @@ pub struct MoveCommand {
     /// case) or ID on its create screen: `--field "Fix versions=10009"`. Can
     /// be used multiple times. Issues that have a value keep it. VALUE is
     /// text: JFM for a rich-text field; for a list field, comma-separated
-    /// values or `[a, b]`; otherwise sent as written (Jira takes IDs for
-    /// versions and components). With it Jira stops inferring required
-    /// field values, so give one for each field the destination requires.
+    /// values or `[a, b]`; otherwise sent as written, without resolving
+    /// names (Jira takes IDs for versions and components). With it Jira
+    /// stops inferring required field values, so give one for each required
+    /// field some issue leaves empty.
     #[arg(long = "field", value_name = "NAME=VALUE")]
     pub fields: Vec<String>,
 

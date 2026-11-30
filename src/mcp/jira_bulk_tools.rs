@@ -31,7 +31,7 @@ use crate::atlassian::jira_bulk::{
     transition_request_body, wait_for_bulk_task, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
-use crate::atlassian::jira_bulk_move::resolve_move_mappings;
+use crate::atlassian::jira_bulk_move::{resolve_move_mappings, status_pair};
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task: `None` returns at once.
@@ -143,14 +143,17 @@ pub struct MoveParams {
     /// Status mappings: a status the issues are in to one of the destination
     /// workflow's, each a name (any case) or ID, e.g. `{"In Review": "In
     /// Progress"}`. With any mapping Jira stops sending statuses the
-    /// destination lacks to its initial status, so map each such status.
+    /// destination lacks to its initial status, so map each such status (the
+    /// check covers the named issues, not subtasks that move with them).
     #[serde(default)]
     pub status_map: BTreeMap<String, String>,
-    /// Values for fields the destination requires, by name (any case) or ID
-    /// on its create screen, each as text: JFM for a rich-text field,
-    /// comma-separated values for a list field, otherwise as written (IDs for
-    /// versions and components). Issues that have a value keep it. With any
-    /// field Jira stops inferring required values, so give one for each.
+    /// Values for fields the destination requires, keyed by field name (any
+    /// case) or ID on its create screen. Each value is text: JFM for a
+    /// rich-text field, comma-separated values for a list field, otherwise
+    /// sent as written, without resolving names (Jira takes IDs for versions
+    /// and components). Issues that have a value keep it. With any field Jira
+    /// stops inferring required values, so give one for each required field
+    /// some issue leaves empty.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     /// Whether Jira emails a bulk change notification. Defaults to `true`.
@@ -231,10 +234,13 @@ pub struct BulkEditParams {
     /// Fields to set, by name (any case) or ID, each to a text value read by
     /// the field's type, e.g. `{"Labels": "a, b", "Priority": "High", "Due
     /// date": "2026-12-31"}`. List fields take comma-separated values or
-    /// `[a, b]` and replace what the issues have; options, priorities, issue
-    /// types, components and versions are named or given by ID; rich-text
-    /// fields take JFM. An empty value clears a list, number, date or user
-    /// field. Use these (with `add_fields` and `remove_fields`) or `edits`.
+    /// `[a, b]` and replace what the issues have; priorities, issue types and
+    /// select options are named or given by ID, components and versions by ID
+    /// (or by name when `jira_bulk_fields` lists them as `options`);
+    /// rich-text fields take JFM. An empty value (or `[]`) clears a labels,
+    /// components, versions, multi-select, number, date or user field (not
+    /// the reporter). Use these (with `add_fields` and `remove_fields`) or
+    /// `edits`.
     #[serde(default)]
     pub set_fields: BTreeMap<String, String>,
     /// Values to add to labels, components or versions fields, by field name
@@ -285,11 +291,11 @@ pub(crate) async fn move_yaml(
     wait: Wait,
 ) -> Result<String> {
     require_confirm("move issues", params.confirm, params.dry_run)?;
-    let status_map: Vec<(String, String)> = params
+    let status_map = params
         .status_map
         .iter()
-        .map(|(from, to)| (from.trim().to_string(), to.trim().to_string()))
-        .collect();
+        .map(|(from, to)| status_pair(from, to))
+        .collect::<Result<Vec<_>>>()?;
     let fields: Vec<(String, serde_norway::Value)> = params
         .fields
         .iter()
@@ -530,11 +536,12 @@ impl JiraiyaServer {
                        `add_fields` and `remove_fields`: maps of field name (any case) or ID to \
                        a text value read by the field's type, e.g. {\"set_fields\": \
                        {\"Priority\": \"High\", \"Labels\": \"a, b\"}, \"add_fields\": \
-                       {\"Components\": \"Backend\"}}. List fields take comma-separated values \
+                       {\"Labels\": \"triaged\"}}. List fields take comma-separated values \
                        and `set_fields` replaces them (an empty value clears a list, number, date \
                        or user field); add and remove work on labels, components and versions; \
-                       options, priorities and issue types are named or given by ID; rich text \
-                       is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
+                       priorities, issue types and select options are named or given by ID, \
+                       components and versions by ID unless `jira_bulk_fields` lists them as \
+                       `options`; rich text is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
                        optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
                        the fields. Requires `confirm: true`; `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
@@ -707,6 +714,14 @@ mod tests {
         assert!(yaml.contains("type: adf"), "{yaml}");
         assert!(yaml.contains("type: heading"), "{yaml}");
 
+        params.status_map = BTreeMap::from([("Review".to_string(), " ".to_string())]);
+        let err = move_yaml(&client, &params, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("needs a status on both sides"),
+            "{err}"
+        );
+
+        params.status_map = BTreeMap::new();
         params.fields = BTreeMap::from([("Description".to_string(), String::new())]);
         let err = move_yaml(&client, &params, None).await.unwrap_err();
         assert!(

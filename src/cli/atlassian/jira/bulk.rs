@@ -415,10 +415,12 @@ pub struct EditCommand {
     /// Can be used multiple times. VALUE is text, read by the field's type:
     /// list fields (labels, components, versions, multi-selects, users) take
     /// comma-separated values (`Labels=a,b`) or a list (`Labels=[a, b]`) and
-    /// replace what the issues have; options, priorities, issue types,
-    /// components and versions are named or given by ID; rich-text fields
-    /// take JFM markdown. An empty VALUE clears a list, number, date or user
-    /// field.
+    /// replace what the issues have; priorities, issue types and select
+    /// options are named or given by ID, components and versions by ID (or
+    /// by name when `jira bulk fields -o yaml` lists them); rich-text fields
+    /// take JFM markdown. An empty VALUE (or `[]`) clears a labels,
+    /// components, versions, multi-select, number, date or user field (not
+    /// the reporter).
     #[arg(long = "set-field", value_name = "NAME=VALUE")]
     pub set_fields: Vec<String>,
 
