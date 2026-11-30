@@ -134,7 +134,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 | `jira_user_search`     | Resolve a display name or email to an `accountId`.                                                                                                                                                                                                             |
 | `jira_user_get`        | Resolve `accountId`s to user records.                                                                                                                                                                                                                          |
 
-### Jira: everything else (73 tools)
+### Jira: everything else (76 tools)
 
 | Family      | Tools                                                                                                                                                                                                                                                 |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -578,12 +578,14 @@ needs Jira's global bulk change permission.
   with the fields to change (`actions`) taken from it unless given.
 
 - **`jira_bulk_delete`** deletes the issues permanently; they cannot be
-  restored. Its dry run returns `issue_count` and an `outcome` sentence naming
-  up to ten of the issues the selection matched, beside the request:
+  restored. Sub-tasks of the selected issues go with them, as in Jira's own
+  bulk delete, and are not counted. Its dry run returns `issue_count` and an
+  `outcome` sentence naming up to ten of the issues the selection matched,
+  beside the request:
 
   ```yaml
   dry_run: true
-  outcome: '3 issues would be deleted permanently: PROJ-1, PROJ-2, PROJ-3.'
+  outcome: '3 issues (and any sub-tasks under them) would be deleted permanently: PROJ-1, PROJ-2, PROJ-3.'
   issue_count: 3
   method: POST
   path: /rest/api/3/bulk/issues/delete
@@ -595,10 +597,13 @@ needs Jira's global bulk change permission.
     sendBulkNotification: true
   ```
 
-  A `jql` selection is run again by the confirmed call, so check its
-  `issue_count` when the matches may have changed.
+  A `jql` selection runs again on the confirmed call, so that call also needs
+  `expected_issue_count`, the dry run's `issue_count`, and deletes nothing when
+  the query now matches a different number of issues. With `keys` it is
+  optional and checked when given.
 - **`jira_bulk_watch`** and **`jira_bulk_unwatch`** add or remove the caller's
-  watch on each issue. They send no email and need no `confirm`. Jira's task
+  watch on each issue. They send no email and need no `confirm`; their dry
+  runs return `issue_count` and `outcome` too. Jira's task
   for them lists no `processed_issue_ids`, even when it changed every issue:
   a `COMPLETE` task with no `failed_issues` and no invalid or inaccessible
   issues succeeded.

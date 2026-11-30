@@ -222,15 +222,15 @@ impl JsonlSerialize for BulkTaskProgress {
 /// Writes a task's progress as text.
 ///
 /// Jira lists no processed issue IDs for a finished watch or unwatch, so a
-/// task that completed without failures but lists none is reported as having
-/// no failures rather than as `0 of N processed`.
+/// task that completed without failures but lists none says so, rather than
+/// `0 of N processed`.
 fn write_progress(progress: &BulkTaskProgress, writer: &mut (dyn Write + Send)) -> Result<()> {
     let total = issue_count(usize::try_from(progress.total_issue_count).unwrap_or(usize::MAX));
     let counts = if progress.processed_issue_ids.is_empty()
         && progress.status == "COMPLETE"
         && progress.failure().is_none()
     {
-        format!("{total}, none failed")
+        format!("{total}, none failed, none listed as processed")
     } else {
         format!(
             "{} of {total} processed",
@@ -674,7 +674,10 @@ impl DeleteCommand {
         };
         let submission = Submission {
             operation: BulkOperation::Delete,
-            summary: format!("permanently delete {selected} ({})", describe_keys(&keys)),
+            summary: format!(
+                "permanently delete {selected} ({}) and any sub-tasks under them",
+                describe_keys(&keys)
+            ),
             body: delete_request_body(&keys, !self.write.no_notify),
         };
         submit_with_io(client, &submission, &self.write, wait, reader, writer).await
@@ -1209,7 +1212,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             text(&progress),
-            "Bulk task 88: COMPLETE, 100% (2 issues, none failed).\n"
+            "Bulk task 88: COMPLETE, 100% (2 issues, none failed, none listed as processed).\n"
         );
         progress.status = "RUNNING".to_string();
         progress.progress_percent = 50;
@@ -1918,7 +1921,7 @@ pub(crate) mod tests {
         result.unwrap();
         assert_eq!(
             out,
-            "Permanently delete 2 issues (P-1, Q-1)? [y/N] Cancelled.\n"
+            "Permanently delete 2 issues (P-1, Q-1) and any sub-tasks under them? [y/N] Cancelled.\n"
         );
     }
 
@@ -1955,7 +1958,10 @@ pub(crate) mod tests {
         let (result, out) = run_with_input(&cmd, &client, b"y\n").await;
         result.unwrap();
         assert!(
-            out.starts_with("Permanently delete 2 issues (P-1, Q-1)? [y/N] Submitted bulk delete"),
+            out.starts_with(
+                "Permanently delete 2 issues (P-1, Q-1) and any sub-tasks under them? [y/N] \
+                 Submitted bulk delete"
+            ),
             "{out}"
         );
     }
@@ -1980,7 +1986,8 @@ pub(crate) mod tests {
         result.unwrap();
         assert!(
             out.starts_with(
-                "Would permanently delete the 3 issues the JQL query matches (P-1, P-2, P-3).\n\n\
+                "Would permanently delete the 3 issues the JQL query matches (P-1, P-2, P-3) and any \
+                 sub-tasks under them.\n\n\
                  POST /rest/api/3/bulk/issues/delete\n"
             ),
             "{out}"
@@ -2109,7 +2116,8 @@ pub(crate) mod tests {
                 "status": "COMPLETE",
                 "progressPercent": 100,
                 "totalIssueCount": keys.len(),
-                "processedAccessibleIssues": [10001, 10002],
+                // As Jira sends it for watch and unwatch: no processed IDs.
+                "processedAccessibleIssues": [],
                 "invalidOrInaccessibleIssueCount": 0,
             })))
             .mount(server)
@@ -2150,7 +2158,7 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "Submitted bulk unwatch task 88.\n\
-             Bulk task 88: COMPLETE, 100% (2 of 2 issues processed).\n"
+             Bulk task 88: COMPLETE, 100% (2 issues, none failed, none listed as processed).\n"
         );
     }
 
