@@ -20402,9 +20402,8 @@ mod server_dc_user_tests {
             .get_jira_users(&["fred".to_string(), "ghost".to_string()])
             .await
             .unwrap();
-        let [fred, ghost] = found.users.as_slice() else {
-            panic!("{found:?}")
-        };
+        assert_eq!(found.users.len(), 2, "{found:?}");
+        let (fred, ghost) = (&found.users[0], &found.users[1]);
         assert_eq!(fred.id(), "fred");
         assert_eq!(fred.key.as_deref(), Some("JIRAUSER-fred"));
         assert_eq!(fred.active, Some(true));
