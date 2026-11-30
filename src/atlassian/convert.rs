@@ -3204,15 +3204,14 @@ fn try_dispatch_inline_directive(
                     marks.push(AdfMark::subsup("sup"));
                 }
             }
-            if marks.is_empty() {
-                AdfNode::text(content)
-            } else if content.is_empty() {
-                return None; // nothing to mark: leave it as written
-            } else {
-                // Parse inner content to handle nested syntax (e.g., links).
-                let inner = parse_inline_impl(content, false, depth + 1);
-                return Some((with_outer_marks(inner, &marks), d.end_pos));
+            // With no mark it reads, or nothing to mark, it is left as written,
+            // as a bracketed span is.
+            if marks.is_empty() || content.is_empty() {
+                return None;
             }
+            // Parse inner content to handle nested syntax (e.g., links).
+            let inner = parse_inline_impl(content, false, depth + 1);
+            return Some((with_outer_marks(inner, &marks), d.end_pos));
         }
         "placeholder" => {
             let mut node = AdfNode::placeholder(&plain());
@@ -6664,6 +6663,40 @@ mod tests {
     fn empty_colour_span_is_left_as_text() {
         let doc = markdown_to_adf(":span[]{color=#ff0000}").unwrap();
         assert_eq!(adf_to_plain_text(&doc), ":span[]{color=#ff0000}");
+    }
+
+    /// A `:span` with no mark it reads is left as written, as a bracketed span
+    /// is, and its markup is still read (rust-works/jiraiya#192). It was its
+    /// content as raw text, markup and escapes included.
+    #[test]
+    fn span_without_a_mark_it_reads_is_left_as_written() {
+        // The text of the paragraph, and the text that carries `mark`.
+        let marked = |md: &str, mark: &str| {
+            let (doc, _) = jfm_round_trip(md);
+            let runs = doc.content[0].content.iter().flatten();
+            let marked: String = runs
+                .filter(|n| n.marks.iter().flatten().any(|m| m.mark_type == mark))
+                .filter_map(|n| n.text.as_deref())
+                .collect();
+            (adf_to_plain_text(&doc), marked)
+        };
+        for md in [":span[x]{}", ":span[x]", ":span[x]{foo=1}"] {
+            assert_eq!(marked(md, "strong"), (md.to_string(), String::new()));
+        }
+        assert_eq!(
+            marked(r":span[a\]b]{}", "strong"),
+            (":span[a]b]{}".to_string(), String::new())
+        );
+        assert_eq!(
+            marked(":span[**b**]{}", "strong"),
+            (":span[b]{}".to_string(), "b".to_string())
+        );
+        // What follows the name is read as any other text: here a bracketed
+        // span with an underline.
+        assert_eq!(
+            marked(":span[x]{underline}", "underline"),
+            (":spanx".to_string(), "x".to_string())
+        );
     }
 
     // ── issue #8: spans, directive text and destinations ────────────
