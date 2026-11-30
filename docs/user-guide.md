@@ -955,10 +955,13 @@ Resolving an `assignee:` does the same.
 
 A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
-who can be assigned issues in the project on `jira create`. When no single one
-matches, the error says so and names the `user assignable` command that lists
-them. An app account is not found by name this way; give its account ID to
-`--assignee`.
+who can be assigned issues in the project on `jira create`. Since that list
+leaves out app accounts, a name that matches no one in it is looked up as
+`user search` does, and a single active account found there is used if Jira,
+asked by its account ID, confirms it can be assigned. So an app account Jira
+accepts as the assignee is found by name, and one it would refuse is not. When
+no single one matches, the error says so and names the `user assignable`
+command that lists them.
 
 ### History and development information
 
