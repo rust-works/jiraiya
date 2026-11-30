@@ -308,7 +308,8 @@ fn is_bare_confluence_not_found(body: &str) -> bool {
 /// Whether a failed request's `status` and `body` say that the item it named
 /// does not exist: a 404 that is neither an answer for an address with no
 /// Atlassian API nor Confluence's bare "Not Found", which credentials it does
-/// not accept get too.
+/// not accept get too. The MCP resource reads use it.
+#[cfg(any(feature = "mcp", test))]
 pub(crate) fn is_missing_item(status: u16, body: &str) -> bool {
     status == 404 && !is_no_api_page(body) && !is_bare_confluence_not_found(body)
 }
