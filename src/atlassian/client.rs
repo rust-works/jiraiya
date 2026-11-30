@@ -464,6 +464,9 @@ async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form>
             .ok_or_else(|| {
                 anyhow::anyhow!("File path has no filename component: {}", file.display())
             })?;
+        if metadata.is_dir() {
+            anyhow::bail!("Cannot upload {}: it is a directory", file.display());
+        }
 
         let mime = mime_guess::from_path(file).first_or_octet_stream();
         let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
@@ -8558,6 +8561,24 @@ mod tests {
         assert_eq!(created[0].id, "10001");
         assert_eq!(created[0].filename, "log.txt");
         assert_eq!(created[1].mime_type, "image/png");
+    }
+
+    #[tokio::test]
+    async fn upload_attachments_refuses_a_directory_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let error = client
+            .upload_attachments("PROJ-1", &[dir.path().to_path_buf()])
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot upload {}: it is a directory", dir.path().display())
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

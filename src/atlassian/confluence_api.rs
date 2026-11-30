@@ -4238,6 +4238,9 @@ async fn attachment_form(
     let metadata = tokio::fs::metadata(file_path)
         .await
         .with_context(|| format!("Failed to read file metadata for {}", file_path.display()))?;
+    if metadata.is_dir() {
+        anyhow::bail!("Cannot upload {}: it is a directory", file_path.display());
+    }
     let file = tokio::fs::File::open(file_path)
         .await
         .with_context(|| format!("Failed to open {}", file_path.display()))?;
@@ -11849,6 +11852,24 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("att-9"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_refuses_a_directory_without_a_request() {
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let error = ConfluenceApi::new(client)
+            .upload_attachment("12345", dir.path(), Some("x.txt"), None, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot upload {}: it is a directory", dir.path().display())
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
