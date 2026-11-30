@@ -57,7 +57,7 @@ impl JiraiyaServer {
             + Self::config_tool_router()
             + Self::log_tool_router();
         // Every Jira and Confluence tool takes `profile` and `instance`
-        // (#176), and every tool refuses arguments it does not take (#153);
+        // (rust-works/jiraiya#176), and every tool refuses arguments it does not take (#153);
         // say both in the advertised schema, which `call_tool` then checks
         // against. The parameters go in first, so the closed schema has them.
         for route in tool_router.map.values_mut() {
@@ -102,7 +102,7 @@ impl ServerHandler for JiraiyaServer {
     /// model can read the error and correct itself. Only a call to a tool
     /// that does not exist, or a cancelled one, is a JSON-RPC error.
     ///
-    /// A Jira or Confluence tool's `profile` and `instance` arguments (#176)
+    /// A Jira or Confluence tool's `profile` and `instance` arguments (rust-works/jiraiya#176)
     /// are taken out of the call and checked first; the tool then runs with
     /// the selection they make, and its result names it in a last content
     /// block (see [`call_target`]).
@@ -292,7 +292,7 @@ fn with_warnings(
     }
 }
 
-/// Names the profile and site a call selected (#176) in its result: a last
+/// Names the profile and site a call selected (rust-works/jiraiya#176) in its result: a last
 /// content block holding a YAML `target:` mapping, after the tool's own
 /// content (or error message, for a tool error result), which is left as it
 /// is. A call answered with a protocol error carries it at the end of its

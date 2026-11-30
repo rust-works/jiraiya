@@ -16,13 +16,13 @@
 //! project, so `jira_board_list` sends it to Jira and does not use the cache.
 //!
 //! Every entry is tagged with the instance it came from and, for an MCP tool
-//! call that selected a `profile` (issue #176), that profile: responses are
+//! call that selected a `profile` (issue rust-works/jiraiya#176), that profile: responses are
 //! filtered by the permissions of whoever asks, so one profile's entry never
 //! answers another's call.
 //!
 //! Per-issue editmeta entries are cached with a shorter TTL than the
 //! catalogue slots because edit screens can change with workflow/project
-//! configuration; the cache is keyed by `(instance_url, issue_key)` and
+//! configuration; the cache is keyed by issue key and scope and
 //! holds the write lock during fetch for single-flight semantics.
 //!
 //! [`get_fields`]: AtlassianClient::get_fields
@@ -55,10 +55,13 @@ pub const EDITMETA_TTL: Duration = Duration::from_secs(60);
 /// One cached catalogue result, tagged with the [`cache_scope`] it came
 /// from.
 struct CacheEntry<T> {
-    instance_url: String,
+    scope: String,
     fetched_at: Instant,
     value: Arc<T>,
 }
+
+/// One catalogue's entries, one per [`cache_scope`].
+type Slot<T> = RwLock<HashMap<String, CacheEntry<T>>>;
 
 /// Shared cache for the four near-static JIRA catalogues plus per-issue
 /// editmeta.
@@ -66,10 +69,10 @@ struct CacheEntry<T> {
 /// Cloning is cheap (wrap in `Arc<CatalogueCache>` at the owner). Each catalogue
 /// has its own `RwLock`, so contention on one does not block the others.
 pub struct CatalogueCache {
-    link_types: RwLock<Option<CacheEntry<Vec<JiraLinkType>>>>,
-    fields: RwLock<Option<CacheEntry<Vec<JiraField>>>>,
-    projects: RwLock<Option<CacheEntry<JiraProjectList>>>,
-    boards: RwLock<Option<CacheEntry<AgileBoardList>>>,
+    link_types: Slot<Vec<JiraLinkType>>,
+    fields: Slot<Vec<JiraField>>,
+    projects: Slot<JiraProjectList>,
+    boards: Slot<AgileBoardList>,
     editmeta: RwLock<HashMap<String, CacheEntry<EditMeta>>>,
     ttl: Duration,
     editmeta_ttl: Duration,
@@ -89,10 +92,10 @@ impl CatalogueCache {
     #[must_use]
     pub fn with_ttls(ttl: Duration, editmeta_ttl: Duration) -> Self {
         Self {
-            link_types: RwLock::new(None),
-            fields: RwLock::new(None),
-            projects: RwLock::new(None),
-            boards: RwLock::new(None),
+            link_types: RwLock::default(),
+            fields: RwLock::default(),
+            projects: RwLock::default(),
+            boards: RwLock::default(),
             editmeta: RwLock::new(HashMap::new()),
             ttl,
             editmeta_ttl,
@@ -140,7 +143,7 @@ impl CatalogueCache {
 
     /// Returns the cached editmeta for an issue, fetching it on miss/expiry.
     ///
-    /// Keyed by `(instance_url, issue_key)`. The write lock on the whole map
+    /// Keyed by issue key and [`cache_scope`]. The write lock on the whole map
     /// is held during fetch — misses are infrequent and the lock contention
     /// is bounded to a single in-flight fetch per cache.
     pub async fn editmeta(&self, client: &AtlassianClient, key: &str) -> Result<Arc<EditMeta>> {
@@ -150,9 +153,7 @@ impl CatalogueCache {
         {
             let guard = self.editmeta.read().await;
             if let Some(entry) = guard.get(key) {
-                if entry.instance_url == instance_url
-                    && entry.fetched_at.elapsed() < self.editmeta_ttl
-                {
+                if entry.scope == instance_url && entry.fetched_at.elapsed() < self.editmeta_ttl {
                     return Ok(Arc::clone(&entry.value));
                 }
             }
@@ -160,8 +161,7 @@ impl CatalogueCache {
 
         let mut guard = self.editmeta.write().await;
         if let Some(entry) = guard.get(key) {
-            if entry.instance_url == instance_url && entry.fetched_at.elapsed() < self.editmeta_ttl
-            {
+            if entry.scope == instance_url && entry.fetched_at.elapsed() < self.editmeta_ttl {
                 return Ok(Arc::clone(&entry.value));
             }
         }
@@ -170,7 +170,7 @@ impl CatalogueCache {
         guard.insert(
             key.to_string(),
             CacheEntry {
-                instance_url: instance_url.to_string(),
+                scope: instance_url.to_string(),
                 fetched_at: Instant::now(),
                 value: Arc::clone(&value),
             },
@@ -180,7 +180,7 @@ impl CatalogueCache {
 }
 
 /// What a cached response is valid for: the instance `client` talks to,
-/// and the profile an MCP tool call selected for it (issue #176). Catalogues
+/// and the profile an MCP tool call selected for it (issue rust-works/jiraiya#176). Catalogues
 /// and editmeta are filtered by the permissions of whoever asks, so one
 /// profile's entries must not answer another's call, even on the same site.
 /// A call that selects no profile uses the server's own credentials, the
@@ -206,8 +206,8 @@ impl Default for CatalogueCache {
 /// each issuing their own request. Errors do not poison the cache: the slot
 /// is left untouched and the error propagates.
 async fn get_or_fetch<T, F, Fut>(
-    slot: &RwLock<Option<CacheEntry<T>>>,
-    instance_url: &str,
+    slot: &Slot<T>,
+    scope: &str,
     ttl: Duration,
     fetch: F,
 ) -> Result<Arc<T>>
@@ -216,41 +216,36 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T>> + Send,
 {
-    if let Some(value) = read_fresh(slot, instance_url, ttl).await {
+    if let Some(value) = read_fresh(slot, scope, ttl).await {
         return Ok(value);
     }
 
     let mut guard = slot.write().await;
-    if let Some(entry) = guard.as_ref() {
-        if entry.instance_url == instance_url && entry.fetched_at.elapsed() < ttl {
+    if let Some(entry) = guard.get(scope) {
+        if entry.fetched_at.elapsed() < ttl {
             return Ok(Arc::clone(&entry.value));
         }
     }
 
     let value = Arc::new(fetch().await?);
-    *guard = Some(CacheEntry {
-        instance_url: instance_url.to_string(),
-        fetched_at: Instant::now(),
-        value: Arc::clone(&value),
-    });
+    guard.insert(
+        scope.to_string(),
+        CacheEntry {
+            scope: scope.to_string(),
+            fetched_at: Instant::now(),
+            value: Arc::clone(&value),
+        },
+    );
     Ok(value)
 }
 
-async fn read_fresh<T>(
-    slot: &RwLock<Option<CacheEntry<T>>>,
-    instance_url: &str,
-    ttl: Duration,
-) -> Option<Arc<T>>
+async fn read_fresh<T>(slot: &Slot<T>, scope: &str, ttl: Duration) -> Option<Arc<T>>
 where
     T: Send + Sync,
 {
     let guard = slot.read().await;
-    let entry = guard.as_ref()?;
-    if entry.instance_url == instance_url && entry.fetched_at.elapsed() < ttl {
-        Some(Arc::clone(&entry.value))
-    } else {
-        None
-    }
+    let entry = guard.get(scope)?;
+    (entry.fetched_at.elapsed() < ttl).then(|| Arc::clone(&entry.value))
 }
 
 #[cfg(test)]
@@ -404,12 +399,12 @@ mod tests {
 
         let _ = cache.link_types(&client_a).await.unwrap();
         let _ = cache.link_types(&client_b).await.unwrap();
-        // Re-call against A: cache now holds B's entry, so a refetch from A is
-        // expected. Server A's `.expect(1)` will fail if we re-hit it here,
-        // which is the correct semantics — cache holds at most one entry.
+        // Each instance has its own entry, so re-calling A is a hit; server
+        // A's `.expect(1)` fails if it is refetched.
+        let _ = cache.link_types(&client_a).await.unwrap();
     }
 
-    /// Issue #176: two profiles on one site may see different catalogues,
+    /// Issue rust-works/jiraiya#176: two profiles on one site may see different catalogues,
     /// so neither answers from the other's entry, and a call that selects no
     /// profile does not reuse either.
     #[tokio::test]
@@ -419,7 +414,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/api/3/project/search"))
             .respond_with(ResponseTemplate::new(200).set_body_json(projects_body()))
-            .expect(4)
+            .expect(3)
             .mount(&server)
             .await;
         let cache = CatalogueCache::new(Duration::from_secs(60));
@@ -436,7 +431,8 @@ mod tests {
         with_call_target(as_profile("a"), cache.projects(&client))
             .await
             .unwrap();
-        // "b", the server's own credentials and "a" again each refetch.
+        // "b" and the server's own credentials each fetch their own; "a"
+        // is still cached afterwards.
         with_call_target(as_profile("b"), cache.projects(&client))
             .await
             .unwrap();
@@ -463,12 +459,12 @@ mod tests {
         //     both park inside `read_fresh` waiting for the read lock.
         //  3. Drop the external write lock. Both tasks wake, acquire read
         //     locks concurrently (multiple readers permitted), observe
-        //     `Some(stale)` and short-circuit to `None`, drop their read
+        //     the stale entry and short-circuit to `None`, drop their read
         //     locks, and queue for the write lock.
         //  4. The first to acquire the write lock fetches (with a
         //     server-side delay so contention is unambiguous), populates
         //     the slot fresh, and releases.
-        //  5. The second wakes, finds `Some(fresh)`, and returns via the
+        //  5. The second wakes, finds the fresh entry, and returns via the
         //     double-check — covering line 139.
         //
         // A naive "spawn against a cold slot" race does not exercise the
@@ -495,13 +491,16 @@ mod tests {
         let url = server.uri();
 
         let mut gate = cache.link_types.write().await;
-        *gate = Some(CacheEntry {
-            instance_url: url.clone(),
-            fetched_at: Instant::now()
-                .checked_sub(Duration::from_hours(24))
-                .unwrap(),
-            value: Arc::new(Vec::new()),
-        });
+        gate.insert(
+            url.clone(),
+            CacheEntry {
+                scope: url.clone(),
+                fetched_at: Instant::now()
+                    .checked_sub(Duration::from_hours(24))
+                    .unwrap(),
+                value: Arc::new(Vec::new()),
+            },
+        );
 
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -688,7 +687,7 @@ mod tests {
             guard.insert(
                 "PROJ-1".to_string(),
                 CacheEntry {
-                    instance_url: url.clone(),
+                    scope: url.clone(),
                     fetched_at: Instant::now()
                         .checked_sub(Duration::from_hours(24))
                         .unwrap(),

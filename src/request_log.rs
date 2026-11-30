@@ -778,7 +778,7 @@ pub struct InvocationOutcome {
     /// Wall time of the whole invocation.
     pub duration: Duration,
     /// Non-secret correlation tags, such as the profile and instance an MCP
-    /// tool call selected (issue #176). Values that are URLs are redacted
+    /// tool call selected (issue rust-works/jiraiya#176). Values that are URLs are redacted
     /// like every other URL in the log.
     pub context: BTreeMap<String, String>,
 }
@@ -2608,7 +2608,7 @@ mod tests {
         assert_eq!(records.len(), 2, "{records:?}");
         assert_eq!(records[0].kind, RecordKind::Invocation);
         assert_eq!(records[0].mcp_tool.as_deref(), Some("sink-test"));
-        // Issue #176: the tags an MCP call adds, with URLs redacted.
+        // Issue rust-works/jiraiya#176: the tags an MCP call adds, with URLs redacted.
         assert_eq!(records[0].context["profile"], "work");
         assert_eq!(
             records[0].context["instance"],

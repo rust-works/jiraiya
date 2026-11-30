@@ -11,7 +11,7 @@ use super::error::tool_error;
 use super::server::JiraiyaServer;
 
 /// Parameters for `atlassian_auth_status`: none of its own; the server adds
-/// `profile` and `instance` (issue #176, see [`super::call_target`]).
+/// `profile` and `instance` (issue rust-works/jiraiya#176, see [`super::call_target`]).
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct AtlassianAuthStatusParams {}
 
