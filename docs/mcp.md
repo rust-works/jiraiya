@@ -240,10 +240,13 @@ request, made only after Confluence answers the tool's request with a 404 or a
 400. When Confluence's answer to it does not say, the error offers the advice
 as a possibility.
 
-`confluence_read`, `confluence_read_to_file` and `confluence_write`, given a
+`confluence_read`, `confluence_read_to_file`, `confluence_write`,
+`confluence_delete`, `confluence_publish` and `confluence_restore`, given a
 blog post's `id`, fail with an error naming `confluence_blog_read`,
-`confluence_blog_read_to_file` or `confluence_blog_write`, and the blog post
-tools given a page's `id` name the page tools. `confluence_compare`'s errors
+`confluence_blog_read_to_file`, `confluence_blog_write`,
+`confluence_blog_delete`, `confluence_blog_publish` or
+`confluence_blog_restore`, and the blog post tools given a page's `id` name the
+page tools. A `dry_run` gives the same error. `confluence_compare`'s errors
 name its `from` and `to` parameters, as in
 `` Failed to resolve `from` "previous" `` for a page with one version.
 
