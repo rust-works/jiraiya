@@ -1,4 +1,5 @@
-//! MCP tool handlers for the share permissions of saved JIRA filters.
+//! MCP tool handlers for the share and edit permissions of saved JIRA
+//! filters.
 //!
 //! As in [`super::jira_filter_tools`], each tool is a thin handler that
 //! builds a client with `create_client` and delegates to a `*_yaml` helper,
@@ -20,10 +21,44 @@ use crate::atlassian::jira_filter_share::{FilterSharePermission, FilterShareSpec
 use crate::cli::atlassian::helpers::create_client;
 
 /// Parameters for the `jira_filter_share_list` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct FilterShareListParams {
     /// Filter ID (from `jira_filter_list`).
     pub filter_id: String,
+    /// `true` lists who besides the owner can edit the filter instead of who
+    /// it is shared with.
+    #[serde(default)]
+    pub edit: bool,
+}
+
+/// One share target, in the `share` and `editors` lists of
+/// `jira_filter_create` and `jira_filter_update`. Name exactly one of
+/// `project`, `group`, `group_id`, `account_id`, `authenticated` or `global`.
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+pub struct FilterShareTarget {
+    /// This project (key or ID), or one role in it when `role` is set.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// This role (name or ID) of `project` instead of the whole project.
+    /// Needs `project`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// This group, by name.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// This group, by ID.
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// This user (account ID, from `jira_user_search`).
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// `true` for every logged-in user (shares only).
+    #[serde(default)]
+    pub authenticated: bool,
+    /// `true` for everyone, including anonymous users (shares only; most
+    /// sites refuse it).
+    #[serde(default)]
+    pub global: bool,
 }
 
 /// Parameters for the `jira_filter_share_add` tool. Name exactly one of
@@ -56,16 +91,40 @@ pub struct FilterShareAddParams {
     /// refuse it).
     #[serde(default)]
     pub global: bool,
+    /// `true` lets the target edit the filter (and so see it) instead of only
+    /// see it. Not with `authenticated` or `global`.
+    #[serde(default)]
+    pub edit: bool,
+}
+
+impl FilterShareAddParams {
+    /// The target the parameters name.
+    fn target(&self) -> FilterShareTarget {
+        FilterShareTarget {
+            project: self.project.clone(),
+            role: self.role.clone(),
+            group: self.group.clone(),
+            group_id: self.group_id.clone(),
+            account_id: self.account_id.clone(),
+            authenticated: self.authenticated,
+            global: self.global,
+        }
+    }
 }
 
 /// Parameters for the `jira_filter_share_remove` tool.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct FilterShareRemoveParams {
     /// Filter ID (from `jira_filter_list`).
     pub filter_id: String,
-    /// Share permission ID (from `jira_filter_share_list`). Jira renumbers a
-    /// filter's share permissions whenever they change.
+    /// Share permission ID (from `jira_filter_share_list`), or edit
+    /// permission ID with `edit: true` (from `jira_filter_share_list` with
+    /// `edit: true`). Jira renumbers a filter's permissions whenever they
+    /// change.
     pub permission_id: String,
+    /// `true` removes an edit permission instead of a share.
+    #[serde(default)]
+    pub edit: bool,
     /// Must be `true` to authorise the removal; the tool refuses (without
     /// calling the API) when `false`.
     #[serde(default)]
@@ -81,34 +140,34 @@ pub struct FilterShareDefaultParams {
     pub scope: Option<ShareScope>,
 }
 
-/// The one share target `params` names, or an error when it names none, more
+/// The one share target `target` names, or an error when it names none, more
 /// than one, or a `role` without a `project`.
-fn share_spec(params: &FilterShareAddParams) -> Result<FilterShareSpec> {
-    if params.role.is_some() && params.project.is_none() {
+fn share_spec(target: &FilterShareTarget) -> Result<FilterShareSpec> {
+    if target.role.is_some() && target.project.is_none() {
         return Err(anyhow!(
             "`role` needs `project`: name the project the role belongs to."
         ));
     }
     let mut specs = Vec::new();
-    if let Some(project) = &params.project {
+    if let Some(project) = &target.project {
         specs.push(FilterShareSpec::Project {
             project: project.clone(),
-            role: params.role.clone(),
+            role: target.role.clone(),
         });
     }
-    if let Some(group) = &params.group {
+    if let Some(group) = &target.group {
         specs.push(FilterShareSpec::Group(group.clone()));
     }
-    if let Some(group_id) = &params.group_id {
+    if let Some(group_id) = &target.group_id {
         specs.push(FilterShareSpec::GroupId(group_id.clone()));
     }
-    if let Some(account_id) = &params.account_id {
+    if let Some(account_id) = &target.account_id {
         specs.push(FilterShareSpec::User(account_id.clone()));
     }
-    if params.authenticated {
+    if target.authenticated {
         specs.push(FilterShareSpec::Authenticated);
     }
-    if params.global {
+    if target.global {
         specs.push(FilterShareSpec::Global);
     }
     match (specs.pop(), specs.is_empty()) {
@@ -120,11 +179,44 @@ fn share_spec(params: &FilterShareAddParams) -> Result<FilterShareSpec> {
     }
 }
 
+/// The targets of a `share` or `editors` list (named `list` in errors), or
+/// `None` when the list is absent. Editors cannot be every logged-in user or
+/// everyone.
+pub(crate) fn share_specs(
+    list: &str,
+    targets: Option<&[FilterShareTarget]>,
+) -> Result<Option<Vec<FilterShareSpec>>> {
+    let Some(targets) = targets else {
+        return Ok(None);
+    };
+    let mut specs = Vec::with_capacity(targets.len());
+    for (i, target) in targets.iter().enumerate() {
+        let spec = share_spec(target)
+            .and_then(|spec| {
+                if list == "editors" {
+                    spec.ensure_editor()?;
+                }
+                Ok(spec)
+            })
+            .map_err(|err| anyhow!("`{list}[{i}]`: {err}"))?;
+        specs.push(spec);
+    }
+    Ok(Some(specs))
+}
+
 pub(crate) async fn filter_share_list_yaml(
     client: &AtlassianClient,
-    filter_id: &str,
+    params: &FilterShareListParams,
 ) -> Result<String> {
-    let shares = client.get_filter_share_permissions(filter_id).await?;
+    let shares = if params.edit {
+        client
+            .get_filter_edit_permissions(&params.filter_id)
+            .await?
+    } else {
+        client
+            .get_filter_share_permissions(&params.filter_id)
+            .await?
+    };
     serde_norway::to_string(&shares).context("Failed to serialize share permissions as YAML")
 }
 
@@ -132,22 +224,31 @@ pub(crate) async fn filter_share_add_yaml(
     client: &AtlassianClient,
     params: &FilterShareAddParams,
 ) -> Result<String> {
-    let spec = share_spec(params)?;
-    let shares = client
-        .add_filter_share_permission(&params.filter_id, &spec)
-        .await?;
+    let spec = share_spec(&params.target())?;
+    let shares = if params.edit {
+        client
+            .add_filter_edit_permission(&params.filter_id, &spec)
+            .await?
+    } else {
+        client
+            .add_filter_share_permission(&params.filter_id, &spec)
+            .await?
+    };
     serde_norway::to_string(&shares).context("Failed to serialize share permissions as YAML")
 }
 
 /// Refuses an unconfirmed removal. The handler checks this before reading
 /// credentials, so the refusal is what a caller sees either way.
-fn ensure_remove_confirmed(filter_id: &str, permission_id: &str, confirm: bool) -> Result<()> {
-    if confirm {
+fn ensure_remove_confirmed(params: &FilterShareRemoveParams) -> Result<()> {
+    if params.confirm {
         return Ok(());
     }
     Err(anyhow!(
-        "Refusing to remove share permission {permission_id} from filter {filter_id}: pass \
-         `confirm: true` to authorise it."
+        "Refusing to remove {} permission {} from filter {}: pass `confirm: true` to authorise \
+         it.",
+        if params.edit { "edit" } else { "share" },
+        params.permission_id,
+        params.filter_id
     ))
 }
 
@@ -159,19 +260,31 @@ struct ShareRemoved {
     removed: FilterSharePermission,
 }
 
-/// Removes the share permission after checking the filter still has it:
-/// Jira answers a delete of an ID the filter does not have with success.
+/// Removes the share (or edit) permission after checking the filter still
+/// has it: Jira answers a delete of an ID the filter does not have with
+/// success.
 pub(crate) async fn filter_share_remove_yaml(
     client: &AtlassianClient,
     params: &FilterShareRemoveParams,
 ) -> Result<String> {
-    ensure_remove_confirmed(&params.filter_id, &params.permission_id, params.confirm)?;
-    let permission = client
-        .find_filter_share_permission(&params.filter_id, &params.permission_id)
-        .await?;
-    client
-        .delete_filter_share_permission(&params.filter_id, &params.permission_id)
-        .await?;
+    ensure_remove_confirmed(params)?;
+    let permission = if params.edit {
+        let permission = client
+            .find_filter_edit_permission(&params.filter_id, &params.permission_id)
+            .await?;
+        client
+            .remove_filter_edit_permission(&params.filter_id, &permission)
+            .await?;
+        permission
+    } else {
+        let permission = client
+            .find_filter_share_permission(&params.filter_id, &params.permission_id)
+            .await?;
+        client
+            .delete_filter_share_permission(&params.filter_id, &params.permission_id)
+            .await?;
+        permission
+    };
     serde_norway::to_string(&ShareRemoved {
         status: "ok",
         shared_with: permission.describe(),
@@ -196,10 +309,11 @@ pub(crate) async fn filter_share_default_yaml(
 impl JiraiyaServer {
     /// Tool: list a filter's share permissions.
     #[tool(
-        description = "List who a saved JIRA filter (by `filter_id`) is shared with: each share \
-                       permission's `id`, `type` and its project, role, group or user. An empty \
-                       list means only the owner can see it. Jira renumbers the IDs whenever \
-                       the shares change. Returns YAML. Mirrors \
+        description = "List who a saved JIRA filter (by `filter_id`) is shared with, or with \
+                       `edit: true` who besides its owner can edit it: each permission's `id`, \
+                       `type` and its project, role, group or user. An empty list means only the \
+                       owner can see (or edit) it. Jira renumbers the IDs whenever the \
+                       permissions change. Returns YAML. Mirrors \
                        `jiraiya jira filter share list`.",
         annotations(
             title = "List Jira filter shares",
@@ -215,7 +329,7 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
             let (client, _) = create_client()?;
-            filter_share_list_yaml(&client, &params.filter_id).await
+            filter_share_list_yaml(&client, &params).await
         })
         .await
         .map_err(tool_error)?;
@@ -228,9 +342,10 @@ impl JiraiyaServer {
                        `project` (key or ID; add `role`, a name or ID, for one project role), \
                        `group` (name), `group_id`, `account_id` (a user, from \
                        `jira_user_search`), `authenticated: true` (every logged-in user) or \
-                       `global: true` (everyone; most sites refuse it). Only the owner can. \
-                       Returns YAML for all of the filter's share permissions, renumbered. \
-                       Mirrors `jiraiya jira filter share add`.",
+                       `global: true` (everyone; most sites refuse it). `edit: true` lets the \
+                       target edit the filter instead (not `authenticated` or `global`). Only \
+                       the owner can. Returns YAML for all of the filter's share (or edit) \
+                       permissions, renumbered. Mirrors `jiraiya jira filter share add`.",
         annotations(
             title = "Share Jira filter",
             read_only_hint = false,
@@ -255,8 +370,8 @@ impl JiraiyaServer {
     /// Tool: remove one of a filter's share permissions.
     #[tool(
         description = "Remove one share permission (`permission_id`, from \
-                       `jira_filter_share_list`) from a saved JIRA filter (`filter_id`). Only \
-                       the owner can. Pass `confirm: true` to authorise — without it the tool \
+                       `jira_filter_share_list`) from a saved JIRA filter (`filter_id`), or one \
+                       edit permission with `edit: true`. Only the owner can. Pass `confirm: true` to authorise — without it the tool \
                        refuses and makes no API call. Fails, removing nothing, when the filter \
                        has no such permission (IDs change whenever its shares change). Returns \
                        YAML `{status: ok, shared_with, removed}`. Mirrors \
@@ -274,7 +389,7 @@ impl JiraiyaServer {
         Parameters(params): Parameters<FilterShareRemoveParams>,
     ) -> Result<CallToolResult, McpError> {
         let yaml = (async {
-            ensure_remove_confirmed(&params.filter_id, &params.permission_id, params.confirm)?;
+            ensure_remove_confirmed(&params)?;
             let (client, _) = create_client()?;
             filter_share_remove_yaml(&client, &params).await
         })
@@ -332,6 +447,7 @@ mod tests {
             filter_id: "10000".to_string(),
             permission_id: permission_id.to_string(),
             confirm,
+            edit: false,
         }
     }
 
@@ -398,7 +514,7 @@ mod tests {
         ];
         for (json, spec) in cases {
             assert_eq!(
-                share_spec(&add_params(json.clone())).unwrap(),
+                share_spec(&add_params(json.clone()).target()).unwrap(),
                 spec,
                 "{json}"
             );
@@ -412,12 +528,15 @@ mod tests {
             serde_json::json!({"filter_id": "1", "project": "PROJ", "group": "devs"}),
             serde_json::json!({"filter_id": "1", "authenticated": true, "global": true}),
         ] {
-            let err = share_spec(&add_params(json)).unwrap_err();
+            let err = share_spec(&add_params(json).target()).unwrap_err();
             assert!(err.to_string().starts_with("Name exactly one of"), "{err}");
         }
-        let err = share_spec(&add_params(
-            serde_json::json!({"filter_id": "1", "role": "Developers", "group": "devs"}),
-        ))
+        let err = share_spec(
+            &add_params(
+                serde_json::json!({"filter_id": "1", "role": "Developers", "group": "devs"}),
+            )
+            .target(),
+        )
         .unwrap_err();
         assert!(
             err.to_string().starts_with("`role` needs `project`"),
@@ -429,9 +548,15 @@ mod tests {
     async fn filter_share_list_yaml_lists_the_permissions() {
         let server = MockServer::start().await;
         mount_list(&server).await;
-        let yaml = filter_share_list_yaml(&mock_client(&server), "10000")
-            .await
-            .unwrap();
+        let yaml = filter_share_list_yaml(
+            &mock_client(&server),
+            &FilterShareListParams {
+                filter_id: "10000".to_string(),
+                edit: false,
+            },
+        )
+        .await
+        .unwrap();
         assert!(
             yaml.starts_with("filter_id: '10000'\npermissions:\n"),
             "{yaml}"
@@ -482,6 +607,20 @@ mod tests {
             err.to_string(),
             "Refusing to remove share permission 20002 from filter 10000: pass `confirm: true` \
              to authorise it."
+        );
+        let err = filter_share_remove_yaml(
+            &client,
+            &FilterShareRemoveParams {
+                edit: true,
+                ..remove_params("9", false)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Refusing to remove edit permission 9 from filter 10000: pass `confirm: true` to \
+             authorise it."
         );
     }
 
@@ -634,6 +773,7 @@ mod tests {
         let results = [
             s.jira_filter_share_list(Parameters(FilterShareListParams {
                 filter_id: "10000".to_string(),
+                edit: false,
             }))
             .await,
             s.jira_filter_share_add(Parameters(FilterShareAddParams {
@@ -671,6 +811,7 @@ mod tests {
         assert!(s
             .jira_filter_share_list(Parameters(FilterShareListParams {
                 filter_id: "10000".to_string(),
+                edit: false,
             }))
             .await
             .is_err());
@@ -688,5 +829,151 @@ mod tests {
             }))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn share_specs_maps_lists_and_names_the_bad_entry() {
+        assert_eq!(share_specs("share", None).unwrap(), None);
+        let targets = [
+            FilterShareTarget {
+                global: true,
+                ..FilterShareTarget::default()
+            },
+            FilterShareTarget {
+                project: Some("PROJ".to_string()),
+                role: Some("Developers".to_string()),
+                ..FilterShareTarget::default()
+            },
+        ];
+        assert_eq!(
+            share_specs("share", Some(&targets)).unwrap(),
+            Some(vec![
+                FilterShareSpec::Global,
+                FilterShareSpec::Project {
+                    project: "PROJ".to_string(),
+                    role: Some("Developers".to_string()),
+                },
+            ])
+        );
+        let err = share_specs("editors", Some(&targets)).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("`editors[0]`: Edit permissions go to"),
+            "{err}"
+        );
+        let err = share_specs("share", Some(&[FilterShareTarget::default()])).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("`share[0]`: Name exactly one of"),
+            "{err}"
+        );
+        assert_eq!(share_specs("share", Some(&[])).unwrap(), Some(vec![]));
+    }
+
+    /// Mounts `GET /rest/api/3/filter/10000` with `edit` as its edit
+    /// permissions, expected `times` times.
+    async fn mount_filter_edits(server: &MockServer, edit: serde_json::Value, times: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/filter/10000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "name": "Bugs",
+                "editPermissions": edit
+            })))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts a `PUT /rest/api/3/filter/10000` expecting `edit` as its edit
+    /// permissions, expected once.
+    async fn mount_put_edits(server: &MockServer, edit: serde_json::Value) {
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/3/filter/10000"))
+            .and(body_json(serde_json::json!({ "editPermissions": edit })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10000",
+                "name": "Bugs",
+                "editPermissions": [role_share_json(12)]
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn filter_share_list_yaml_lists_edit_permissions() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([role_share_json(9)]), 1).await;
+        let yaml = filter_share_list_yaml(
+            &mock_client(&server),
+            &FilterShareListParams {
+                filter_id: "10000".to_string(),
+                edit: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("id: '9'"), "{yaml}");
+        assert!(yaml.contains("role_name: Developers"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn filter_share_add_yaml_with_edit_writes_back_the_edit_permissions() {
+        let server = MockServer::start().await;
+        mount_filter_edits(&server, serde_json::json!([]), 1).await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "user", "user": {"accountId": "acc-1"}}]),
+        )
+        .await;
+        let yaml = filter_share_add_yaml(
+            &mock_client(&server),
+            &add_params(
+                serde_json::json!({"filter_id": "10000", "account_id": "acc-1", "edit": true}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(yaml.contains("id: '12'"), "{yaml}");
+        let err = filter_share_add_yaml(
+            &mock_client(&server),
+            &add_params(serde_json::json!({"filter_id": "10000", "global": true, "edit": true})),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Edit permissions go to"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_share_remove_yaml_with_edit_writes_back_the_rest() {
+        let server = MockServer::start().await;
+        mount_filter_edits(
+            &server,
+            serde_json::json!([project_share_json(7), role_share_json(9)]),
+            2,
+        )
+        .await;
+        mount_put_edits(
+            &server,
+            serde_json::json!([{"type": "project", "project": {"id": "10001"}}]),
+        )
+        .await;
+        let yaml = filter_share_remove_yaml(
+            &mock_client(&server),
+            &FilterShareRemoveParams {
+                edit: true,
+                ..remove_params("9", true)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            yaml.starts_with("status: ok\nshared_with: project PROJ, role Developers\nremoved:\n"),
+            "{yaml}"
+        );
     }
 }
