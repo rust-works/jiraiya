@@ -2079,9 +2079,8 @@ pub(crate) mod tests {
             .get_filter_share_permissions("300")
             .await
             .unwrap();
-        let [group, user, project] = list.permissions.as_slice() else {
-            panic!("{list:?}")
-        };
+        assert_eq!(list.permissions.len(), 3, "{list:?}");
+        let [group, user, project] = [0, 1, 2].map(|i| &list.permissions[i]);
         assert_eq!((group.view, group.edit), (Some(true), Some(false)));
         assert_eq!(user.user_name.as_deref(), Some("fred"));
         assert_eq!(user.user_key.as_deref(), Some("JIRAUSER10100"));
