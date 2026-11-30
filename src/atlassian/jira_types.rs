@@ -432,6 +432,16 @@ pub struct JiraComment {
     pub visibility: Option<JiraReportedVisibility>,
 }
 
+/// A comment with its author's account ID, which [`JiraComment`] leaves out:
+/// what is needed to recognise a comment the caller wrote.
+#[derive(Debug, Clone)]
+pub struct JiraAuthoredComment {
+    /// The comment.
+    pub comment: JiraComment,
+    /// The author's account ID, when Jira gives one.
+    pub author_account_id: Option<String>,
+}
+
 /// A comment's or worklog's visibility restriction as Jira reports it, in the
 /// `visibility` object of a read or write response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1992,6 +2002,8 @@ pub(crate) struct JiraCommentEntry {
 pub(crate) struct JiraCommentAuthor {
     #[serde(rename = "displayName")]
     pub(crate) display_name: Option<String>,
+    #[serde(rename = "accountId", default)]
+    pub(crate) account_id: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -37,6 +37,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::helpers::{create_client, issue_fields_json};
 use crate::cli::atlassian::jira::comment::{check_comment_edited, comment_added_message};
+use crate::cli::atlassian::jira::transition::TransitionComment;
 
 use super::catalogue_cache::CatalogueCache;
 use super::content_input::{require_content_input, resolve_content_input};
@@ -317,6 +318,10 @@ pub struct JiraTransitionParams {
     /// the transition succeeds.
     #[serde(default)]
     pub comment: Option<String>,
+    /// Restricts the `comment` to a group or project role, on either path.
+    /// Unrestricted when omitted; needs a `comment`.
+    #[serde(default)]
+    pub visibility: Option<JiraVisibilityParam>,
     /// Optional resolution to set on the transition, e.g. `"Fixed"`. Sent as
     /// `{"name": ...}`; the transition screen must accept a resolution.
     #[serde(default)]
@@ -1134,20 +1139,27 @@ impl From<&FieldPlan> for JiraWritePreview {
 
 /// Lists or executes a transition on an issue. When `list` is true (or
 /// `transition` is absent), returns the available transitions as YAML.
+#[allow(clippy::too_many_arguments)]
 async fn run_jira_transition(
     client: &AtlassianClient,
     key: &str,
     transition: Option<&str>,
     comment: Option<&str>,
+    visibility: Option<&JiraVisibilityParam>,
     resolution: Option<&str>,
     custom_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
     list: bool,
 ) -> Result<String> {
     // The list path stays lean; only the execute path needs screen fields.
     if list || transition.is_none() {
+        if visibility.is_some() {
+            anyhow::bail!("`visibility` applies only to a transition's `comment`, not to `list`");
+        }
         let transitions = client.get_transitions(key).await?;
         return yaml_result(&transitions);
     }
+    let visibility = visibility.map(|v| v.to_visibility("comment")).transpose()?;
+    let comment = TransitionComment::new(comment, visibility)?;
 
     let (transitions, metas) = client.get_transitions_with_fields(key).await?;
     let target = transition.unwrap_or_default();
@@ -1165,16 +1177,21 @@ async fn run_jira_transition(
         "the `jira_edit` tool",
     )?;
 
-    // Convert the comment (if any) to ADF once; route it into the transition
-    // body when the screen accepts a comment, else post it separately after.
-    let comment_adf = comment
-        .filter(|s| !s.is_empty())
-        .map(body_to_validated_adf)
-        .transpose()?;
-    let in_body_comment = comment_adf.as_ref().filter(|_| resolved.comment_on_screen);
+    // The comment rides in the transition when the screen accepts one, else
+    // it is posted separately after.
+    let comment = comment.as_ref();
+    let on_screen = resolved.comment_on_screen;
+    let baseline = TransitionComment::baseline(comment, client, key, on_screen).await?;
+    let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
 
     client
-        .do_transition_with_fields(key, &matched.id, &resolved.fields, in_body_comment)
+        .do_transition_with_fields(
+            key,
+            &matched.id,
+            &resolved.fields,
+            in_body,
+            in_body_visibility,
+        )
         .await
         .with_context(|| {
             format!(
@@ -1186,17 +1203,26 @@ async fn run_jira_transition(
             )
         })?;
 
-    if !resolved.comment_on_screen {
-        if let Some(adf) = comment_adf.as_ref() {
-            client.add_comment(key, adf, None).await?;
-        }
-    }
+    let report = TransitionComment::finish(comment, client, key, on_screen, baseline)
+        .await
+        .with_context(|| {
+            format!(
+                "Transitioned {key} to \"{name}\" (id: {id}), but its comment needs attention",
+                name = matched.name,
+                id = matched.id
+            )
+        })?;
 
-    Ok(format!(
+    let mut text = format!(
         "Transitioned {key} to \"{name}\" (id: {id}).\n",
         name = matched.name,
         id = matched.id
-    ))
+    );
+    if let Some(report) = report {
+        text.push_str(&report);
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 /// Lists available transitions for an issue and returns them as YAML.
@@ -1669,7 +1695,9 @@ impl JiraiyaServer {
                        (set fields with `jira_edit` before or after it). Optionally pass \
                        `comment` (JFM markdown): it rides in the transition when the screen accepts \
                        a comment (satisfying a mandatory-comment screen), otherwise it is posted \
-                       separately after the transition succeeds.",
+                       separately after the transition succeeds. `visibility` restricts that \
+                       comment to a group or project role on either path, and the result reports \
+                       the restriction Jira applied.",
         annotations(
             title = "Transition Jira issue",
             read_only_hint = false,
@@ -1689,6 +1717,7 @@ impl JiraiyaServer {
             &params.key,
             params.transition.as_deref(),
             params.comment.as_deref(),
+            params.visibility.as_ref(),
             params.resolution.as_deref(),
             params.custom_fields.as_ref(),
             list,
@@ -5053,7 +5082,7 @@ mod tests {
         .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_transition(&client, "PROJ-1", None, None, None, None, true)
+        let yaml = run_jira_transition(&client, "PROJ-1", None, None, None, None, None, true)
             .await
             .unwrap();
         assert!(yaml.contains("In Progress"));
@@ -5071,7 +5100,7 @@ mod tests {
         .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_transition(&client, "PROJ-1", None, None, None, None, false)
+        let yaml = run_jira_transition(&client, "PROJ-1", None, None, None, None, None, false)
             .await
             .unwrap();
         assert!(yaml.contains("In Progress"));
@@ -5100,9 +5129,18 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let result = run_jira_transition(&client, "PROJ-1", Some("Done"), None, None, None, false)
-            .await
-            .unwrap();
+        let result = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Done"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(result.contains("Transitioned"));
         assert!(result.contains("Done"));
     }
@@ -5131,6 +5169,7 @@ mod tests {
             "PROJ-1",
             Some("Done"),
             Some(BAD_ADF_JFM),
+            None,
             None,
             None,
             false,
@@ -5164,17 +5203,22 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_jira_transition(
+        let text = run_jira_transition(
             &client,
             "PROJ-1",
             Some("Done"),
             Some("nice"),
             None,
             None,
+            None,
             false,
         )
         .await
         .unwrap();
+        assert_eq!(
+            text,
+            "Transitioned PROJ-1 to \"Done\" (id: 21).\nComment c1 added to PROJ-1.\n"
+        );
     }
 
     #[tokio::test]
@@ -5186,7 +5230,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_transition(&client, "PROJ-1", None, None, None, None, true)
+        let err = run_jira_transition(&client, "PROJ-1", None, None, None, None, None, true)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -5207,9 +5251,18 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_transition(&client, "PROJ-1", Some("Done"), None, None, None, false)
-            .await
-            .unwrap_err();
+        let err = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Done"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         let chain = format!("{err:#}");
         assert!(
             chain.contains("400"),
@@ -5252,11 +5305,19 @@ mod tests {
             Some("nice"),
             None,
             None,
+            None,
             false,
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("403"));
+        let chain = format!("{err:#}");
+        assert!(
+            chain.starts_with(
+                "Transitioned PROJ-1 to \"Done\" (id: 21), but its comment needs attention"
+            ),
+            "{chain}"
+        );
+        assert!(chain.contains("403"), "{chain}");
     }
 
     #[tokio::test]
@@ -5269,9 +5330,18 @@ mod tests {
         )
         .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_transition(&client, "PROJ-1", Some("Nope"), None, None, None, false)
-            .await
-            .unwrap_err();
+        let err = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Nope"),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("No transition matching"));
     }
 
@@ -5288,6 +5358,188 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    /// The `visibility` MCP parameter for the Administrators role.
+    fn admins_param() -> JiraVisibilityParam {
+        serde_json::from_value(serde_json::json!({"type": "role", "value": "Administrators"}))
+            .unwrap()
+    }
+
+    fn admins_reported() -> serde_json::Value {
+        serde_json::json!({"type": "role", "value": "Administrators", "identifier": "Administrators"})
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_restricts_the_comment_on_the_screen() {
+        let server = MockServer::start().await;
+        mount_expanded_transitions(
+            &server,
+            serde_json::json!({"comment": {"name": "Comment", "schema": {"type": "comment"}}}),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"displayName": "Me", "accountId": "me"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(query_param("maxResults", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"comments": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+            .and(body_partial_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "update": {"comment": [{"add": {
+                    "body": {"type": "doc"},
+                    "visibility": {"type": "role", "value": "Administrators"}
+                }}]}
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(query_param("maxResults", "20"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "comments": [{
+                    "id": "10",
+                    "author": {"displayName": "Me", "accountId": "me"},
+                    "body": {"type": "doc", "version": 1, "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "done"}]}
+                    ]},
+                    "visibility": admins_reported()
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let text = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            Some("done"),
+            Some(&admins_param()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text,
+            "Transitioned PROJ-1 to \"Resolve\" (id: 21).\n\
+             Comment 10 added to PROJ-1 (restricted to role Administrators).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_transition_restricts_the_separate_comment() {
+        let server = MockServer::start().await;
+        mount_expanded_transitions(&server, serde_json::json!({})).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/transitions"))
+            .and(body_json(serde_json::json!({"transition": {"id": "21"}})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(body_partial_json(serde_json::json!({
+                "body": {"type": "doc"},
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({"id": "c1", "visibility": admins_reported()}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let text = run_jira_transition(
+            &client,
+            "PROJ-1",
+            Some("Resolve"),
+            Some("done"),
+            Some(&admins_param()),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text,
+            "Transitioned PROJ-1 to \"Resolve\" (id: 21).\n\
+             Comment c1 added to PROJ-1 (restricted to role Administrators).\n"
+        );
+    }
+
+    /// A restriction without a comment, on a listing, or that Jira would
+    /// refuse is an error before any request (no mock is mounted).
+    #[tokio::test]
+    async fn run_jira_transition_refuses_a_misplaced_or_invalid_visibility() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        let role_by_id: JiraVisibilityParam =
+            serde_json::from_value(serde_json::json!({"type": "role", "identifier": "10002"}))
+                .unwrap();
+        for (transition, comment, visibility, list, expected) in [
+            (
+                Some("Resolve"),
+                None,
+                admins_param(),
+                false,
+                "give the comment too",
+            ),
+            (
+                Some("Resolve"),
+                Some(""),
+                admins_param(),
+                false,
+                "give the comment too",
+            ),
+            (None, None, admins_param(), true, "not to `list`"),
+            (
+                Some("Resolve"),
+                Some("done"),
+                role_by_id,
+                false,
+                "a project role is given by name",
+            ),
+        ] {
+            let err = run_jira_transition(
+                &client,
+                "PROJ-1",
+                transition,
+                comment,
+                Some(&visibility),
+                None,
+                None,
+                list,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -5326,6 +5578,7 @@ mod tests {
             &client,
             "PROJ-1",
             Some("Resolve"),
+            None,
             None,
             Some("Fixed"),
             Some(&custom_fields),
@@ -5367,6 +5620,7 @@ mod tests {
             Some("done"),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -5391,6 +5645,7 @@ mod tests {
                 &client,
                 "PROJ-1",
                 Some("Resolve"),
+                None,
                 None,
                 resolution,
                 fields,
@@ -5431,6 +5686,7 @@ mod tests {
             &client,
             "PROJ-1",
             Some("Resolve"),
+            None,
             None,
             Some("Fixed"),
             None,

@@ -2,16 +2,22 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use crate::atlassian::adf_validated::body_to_validated_adf;
+use crate::atlassian::adf::AdfDocument;
+use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::convert::adf_to_plain_text;
 use crate::atlassian::custom_fields::parse_set_field;
-use crate::atlassian::jira_types::JiraTransition;
+use crate::atlassian::jira_types::{
+    JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
+};
 use crate::atlassian::transition_fields::resolve_transition_fields;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
+use crate::cli::atlassian::jira::comment::comment_added_message;
+use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs};
 
 /// Lists or executes workflow transitions on a JIRA issue.
 #[derive(Parser)]
@@ -61,6 +67,11 @@ impl ListCommand {
 
 /// Executes a transition on a JIRA issue.
 #[derive(Parser)]
+#[command(
+    mut_arg("visibility_type", |arg| {
+        visibility::type_help("comment")(arg).requires("comment")
+    })
+)]
 pub struct ExecuteCommand {
     /// JIRA issue key (e.g., PROJ-123).
     pub key: String,
@@ -86,6 +97,10 @@ pub struct ExecuteCommand {
     /// mandatory-comment screen); otherwise posted as a separate comment.
     #[arg(long, value_name = "JFM")]
     pub comment: Option<String>,
+
+    /// Restricts the `--comment` to a group or project role.
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 }
 
 impl ExecuteCommand {
@@ -98,15 +113,19 @@ impl ExecuteCommand {
     /// Runs the transition against an explicit client. Split out so tests can
     /// inject a wiremock-backed client without env-configured credentials.
     async fn execute_with_client(self, client: &AtlassianClient) -> Result<()> {
-        run_execute_transition(
+        let visibility = self.visibility.into_visibility("comment")?;
+        let comment = TransitionComment::new(self.comment.as_deref(), visibility)?;
+        let report = run_execute_transition(
             client,
             &self.key,
             &self.transition,
             &self.set_fields,
             self.resolution.as_deref(),
-            self.comment.as_deref(),
+            comment.as_ref(),
         )
-        .await
+        .await?;
+        print!("{report}");
+        Ok(())
     }
 }
 
@@ -125,15 +144,16 @@ async fn run_list_transitions(
 }
 
 /// Resolves and executes a transition on an issue, optionally setting
-/// transition-screen fields, a resolution, and a comment.
+/// transition-screen fields, a resolution, and a comment. Returns the lines
+/// reporting it.
 async fn run_execute_transition(
     client: &AtlassianClient,
     key: &str,
     transition: &str,
     set_fields: &[String],
     resolution: Option<&str>,
-    comment: Option<&str>,
-) -> Result<()> {
+    comment: Option<&TransitionComment>,
+) -> Result<String> {
     let (transitions, metas) = client.get_transitions_with_fields(key).await?;
     let matched = resolve_transition(transition, &transitions)?;
     let matched_id = matched.id.clone();
@@ -152,26 +172,200 @@ async fn run_execute_transition(
         "`jira write --set-field`",
     )?;
 
-    // Convert the comment (if any) to ADF once; route it into the transition
-    // body when the screen accepts a comment, else post it separately after.
-    let comment_adf = comment
-        .filter(|s| !s.is_empty())
-        .map(body_to_validated_adf)
-        .transpose()?;
-    let in_body_comment = comment_adf.as_ref().filter(|_| resolved.comment_on_screen);
+    // The comment rides in the transition when the screen accepts one, else
+    // it is posted separately after.
+    let on_screen = resolved.comment_on_screen;
+    let baseline = TransitionComment::baseline(comment, client, key, on_screen).await?;
+    let (in_body, in_body_visibility) = TransitionComment::in_transition(comment, on_screen);
 
     client
-        .do_transition_with_fields(key, &matched_id, &resolved.fields, in_body_comment)
+        .do_transition_with_fields(
+            key,
+            &matched_id,
+            &resolved.fields,
+            in_body,
+            in_body_visibility,
+        )
         .await?;
 
-    if !resolved.comment_on_screen {
-        if let Some(adf) = comment_adf.as_ref() {
-            client.add_comment(key, adf, None).await?;
+    let report = TransitionComment::finish(comment, client, key, on_screen, baseline)
+        .await
+        .with_context(|| {
+            format!("Transitioned {key} to \"{matched_name}\", but its comment needs attention")
+        })?;
+
+    let mut text = format!("Transitioned {key} to \"{matched_name}\".\n");
+    if let Some(report) = report {
+        text.push_str(&report);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// How many of the issue's newest comments are searched for the one a
+/// transition added.
+const READ_BACK_COMMENTS: u32 = 20;
+
+/// A comment posted with a transition (`transition execute --comment`, MCP
+/// `jira_transition` `comment`), restricted to a group or project role when
+/// asked. It rides in the transition when the screen accepts a comment, so
+/// it lands atomically and satisfies a mandatory-comment screen; otherwise it
+/// is posted as a separate comment after the transition.
+///
+/// Jira answers a transition with no body, so a restricted comment that rode
+/// in it is found afterwards among the issue's newest comments (newer than
+/// the newest before, by the caller, with the same text) to report the
+/// restriction Jira applied.
+#[derive(Debug)]
+pub(crate) struct TransitionComment {
+    adf: ValidatedAdfDocument,
+    visibility: Option<JiraVisibility>,
+}
+
+/// What is read before a restricted comment rides in a transition, to find it
+/// afterwards: the issue's newest comment then, and the caller's account ID.
+#[derive(Debug)]
+pub(crate) struct CommentBaseline {
+    newest_id: Option<String>,
+    account_id: String,
+}
+
+impl TransitionComment {
+    /// The comment to post with a transition (JFM), restricted to
+    /// `visibility`; `None` when there is no comment. A restriction without a
+    /// comment is refused, before any request.
+    pub(crate) fn new(
+        text: Option<&str>,
+        visibility: Option<JiraVisibility>,
+    ) -> Result<Option<Self>> {
+        let adf = text
+            .filter(|s| !s.is_empty())
+            .map(body_to_validated_adf)
+            .transpose()?;
+        match (adf, visibility) {
+            (Some(adf), visibility) => Ok(Some(Self { adf, visibility })),
+            (None, None) => Ok(None),
+            (None, Some(_)) => anyhow::bail!(
+                "a visibility restriction applies to the transition's comment; give the comment \
+                 too (`--comment`, MCP `comment`)"
+            ),
         }
     }
 
-    println!("Transitioned {key} to \"{matched_name}\".");
-    Ok(())
+    /// What rides in the transition request: the comment and its restriction
+    /// when the screen accepts a comment.
+    pub(crate) fn in_transition(
+        comment: Option<&Self>,
+        on_screen: bool,
+    ) -> (Option<&ValidatedAdfDocument>, Option<&JiraVisibility>) {
+        match comment {
+            Some(c) if on_screen => (Some(&c.adf), c.visibility.as_ref()),
+            _ => (None, None),
+        }
+    }
+
+    /// Before the transition: when a restricted comment rides in it, what is
+    /// needed to find that comment afterwards. Other transitions read nothing.
+    pub(crate) async fn baseline(
+        comment: Option<&Self>,
+        client: &AtlassianClient,
+        key: &str,
+        on_screen: bool,
+    ) -> Result<Option<CommentBaseline>> {
+        if !on_screen || comment.is_none_or(|c| c.visibility.is_none()) {
+            return Ok(None);
+        }
+        let account_id = client.get_myself().await?.account_id;
+        let newest_id = client
+            .get_newest_comments(key, 1)
+            .await?
+            .into_iter()
+            .next()
+            .map(|c| c.comment.id);
+        Ok(Some(CommentBaseline {
+            newest_id,
+            account_id,
+        }))
+    }
+
+    /// After the transition: posts the comment when the screen did not take
+    /// it, or finds a restricted one that rode in the transition, and returns
+    /// the line reporting it with the restriction Jira applied. A restriction
+    /// missing from, or different in, Jira's answer is an error naming the
+    /// comment.
+    pub(crate) async fn finish(
+        comment: Option<&Self>,
+        client: &AtlassianClient,
+        key: &str,
+        on_screen: bool,
+        baseline: Option<CommentBaseline>,
+    ) -> Result<Option<String>> {
+        let Some(comment) = comment else {
+            return Ok(None);
+        };
+        let requested = comment.visibility.as_ref();
+        if !on_screen {
+            let created = client.add_comment(key, &comment.adf, requested).await?;
+            return comment_report(key, &created, requested).map(Some);
+        }
+        let (Some(baseline), Some(requested)) = (baseline, requested) else {
+            return Ok(None);
+        };
+        let newest = client.get_newest_comments(key, READ_BACK_COMMENTS).await?;
+        let found = comment.find_added(&newest, &baseline).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the comment the transition added was not among the issue's \
+                     {READ_BACK_COMMENTS} newest comments, so its restriction to {requested} \
+                     could not be confirmed; check it with `jira comment list`"
+            )
+        })?;
+        comment_report(key, found, Some(requested)).map(Some)
+    }
+
+    /// The comment the transition added: newer than the baseline's newest,
+    /// by the caller, with this comment's text.
+    fn find_added<'a>(
+        &self,
+        newest: &'a [JiraAuthoredComment],
+        baseline: &CommentBaseline,
+    ) -> Option<&'a JiraComment> {
+        let text = adf_to_plain_text(&self.adf);
+        newest
+            .iter()
+            .take_while(|c| Some(&c.comment.id) != baseline.newest_id.as_ref())
+            .find(|c| {
+                c.author_account_id.as_deref() == Some(baseline.account_id.as_str())
+                    && comment_text(&c.comment).as_deref() == Some(text.as_str())
+            })
+            .map(|c| &c.comment)
+    }
+}
+
+/// A comment's plain text, or `None` when its body is missing or unreadable.
+fn comment_text(comment: &JiraComment) -> Option<String> {
+    let body = comment.body_adf.clone()?;
+    let doc: AdfDocument = serde_json::from_value(body).ok()?;
+    Some(adf_to_plain_text(&doc))
+}
+
+/// The line reporting a transition's comment, as `comment add` reports one,
+/// refusing a restriction Jira dropped or changed.
+fn comment_report(
+    key: &str,
+    comment: &JiraComment,
+    requested: Option<&JiraVisibility>,
+) -> Result<String> {
+    if let (Some(applied), Some(requested)) = (&comment.visibility, requested) {
+        if !applied.may_be(requested) {
+            anyhow::bail!(
+                "Jira added comment {id} to {key} restricted to {applied}, not to {requested} as \
+                 asked, so people it was meant to be hidden from may read it. Restrict it with \
+                 `jira comment edit` or remove it with `jira comment delete`",
+                id = comment.id
+            );
+        }
+    }
+    comment_added_message(key, comment, requested)
 }
 
 /// Resolves a transition by exact ID or case-insensitive name match.
@@ -433,6 +627,11 @@ mod tests {
         AtlassianClient::new(base_url, "user@test.com", "token").unwrap()
     }
 
+    /// A transition comment of `text`, restricted to `visibility`.
+    fn comment(text: &str, visibility: Option<JiraVisibility>) -> Option<TransitionComment> {
+        TransitionComment::new(Some(text), visibility).unwrap()
+    }
+
     #[tokio::test]
     async fn run_list_transitions_table() {
         let server = wiremock::MockServer::start().await;
@@ -656,11 +855,16 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(
-            run_execute_transition(&client, "PROJ-1", "Resolve", &[], None, Some("all done"))
-                .await
-                .is_ok()
-        );
+        assert!(run_execute_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            None,
+            comment("all done", None).as_ref()
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
@@ -689,11 +893,16 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        assert!(
-            run_execute_transition(&client, "PROJ-1", "Resolve", &[], None, Some("note"))
-                .await
-                .is_ok()
-        );
+        assert!(run_execute_transition(
+            &client,
+            "PROJ-1",
+            "Resolve",
+            &[],
+            None,
+            comment("note", None).as_ref()
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
@@ -730,6 +939,7 @@ mod tests {
             set_fields: vec![],
             resolution: Some("Fixed".to_string()),
             comment: Some("all done".to_string()),
+            visibility: VisibilityArgs::default(),
         };
         let client = mock_client(&server.uri());
         assert!(cmd.execute_with_client(&client).await.is_ok());
@@ -898,6 +1108,314 @@ mod tests {
         );
     }
 
+    // ── restricted transition comments ─────────────────────────────
+
+    fn role(name: &str) -> JiraVisibility {
+        JiraVisibility {
+            ty: crate::atlassian::jira_types::JiraVisibilityType::Role,
+            target: crate::atlassian::jira_types::JiraVisibilityTarget::Name(name.to_string()),
+        }
+    }
+
+    /// A comment as Jira lists it: `text` in a paragraph, by `account`,
+    /// restricted as `visibility` says.
+    fn listed_comment(
+        id: &str,
+        account: &str,
+        text: &str,
+        visibility: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut comment = serde_json::json!({
+            "id": id,
+            "author": {"displayName": "Someone", "accountId": account},
+            "created": "2026-01-01T00:00:00.000+0000",
+            "body": {"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+            ]}
+        });
+        if let Some(v) = visibility {
+            comment["visibility"] = v;
+        }
+        comment
+    }
+
+    fn admins() -> serde_json::Value {
+        serde_json::json!({"type": "role", "value": "Administrators", "identifier": "Administrators"})
+    }
+
+    /// Mounts what a restricted comment on the transition screen reads and
+    /// sends: the caller, the newest comment before (`before`), the
+    /// transition (whose comment must carry the restriction), and the newest
+    /// comments after (`after`).
+    async fn mount_on_screen_restricted(
+        server: &wiremock::MockServer,
+        before: Vec<serde_json::Value>,
+        after: Vec<serde_json::Value>,
+    ) {
+        mount_expanded_transitions(
+            server,
+            serde_json::json!({"comment": {"name": "Comment", "schema": {"type": "comment"}}}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"displayName": "Me", "accountId": "me"})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+        for (max, comments) in [("1", before), ("20", after)] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+                .and(wiremock::matchers::query_param("orderBy", "-created"))
+                .and(wiremock::matchers::query_param("maxResults", max))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"comments": comments})),
+                )
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "update": {"comment": [{"add": {
+                    "body": {"type": "doc"},
+                    "visibility": {"type": "role", "value": "Administrators"}
+                }}]}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn run_restricted(server: &wiremock::MockServer, text: &str) -> Result<String> {
+        let client = mock_client(&server.uri());
+        let comment = comment(text, Some(role("Administrators")));
+        run_execute_transition(&client, "PROJ-1", "Resolve", &[], None, comment.as_ref()).await
+    }
+
+    #[tokio::test]
+    async fn a_restricted_comment_rides_in_the_transition_and_is_reported() {
+        let server = wiremock::MockServer::start().await;
+        let old = listed_comment("9", "me", "all done", None);
+        mount_on_screen_restricted(
+            &server,
+            vec![old.clone()],
+            vec![
+                listed_comment("11", "someone-else", "all done", None),
+                listed_comment("10", "me", "all done", Some(admins())),
+                old,
+            ],
+        )
+        .await;
+        let out = run_restricted(&server, "all done").await.unwrap();
+        assert_eq!(
+            out,
+            "Transitioned PROJ-1 to \"Resolve\".\n\
+             Comment 10 added to PROJ-1 (restricted to role Administrators).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restriction_jira_dropped_from_the_transition_comment_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        mount_on_screen_restricted(
+            &server,
+            vec![],
+            vec![listed_comment("10", "me", "all done", None)],
+        )
+        .await;
+        let err = format!(
+            "{:#}",
+            run_restricted(&server, "all done").await.unwrap_err()
+        );
+        assert!(
+            err.starts_with("Transitioned PROJ-1 to \"Resolve\", but its comment needs attention"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Jira added comment 10 to PROJ-1 but did not restrict it"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_restriction_on_the_transition_comment_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        let developers = serde_json::json!({"type": "role", "value": "Developers"});
+        mount_on_screen_restricted(
+            &server,
+            vec![],
+            vec![listed_comment("10", "me", "all done", Some(developers))],
+        )
+        .await;
+        let err = format!(
+            "{:#}",
+            run_restricted(&server, "all done").await.unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "Jira added comment 10 to PROJ-1 restricted to role Developers, not to role \
+                 Administrators as asked"
+            ),
+            "{err}"
+        );
+    }
+
+    /// Only a comment newer than the one before, by the caller, with the
+    /// same text is the transition's.
+    #[tokio::test]
+    async fn a_transition_comment_that_cannot_be_found_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        let old = listed_comment("9", "me", "all done", Some(admins()));
+        let mut unreadable = listed_comment("12", "me", "all done", Some(admins()));
+        unreadable["body"] = serde_json::json!("not a document");
+        mount_on_screen_restricted(
+            &server,
+            vec![old.clone()],
+            vec![
+                unreadable,
+                listed_comment("11", "someone-else", "all done", Some(admins())),
+                listed_comment("10", "me", "something else", Some(admins())),
+                old,
+                listed_comment("8", "me", "all done", Some(admins())),
+            ],
+        )
+        .await;
+        let err = format!(
+            "{:#}",
+            run_restricted(&server, "all done").await.unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "the comment the transition added was not among the issue's 20 newest comments, \
+                 so its restriction to role Administrators could not be confirmed"
+            ),
+            "{err}"
+        );
+    }
+
+    /// Mounts a screenless transition and the separate comment POST, which
+    /// must carry the restriction and answers with `created`.
+    async fn mount_screenless_restricted(
+        server: &wiremock::MockServer,
+        created: serde_json::Value,
+    ) {
+        mount_expanded_transitions(server, serde_json::json!({})).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "body": {"type": "doc"},
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(created))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_restricted_comment_is_posted_separately_when_screenless() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_restricted(&server, listed_comment("c1", "me", "note", Some(admins())))
+            .await;
+        let out = run_restricted(&server, "note").await.unwrap();
+        assert_eq!(
+            out,
+            "Transitioned PROJ-1 to \"Resolve\".\n\
+             Comment c1 added to PROJ-1 (restricted to role Administrators).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restriction_jira_dropped_from_the_separate_comment_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        mount_screenless_restricted(&server, listed_comment("c1", "me", "note", None)).await;
+        let err = format!("{:#}", run_restricted(&server, "note").await.unwrap_err());
+        assert!(
+            err.starts_with("Transitioned PROJ-1 to \"Resolve\", but its comment needs attention"),
+            "{err}"
+        );
+        assert!(
+            err.contains("did not restrict it to role Administrators"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_restriction_needs_a_comment() {
+        for text in [None, Some("")] {
+            let err = TransitionComment::new(text, Some(role("Administrators"))).unwrap_err();
+            assert!(err.to_string().contains("give the comment too"), "{err}");
+        }
+        assert!(TransitionComment::new(Some(""), None).unwrap().is_none());
+    }
+
+    /// The visibility flags parse into the restriction and require
+    /// `--comment`.
+    #[test]
+    fn the_visibility_flags_require_a_comment() {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: TransitionSubcommands,
+        }
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["transition", "execute", "PROJ-1", "Done"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        let err = parse(&[
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Administrators",
+        ])
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("--comment"), "{err}");
+        let Cli {
+            command: TransitionSubcommands::Execute(cmd),
+        } = parse(&[
+            "--comment",
+            "note",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Administrators",
+        ])
+        .unwrap()
+        else {
+            panic!("expected execute");
+        };
+        assert_eq!(
+            cmd.visibility.into_visibility("comment").unwrap(),
+            Some(role("Administrators"))
+        );
+    }
+
     // ── TransitionCommand variants ─────────────────────────────────
 
     #[test]
@@ -920,6 +1438,7 @@ mod tests {
                 set_fields: vec![],
                 resolution: None,
                 comment: None,
+                visibility: VisibilityArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, TransitionSubcommands::Execute(_)));

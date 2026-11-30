@@ -31,9 +31,9 @@ use crate::atlassian::jira_types::{
     AgileSprintEntry, AgileSprintList, AgileSprintListResponse, CreateMeta, CreateMetaField,
     DevStatusCommit, DevStatusResponse, DevStatusSummaryCategory, DevStatusSummaryResponse,
     EditMeta, EditMetaField, FieldSelection, JiraAllowedValueRaw, JiraAttachment,
-    JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraChangelogEntry, JiraChangelogItem,
-    JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse, JiraComponent,
-    JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
+    JiraAttachmentEntry, JiraAttachmentIssueResponse, JiraAuthoredComment, JiraChangelogEntry,
+    JiraChangelogItem, JiraChangelogResponse, JiraComment, JiraCommentEntry, JiraCommentsResponse,
+    JiraComponent, JiraComponentEntry, JiraCreateMetaFieldRaw, JiraCreateMetaFieldsPage,
     JiraCreateMetaIssueTypesPage, JiraCreateMetaSchemaRaw, JiraCreateResponse, JiraCreatedIssue,
     JiraCustomField, JiraDevBranch, JiraDevCommit, JiraDevProvider, JiraDevPullRequest,
     JiraDevRepository, JiraDevStatus, JiraDevStatusCount, JiraDevStatusSummary, JiraEditMetaField,
@@ -4005,9 +4005,108 @@ mod tests {
             serde_json::json!({ "name": "Fixed" }),
         );
         let result = client
-            .do_transition_with_fields("PROJ-1", "21", &fields, Some(&comment))
+            .do_transition_with_fields("PROJ-1", "21", &fields, Some(&comment), None)
             .await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// A restriction rides with the transition's comment in the shape
+    /// `add_comment` sends it.
+    #[tokio::test]
+    async fn do_transition_with_fields_restricts_the_comment() {
+        let server = wiremock::MockServer::start().await;
+        let comment = crate::atlassian::adf_validated::markdown_to_validated_adf("done").unwrap();
+        let comment_json = serde_json::to_value(&comment).unwrap();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/issue/PROJ-1/transitions",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "transition": {"id": "21"},
+                "update": { "comment": [ { "add": {
+                    "body": comment_json,
+                    "visibility": {"type": "role", "value": "Administrators"}
+                } } ] }
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let visibility = JiraVisibility {
+            ty: crate::atlassian::jira_types::JiraVisibilityType::Role,
+            target: crate::atlassian::jira_types::JiraVisibilityTarget::Name(
+                "Administrators".to_string(),
+            ),
+        };
+        let result = client
+            .do_transition_with_fields(
+                "PROJ-1",
+                "21",
+                &std::collections::BTreeMap::new(),
+                Some(&comment),
+                Some(&visibility),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// The newest comments come newest first, each with its author's
+    /// account ID.
+    #[tokio::test]
+    async fn get_newest_comments_reads_one_page_newest_first() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::query_param("orderBy", "-created"))
+            .and(wiremock::matchers::query_param("maxResults", "5"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "comments": [
+                        {
+                            "id": "2",
+                            "author": {"displayName": "A", "accountId": "acc-1"},
+                            "created": "2026-01-02",
+                            "visibility": {"type": "role", "value": "Administrators"}
+                        },
+                        {"id": "1", "author": {"displayName": "B"}}
+                    ],
+                    "total": 2
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let newest = client.get_newest_comments("PROJ-1", 5).await.unwrap();
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest[0].comment.id, "2");
+        assert_eq!(newest[0].author_account_id.as_deref(), Some("acc-1"));
+        assert_eq!(
+            newest[0]
+                .comment
+                .visibility
+                .as_ref()
+                .map(ToString::to_string),
+            Some("role Administrators".to_string())
+        );
+        assert_eq!(newest[1].author_account_id, None);
+    }
+
+    #[tokio::test]
+    async fn get_newest_comments_api_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("gone"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        assert!(client.get_newest_comments("PROJ-1", 1).await.is_err());
     }
 
     #[tokio::test]
@@ -4028,7 +4127,13 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let result = client
-            .do_transition_with_fields("PROJ-1", "21", &std::collections::BTreeMap::new(), None)
+            .do_transition_with_fields(
+                "PROJ-1",
+                "21",
+                &std::collections::BTreeMap::new(),
+                None,
+                None,
+            )
             .await;
         assert!(result.is_ok(), "{result:?}");
     }
@@ -12594,6 +12699,36 @@ impl AtlassianClient {
         Ok(all_comments)
     }
 
+    /// The issue's newest comments, newest first: at most `max`, from one
+    /// request, each with its author's account ID.
+    pub async fn get_newest_comments(
+        &self,
+        key: &str,
+        max: u32,
+    ) -> Result<Vec<JiraAuthoredComment>> {
+        let url = format!(
+            "{}/comment?orderBy=-created&maxResults={max}",
+            self.issue_url(key)?
+        );
+        let response = self.get_json(&url).await?;
+        let resp: JiraCommentsResponse = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse comments response",
+        )
+        .await?;
+        Ok(resp
+            .comments
+            .into_iter()
+            .map(|entry| {
+                let author_account_id = entry.author.as_ref().and_then(|a| a.account_id.clone());
+                JiraAuthoredComment {
+                    comment: comment_from_entry(entry),
+                    author_account_id,
+                }
+            })
+            .collect())
+    }
+
     /// Adds a comment to a JIRA issue, optionally restricted to a group or
     /// project role so that it is never visible to anyone else. Returns the
     /// comment as Jira created it, so callers can report its ID and the
@@ -12996,8 +13131,14 @@ impl AtlassianClient {
     /// Thin shim over [`Self::do_transition_with_fields`] that sends no screen
     /// fields and no transition comment.
     pub async fn do_transition(&self, key: &str, transition_id: &str) -> Result<()> {
-        self.do_transition_with_fields(key, transition_id, &std::collections::BTreeMap::new(), None)
-            .await
+        self.do_transition_with_fields(
+            key,
+            transition_id,
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Executes a transition, optionally setting transition-screen `fields` and
@@ -13008,12 +13149,16 @@ impl AtlassianClient {
     /// empty. When `comment` is `Some`, it is added via the transition
     /// `update.comment` operation so it lands atomically with the transition —
     /// the only way to satisfy a transition screen that mandates a comment.
+    /// `comment_visibility` restricts that comment to a group or project role,
+    /// in the same shape [`Self::add_comment`] sends; it is ignored without a
+    /// comment.
     pub async fn do_transition_with_fields(
         &self,
         key: &str,
         transition_id: &str,
         fields: &std::collections::BTreeMap<String, serde_json::Value>,
         comment: Option<&ValidatedAdfDocument>,
+        comment_visibility: Option<&JiraVisibility>,
     ) -> Result<()> {
         let url = format!("{}/transitions", self.issue_url(key)?);
 
@@ -13026,7 +13171,7 @@ impl AtlassianClient {
         }
         if let Some(adf) = comment {
             body["update"] = serde_json::json!({
-                "comment": [ { "add": { "body": adf } } ]
+                "comment": [ { "add": comment_body(adf, comment_visibility)? } ]
             });
         }
 
