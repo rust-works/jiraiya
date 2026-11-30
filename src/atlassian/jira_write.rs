@@ -27,7 +27,9 @@ use crate::atlassian::document::{
     JfmDocument, JfmFrontmatter, JiraFrontmatter,
 };
 use crate::atlassian::jira_label::check_labels;
-use crate::atlassian::jira_types::{AssignableScope, EditMeta, FieldSelection, JiraIssue};
+use crate::atlassian::jira_types::{
+    AssignableScope, EditMeta, FieldSelection, JiraIssue, JiraUserSearchResult,
+};
 
 /// Frontmatter keys a `type: jira` document may carry.
 pub(crate) const FRONTMATTER_KEYS: [&str; 12] = [
@@ -594,20 +596,52 @@ pub(crate) fn site_spelling(requested: &str, names: &[String]) -> Option<String>
 /// Finds the one active user a frontmatter `assignee` names among the users
 /// who can be assigned `scope`. `otherwise` tells the caller what to do when
 /// there is no such single user.
+///
+/// Jira's assignable search never lists app accounts by name, though some can
+/// be assigned. So when it matches no one, the name is looked up site-wide,
+/// and a single match is used once Jira confirms, by its account ID, that it
+/// can be assigned `scope`.
 pub(crate) async fn resolve_assignee(
     client: &AtlassianClient,
     assignee: &str,
     scope: &AssignableScope,
     otherwise: &str,
 ) -> Result<String> {
+    let lookup = || format!("Failed to look up assignee `{assignee}`");
     let found = client
         .search_assignable_jira_users(scope, Some(assignee), None, 0)
         .await
-        .with_context(|| format!("Failed to look up assignee `{assignee}`"))?;
+        .with_context(lookup)?;
+    let matches = exact_matches(&found.users, assignee);
+    if let [user] = matches.as_slice() {
+        return Ok(user.account_id.clone());
+    }
+    if matches.is_empty() {
+        if let Some(account_id) = assignable_site_match(client, assignee, scope)
+            .await
+            .with_context(lookup)?
+        {
+            return Ok(account_id);
+        }
+    }
+    bail!(
+        "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
+         applied; `jira user assignable {}` (`jira_user_assignable`) lists them. {otherwise}",
+        matches.len(),
+        scope.describe(),
+        scope.cli_flag(),
+    )
+}
+
+/// The active users whose display name or email is `assignee`, ignoring case,
+/// or whose account ID is `assignee`.
+fn exact_matches<'a>(
+    users: &'a [JiraUserSearchResult],
+    assignee: &str,
+) -> Vec<&'a JiraUserSearchResult> {
     let wanted = assignee.to_lowercase();
     let same = |value: Option<&str>| value.is_some_and(|v| v.to_lowercase() == wanted);
-    let matches: Vec<_> = found
-        .users
+    users
         .iter()
         .filter(|u| u.active)
         .filter(|u| {
@@ -615,18 +649,29 @@ pub(crate) async fn resolve_assignee(
                 || same(u.email_address.as_deref())
                 || u.account_id == assignee
         })
-        .collect();
-    match matches.as_slice() {
-        [user] => Ok(user.account_id.clone()),
-        _ => bail!(
-            "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot \
-             be applied; `jira user assignable {}` (`jira_user_assignable`) lists them. \
-             {otherwise}",
-            matches.len(),
-            scope.describe(),
-            scope.cli_flag(),
-        ),
-    }
+        .collect()
+}
+
+/// The account ID of the one active user on the site that `assignee` names,
+/// if Jira confirms it can be assigned `scope`. This finds an app account,
+/// which the assignable search leaves out unless asked by account ID.
+async fn assignable_site_match(
+    client: &AtlassianClient,
+    assignee: &str,
+    scope: &AssignableScope,
+) -> Result<Option<String>> {
+    let found = client.search_jira_users(assignee, 0).await?;
+    let [user] = exact_matches(&found.users, assignee)[..] else {
+        return Ok(None);
+    };
+    let checked = client
+        .search_assignable_jira_users(scope, None, Some(&user.account_id), 0)
+        .await?;
+    let assignable = checked
+        .users
+        .iter()
+        .any(|u| u.active && u.account_id == user.account_id);
+    Ok(assignable.then(|| user.account_id.clone()))
 }
 
 /// Plans the `custom_fields:` map and the rich-text body sections.
@@ -1387,6 +1432,7 @@ mod tests {
             .expect(10)
             .mount(&server)
             .await;
+        mount_site_users(&server, "Nobody", serde_json::json!([])).await;
         let doc = document("summary: Old summary\nassignee: Nobody\n", "Body\n");
         let err = plan(&server, &doc).await.unwrap_err().to_string();
         assert!(
@@ -1398,6 +1444,188 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("`jira_user_assignable`"), "{err}");
+    }
+
+    /// Mounts the site-wide user search for `query`, expected once.
+    async fn mount_site_users(server: &MockServer, query: &str, users: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .and(query_param("query", query))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the assignable search of `PROJ-1` by name, which lists no app
+    /// account: every page up to the thousandth user is read.
+    async fn mount_no_assignable_match(server: &MockServer, query: &str) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("query", query))
+            .and(wiremock::matchers::query_param_is_missing("accountId"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "human", "displayName": "Deploy Bot Fan", "active": true}
+            ])))
+            .expect(10)
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the account-ID check of `account_id` on `PROJ-1`, answering
+    /// `users`, expected `times` times.
+    async fn mount_account_check(
+        server: &MockServer,
+        account_id: &str,
+        users: serde_json::Value,
+        times: u64,
+    ) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("accountId", account_id))
+            .and(wiremock::matchers::query_param_is_missing("query"))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(users))
+            .expect(times)
+            .mount(server)
+            .await;
+    }
+
+    /// The site's users named like the app account `Deploy Bot`: the app
+    /// itself, a deactivated namesake and a longer name.
+    fn deploy_bot_site_users() -> serde_json::Value {
+        serde_json::json!([
+            {"accountId": "app-id", "displayName": "Deploy Bot", "active": true,
+             "accountType": "app"},
+            {"accountId": "old-app", "displayName": "Deploy Bot", "active": false,
+             "accountType": "app"},
+            {"accountId": "human", "displayName": "Deploy Bot Fan", "active": true,
+             "accountType": "atlassian"}
+        ])
+    }
+
+    #[tokio::test]
+    async fn an_assignable_app_account_is_found_by_name() {
+        // Issue #346: the assignable search lists no app account by name, so
+        // the site-wide search finds it and an account-ID check confirms it.
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "deploy bot").await;
+        mount_site_users(&server, "deploy bot", deploy_bot_site_users()).await;
+        mount_account_check(
+            &server,
+            "app-id",
+            serde_json::json!([
+                {"accountId": "app-id", "displayName": "Deploy Bot", "active": true,
+                 "accountType": "app"}
+            ]),
+            1,
+        )
+        .await;
+        let doc = document("summary: Old summary\nassignee: deploy bot\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"assignee": {"accountId": "app-id"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_app_account_that_cannot_be_assigned_is_refused() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        mount_site_users(&server, "Deploy Bot", deploy_bot_site_users()).await;
+        mount_account_check(&server, "app-id", serde_json::json!([]), 1).await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(
+            err.contains("matches 0 active users who can be assigned PROJ-1"),
+            "{err}"
+        );
+        assert!(err.contains("`jira write --assignee`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_account_check_answering_for_someone_else_is_not_taken() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        mount_site_users(&server, "Deploy Bot", deploy_bot_site_users()).await;
+        mount_account_check(
+            &server,
+            "app-id",
+            serde_json::json!([{"accountId": "other", "displayName": "Other", "active": true}]),
+            1,
+        )
+        .await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(err.contains("matches 0 active users"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_name_shared_on_the_site_is_not_checked() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        mount_site_users(
+            &server,
+            "Deploy Bot",
+            serde_json::json!([
+                {"accountId": "app-1", "displayName": "Deploy Bot", "active": true},
+                {"accountId": "app-2", "displayName": "deploy bot", "active": true}
+            ]),
+        )
+        .await;
+        mount_account_check(&server, "app-1", serde_json::json!([]), 0).await;
+        mount_account_check(&server, "app-2", serde_json::json!([]), 0).await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(err.contains("matches 0 active users"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_assignable_name_is_not_looked_up_on_the_site() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("query", "Sam"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "sam-1", "displayName": "Sam", "active": true},
+                {"accountId": "sam-2", "displayName": "Sam", "active": true}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nassignee: Sam\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(
+            err.contains("matches 2 active users who can be assigned PROJ-1"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_site_search_names_the_assignee_lookup() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/search"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to look up assignee `Deploy Bot`"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]
