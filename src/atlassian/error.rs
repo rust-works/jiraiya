@@ -192,11 +192,16 @@ fn html_title(html: &str) -> Option<String> {
 
 /// What to check after a failed request whose cause the response does not make
 /// plain; empty otherwise.
-fn failure_hint(status: u16, body: &str) -> &'static str {
-    // Atlassian Cloud's answers for an address that serves no site.
-    let unavailable = body.contains("Site temporarily unavailable")
+/// Whether `body` is Atlassian Cloud's answer for an address that serves no
+/// site, which comes as a 404 or a 503.
+pub(crate) fn is_site_unavailable_page(body: &str) -> bool {
+    body.contains("Site temporarily unavailable")
         || (is_html(body)
-            && html_title(body).is_some_and(|title| title.contains("Page Unavailable")));
+            && html_title(body).is_some_and(|title| title.contains("Page Unavailable")))
+}
+
+fn failure_hint(status: u16, body: &str) -> &'static str {
+    let unavailable = is_site_unavailable_page(body);
     match status {
         404 | 503 if unavailable => {
             "\nThe site was not found or is not available: check the instance URL"

@@ -145,8 +145,32 @@ The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-docum
 
 ## Rate limits and timeouts
 
-A request answered `429 Too Many Requests` is retried up to three times, waiting
-as the server asks. If requests time out on a slow connection, raise
+A request is retried up to three times when it is answered:
+
+- `429 Too Many Requests`, whatever the method;
+- `502`, `503` or `504` with a `Retry-After` header, for a GET, PUT or DELETE
+  (a request that can safely be sent twice). A POST, or a `5xx` without
+  `Retry-After`, is not retried.
+
+Before each retry jiraiya prints the reason and the wait, such as
+`Rate limited (429). Retrying in 2.6s (attempt 1)...`. It waits as long as
+`Retry-After` asks, otherwise until the `X-RateLimit-Reset` time, otherwise 2,
+4 and then 8 seconds, each varied randomly between 70% and 130% so that
+parallel requests do not retry together.
+
+A wait is never longer than `JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS` (60 seconds by
+default). When the server asks for longer, the request fails at once instead of
+hanging:
+
+```text
+Error: HTTP 429: the server asked to wait 3600s before retrying, longer than the 60s limit. Try again later, or raise JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS
+```
+
+If `auth status` reports `HTTP 503: Jira is temporarily unavailable`, the site
+is down for now; try again later. If it says the site was not found or is not
+available, check the instance URL.
+
+If requests time out on a slow connection, raise
 `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` or
 `JIRAIYA_HTTP_READ_TIMEOUT_SECS` (see
 [HTTP timeouts](configuration.md#http-timeouts)).

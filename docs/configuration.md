@@ -213,14 +213,17 @@ two tuning variables:
 
 ## HTTP timeouts
 
-| Variable                            | Default | Meaning                                  |
-|-------------------------------------|---------|------------------------------------------|
-| `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` | `10`    | Time limit for establishing a connection |
-| `JIRAIYA_HTTP_READ_TIMEOUT_SECS`    | `120`   | Time limit for each read of a response   |
+| Variable                            | Default | Meaning                                        |
+|-------------------------------------|---------|------------------------------------------------|
+| `JIRAIYA_HTTP_CONNECT_TIMEOUT_SECS` | `10`    | Time limit for establishing a connection       |
+| `JIRAIYA_HTTP_READ_TIMEOUT_SECS`    | `120`   | Time limit for each read of a response         |
+| `JIRAIYA_HTTP_MAX_RETRY_WAIT_SECS`  | `60`    | Longest wait before retrying a limited request |
 
 Values are whole seconds. A missing, non-numeric, zero or negative value falls
-back to the default. Both are read through the settings fallback, so they can
-also go in an `env` map.
+back to the default. All three are read through the settings fallback, so they
+can also go in an `env` map. See
+[Rate limits and timeouts](troubleshooting.md#rate-limits-and-timeouts) for when
+a request is retried.
 
 ## Editor
 
