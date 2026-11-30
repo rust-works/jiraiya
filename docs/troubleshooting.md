@@ -165,6 +165,7 @@ Most commands call Cloud endpoints and send Cloud payloads. See
 | `Refusing to write page ...`                    | The document describes another page, site or content type. Fix those lines, or use `--allow-mismatch`.              |
 | `The document is for issue ... on ...`          | A Jira document read from another site. Write it there, or change its `instance:` line to apply it here.            |
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
+| `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
