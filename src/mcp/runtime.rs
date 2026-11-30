@@ -47,7 +47,7 @@ Set the variables in the `env` block of the MCP client configuration.";
 /// The server has no options of its own (it is configured through the
 /// environment and `settings.json`), so this only provides `--help` and
 /// `--version` and rejects any other argument, rather than silently ignoring
-/// it and starting the stdio server (#157).
+/// it and starting the stdio server (rust-works/jiraiya#157).
 #[derive(Debug, Parser)]
 #[command(
     name = "jiraiya-mcp",
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn mcp_args_accepts_no_arguments() {
-        // With no arguments the binary goes on to serve, as before #157.
+        // With no arguments the binary goes on to serve, as before rust-works/jiraiya#157.
         assert!(McpArgs::try_parse_from(["jiraiya-mcp"]).is_ok());
     }
 
@@ -298,8 +298,8 @@ mod tests {
 
     #[test]
     fn mcp_args_rejects_unknown_flag() {
-        // The typo from #157: a CLI flag passed to the server instead of the
-        // `JIRAIYA_PROFILE` variable.
+        // The typo from rust-works/jiraiya#157: a CLI flag passed to the
+        // server instead of the `JIRAIYA_PROFILE` variable.
         let err = McpArgs::try_parse_from(["jiraiya-mcp", "--profile", "work"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         assert_eq!(err.exit_code(), 2);

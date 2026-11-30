@@ -1,4 +1,4 @@
-//! Command-line handling of the `jiraiya-mcp` binary (#157).
+//! Command-line handling of the `jiraiya-mcp` binary (rust-works/jiraiya#157).
 //!
 //! `--help` and `--version` must print and exit without starting the stdio
 //! server, and an unexpected argument must be a usage error. stdin is

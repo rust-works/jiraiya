@@ -6,7 +6,7 @@
 //! All non-trivial logic lives in `jiraiya::mcp::runtime` so it can be
 //! exercised by library tests; this binary is intentionally a thin shim.
 //! The command line is parsed first, so `--help`, `--version` and a usage
-//! error print and exit without starting the server (#157).
+//! error print and exit without starting the server (rust-works/jiraiya#157).
 
 use std::process;
 
