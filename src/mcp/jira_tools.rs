@@ -6239,6 +6239,15 @@ mod tests {
         let err = add.write_options().unwrap_err().to_string();
         assert!(err.contains("MCP `adjust_estimate: new`"), "{err}");
 
+        let add: WorklogAddParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "time_spent": "1h",
+            "visibility": {"type": "group", "value": " "}
+        }))
+        .unwrap();
+        let err = add.write_options().unwrap_err().to_string();
+        assert_eq!(err, "the group to restrict the worklog to is blank");
+
         let update: WorklogUpdateParams = serde_json::from_value(serde_json::json!({
             "key": "PROJ-1",
             "worklog_id": "1",
