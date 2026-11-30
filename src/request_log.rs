@@ -15,7 +15,8 @@
 //! - **No secrets.** Auth headers/tokens are never written; only a non-secret
 //!   `auth_principal` identity is kept. Headers are redacted centrally
 //!   ([`redact_headers`]), secret-bearing URL query/fragment parameter values
-//!   are redacted (`redact_url`) before writing, and request/response bodies
+//!   are redacted (`redact_url`) before writing, in a URL field and in any
+//!   URL an error's text names (`redact_urls_in_text`), and request/response bodies
 //!   are opt-in via `JIRAIYA_LOG_BODIES=1`, with secret-looking JSON values
 //!   redacted and each body cut to [`MAX_LOGGED_BODY_BYTES`].
 //! - **Never from unit tests.** Under `cfg(test)` [`record`] keeps records in
@@ -778,7 +779,7 @@ pub fn record_invocation(outcome: InvocationOutcome) {
     rec.command = outcome.command;
     rec.command_line = scrub_argv(&outcome.command_line);
     rec.exit_code = Some(outcome.exit_code);
-    rec.error = outcome.error;
+    rec.error = outcome.error.as_deref().map(redact_urls_in_text);
     rec.duration_ms = Some(outcome.duration.as_millis() as u64);
     rec.env = whitelisted_env();
     record(&rec);
@@ -810,7 +811,8 @@ pub struct HttpExtra {
 /// Headers and bodies are dropped unless their opt-in env var is set, headers
 /// are always redacted, bodies are redacted and bounded (`apply_extra`),
 /// and URL query/fragment values under secret-looking keys are replaced with
-/// `REDACTED` (`redact_url`) — so no secret can be written here under any
+/// `REDACTED`, in `url` (`redact_url`) and in any URL `error` names
+/// (`redact_urls_in_text`) — so no secret can be written here under any
 /// caller.
 #[allow(clippy::too_many_arguments)]
 pub fn record_http_with(
@@ -834,7 +836,7 @@ pub fn record_http_with(
     rec.url = Some(redact_url(url));
     rec.status_code = status;
     rec.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-    rec.error = error.map(str::to_string);
+    rec.error = error.map(redact_urls_in_text);
     apply_extra(&mut rec, extra, &SystemEnv);
     record(&rec);
 }
@@ -1242,6 +1244,29 @@ fn redact_url(url: &str) -> String {
     if let Some(fragment) = fragment {
         out.push('#');
         out.push_str(&redact_pairs(fragment));
+    }
+    out
+}
+
+/// Punctuation that can close a URL quoted in prose, as reqwest's
+/// `error sending request for url (…)` does. [`redact_urls_in_text`] keeps it
+/// out of the URL it redacts, so the text around the URL survives.
+const CLOSING_PUNCTUATION: &[char] = &[')', ']', '}', '>', '"', '\'', ',', '.', ':', ';'];
+
+/// Runs [`redact_url`] over every whitespace-separated word of free text, such
+/// as an error message, so a secret-bearing query or fragment value in a URL
+/// the text names is replaced with `REDACTED` (rust-works/jiraiya#272).
+/// reqwest's send errors name the full request URL. Punctuation closing a word
+/// is set aside first and put back after, so `(https://h/p?token=x): cause`
+/// becomes `(https://h/p?token=REDACTED): cause`. Text with no secret-bearing
+/// parameter comes out byte-identical.
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end_matches(char::is_whitespace);
+        let url = word.trim_end_matches(CLOSING_PUNCTUATION);
+        out.push_str(&redact_url(url));
+        out.push_str(&piece[url.len()..]);
     }
     out
 }
@@ -1708,6 +1733,46 @@ mod tests {
         assert_eq!(redact_url("https://h/p?#f"), "https://h/p?#f");
     }
 
+    // --- rust-works/jiraiya#272: URLs named in error text ---
+
+    #[test]
+    fn a_send_error_has_its_url_redacted_and_its_cause_kept() {
+        assert_eq!(
+            redact_urls_in_text(
+                "error sending request for url (https://h/p?a=1&token=s3cret): \
+                 client error (Connect): tcp connect error: Connection refused"
+            ),
+            "error sending request for url (https://h/p?a=1&token=REDACTED): \
+             client error (Connect): tcp connect error: Connection refused"
+        );
+    }
+
+    #[test]
+    fn every_url_in_a_text_is_redacted() {
+        assert_eq!(
+            redact_urls_in_text(
+                "GET \"https://h/a?sig=x\", then\n<https://h/cb#access_token=y>; \
+                 /rest/b?x-amz-signature=z."
+            ),
+            "GET \"https://h/a?sig=REDACTED\", then\n<https://h/cb#access_token=REDACTED>; \
+             /rest/b?x-amz-signature=REDACTED."
+        );
+    }
+
+    #[test]
+    fn text_with_nothing_to_redact_is_unchanged() {
+        for text in [
+            "",
+            "  ",
+            "Failed to open /tmp/a b.txt: No such file or directory",
+            "HTTP 404 for https://h/rest/api/3/issue/PROJ-1?expand=names (see #272)",
+            "Did you mean this?  Try again.\r\n\tdone ",
+            "token=abc outside a query",
+        ] {
+            assert_eq!(redact_urls_in_text(text), text);
+        }
+    }
+
     #[test]
     fn parse_size_handles_units_and_bare_bytes() {
         assert_eq!(parse_size("1048576").unwrap(), 1024 * 1024);
@@ -2058,6 +2123,47 @@ mod tests {
             records[1].auth_principal.as_deref(),
             Some("user@example.com")
         );
+    }
+
+    #[test]
+    fn errors_naming_a_secret_url_are_recorded_redacted() {
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+        let failure =
+            "error sending request for url (https://example.atlassian.net/p?api_key=s3cret)";
+        CTX.sync_scope(ctx, || {
+            record_http_with(
+                "jira",
+                "GET",
+                "https://example.atlassian.net/p?api_key=s3cret",
+                Instant::now(),
+                None,
+                Some(failure),
+                HttpExtra::default(),
+            );
+            record_invocation(InvocationOutcome {
+                command: vec!["jira".to_string(), "read".to_string()],
+                command_line: vec!["jiraiya".to_string()],
+                exit_code: 1,
+                error: Some(format!("Failed to read the issue: {failure}")),
+                duration: Duration::from_millis(3),
+            });
+        });
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 2, "{records:?}");
+        let redacted =
+            "error sending request for url (https://example.atlassian.net/p?api_key=REDACTED)";
+        assert_eq!(records[0].kind, RecordKind::Http);
+        assert_eq!(records[0].error.as_deref(), Some(redacted));
+        assert_eq!(records[1].kind, RecordKind::Invocation);
+        assert_eq!(
+            records[1].error.as_deref(),
+            Some(format!("Failed to read the issue: {redacted}").as_str())
+        );
+        for record in &records {
+            let line = serde_json::to_string(record).unwrap();
+            assert!(!line.contains("s3cret"), "{line}");
+        }
     }
 
     #[test]

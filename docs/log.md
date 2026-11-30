@@ -242,6 +242,11 @@ No secret material is written, on any code path:
   `key` segment has its value redacted (flags ending in `-file` or `-path`
   carry paths and are exempt), and every argument then gets the URL
   redaction above.
+- The `error` of every record gets the URL redaction above for each URL it
+  names, so a failed request's error, which names the full request URL, keeps
+  the URL but not a secret in its query or fragment. The `error` of the
+  invocation record, which holds the whole error chain, is redacted the same
+  way.
 
 Credentials themselves never reach the log. Your Jira and Confluence
 **content** does, if you opt into bodies: `JIRAIYA_LOG_BODIES=1` records issue
