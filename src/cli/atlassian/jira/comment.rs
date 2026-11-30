@@ -736,17 +736,13 @@ mod tests {
         }
     }
 
-    /// [`parsed_change`]'s restriction, refusing a removal.
-    fn parsed_visibility(args: &[&str]) -> Result<Option<JiraVisibility>> {
-        Ok(parsed_change(args)?.map(|change| match change {
-            JiraVisibilityChange::Restrict(visibility) => visibility,
-            JiraVisibilityChange::Remove => panic!("{args:?} asks for a removal"),
-        }))
+    fn restrict(ty: JiraVisibilityType, target: JiraVisibilityTarget) -> JiraVisibilityChange {
+        JiraVisibilityChange::Restrict(JiraVisibility { ty, target })
     }
 
     #[test]
     fn a_role_cannot_be_given_by_id() {
-        let err = parsed_visibility(&[
+        let err = parsed_change(&[
             "add",
             "PROJ-1",
             "--visibility-type",
@@ -766,7 +762,7 @@ mod tests {
         ] {
             let mut args = vec!["add", "PROJ-1"];
             args.extend(flags);
-            let err = parsed_visibility(&args).unwrap_err();
+            let err = parsed_change(&args).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "the group to restrict the comment to is blank"
@@ -776,7 +772,7 @@ mod tests {
 
     #[test]
     fn add_takes_a_role_name() {
-        let v = parsed_visibility(&[
+        let change = parsed_change(&[
             "add",
             "PROJ-1",
             "--visibility-type",
@@ -784,12 +780,13 @@ mod tests {
             "--visibility-value",
             "Administrators",
         ])
-        .unwrap()
         .unwrap();
-        assert!(matches!(v.ty, JiraVisibilityType::Role));
         assert_eq!(
-            v.target,
-            JiraVisibilityTarget::Name("Administrators".to_string())
+            change,
+            Some(restrict(
+                JiraVisibilityType::Role,
+                JiraVisibilityTarget::Name("Administrators".to_string())
+            ))
         );
     }
 
@@ -803,22 +800,21 @@ mod tests {
                 "--visibility-id",
                 "0000-group-id",
             ]);
-            let v = parsed_visibility(&full).unwrap().unwrap();
-            assert!(matches!(v.ty, JiraVisibilityType::Group));
             assert_eq!(
-                v.target,
-                JiraVisibilityTarget::Id("0000-group-id".to_string())
+                parsed_change(&full).unwrap(),
+                Some(restrict(
+                    JiraVisibilityType::Group,
+                    JiraVisibilityTarget::Id("0000-group-id".to_string())
+                ))
             );
         }
     }
 
     #[test]
     fn no_visibility_flags_mean_unrestricted() {
-        assert!(parsed_visibility(&["add", "PROJ-1"]).unwrap().is_none());
-        assert!(parsed_visibility(&["list", "PROJ-1"]).unwrap().is_none());
-        assert!(parsed_visibility(&["edit", "PROJ-1", "100"])
-            .unwrap()
-            .is_none());
+        assert!(parsed_change(&["add", "PROJ-1"]).unwrap().is_none());
+        assert!(parsed_change(&["list", "PROJ-1"]).unwrap().is_none());
+        assert!(parsed_change(&["edit", "PROJ-1", "100"]).unwrap().is_none());
     }
 
     #[test]
@@ -838,10 +834,7 @@ mod tests {
         ] {
             let mut args = vec!["add", "PROJ-1"];
             args.extend(flags);
-            assert!(
-                parsed_visibility(&args).is_err(),
-                "{flags:?} should be refused"
-            );
+            assert!(parsed_change(&args).is_err(), "{flags:?} should be refused");
         }
     }
 
