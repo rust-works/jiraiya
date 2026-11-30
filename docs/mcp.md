@@ -309,21 +309,21 @@ run of a link removal or a bulk change does not need `confirm`.
 A dry run also makes the read-only checks the real call makes, so it fails
 where that call would fail before writing. These read from the site:
 
-| Tool                          | What a dry run reads                                                                           |
-|-------------------------------|------------------------------------------------------------------------------------------------|
-| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document      |
-| `jira_edit`                   | the edit screen, to resolve field names and values                                             |
-| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                         |
-| `jira_move`                   | the issues `jql` matches; the destination project's issue types                                |
-| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                              |
-| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps |
-| `confluence_create`           | the space; the pages that may hold the title; the parent                                       |
-| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))    |
-| `confluence_publish`          | the page                                                                                       |
-| `confluence_restore`          | the page                                                                                       |
-| `confluence_blog_create`      | the space                                                                                      |
-| `confluence_blog_write`       | the blog post                                                                                  |
-| `confluence_comment_reanchor` | the page and its inline comments                                                               |
+| Tool                          | What a dry run reads                                                                                                                                |
+|-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `jira_create`                 | the create screen, when custom fields are given; the user and site fields, for a document                                                           |
+| `jira_edit`                   | the edit screen, to resolve field names and values                                                                                                  |
+| `jira_write`                  | the issue, for a document; the edit screen, for string `fields` values                                                                              |
+| `jira_move`                   | the issues `jql` matches; the destination project's issue types; for mappings, the issues' statuses and the destination's statuses or create screen |
+| `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                                                                   |
+| `jira_bulk_edit`              | the issues `jql` matches; the fields the issues can be bulk edited in, for the `*_fields` maps                                                      |
+| `confluence_create`           | the space; the pages that may hold the title; the parent                                                                                            |
+| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))                                                         |
+| `confluence_publish`          | the page                                                                                                                                            |
+| `confluence_restore`          | the page                                                                                                                                            |
+| `confluence_blog_create`      | the space                                                                                                                                           |
+| `confluence_blog_write`       | the blog post                                                                                                                                       |
+| `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
 
 The other dry runs make no API calls. Without credentials, `confluence_create`,
 `confluence_write` and their blog post counterparts return the preview with a
@@ -388,7 +388,13 @@ operations. Each acts on the issues named in `keys`, or matched by `jql`, 1 to
   the destination offers), under `parent` when given; a subtask type needs one.
   It changes what `jira_edit` cannot: the project, or an issue type the edit
   screen rejects. Field values are kept, statuses the destination workflow lacks
-  go to its initial status, and subtasks follow their parent.
+  go to its initial status, and subtasks follow their parent. `status_map`
+  (`{"In Review": "In Progress"}`) maps a status the issues are in to one of the
+  destination workflow's, by name or ID; with any mapping, every status the
+  destination lacks must be mapped. `fields` (`{"Fix versions": "10009"}`) gives
+  values for the fields the destination requires, by name or ID on its create
+  screen: JFM for rich text, comma-separated values for a list field, otherwise
+  as written. Issues that have a value keep it.
 - **`jira_bulk_transition`** resolves `transition` (a name, any case, or ID) in
   each workflow the issues use and transitions them. Only transitions that need
   no field input are offered; `jira_bulk_transition_list` shows them, grouped by

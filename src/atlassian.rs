@@ -32,6 +32,7 @@ pub mod instance_url;
 pub mod jira_api;
 pub mod jira_bulk;
 pub mod jira_bulk_edit;
+pub mod jira_bulk_move;
 pub mod jira_filter;
 pub mod jira_label;
 pub mod jira_types;

@@ -397,12 +397,26 @@ pub fn check_move_parent(issue_type: &ProjectIssueType, parent: Option<&str>) ->
     Ok(())
 }
 
+/// Explicit choices for a move, where Jira would otherwise infer them. An
+/// empty map leaves that inference on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoveMappings {
+    /// Destination status ID to the IDs of the current statuses that go to
+    /// it (`targetStatus`).
+    pub statuses: BTreeMap<String, Vec<String>>,
+    /// Field ID to its `{retain, type, value}` (`targetMandatoryFields`).
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
 /// The body of `POST /rest/api/3/bulk/issues/move`: every issue in `keys` to
 /// `project` and `issue_type_id`, under `parent` when given.
 ///
-/// The `infer*Defaults` flags are all `true`: field values are kept, statuses
-/// the target workflow lacks go to its initial status, and subtasks follow
-/// their parent with the target's default subtask type.
+/// Without `mappings` the `infer*Defaults` flags are all `true`: field values
+/// are kept, statuses the target workflow lacks go to its initial status, and
+/// subtasks follow their parent with the target's default subtask type. Status
+/// mappings turn `inferStatusDefaults` off and are sent as `targetStatus`;
+/// field mappings turn `inferFieldDefaults` off and are sent as
+/// `targetMandatoryFields`.
 ///
 /// # Errors
 ///
@@ -413,6 +427,7 @@ pub fn move_request_body(
     project: &str,
     issue_type_id: &str,
     parent: Option<&str>,
+    mappings: &MoveMappings,
     notify: bool,
 ) -> Result<serde_json::Value> {
     for (what, value) in [
@@ -429,17 +444,21 @@ pub fn move_request_body(
         target.push(',');
         target.push_str(parent);
     }
+    let mut sources = serde_json::json!({
+        "inferClassificationDefaults": true,
+        "inferFieldDefaults": mappings.fields.is_empty(),
+        "inferStatusDefaults": mappings.statuses.is_empty(),
+        "inferSubtaskTypeDefault": true,
+        "issueIdsOrKeys": keys,
+    });
+    if !mappings.statuses.is_empty() {
+        sources["targetStatus"] = serde_json::json!([{"statuses": mappings.statuses}]);
+    }
+    if !mappings.fields.is_empty() {
+        sources["targetMandatoryFields"] = serde_json::json!([{"fields": mappings.fields}]);
+    }
     let mut mapping = serde_json::Map::new();
-    mapping.insert(
-        target,
-        serde_json::json!({
-            "inferClassificationDefaults": true,
-            "inferFieldDefaults": true,
-            "inferStatusDefaults": true,
-            "inferSubtaskTypeDefault": true,
-            "issueIdsOrKeys": keys,
-        }),
-    );
+    mapping.insert(target, sources);
     Ok(serde_json::json!({
         "sendBulkNotification": notify,
         "targetToSourcesMapping": mapping,
@@ -1681,7 +1700,15 @@ mod tests {
 
     #[test]
     fn move_body_uses_targettosourcesmapping() {
-        let body = move_request_body(&keys(&["P-1", "P-2"]), "DEST", "10115", None, true).unwrap();
+        let body = move_request_body(
+            &keys(&["P-1", "P-2"]),
+            "DEST",
+            "10115",
+            None,
+            &MoveMappings::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -1701,12 +1728,70 @@ mod tests {
 
     #[test]
     fn move_body_appends_the_parent_and_rejects_commas() {
-        let body =
-            move_request_body(&keys(&["P-1"]), "DEST", "10113", Some("DEST-9"), false).unwrap();
+        let body = move_request_body(
+            &keys(&["P-1"]),
+            "DEST",
+            "10113",
+            Some("DEST-9"),
+            &MoveMappings::default(),
+            false,
+        )
+        .unwrap();
         assert!(body["targetToSourcesMapping"]["DEST,10113,DEST-9"].is_object());
         assert_eq!(body["sendBulkNotification"], false);
-        let err = move_request_body(&keys(&["P-1"]), "A,B", "1", None, true).unwrap_err();
+        let err = move_request_body(
+            &keys(&["P-1"]),
+            "A,B",
+            "1",
+            None,
+            &MoveMappings::default(),
+            true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("comma"), "{err}");
+    }
+
+    #[test]
+    fn move_body_turns_off_inference_only_for_what_is_mapped() {
+        let statuses = MoveMappings {
+            statuses: BTreeMap::from([("3".to_string(), vec!["1".to_string(), "2".to_string()])]),
+            fields: BTreeMap::new(),
+        };
+        let body =
+            move_request_body(&keys(&["P-1"]), "DEST", "10115", None, &statuses, true).unwrap();
+        assert_eq!(
+            body["targetToSourcesMapping"]["DEST,10115"],
+            serde_json::json!({
+                "inferClassificationDefaults": true,
+                "inferFieldDefaults": true,
+                "inferStatusDefaults": false,
+                "inferSubtaskTypeDefault": true,
+                "issueIdsOrKeys": ["P-1"],
+                "targetStatus": [{"statuses": {"3": ["1", "2"]}}],
+            })
+        );
+
+        let fields = MoveMappings {
+            statuses: BTreeMap::new(),
+            fields: BTreeMap::from([(
+                "labels".to_string(),
+                serde_json::json!({"retain": true, "type": "raw", "value": ["a"]}),
+            )]),
+        };
+        let body =
+            move_request_body(&keys(&["P-1"]), "DEST", "10115", None, &fields, true).unwrap();
+        assert_eq!(
+            body["targetToSourcesMapping"]["DEST,10115"],
+            serde_json::json!({
+                "inferClassificationDefaults": true,
+                "inferFieldDefaults": false,
+                "inferStatusDefaults": true,
+                "inferSubtaskTypeDefault": true,
+                "issueIdsOrKeys": ["P-1"],
+                "targetMandatoryFields": [{"fields": {
+                    "labels": {"retain": true, "type": "raw", "value": ["a"]}}}],
+            })
+        );
     }
 
     // ── transition ─────────────────────────────────────────────────────────

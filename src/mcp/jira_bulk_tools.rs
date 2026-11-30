@@ -31,6 +31,7 @@ use crate::atlassian::jira_bulk::{
     transition_request_body, wait_for_bulk_task, BulkOperation, BulkTaskProgress, WAIT_INTERVAL,
 };
 use crate::atlassian::jira_bulk_edit::{field_edits_from_maps, resolve_field_edits, FieldEditOp};
+use crate::atlassian::jira_bulk_move::resolve_move_mappings;
 use crate::cli::atlassian::helpers::create_client;
 
 /// How a write waits for its task: `None` returns at once.
@@ -139,6 +140,19 @@ pub struct MoveParams {
     /// Destination parent issue key or ID. Required for a subtask type.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Status mappings: a status the issues are in to one of the destination
+    /// workflow's, each a name (any case) or ID, e.g. `{"In Review": "In
+    /// Progress"}`. With any mapping Jira stops sending statuses the
+    /// destination lacks to its initial status, so map each such status.
+    #[serde(default)]
+    pub status_map: BTreeMap<String, String>,
+    /// Values for fields the destination requires, by name (any case) or ID
+    /// on its create screen, each as text: JFM for a rich-text field,
+    /// comma-separated values for a list field, otherwise as written (IDs for
+    /// versions and components). Issues that have a value keep it. With any
+    /// field Jira stops inferring required values, so give one for each.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
     /// Whether Jira emails a bulk change notification. Defaults to `true`.
     #[serde(default)]
     pub send_notification: Option<bool>,
@@ -271,15 +285,42 @@ pub(crate) async fn move_yaml(
     wait: Wait,
 ) -> Result<String> {
     require_confirm("move issues", params.confirm, params.dry_run)?;
+    let status_map: Vec<(String, String)> = params
+        .status_map
+        .iter()
+        .map(|(from, to)| (from.trim().to_string(), to.trim().to_string()))
+        .collect();
+    let fields: Vec<(String, serde_norway::Value)> = params
+        .fields
+        .iter()
+        .map(|(name, text)| {
+            let value = if text.is_empty() {
+                serde_norway::Value::Null
+            } else {
+                serde_norway::Value::String(text.clone())
+            };
+            (name.trim().to_string(), value)
+        })
+        .collect();
     let keys = resolve_issue_selection(client, &params.keys, params.jql.as_deref()).await?;
     let types = client.get_project_all_issue_types(&params.project).await?;
     let issue_type = resolve_issue_type(&params.project, &params.issue_type, &types)?;
     check_move_parent(issue_type, params.parent.as_deref())?;
+    let mappings = resolve_move_mappings(
+        client,
+        &keys,
+        &params.project,
+        issue_type,
+        &status_map,
+        &fields,
+    )
+    .await?;
     let body = move_request_body(
         &keys,
         &params.project,
         &issue_type.id,
         params.parent.as_deref(),
+        &mappings,
         params.send_notification.unwrap_or(true),
     )?;
     submit_yaml(
@@ -410,7 +451,12 @@ impl JiraiyaServer {
                        rejects. Select issues with `keys` or `jql` (1 to 1,000). `issue_type` \
                        is a name or ID the destination project offers; `parent` is required \
                        for a subtask type. Field values are kept; statuses the target workflow \
-                       lacks go to its initial status; subtasks follow their parent. Requires \
+                       lacks go to its initial status; subtasks follow their parent. To choose \
+                       instead, `status_map` maps a status the issues are in to a destination \
+                       status ({\"In Review\": \"In Progress\"}, names or IDs; then every \
+                       status the destination lacks must be mapped), and `fields` gives values \
+                       for fields the destination requires ({\"Fix versions\": \"10009\"}, \
+                       names or IDs; issues that have a value keep it). Requires \
                        `confirm: true`; `dry_run: true` returns the request instead. Returns \
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
                        `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
@@ -604,6 +650,8 @@ mod tests {
             project: "DEST".to_string(),
             issue_type: "story".to_string(),
             parent: None,
+            status_map: BTreeMap::new(),
+            fields: BTreeMap::new(),
             send_notification: Some(false),
             wait: false,
             dry_run,
@@ -637,6 +685,35 @@ mod tests {
         );
         assert!(yaml.contains("DEST,10115:"), "{yaml}");
         assert!(yaml.contains("sendBulkNotification: false"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn move_dry_run_resolves_status_and_field_mappings() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        crate::cli::atlassian::jira::move_issue::tests::mount_mapping_reads(&server).await;
+        let client = mock_client(&server.uri());
+        let mut params = move_params(false, true);
+        params.keys = keys(&["P-1", "P-2"]);
+        params.status_map = BTreeMap::from([(" Review ".to_string(), "4".to_string())]);
+        params.fields = BTreeMap::from([("Description".to_string(), "# Why".to_string())]);
+        let yaml = move_yaml(&client, &params, None).await.unwrap();
+        assert!(yaml.contains("inferStatusDefaults: false"), "{yaml}");
+        assert!(yaml.contains("inferFieldDefaults: false"), "{yaml}");
+        assert!(
+            yaml.contains("statuses:\n          '4':\n          - '1'"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("type: adf"), "{yaml}");
+        assert!(yaml.contains("type: heading"), "{yaml}");
+
+        params.fields = BTreeMap::from([("Description".to_string(), String::new())]);
+        let err = move_yaml(&client, &params, None).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Give a value for field \"Description\""),
+            "{err}"
+        );
     }
 
     #[tokio::test]

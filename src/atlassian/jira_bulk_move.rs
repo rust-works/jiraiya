@@ -1,0 +1,713 @@
+//! Resolves the explicit mappings of a bulk move ([`MoveMappings`]): status
+//! mappings by name or ID, and values for the destination's required fields.
+//!
+//! A status mapping (`jiraiya jira move --status-map FROM=TO`, the
+//! `status_map` of the `jira_move` MCP tool) names a status the issues are in
+//! and one of the destination workflow's. Jira wants IDs, and status names
+//! repeat across team-managed projects, so `FROM` is matched against the
+//! statuses the selected issues are in ([`AtlassianClient::issue_statuses`])
+//! and `TO` against the destination project's statuses for the destination
+//! issue type. Once a mapping is given Jira stops inferring statuses, so every
+//! status the destination lacks must be mapped; one left out is refused before
+//! the request.
+//!
+//! A field mapping (`--field NAME=VALUE`, `fields`) gives a value for a field
+//! the destination requires. It is resolved against the destination's create
+//! screen, and sent with `retain: true`: issues that have a value keep it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::custom_fields::{list_elements, rich_text_scalar_to_api_value};
+use crate::atlassian::jira_bulk::{describe_keys, MoveMappings, ProjectIssueType};
+use crate::atlassian::jira_types::{CreateMetaField, JiraStatus, TEXTAREA_CUSTOM_TYPE};
+use crate::atlassian::query_literal::jql_literal;
+
+/// How many keys one status lookup names.
+const STATUS_LOOKUP_CHUNK: usize = 100;
+
+/// The status an issue is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueStatus {
+    /// The issue key.
+    pub key: String,
+    /// The status ID.
+    pub status_id: String,
+    /// The status name.
+    pub status_name: String,
+}
+
+/// `POST /rest/api/3/search/jql` with `fields: [status]`, as sent.
+#[derive(Debug, Deserialize)]
+struct StatusSearchRaw {
+    #[serde(default)]
+    issues: Vec<StatusIssueRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusIssueRaw {
+    key: String,
+    #[serde(default)]
+    fields: StatusFieldsRaw,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StatusFieldsRaw {
+    #[serde(default)]
+    status: Option<StatusRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+impl AtlassianClient {
+    /// Reads the status each of `keys` is in, with one JQL search per 100
+    /// keys.
+    pub async fn issue_statuses(&self, keys: &[String]) -> Result<Vec<IssueStatus>> {
+        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
+        let mut statuses = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(STATUS_LOOKUP_CHUNK) {
+            let listed = chunk
+                .iter()
+                .map(|k| jql_literal(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = serde_json::json!({
+                "jql": format!("key in ({listed})"),
+                "maxResults": STATUS_LOOKUP_CHUNK,
+                "fields": ["status"],
+            });
+            let response = self
+                .post_json(&url, &body)
+                .await
+                .context("Failed to read the issues' statuses")?;
+            let page: StatusSearchRaw = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA search response",
+            )
+            .await?;
+            statuses.extend(page.issues.into_iter().filter_map(|issue| {
+                let status = issue.fields.status?;
+                Some(IssueStatus {
+                    key: issue.key,
+                    status_id: status.id,
+                    status_name: status.name,
+                })
+            }));
+        }
+        Ok(statuses)
+    }
+}
+
+/// Splits `FROM=TO` arguments (`--status-map`) into pairs.
+///
+/// # Errors
+///
+/// When an argument has no `=`, or either side is empty.
+pub fn parse_status_map_args(args: &[String]) -> Result<Vec<(String, String)>> {
+    args.iter()
+        .map(|arg| {
+            let (from, to) = arg
+                .split_once('=')
+                .map(|(f, t)| (f.trim(), t.trim()))
+                .filter(|(f, t)| !f.is_empty() && !t.is_empty())
+                .with_context(|| format!("expected --status-map \"FROM=TO\", got '{arg}'"))?;
+            Ok((from.to_string(), to.to_string()))
+        })
+        .collect()
+}
+
+/// Resolves the mappings of a move of `keys` to `project` as `issue_type`.
+/// Nothing is read for a kind of mapping that is not given.
+///
+/// # Errors
+///
+/// When a request fails, or as [`plan_status_mappings`] and
+/// [`plan_field_mappings`].
+pub async fn resolve_move_mappings(
+    client: &AtlassianClient,
+    keys: &[String],
+    project: &str,
+    issue_type: &ProjectIssueType,
+    status_map: &[(String, String)],
+    fields: &[(String, serde_norway::Value)],
+) -> Result<MoveMappings> {
+    let mut mappings = MoveMappings::default();
+    if !status_map.is_empty() {
+        let workflows = client.get_project_statuses(project).await?;
+        let Some(workflow) = workflows
+            .into_iter()
+            .find(|w| w.issue_type_id == issue_type.id)
+        else {
+            bail!(
+                "Project {project} lists no statuses for issue type \"{}\"",
+                issue_type.name
+            );
+        };
+        let current = client.issue_statuses(keys).await?;
+        mappings.statuses = plan_status_mappings(
+            status_map,
+            &current,
+            &workflow.statuses,
+            project,
+            &issue_type.name,
+        )?;
+    }
+    if !fields.is_empty() {
+        let meta = client
+            .get_project_create_meta(project, &issue_type.name)
+            .await?;
+        mappings.fields = plan_field_mappings(fields, &meta.fields)?;
+    }
+    Ok(mappings)
+}
+
+/// One status, as the planning functions match it.
+struct StatusChoice<'a> {
+    id: &'a str,
+    name: &'a str,
+}
+
+/// Picks the status `wanted` names among `choices`: by ID, exact name, or
+/// name in any case.
+fn pick_status<'a>(wanted: &str, choices: &[StatusChoice<'a>]) -> Option<Result<&'a str>> {
+    if let Some(c) = choices.iter().find(|c| c.id == wanted) {
+        return Some(Ok(c.id));
+    }
+    let exact: Vec<_> = choices.iter().filter(|c| c.name == wanted).collect();
+    let matches = if exact.is_empty() {
+        choices
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(wanted))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [] => None,
+        [only] => Some(Ok(only.id)),
+        several => Some(Err(anyhow::anyhow!(
+            "More than one status is called \"{wanted}\" ({}); give its ID",
+            several.iter().map(|c| c.id).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
+/// Lists statuses for a message: `"To Do" (id: 1), "Done" (id: 3)`.
+fn list_statuses(choices: &[StatusChoice<'_>]) -> String {
+    choices
+        .iter()
+        .map(|c| format!("\"{}\" (id: {})", c.name, c.id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Turns `FROM=TO` pairs into `targetStatus` (destination status ID to the
+/// current status IDs that go to it).
+///
+/// # Errors
+///
+/// When a `FROM` is not a status any issue is in, a `TO` is not in the
+/// destination workflow, a status is mapped twice, or a status the issues are
+/// in and the destination lacks is left unmapped.
+pub fn plan_status_mappings(
+    pairs: &[(String, String)],
+    current: &[IssueStatus],
+    target: &[JiraStatus],
+    project: &str,
+    issue_type: &str,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut seen = BTreeSet::new();
+    let sources: Vec<StatusChoice<'_>> = current
+        .iter()
+        .filter(|s| seen.insert(s.status_id.as_str()))
+        .map(|s| StatusChoice {
+            id: &s.status_id,
+            name: &s.status_name,
+        })
+        .collect();
+    let targets: Vec<StatusChoice<'_>> = target
+        .iter()
+        .map(|s| StatusChoice {
+            id: &s.id,
+            name: &s.name,
+        })
+        .collect();
+
+    let mut planned: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut mapped: BTreeSet<&str> = BTreeSet::new();
+    for (from, to) in pairs {
+        let from_id = pick_status(from, &sources).unwrap_or_else(|| {
+            bail!(
+                "None of the issues is in status \"{from}\"; they are in {}",
+                list_statuses(&sources)
+            )
+        })?;
+        let to_id = pick_status(to, &targets).unwrap_or_else(|| {
+            bail!(
+                "The {issue_type} workflow of project {project} has no status \"{to}\"; it has {}",
+                list_statuses(&targets)
+            )
+        })?;
+        if !mapped.insert(from_id) {
+            bail!("Status \"{from}\" is mapped more than once");
+        }
+        planned
+            .entry(to_id.to_string())
+            .or_default()
+            .push(from_id.to_string());
+    }
+
+    let unmapped: Vec<String> = sources
+        .iter()
+        .filter(|s| !mapped.contains(s.id) && !targets.iter().any(|t| t.id == s.id))
+        .map(|s| {
+            let keys: Vec<String> = current
+                .iter()
+                .filter(|c| c.status_id == s.id)
+                .map(|c| c.key.clone())
+                .collect();
+            format!("\"{}\" (id: {}; {})", s.name, s.id, describe_keys(&keys))
+        })
+        .collect();
+    if !unmapped.is_empty() {
+        bail!(
+            "Once a status is mapped, Jira needs a mapping for every status the {issue_type} \
+             workflow of project {project} lacks. Map these too: {}",
+            unmapped.join(", ")
+        );
+    }
+    Ok(planned)
+}
+
+/// Whether a create screen field holds rich text (ADF).
+fn is_rich_text(field: &CreateMetaField) -> bool {
+    field.custom.as_deref() == Some(TEXTAREA_CUSTOM_TYPE)
+        || matches!(field.field_id.as_str(), "description" | "environment")
+}
+
+/// Turns `NAME=VALUE` pairs into `targetMandatoryFields` entries, resolving
+/// each name against the destination's create screen.
+///
+/// A rich-text field's value is JFM, sent as `type: adf`; any other value is
+/// sent as `type: raw` with a list of strings (a list field's value split as
+/// `--set-field` splits it, any other one string), as written.
+///
+/// # Errors
+///
+/// When a name matches no field on the screen, or more than one; a field is
+/// named twice; a value is empty; or a value does not read as its field's
+/// type.
+pub fn plan_field_mappings(
+    fields: &[(String, serde_norway::Value)],
+    screen: &[CreateMetaField],
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    let mut planned = BTreeMap::new();
+    for (name, value) in fields {
+        let field = find_screen_field(name, screen)?;
+        let id = field.field_id.as_str();
+        if planned.contains_key(id) {
+            bail!("Field \"{}\" ({id}) is named more than once", field.name);
+        }
+        if value.is_null() {
+            bail!("Give a value for field \"{}\" ({id})", field.name);
+        }
+        let entry = if is_rich_text(field) {
+            serde_json::json!({
+                "retain": true,
+                "type": "adf",
+                "value": rich_text_scalar_to_api_value(value, &field.name, id)?,
+            })
+        } else {
+            let values = if field.schema_type == "array" {
+                list_elements(value, &field.name)?
+            } else {
+                list_elements(
+                    &serde_norway::Value::Sequence(vec![value.clone()]),
+                    &field.name,
+                )?
+            };
+            serde_json::json!({"retain": true, "type": "raw", "value": values})
+        };
+        planned.insert(id.to_string(), entry);
+    }
+    Ok(planned)
+}
+
+/// Finds the create screen field `name` names: by ID, exact name, or name in
+/// any case.
+fn find_screen_field<'a>(name: &str, screen: &'a [CreateMetaField]) -> Result<&'a CreateMetaField> {
+    if let Some(field) = screen.iter().find(|f| f.field_id == name) {
+        return Ok(field);
+    }
+    let exact: Vec<_> = screen.iter().filter(|f| f.name == name).collect();
+    let matches = if exact.is_empty() {
+        screen
+            .iter()
+            .filter(|f| f.name.eq_ignore_ascii_case(name))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => bail!(
+            "The destination's create screen has no field \"{name}\". Its fields: {}",
+            screen
+                .iter()
+                .map(|f| format!(
+                    "\"{}\" ({}{})",
+                    f.name,
+                    f.field_id,
+                    if f.required { ", required" } else { "" }
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        several => bail!(
+            "More than one field is called \"{name}\" ({}); name it by ID",
+            several
+                .iter()
+                .map(|f| f.field_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn mock_client(base_url: &str) -> AtlassianClient {
+        AtlassianClient::new(base_url, "u@t.com", "tok").unwrap()
+    }
+
+    fn current() -> Vec<IssueStatus> {
+        [
+            ("P-1", "1", "Review"),
+            ("P-2", "1", "Review"),
+            ("P-3", "2", "Blocked"),
+            ("P-4", "4", "Done"),
+        ]
+        .iter()
+        .map(|(key, id, name)| IssueStatus {
+            key: (*key).to_string(),
+            status_id: (*id).to_string(),
+            status_name: (*name).to_string(),
+        })
+        .collect()
+    }
+
+    fn target() -> Vec<JiraStatus> {
+        [("3", "In Progress"), ("4", "Done")]
+            .iter()
+            .map(|(id, name)| JiraStatus {
+                id: (*id).to_string(),
+                name: (*name).to_string(),
+                category: None,
+            })
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(f, t)| ((*f).to_string(), (*t).to_string()))
+            .collect()
+    }
+
+    fn plan(list: &[(&str, &str)]) -> Result<BTreeMap<String, Vec<String>>> {
+        plan_status_mappings(&pairs(list), &current(), &target(), "DEST", "Story")
+    }
+
+    #[test]
+    fn statuses_resolve_by_id_or_name_and_group_by_target() {
+        let planned = plan(&[("review", "in progress"), ("2", "3")]).unwrap();
+        assert_eq!(
+            planned,
+            BTreeMap::from([("3".to_string(), vec!["1".to_string(), "2".to_string()])])
+        );
+        // A status the destination has needs no mapping, but may have one.
+        let planned = plan(&[("Review", "4"), ("Blocked", "4"), ("Done", "In Progress")]).unwrap();
+        assert_eq!(planned["4"], ["1", "2"]);
+        assert_eq!(planned["3"], ["4"]);
+    }
+
+    #[test]
+    fn status_mappings_are_checked() {
+        let e = plan(&[("Open", "3")]).unwrap_err().to_string();
+        assert!(
+            e.contains("None of the issues is in status \"Open\"; they are in \"Review\" (id: 1)"),
+            "{e}"
+        );
+        let e = plan(&[("Review", "Closed")]).unwrap_err().to_string();
+        assert!(
+            e.contains("The Story workflow of project DEST has no status \"Closed\"; it has \"In Progress\" (id: 3), \"Done\" (id: 4)"),
+            "{e}"
+        );
+        let e = plan(&[("Review", "3"), ("1", "4"), ("Blocked", "3")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Status \"1\" is mapped more than once"), "{e}");
+        let e = plan(&[("Review", "3")]).unwrap_err().to_string();
+        assert!(
+            e.ends_with("Map these too: \"Blocked\" (id: 2; P-3)"),
+            "{e}"
+        );
+        let mut twins = target();
+        twins.push(JiraStatus {
+            id: "5".to_string(),
+            name: "done".to_string(),
+            category: None,
+        });
+        twins.push(JiraStatus {
+            id: "6".to_string(),
+            name: "DONE".to_string(),
+            category: None,
+        });
+        let e = plan_status_mappings(
+            &pairs(&[("Review", "Done ")]),
+            &current(),
+            &twins,
+            "DEST",
+            "Story",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("has no status \"Done \""), "{e}");
+        let e = plan_status_mappings(
+            &pairs(&[("Review", "dOnE"), ("Blocked", "3")]),
+            &current(),
+            &twins,
+            "DEST",
+            "Story",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("More than one status is called \"dOnE\" (4, 5, 6); give its ID"),
+            "{e}"
+        );
+        // An exact name wins over the same name in another case.
+        let planned = plan_status_mappings(
+            &pairs(&[("Review", "done"), ("Blocked", "3")]),
+            &current(),
+            &twins,
+            "DEST",
+            "Story",
+        )
+        .unwrap();
+        assert_eq!(planned["5"], ["1"]);
+    }
+
+    #[test]
+    fn status_map_arguments_split_on_the_first_equals() {
+        let parsed =
+            parse_status_map_args(&[" In Review = Done ".to_string(), "a=b=c".to_string()])
+                .unwrap();
+        assert_eq!(parsed, pairs(&[("In Review", "Done"), ("a", "b=c")]));
+        for bad in ["Review", "=Done", "Review= "] {
+            let e = parse_status_map_args(&[bad.to_string()]).unwrap_err();
+            assert!(e.to_string().contains("FROM=TO"), "{bad}: {e}");
+        }
+    }
+
+    fn screen_field(id: &str, name: &str, kind: &str, custom: Option<&str>) -> CreateMetaField {
+        CreateMetaField {
+            field_id: id.to_string(),
+            name: name.to_string(),
+            required: id != "description",
+            schema_type: kind.to_string(),
+            items: None,
+            custom: custom.map(str::to_string),
+            allowed_values: vec![],
+            default_value: None,
+        }
+    }
+
+    fn screen() -> Vec<CreateMetaField> {
+        vec![
+            screen_field("fixVersions", "Fix versions", "array", None),
+            screen_field("description", "Description", "string", None),
+            screen_field(
+                "customfield_1",
+                "Notes",
+                "string",
+                Some(TEXTAREA_CUSTOM_TYPE),
+            ),
+            screen_field(
+                "customfield_2",
+                "Team",
+                "option",
+                Some("com.atlassian.jira.plugin.system.customfieldtypes:select"),
+            ),
+        ]
+    }
+
+    fn text(name: &str, value: &str) -> (String, serde_norway::Value) {
+        (
+            name.to_string(),
+            serde_norway::Value::String(value.to_string()),
+        )
+    }
+
+    #[test]
+    fn fields_resolve_and_take_the_value_shape_of_their_type() {
+        let planned = plan_field_mappings(
+            &[
+                text("fix versions", "10009, [x"),
+                text("customfield_1", "Some *notes*"),
+                text("Team", "Red, Blue"),
+            ],
+            &screen(),
+        )
+        .unwrap();
+        assert_eq!(
+            planned["fixVersions"],
+            serde_json::json!({"retain": true, "type": "raw", "value": ["10009", "[x"]})
+        );
+        assert_eq!(planned["customfield_1"]["type"], "adf");
+        assert_eq!(planned["customfield_1"]["value"]["type"], "doc");
+        assert_eq!(
+            planned["customfield_2"],
+            serde_json::json!({"retain": true, "type": "raw", "value": ["Red, Blue"]})
+        );
+    }
+
+    #[test]
+    fn field_mappings_are_checked() {
+        let e = plan_field_mappings(&[text("Sprint", "1")], &screen()).unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "has no field \"Sprint\". Its fields: \"Fix versions\" (fixVersions, required), \
+                 \"Description\" (description),"
+            ),
+            "{e}"
+        );
+        let e = plan_field_mappings(&[text("Team", "a"), text("customfield_2", "b")], &screen())
+            .unwrap_err();
+        assert!(e.to_string().contains("is named more than once"), "{e}");
+        let e = plan_field_mappings(
+            &[("Team".to_string(), serde_norway::Value::Null)],
+            &screen(),
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("Give a value for field \"Team\""),
+            "{e}"
+        );
+        let mut twins = screen();
+        twins.push(screen_field("customfield_3", "team", "string", None));
+        twins.push(screen_field("customfield_4", "TEAM", "string", None));
+        let planned = plan_field_mappings(&[text("team", "x")], &twins).unwrap();
+        assert!(planned.contains_key("customfield_3"));
+        let e = plan_field_mappings(&[text("tEaM", "x")], &twins).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("More than one field is called \"tEaM\" (customfield_2, customfield_3, customfield_4)"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_statuses_read_100_keys_a_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
+                    {"key": "P-2", "fields": {}},
+                ],
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let keys: Vec<String> = (1..=101).map(|n| format!("P-{n}")).collect();
+        let statuses = client.issue_statuses(&keys).await.unwrap();
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].status_name, "Review");
+        let requests = server.received_requests().await.unwrap();
+        let first: serde_json::Value = requests[0].body_json().unwrap();
+        assert!(first["jql"]
+            .as_str()
+            .unwrap()
+            .ends_with("\"P-99\", \"P-100\")"));
+        let second: serde_json::Value = requests[1].body_json().unwrap();
+        assert_eq!(second["jql"], "key in (\"P-101\")");
+    }
+
+    #[tokio::test]
+    async fn issue_statuses_report_a_failed_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": ["An issue with key 'P-9' does not exist for field 'key'."],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let e = client
+            .issue_statuses(&["P-9".to_string()])
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("does not exist"), "{e:#}");
+    }
+
+    fn story() -> ProjectIssueType {
+        ProjectIssueType {
+            id: "10115".to_string(),
+            name: "Story".to_string(),
+            subtask: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_mappings_read_nothing() {
+        let client = mock_client("http://127.0.0.1:1");
+        let mappings = resolve_move_mappings(&client, &[], "DEST", &story(), &[], &[])
+            .await
+            .unwrap();
+        assert_eq!(mappings, MoveMappings::default());
+    }
+
+    #[tokio::test]
+    async fn a_type_without_a_workflow_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "1", "name": "Bug", "subtask": false, "statuses": []},
+            ])))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let e = resolve_move_mappings(
+            &client,
+            &["P-1".to_string()],
+            "DEST",
+            &story(),
+            &pairs(&[("a", "b")]),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("Project DEST lists no statuses for issue type \"Story\""),
+            "{e}"
+        );
+    }
+}

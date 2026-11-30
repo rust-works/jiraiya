@@ -91,10 +91,10 @@ Delete PROJ-123 (Fix login)? [y/N]
   name it, and dry runs of `jira write`, `confluence write` and
   `confluence comment reanchor` read from the site where there is something to
   check. So do dry runs of `jira move`, `jira bulk transition` and
-  `jira bulk edit`, which run `--jql` and read the issue types or transitions
-  they resolve names against, and a dry run of `confluence restriction revoke`
-  for a group, which looks the group up. The other commands in the table
-  preview without calling the API.
+  `jira bulk edit`, which run `--jql` and read the issue types, transitions,
+  fields or statuses they resolve names against, and a dry run of
+  `confluence restriction revoke` for a group, which looks the group up. The
+  other commands in the table preview without calling the API.
 
 `jira edit` and `confluence edit` ask through their
 [editor menu](configuration.md#editor) instead. Other commands that change data,
@@ -408,6 +408,8 @@ permission. Each takes issue keys, or `--jql` for the issues a query matches,
 jiraiya jira move PROJ-1 PROJ-2 --project NEW --type Task
 jiraiya jira move PROJ-7 --project NEW --type Subtask --parent NEW-3
 jiraiya jira move --jql "project = PROJ AND labels = migrate" --project NEW --type Story --wait
+jiraiya jira move PROJ-1 --project NEW --type Task --status-map "In Review=In Progress" \
+  --field "Fix versions=10009"
 
 # Transition many issues; the name is resolved in each workflow
 jiraiya jira bulk transitions --jql "sprint in openSprints()"
@@ -430,6 +432,17 @@ jiraiya jira bulk create batch.yaml
   the edit screen rejects. Field values are kept, statuses the destination
   workflow lacks go to its initial status, and subtasks follow their parent.
   `--parent` is required for a subtask type.
+- `jira move --status-map FROM=TO` chooses where the issues in status FROM go:
+  FROM is a status the issues are in and TO one of the destination workflow's,
+  each a name (any case) or ID. With any mapping Jira no longer sends the
+  statuses the destination lacks to its initial status, so each of them must be
+  mapped; one left out is refused before the request, naming the issues in it.
+- `jira move --field NAME=VALUE` gives a value for a field the destination
+  requires, named (any case) or by ID as its create screen lists it. Issues
+  that have a value keep it. VALUE is JFM for a rich-text field, `a,b` or
+  `[a, b]` for a list field, and otherwise sent as written (Jira takes IDs for
+  versions and components). With any field Jira no longer infers required
+  values, so give one for each field the destination requires.
 - `jira bulk transition` offers only transitions that need no field input;
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
