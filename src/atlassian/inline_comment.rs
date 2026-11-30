@@ -2128,6 +2128,16 @@ mod tests {
         ]]);
         assert_eq!(annotation_ids(&d), ["x", "m"]);
 
+        // A mark without an ID anchors nothing.
+        let unnamed = AdfNode::text_with_marks(
+            "b",
+            vec![AdfMark {
+                mark_type: "annotation".to_string(),
+                attrs: Some(serde_json::json!({"annotationType": "inlineComment"})),
+            }],
+        );
+        assert!(annotation_ids(&doc(vec![vec![unnamed]])).is_empty());
+
         // JFM drops a line break's marks, so they are not compared.
         let mut line_break = AdfNode::hard_break();
         line_break.marks = Some(vec![AdfMark::annotation("h", "inlineComment")]);
@@ -2135,92 +2145,58 @@ mod tests {
         assert_eq!(annotation_ids(&d), ["x"]);
     }
 
-    /// A page or blog post whose inline comments are listed from a fixed
-    /// answer, counting the listings.
+    /// A site whose page and blog post `12345` list their inline comments
+    /// with a fixed answer.
     struct CommentsApi {
-        comments: std::result::Result<Vec<ConfluenceComment>, String>,
-        listings: std::sync::atomic::AtomicUsize,
+        server: wiremock::MockServer,
+        api: ConfluenceApi,
     }
 
     impl CommentsApi {
-        fn new(comments: Vec<ConfluenceComment>) -> Self {
-            Self {
-                comments: Ok(comments),
-                listings: std::sync::atomic::AtomicUsize::new(0),
-            }
+        async fn answering(response: wiremock::ResponseTemplate) -> Self {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path_regex(
+                    r"^/wiki/api/v2/(pages|blogposts)/12345/inline-comments$",
+                ))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let api = mock_api(&server);
+            Self { server, api }
         }
 
-        fn failing() -> Self {
-            Self {
-                comments: Err("HTTP 500".to_string()),
-                listings: std::sync::atomic::AtomicUsize::new(0),
-            }
+        async fn new(comments: Vec<serde_json::Value>) -> Self {
+            Self::answering(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "results": comments })),
+            )
+            .await
         }
 
-        fn listings(&self) -> usize {
-            self.listings.load(std::sync::atomic::Ordering::SeqCst)
+        async fn failing() -> Self {
+            Self::answering(wiremock::ResponseTemplate::new(500).set_body_string("boom")).await
+        }
+
+        /// How many times the comments were listed.
+        async fn listings(&self) -> usize {
+            self.server.received_requests().await.unwrap().len()
         }
     }
 
-    impl AtlassianApi for CommentsApi {
-        fn get_content<'a>(
-            &'a self,
-            _id: &'a str,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ContentItem>> + Send + 'a>>
-        {
-            unreachable!("the check reads no content")
+    fn inline(id: &str, marker: &str, status: Option<&str>) -> serde_json::Value {
+        let mut comment = serde_json::json!({
+            "id": id,
+            "version": {"authorId": "someone", "createdAt": "2026-01-01T00:00:00Z"},
+            "properties": {
+                "inlineMarkerRef": marker,
+                "inlineOriginalSelection": format!("original {marker}")
+            }
+        });
+        if let Some(status) = status {
+            comment["resolutionStatus"] = serde_json::json!(status);
         }
-
-        fn update_content<'a>(
-            &'a self,
-            _id: &'a str,
-            _body_adf: &'a ValidatedAdfDocument,
-            _title: Option<&'a str>,
-            _base_version: Option<u32>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-            unreachable!("the check writes nothing")
-        }
-
-        fn verify_auth<'a>(
-            &'a self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>>
-        {
-            unreachable!("the check needs no identity")
-        }
-
-        fn backend_name(&self) -> &'static str {
-            "confluence"
-        }
-
-        fn get_inline_comments<'a>(
-            &'a self,
-            id: &'a str,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<ConfluenceComment>>> + Send + 'a>,
-        > {
-            assert_eq!(id, "12345");
-            self.listings
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let comments = self.comments.clone().map_err(|err| anyhow::anyhow!(err));
-            Box::pin(async move { comments })
-        }
-    }
-
-    fn inline(id: &str, marker: &str, status: Option<&str>) -> ConfluenceComment {
-        ConfluenceComment {
-            id: id.to_string(),
-            author: "someone".to_string(),
-            kind: crate::atlassian::confluence_types::CommentKind::Inline,
-            body_adf: None,
-            created: "2026-01-01T00:00:00Z".to_string(),
-            version: Some(1),
-            updated: None,
-            updated_by: None,
-            resolution_status: status.map(str::to_string),
-            inline_marker_ref: Some(marker.to_string()),
-            inline_original_selection: Some(format!("original {marker}")),
-            parent_comment_id: None,
-        }
+        comment
     }
 
     fn item(body: &AdfDocument, content_type: ConfluenceContentType) -> ContentItem {
@@ -2255,7 +2231,7 @@ mod tests {
         on_detach: OnDetach,
     ) -> Result<Vec<String>> {
         check_write_anchors(
-            api,
+            &api.api,
             "12345",
             &item(current, ConfluenceContentType::Page),
             new,
@@ -2268,7 +2244,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_that_keeps_every_anchor_lists_no_comments() {
-        let api = CommentsApi::failing();
+        let api = CommentsApi::failing().await;
         let current = commented();
         assert!(check(&api, &current, &current, REFUSE)
             .await
@@ -2288,7 +2264,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(api.listings(), 0);
+        assert_eq!(api.listings().await, 0);
     }
 
     #[tokio::test]
@@ -2297,7 +2273,8 @@ mod tests {
             inline("101", "a", Some("open")),
             inline("102", "b", Some("reopened")),
             inline("103", "c", Some("open")),
-        ]);
+        ])
+        .await;
         let new = doc(vec![
             vec![AdfNode::text("hiring freeze")],
             vec![annotated("budget review", "b")],
@@ -2314,12 +2291,12 @@ mod tests {
              the `annotation-id` spans that `read` shows around the commented text. To detach \
              them anyway, pass --detach-comments"
         );
-        assert_eq!(api.listings(), 1);
+        assert_eq!(api.listings().await, 1);
     }
 
     #[tokio::test]
     async fn a_refusal_without_a_hint_offers_no_override() {
-        let api = CommentsApi::new(vec![inline("101", "a", None)]);
+        let api = CommentsApi::new(vec![inline("101", "a", None)]).await;
         let err = check(&api, &commented(), &doc(vec![]), OnDetach::Refuse(None))
             .await
             .unwrap_err()
@@ -2331,7 +2308,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_allowed_detach_is_a_warning() {
-        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]).await;
         let mut current = commented();
         current.content.truncate(1);
         let warnings = check(&api, &current, &doc(vec![]), OnDetach::Allow)
@@ -2354,12 +2331,13 @@ mod tests {
             inline("101", "a", Some("resolved")),
             inline("102", "b", Some("DANGLING")),
             inline("109", "z", Some("open")),
-        ]);
+        ])
+        .await;
         let warnings = check(&api, &commented(), &doc(vec![]), REFUSE)
             .await
             .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(api.listings(), 1);
+        assert_eq!(api.listings().await, 1);
     }
 
     #[tokio::test]
@@ -2367,7 +2345,8 @@ mod tests {
         let api = CommentsApi::new(vec![
             inline("101", "a", Some("open")),
             inline("102", "b", Some("resolved")),
-        ]);
+        ])
+        .await;
         let new = doc(vec![
             vec![AdfNode::text("About the "), annotated("release plan", "a")],
             vec![annotated("spending review", "b")],
@@ -2385,7 +2364,7 @@ mod tests {
         let mut mention = AdfNode::mention("u1", "@someone");
         mention.marks = Some(vec![AdfMark::annotation("m", "inlineComment")]);
         let current = doc(vec![vec![mention]]);
-        let api = CommentsApi::new(vec![inline("101", "m", Some("open"))]);
+        let api = CommentsApi::new(vec![inline("101", "m", Some("open"))]).await;
         let err = check(&api, &current, &doc(vec![]), REFUSE)
             .await
             .unwrap_err()
@@ -2395,9 +2374,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_blog_post_is_named_as_one() {
-        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]).await;
         let err = check_write_anchors(
-            &api,
+            &api.api.content(ConfluenceContentType::BlogPost),
             "12345",
             &item(&commented(), ConfluenceContentType::BlogPost),
             &doc(vec![]),
@@ -2414,7 +2393,7 @@ mod tests {
 
     #[tokio::test]
     async fn comments_that_cannot_be_listed_refuse_a_detach_unless_allowed() {
-        let api = CommentsApi::failing();
+        let api = CommentsApi::failing().await;
         let err = check(&api, &commented(), &doc(vec![]), REFUSE)
             .await
             .unwrap_err();
@@ -2427,7 +2406,7 @@ mod tests {
             ),
             "{message}"
         );
-        assert!(message.ends_with("HTTP 500"), "{message}");
+        assert!(message.contains("500"), "{message}");
         let err = check(&api, &commented(), &doc(vec![]), OnDetach::Refuse(None))
             .await
             .unwrap_err();
@@ -2448,9 +2427,7 @@ mod tests {
             let warnings = check(&api, &commented(), &new, on_detach).await.unwrap();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(
-                warnings[0].starts_with(
-                    "the inline comments of page 12345 could not be listed (HTTP 500)"
-                ),
+                warnings[0].starts_with("the inline comments of page 12345 could not be listed ("),
                 "{warnings:?}"
             );
         }
@@ -2458,10 +2435,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_body_that_is_not_adf_is_not_checked() {
-        let api = CommentsApi::new(Vec::new());
+        let api = CommentsApi::new(Vec::new()).await;
         let mut page = item(&commented(), ConfluenceContentType::Page);
         page.body_adf = Some(serde_json::json!({"content": 5}));
-        let warnings = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
+        let warnings = check_write_anchors(&api.api, "12345", &page, &doc(vec![]), REFUSE)
             .await
             .unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2471,12 +2448,12 @@ mod tests {
             ),
             "{warnings:?}"
         );
-        assert_eq!(api.listings(), 0);
+        assert_eq!(api.listings().await, 0);
     }
 
     #[tokio::test]
     async fn content_read_without_confluence_metadata_is_called_a_page() {
-        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]);
+        let api = CommentsApi::new(vec![inline("101", "a", Some("open"))]).await;
         let mut page = item(&commented(), ConfluenceContentType::BlogPost);
         page.metadata = ContentMetadata::Jira {
             status: None,
@@ -2486,7 +2463,7 @@ mod tests {
             labels: vec![],
             parent: None,
         };
-        let err = check_write_anchors(&api, "12345", &page, &doc(vec![]), REFUSE)
+        let err = check_write_anchors(&api.api, "12345", &page, &doc(vec![]), REFUSE)
             .await
             .unwrap_err();
         assert!(

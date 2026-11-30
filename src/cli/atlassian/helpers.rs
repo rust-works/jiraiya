@@ -2220,12 +2220,13 @@ mod tests {
                 {"type": "text", "text": "rollout plan", "marks": [{"type": "annotation",
                     "attrs": {"id": "a", "annotationType": "inlineComment"}}]}]}]});
         let mut api = MockApi::confluence_page(Some(body));
-        if let ContentMetadata::Confluence {
-            content_type: kind, ..
-        } = &mut api.content.metadata
-        {
-            *kind = content_type;
-        }
+        api.content.metadata = ContentMetadata::Confluence {
+            content_type,
+            space_key: "ENG".to_string(),
+            status: Some("current".to_string()),
+            version: Some(1),
+            parent_id: None,
+        };
         api.inline_comments = vec![ConfluenceComment {
             id: "101".to_string(),
             author: "someone".to_string(),
