@@ -25,7 +25,7 @@ use crate::atlassian::confluence_api::{version_restore_path, ConfluenceApi};
 use crate::atlassian::confluence_task::{TaskPage, TaskQuery, TaskStatus};
 use crate::atlassian::confluence_types::{
     ChildPage, CommentKind, ConfluenceAttachmentPage, ConfluenceComment, ConfluenceSpacePage,
-    CopiedPage, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
+    CopiedPage, CrossSpaceMove, MovePosition, PageStatus, PageSummaryPage, PAGE_CONTENT_TYPE,
 };
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
@@ -247,9 +247,15 @@ pub struct ConfluenceMoveParams {
     pub target_id: String,
     /// Position relative to the target. Defaults to `"append"`.
     /// Accepted values: `"append"` (target becomes new parent), `"before"`,
-    /// `"after"`. Same-space only — cross-space moves are not supported.
+    /// `"after"`.
     #[serde(default)]
     pub position: Option<String>,
+    /// Allows a move into another space: the page goes to the target's
+    /// space, which changes its permissions, URL and search scope. Without it
+    /// a target in another space is refused and nothing is moved. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub allow_cross_space: bool,
 }
 
 /// Parameters for the `confluence_copy` tool.
@@ -2026,15 +2032,15 @@ impl JiraiyaServer {
         Ok(build_truncated_result(text))
     }
 
-    /// Tool: move/reparent a Confluence page within its current space.
-    #[tool(
-        description = "Move or reparent a Confluence page within its current space. \
+    /// Tool: move/reparent a Confluence page.
+    #[tool(description = "Move or reparent a Confluence page. \
                        `position` is `\"append\"` (default — target becomes new parent), \
                        `\"before\"`, or `\"after\"` (sibling reorder relative to target). \
-                       Same-space only — cross-space moves are not supported. \
-                       Returns the moved page's metadata as YAML (id, title, parent_id, ancestors). \
-                       Mirrors `jiraiya confluence move`."
-    )]
+                       The page goes to the target's space: a target in another space is \
+                       refused, and nothing moved, unless `allow_cross_space` is true. \
+                       Returns the moved page's metadata as YAML (id, title, space_key, \
+                       previous_space_key when the space changed, parent_id, ancestors). \
+                       Mirrors `jiraiya confluence move`.")]
     pub async fn confluence_move(
         &self,
         Parameters(params): Parameters<ConfluenceMoveParams>,
@@ -3452,8 +3458,13 @@ async fn run_confluence_move(params: &ConfluenceMoveParams) -> Result<String> {
     let position = parse_move_position(params.position.as_deref())?;
     let (client, _instance_url) = create_client()?;
     let api = ConfluenceApi::new(client);
+    let cross_space = if params.allow_cross_space {
+        CrossSpaceMove::Allow
+    } else {
+        CrossSpaceMove::Refuse(Some("set `allow_cross_space: true`"))
+    };
     let moved = api
-        .move_page(&params.page_id, &params.target_id, position)
+        .move_page(&params.page_id, &params.target_id, position, cross_space)
         .await?;
     to_yaml(&moved)
 }
@@ -5946,16 +5957,36 @@ mod tests {
                 page_id: "12345".to_string(),
                 target_id: "456".to_string(),
                 position: Some("sideways".to_string()),
+                allow_cross_space: false,
             }))
             .await;
         let err = result.unwrap_err();
         assert!(err.message.contains("Invalid position"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn confluence_move_handler_success_via_mock() {
-        let _lock = env_lock();
-        let srv = wiremock::MockServer::start().await;
+    /// Mounts a move of page 12345 under 456 that takes it from space
+    /// `page_space` to `target_space`, expecting `moves` move requests.
+    async fn mount_confluence_move(
+        srv: &wiremock::MockServer,
+        page_space: &str,
+        target_space: &str,
+        moves: u64,
+    ) {
+        let space = |id: &str, key: &str| {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/rest/api/content/{id}"
+                )))
+                .and(wiremock::matchers::query_param("expand", "space"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": id, "space": {"key": key}})),
+                )
+        };
+        // The page is in `page_space` until it has moved.
+        space("12345", page_space).up_to_n_times(1).mount(srv).await;
+        space("12345", target_space).mount(srv).await;
+        space("456", target_space).mount(srv).await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(
                 "/wiki/rest/api/content/12345/move/append/456",
@@ -5964,7 +5995,8 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"pageId": "12345"})),
             )
-            .mount(&srv)
+            .expect(moves)
+            .mount(srv)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
@@ -5977,7 +6009,7 @@ mod tests {
                     "parentId": "456"
                 })),
             )
-            .mount(&srv)
+            .mount(srv)
             .await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(
@@ -5987,21 +6019,72 @@ mod tests {
                 wiremock::ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"results": [{"id": "456"}]})),
             )
-            .expect(1)
-            .mount(&srv)
+            .expect(moves)
+            .mount(srv)
             .await;
+    }
+
+    fn move_params(allow_cross_space: bool) -> ConfluenceMoveParams {
+        ConfluenceMoveParams {
+            page_id: "12345".to_string(),
+            target_id: "456".to_string(),
+            position: None,
+            allow_cross_space,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_move_handler_success_via_mock() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_confluence_move(&srv, "ENG", "ENG", 1).await;
         let _env = EnvGuard::set(&srv.uri());
 
-        let server = make_server();
-        let result = server
-            .confluence_move(Parameters(ConfluenceMoveParams {
-                page_id: "12345".to_string(),
-                target_id: "456".to_string(),
-                position: None,
-            }))
+        let result = make_server()
+            .confluence_move(Parameters(move_params(false)))
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("space_key: ENG\n"), "{text}");
+        assert!(!text.contains("previous_space_key"), "{text}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_move_handler_refuses_another_space_by_default() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_confluence_move(&srv, "ENG", "OPS", 0).await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let err = make_server()
+            .confluence_move(Parameters(move_params(false)))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Nothing was moved"), "{}", err.message);
+        assert!(
+            err.message.contains("set `allow_cross_space: true`"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_move_handler_moves_to_another_space_when_allowed() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mount_confluence_move(&srv, "ENG", "OPS", 1).await;
+        let _env = EnvGuard::set(&srv.uri());
+
+        let result = make_server()
+            .confluence_move(Parameters(move_params(true)))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert!(
+            text.contains("space_key: OPS\nprevious_space_key: ENG\n"),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6014,6 +6097,7 @@ mod tests {
                 page_id: "12345".to_string(),
                 target_id: "456".to_string(),
                 position: Some("append".to_string()),
+                allow_cross_space: false,
             }))
             .await;
         assert!(result.is_err());

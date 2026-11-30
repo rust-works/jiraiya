@@ -114,7 +114,7 @@ Commands:
   delete       Deletes a Confluence page, or discards a draft (mirrors the `confluence_delete` MCP tool)
   publish      Publishes a Confluence draft that has never been published (mirrors the `confluence_publish` MCP tool)
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
-  move         Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
+  move         Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
   label        Manages labels on Confluence pages
   attachment   Manages attachments on Confluence pages
@@ -732,9 +732,9 @@ Options:
 
 ================================================================================
 
-jiraiya confluence move - Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
+jiraiya confluence move - Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
 
-Moves or reparents a Confluence page (same-space only) (mirrors the `confluence_move` MCP tool)
+Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
 
 Usage: move [OPTIONS] --target <TARGET> <ID>
 
@@ -744,6 +744,7 @@ Arguments:
 Options:
       --target <TARGET>      Target page ID — new parent for `append`, or sibling reference for `before`/`after`
       --position <POSITION>  Position relative to the target [default: append] [possible values: append, before, after]
+      --allow-cross-space    Allow a target in another space, which moves the page to that space and changes its permissions and URL
   -h, --help                 Print help (see more with '--help')
 
 

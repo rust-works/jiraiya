@@ -200,7 +200,7 @@ mod builder_tests {
     use crate::atlassian::api::AtlassianApi;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
-    use crate::atlassian::confluence_types::{CommentKind, MovePosition};
+    use crate::atlassian::confluence_types::{CommentKind, CrossSpaceMove, MovePosition};
     use crate::atlassian::jira_types::FieldSelection;
 
     /// Holds every character that could change what a URL means.
@@ -629,10 +629,11 @@ mod builder_tests {
                 format!("GET /wiki/api/v2/{collection}/{ENC}/direct-children?limit=250")
             );
         }
+        // A move reads the page's space first.
         sends!(
             s,
-            api.move_page(RAW, RAW, MovePosition::Append),
-            format!("PUT {content}/move/append/{ENC}")
+            api.move_page(RAW, RAW, MovePosition::Append, CrossSpaceMove::Allow),
+            format!("GET {content}?expand=space")
         );
         sends!(
             s,
@@ -720,8 +721,16 @@ mod builder_tests {
             rejects!(s, bad, api.list_attachments(bad, None, 1));
             rejects!(s, bad, api.get_children(bad));
             rejects!(s, bad, api.get_children_of(bad, "folder"));
-            rejects!(s, bad, api.move_page(bad, "1", MovePosition::Append));
-            rejects!(s, bad, api.move_page("1", bad, MovePosition::Append));
+            rejects!(
+                s,
+                bad,
+                api.move_page(bad, "1", MovePosition::Append, CrossSpaceMove::Allow)
+            );
+            rejects!(
+                s,
+                bad,
+                api.move_page("1", bad, MovePosition::Append, CrossSpaceMove::Allow)
+            );
             rejects!(s, bad, api.copy_page(bad, "1", "t"));
             rejects!(s, bad, api.get_content_restrictions(bad));
             rejects!(
