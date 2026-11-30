@@ -148,9 +148,11 @@ impl ProjectValues {
 /// `edits` name by value, so they can be named.
 ///
 /// Jira lists no options for components and versions (seen live), and bulk
-/// edits them only on issues of one project, so the project of the first
-/// issue is read, and its list, only when a value that is not a numeric ID
-/// is given. A field Jira already lists options for is left alone.
+/// edits them only on issues of one project (it marks the fields unavailable
+/// otherwise, which [`find_field`] refuses), so the project of the first
+/// issue is read, and its list, whenever such a field is given values. Names
+/// made of digits are matched as names too, after IDs. A field Jira already
+/// lists options for, or one being cleared, reads nothing.
 ///
 /// # Errors
 ///
@@ -170,15 +172,11 @@ async fn add_project_options(
         let Some(list) = ProjectValues::of(&field.field_type) else {
             continue;
         };
-        let names = match &edit.value {
+        let values = match &edit.value {
             serde_norway::Value::Null => Vec::new(),
             value => list_elements(value, &field.name).unwrap_or_default(),
         };
-        if field.options.is_empty()
-            && names
-                .iter()
-                .any(|n| !n.trim().bytes().all(|b| b.is_ascii_digit()))
-        {
+        if field.options.is_empty() && !values.is_empty() {
             wanted.push((field.id.clone(), list));
         }
     }
@@ -1454,7 +1452,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ids_clears_and_other_fields_read_no_project() {
+    async fn clears_and_other_fields_read_no_project() {
         let server = MockServer::start().await;
         mount_bulk_fields(&server).await;
         mount_project_lists(&server, 0).await;
@@ -1462,7 +1460,7 @@ mod tests {
             &client(&server),
             &issues(),
             &[
-                set("Components", "10, 12"),
+                set("Components", "[]"),
                 set("Fix versions", ""),
                 set("Labels", "x"),
             ],
@@ -1470,8 +1468,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            input["multiselectComponents"]["components"],
-            serde_json::json!([{"componentId": 10}, {"componentId": 12}])
+            input["multiselectComponents"]["bulkEditMultiSelectFieldOption"],
+            "REMOVE_ALL"
         );
         assert_eq!(
             input["multipleVersionPickerFields"][0]["bulkEditMultiSelectFieldOption"],
@@ -1482,6 +1480,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("No field called \"Nope\""), "{e}");
+    }
+
+    #[tokio::test]
+    async fn ids_are_checked_and_digit_names_are_names() {
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10031", "name": "42"},
+                {"id": "10032", "name": "43"},
+            ])))
+            .mount(&server)
+            .await;
+        // A version called "42" is found by name; its ID works too.
+        let (input, _) = resolve_field_edits(
+            &client(&server),
+            &issues(),
+            &[set("Fix versions", "42, 10032")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            input["multipleVersionPickerFields"][0]["versions"],
+            serde_json::json!([{"versionId": "10031"}, {"versionId": "10032"}])
+        );
+        // An ID the project lacks is refused before the request.
+        let e = resolve_field_edits(&client(&server), &issues(), &[set("Target", "7")])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("\"7\" is not one of its options"),
+            "{e:#}"
+        );
     }
 
     #[tokio::test]
