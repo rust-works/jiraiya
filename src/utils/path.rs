@@ -1,7 +1,22 @@
-//! Filesystem path sanitisation helpers.
+//! Filesystem path helpers: the home directory, and sanitising names from
+//! the server.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// The current user's home directory, as [`dirs::home_dir`] finds it.
+///
+/// A Windows test build reads `HOME` first. On Unix `dirs::home_dir` already
+/// does that, but on Windows it asks the system for the profile folder, so the
+/// tests that point `HOME` at a temporary directory would otherwise read and
+/// write the real `~\.jiraiya` (rust-works/jiraiya#331).
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    #[cfg(all(test, windows))]
+    if let Some(home) = std::env::var_os("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    dirs::home_dir()
+}
 
 /// Returns a safe, single-component filename for an attachment.
 ///

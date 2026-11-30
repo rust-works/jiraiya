@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::path::PathBuf;
 
 use anyhow::Result;
 use tempfile::TempDir;
@@ -802,7 +801,7 @@ fn log_auto_rotates_at_size_cap() {
     let sibling = |suffix: &str| {
         let mut name = log.clone().into_os_string();
         name.push(suffix);
-        PathBuf::from(name)
+        std::path::PathBuf::from(name)
     };
     assert!(log.exists(), "live log present");
     assert!(sibling(".1").exists(), "one rotated file present");

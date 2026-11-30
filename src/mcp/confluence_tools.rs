@@ -7804,7 +7804,8 @@ mod tests {
 
         let sanitized = dir.path().join("pwn.txt");
         assert_eq!(std::fs::read(&sanitized).unwrap(), b"EVIL");
-        assert!(yaml.contains(sanitized.to_str().unwrap()));
+        let result: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(result["path"].as_str(), sanitized.to_str(), "{yaml}");
         assert!(!dir
             .path()
             .parent()
@@ -7923,8 +7924,9 @@ mod tests {
 
     #[test]
     fn resolve_attachment_path_explicit_file_used_verbatim() {
-        let path = resolve_attachment_path(Some("/tmp/foo/bar.bin"), "x.txt", "att-1").unwrap();
-        assert_eq!(path, PathBuf::from("/tmp/foo/bar.bin"));
+        let file = std::env::temp_dir().join("foo").join("bar.bin");
+        let path = resolve_attachment_path(file.to_str(), "x.txt", "att-1").unwrap();
+        assert_eq!(path, file);
     }
 
     #[test]
@@ -7936,7 +7938,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolve_attachment_path_expands_a_leading_tilde() {
         let home = crate::test_support::HomeGuard::new();
@@ -7953,7 +7954,6 @@ mod tests {
         assert!(error.to_string().contains("Invalid output_path"), "{error}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolve_output_dir_creates_a_tilde_path_under_the_home_directory() {
         let home = crate::test_support::HomeGuard::new();
@@ -7994,7 +7994,6 @@ mod tests {
     /// A `~` `output_path` writes under the home directory, reports the
     /// absolute path, and still refuses to replace the file without
     /// `overwrite`.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn download_attachment_yaml_expands_a_tilde_output_path() {
         let home = crate::test_support::HomeGuard::new();
@@ -8026,7 +8025,6 @@ mod tests {
         assert_eq!(std::fs::read(&expected).unwrap(), b"PNGDATA");
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upload_attachment_result_reads_a_tilde_path_from_the_home_directory() {
         let home = crate::test_support::HomeGuard::new();
@@ -8060,7 +8058,6 @@ mod tests {
         assert!(yaml.contains("att-1"), "{yaml}");
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn upload_attachment_result_reports_a_missing_tilde_file_by_its_absolute_path() {
         let home = crate::test_support::HomeGuard::new();
@@ -8099,7 +8096,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn update_attachment_result_reads_a_tilde_path_from_the_home_directory() {
         let home = crate::test_support::HomeGuard::new();
@@ -12720,7 +12716,6 @@ mod tests {
     /// A `~` `output_dir` downloads under the home directory, the summary
     /// reports the absolute directory, and a second download still backs up
     /// the files it replaces by default.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn confluence_download_expands_a_tilde_output_dir_and_keeps_backups() {
         let home = crate::test_support::HomeGuard::new();

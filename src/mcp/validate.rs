@@ -161,7 +161,8 @@ mod tests {
 
     #[test]
     fn repo_path_rejects_nonexistent_absolute_path() {
-        let err = validate_repo_path("/this/path/does/not/exist/omnidev").unwrap_err();
+        let missing = std::env::temp_dir().join("this/path/does/not/exist/omnidev");
+        let err = validate_repo_path(missing.to_str().unwrap()).unwrap_err();
         assert!(err.message.contains("does not exist"));
     }
 

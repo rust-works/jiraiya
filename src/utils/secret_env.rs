@@ -861,6 +861,10 @@ pub(crate) mod tests {
     const COMMAND_VAR: &str = "ATLASSIAN_PAT_COMMAND";
 
     /// Zero disables the cache, so a test never sees another's result.
+    ///
+    /// Unix only, like its callers: they run Unix programs (`/usr/bin/printf`,
+    /// `/bin/sh`).
+    #[cfg(unix)]
     fn command_env(command: &str) -> MapEnv {
         MapEnv::new()
             .with(COMMAND_VAR, command)
