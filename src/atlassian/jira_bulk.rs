@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::atlassian::adf_validated::body_to_validated_adf;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_types::JiraCreatedIssue;
+use crate::atlassian::query_literal::jql_literal;
 use crate::atlassian::request_url::{path_segment, query_list, query_value};
 
 /// The most issues one bulk operation takes.
@@ -882,6 +883,76 @@ pub fn watch_request_body(keys: &[String]) -> serde_json::Value {
     serde_json::json!({ "selectedIssueIdsOrKeys": keys })
 }
 
+/// How many selected issues [`AtlassianClient::bulk_delete_subtasks`] names in
+/// one JQL search.
+const SUBTASK_LOOKUP_CHUNK: usize = 100;
+
+/// A sub-task that a bulk delete removes with its parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkSubtask {
+    /// The sub-task's key.
+    pub key: String,
+    /// The sub-task's summary.
+    pub summary: String,
+}
+
+/// `1 sub-task` or `N sub-tasks`.
+#[must_use]
+pub fn subtask_count(n: usize) -> String {
+    if n == 1 {
+        "1 sub-task".to_string()
+    } else {
+        format!("{n} sub-tasks")
+    }
+}
+
+/// Describes what a bulk delete removes, naming up to ten of each kind.
+///
+/// `2 issues (PROJ-1, PROJ-2) and their 3 sub-tasks (PROJ-3, PROJ-4, PROJ-5)`,
+/// or `2 issues (PROJ-1, PROJ-2), which have no sub-tasks`; for one issue, `its`
+/// and `has`. `selected` is the selection's own phrase, e.g. `2 issues` or
+/// `the 2 issues the JQL query matches`.
+#[must_use]
+pub fn describe_delete(selected: &str, keys: &[String], subtasks: &[BulkSubtask]) -> String {
+    let issues = format!("{selected} ({})", describe_keys(keys));
+    let one = keys.len() == 1;
+    if subtasks.is_empty() {
+        let have = if one { "has" } else { "have" };
+        return format!("{issues}, which {have} no sub-tasks");
+    }
+    let their = if one { "its" } else { "their" };
+    let subtask_keys: Vec<String> = subtasks.iter().map(|s| s.key.clone()).collect();
+    format!(
+        "{issues} and {their} {} ({})",
+        subtask_count(subtasks.len()),
+        describe_keys(&subtask_keys)
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtaskSearchRaw {
+    #[serde(default)]
+    issues: Vec<SubtaskIssueRaw>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtaskIssueRaw {
+    #[serde(default)]
+    id: String,
+    key: String,
+    #[serde(default)]
+    fields: SubtaskFieldsRaw,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubtaskFieldsRaw {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
 // ── client methods ─────────────────────────────────────────────────────────
 
 impl AtlassianClient {
@@ -923,6 +994,75 @@ impl AtlassianClient {
             "Failed to parse JIRA bulk operation response",
         )
         .await
+    }
+
+    /// Lists the sub-tasks of `selected` (keys or IDs) that a bulk delete of
+    /// them would also delete, with one JQL search per 100 issues, following
+    /// its pages.
+    ///
+    /// The search is `parent in (…) AND issuetype in subTaskIssueTypes()
+    /// ORDER BY key`:
+    /// `parent` also covers an epic's child issues, which a delete leaves in
+    /// place. Sub-tasks that are themselves in `selected` (by key in any case,
+    /// or by ID) are left out, so they are not counted twice. Jira ignores a
+    /// selected key that names no issue, and a sub-task the caller cannot
+    /// browse is not found.
+    ///
+    /// # Errors
+    ///
+    /// When a search request fails.
+    pub async fn bulk_delete_subtasks(&self, selected: &[String]) -> Result<Vec<BulkSubtask>> {
+        let url = format!("{}/rest/api/3/search/jql", self.instance_url());
+        let named: HashSet<String> = selected.iter().map(|k| k.to_ascii_uppercase()).collect();
+        let mut subtasks = Vec::new();
+        for chunk in selected.chunks(SUBTASK_LOOKUP_CHUNK) {
+            let listed = chunk
+                .iter()
+                .map(|k| jql_literal(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let jql =
+                format!("parent in ({listed}) AND issuetype in subTaskIssueTypes() ORDER BY key");
+            let mut token: Option<String> = None;
+            for _ in 0..MAX_PAGES {
+                let mut body = serde_json::json!({
+                    "jql": jql,
+                    "maxResults": SUBTASK_LOOKUP_CHUNK,
+                    "fields": ["summary"],
+                });
+                if let Some(token) = &token {
+                    body["nextPageToken"] = serde_json::Value::String(token.clone());
+                }
+                let response = self
+                    .post_json(&url, &body)
+                    .await
+                    .context("Failed to look up the issues' sub-tasks")?;
+                let page: SubtaskSearchRaw = Self::parse_json(
+                    Self::ensure_success(response)
+                        .await
+                        .context("Failed to look up the issues' sub-tasks")?,
+                    "Failed to parse JIRA search response",
+                )
+                .await?;
+                let count = page.issues.len();
+                subtasks.extend(
+                    page.issues
+                        .into_iter()
+                        .filter(|i| {
+                            !named.contains(&i.key.to_ascii_uppercase()) && !named.contains(&i.id)
+                        })
+                        .map(|i| BulkSubtask {
+                            key: i.key,
+                            summary: i.fields.summary.unwrap_or_default(),
+                        }),
+                );
+                token = page.next_page_token.filter(|_| count > 0);
+                if token.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(subtasks)
     }
 
     /// Fetches a bulk task's progress, `GET /rest/api/3/bulk/queue/{taskId}`.
@@ -2252,5 +2392,170 @@ mod tests {
         assert!(!report.has_failures());
         report.summary.links_failed = 1;
         assert!(report.has_failures());
+    }
+
+    // ── sub-tasks of a bulk delete ─────────────────────────────────────────
+
+    fn subtask(key: &str) -> BulkSubtask {
+        BulkSubtask {
+            key: key.to_string(),
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn subtask_count_is_singular_for_one() {
+        assert_eq!(subtask_count(0), "0 sub-tasks");
+        assert_eq!(subtask_count(1), "1 sub-task");
+        assert_eq!(subtask_count(3), "3 sub-tasks");
+    }
+
+    #[test]
+    fn describe_delete_names_the_issues_and_their_subtasks() {
+        let selected = keys(&["P-1", "Q-1"]);
+        assert_eq!(
+            describe_delete("2 issues", &selected, &[]),
+            "2 issues (P-1, Q-1), which have no sub-tasks"
+        );
+        assert_eq!(
+            describe_delete("2 issues", &selected, &[subtask("P-2")]),
+            "2 issues (P-1, Q-1) and their 1 sub-task (P-2)"
+        );
+        let one = keys(&["P-1"]);
+        assert_eq!(
+            describe_delete("1 issue", &one, &[]),
+            "1 issue (P-1), which has no sub-tasks"
+        );
+        assert_eq!(
+            describe_delete("1 issue", &one, &[subtask("P-2"), subtask("P-3")]),
+            "1 issue (P-1) and its 2 sub-tasks (P-2, P-3)"
+        );
+        let many: Vec<BulkSubtask> = (2..14).map(|n| subtask(&format!("P-{n}"))).collect();
+        assert_eq!(
+            describe_delete("the 2 issues the JQL query matches", &selected, &many),
+            "the 2 issues the JQL query matches (P-1, Q-1) and their 12 sub-tasks \
+             (P-2, P-3, P-4, P-5, P-6, P-7, P-8, P-9, P-10, P-11 and 2 more)"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_subtasks_searches_each_chunk_and_follows_pages() {
+        let server = MockServer::start().await;
+        let selected: Vec<String> = (1..=101).map(|n| format!("P-{n}")).collect();
+        let first_chunk = selected[..100]
+            .iter()
+            .map(|k| format!("\"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let first_jql =
+            format!("parent in ({first_chunk}) AND issuetype in subTaskIssueTypes() ORDER BY key");
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": first_jql,
+                "maxResults": 100,
+                "fields": ["summary"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"id": "201", "key": "P-200", "fields": {"summary": "First"}},
+                    // In the selection by key, in another case: not counted.
+                    {"id": "202", "key": "p-2", "fields": {"summary": "Selected"}},
+                ],
+                "nextPageToken": "t2",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": first_jql,
+                "maxResults": 100,
+                "fields": ["summary"],
+                "nextPageToken": "t2",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{"id": "203", "key": "P-201", "fields": {}}],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": "parent in (\"P-101\") AND issuetype in subTaskIssueTypes() ORDER BY key",
+                "maxResults": 100,
+                "fields": ["summary"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                // A cursor with an empty page ends the search.
+                "issues": [],
+                "nextPageToken": "t9",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let found = mock_client(&server.uri())
+            .bulk_delete_subtasks(&selected)
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![
+                BulkSubtask {
+                    key: "P-200".to_string(),
+                    summary: "First".to_string(),
+                },
+                subtask("P-201"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_subtasks_leaves_out_a_subtask_selected_by_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"id": "10001", "key": "P-2", "fields": {"summary": "a"}},
+                    {"id": "10002", "key": "P-3", "fields": {"summary": "b"}},
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let found = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-1", "10001"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![BulkSubtask {
+                key: "P-3".to_string(),
+                summary: "b".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_subtasks_propagates_a_failed_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad query"))
+            .mount(&server)
+            .await;
+        let err = mock_client(&server.uri())
+            .bulk_delete_subtasks(&keys(&["P-1"]))
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("Failed to look up the issues' sub-tasks"),
+            "{err}"
+        );
+        assert!(err.contains("400"), "{err}");
     }
 }
