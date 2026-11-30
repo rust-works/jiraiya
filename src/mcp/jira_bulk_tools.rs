@@ -148,20 +148,26 @@ pub struct MoveParams {
     /// Destination parent issue key or ID. Required for a subtask type.
     #[serde(default)]
     pub parent: Option<String>,
-    /// Status mappings: a status the issues are in to one of the destination
+    /// Status mappings: a status the issues are in and the destination
+    /// workflow lacks (Jira keeps a status it has) to one of the destination
     /// workflow's, each a name (any case) or ID, e.g. `{"In Review": "In
     /// Progress"}`. With any mapping Jira stops sending statuses the
-    /// destination lacks to its initial status, so map each such status (the
-    /// check covers the named issues, not subtasks that move with them).
+    /// destination lacks to its initial status, so map each such status.
+    /// Subtasks that move with the issues are not mapped: one in a status
+    /// the destination lacks goes to its initial status.
     #[serde(default)]
     pub status_map: BTreeMap<String, String>,
     /// Values for fields the destination requires, keyed by field name (any
     /// case) or ID on its create screen. Each value is text: JFM for a
-    /// rich-text field, comma-separated values for a list field, otherwise
-    /// sent as written, without resolving names (Jira takes IDs for versions
-    /// and components). Issues that have a value keep it. With any field Jira
+    /// rich-text field, comma-separated values for a list field. Select
+    /// options, versions, components and other values the screen lists are
+    /// named (any case) or given by ID, and sent as IDs; other values as
+    /// written. A field the destination does not require is refused, since
+    /// Jira ignores it. Issues that have a value keep it. With any field Jira
     /// stops inferring required values, so give one for each required field
-    /// some issue leaves empty.
+    /// some issue leaves empty. Subtasks that move with the issues keep their
+    /// own values: Jira refuses the move if one leaves a required field
+    /// empty.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     /// Whether Jira emails a bulk change notification. Defaults to `true`.
@@ -242,9 +248,9 @@ pub struct BulkEditParams {
     /// Fields to set, by name (any case) or ID, each to a text value read by
     /// the field's type, e.g. `{"Labels": "a, b", "Priority": "High", "Due
     /// date": "2026-12-31"}`. List fields take comma-separated values or
-    /// `[a, b]` and replace what the issues have; priorities, issue types and
-    /// select options are named or given by ID, components and versions by ID
-    /// (or by name when `jira_bulk_fields` lists them as `options`);
+    /// `[a, b]` and replace what the issues have; priorities, issue types,
+    /// select options, components and versions are named or given by ID
+    /// (components and versions from the issues' project);
     /// rich-text fields take JFM; user fields (the assignee, the reporter,
     /// user pickers) take account IDs, never display names. An empty value
     /// (or `[]`) clears a labels,
@@ -659,9 +665,10 @@ impl JiraiyaServer {
                        lacks go to its initial status; subtasks follow their parent. To choose \
                        instead, `status_map` maps a status the issues are in to a destination \
                        status ({\"In Review\": \"In Progress\"}, names or IDs; then every \
-                       status the destination lacks must be mapped), and `fields` gives values \
-                       for fields the destination requires ({\"Fix versions\": \"10009\"}, \
-                       names or IDs; issues that have a value keep it). Requires \
+                       status the destination lacks must be mapped; subtasks are not mapped), \
+                       and `fields` gives values for fields the destination requires \
+                       ({\"Fix versions\": \"1.0\"}, field and value names or IDs; issues \
+                       that have a value keep it). Requires \
                        `confirm: true`; `dry_run: true` returns the request instead. Returns \
                        YAML {operation, issue_count, task_id}, plus `progress` and any \
                        `failure` when `wait: true` (it waits up to 60 s). `send_notification` \
@@ -759,9 +766,8 @@ impl JiraiyaServer {
                        {\"Labels\": \"triaged\"}}. List fields take comma-separated values \
                        and `set_fields` replaces them (an empty value clears a list, number, date \
                        or user field); add and remove work on labels, components and versions; \
-                       priorities, issue types and select options are named or given by ID, \
-                       components and versions by ID unless `jira_bulk_fields` lists them as \
-                       `options`; rich text is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
+                       priorities, issue types, select options, components and versions are \
+                       named or given by ID; rich text is JFM. Or pass the API's `editedFieldsInput` object as `edits` (with \
                        optional `actions`, the field IDs to change). `jira_bulk_fields` lists \
                        the fields. Requires `confirm: true`; `dry_run: true` returns the request \
                        instead. Returns YAML {operation, issue_count, task_id}, plus `progress` \
@@ -1053,8 +1059,15 @@ mod tests {
         let mut params = move_params(false, true);
         params.keys = keys(&["P-1", "P-2"]);
         params.status_map = BTreeMap::from([(" Review ".to_string(), "4".to_string())]);
-        params.fields = BTreeMap::from([("Description".to_string(), "# Why".to_string())]);
+        params.fields = BTreeMap::from([
+            ("Description".to_string(), "# Why".to_string()),
+            ("team".to_string(), "RED".to_string()),
+        ]);
         let yaml = move_yaml(&client, &params, None).await.unwrap();
+        assert!(
+            yaml.contains("customfield_10100:\n            retain: true\n            type: raw\n            value:\n            - '10200'"),
+            "{yaml}"
+        );
         assert!(yaml.contains("inferStatusDefaults: false"), "{yaml}");
         assert!(yaml.contains("inferFieldDefaults: false"), "{yaml}");
         assert!(
@@ -1313,6 +1326,72 @@ mod tests {
         params.confirm = false;
         let preview = bulk_edit_yaml(&client, &params, None).await.unwrap();
         assert!(preview.contains("clearableNumberFields"), "{preview}");
+    }
+
+    #[tokio::test]
+    async fn edit_names_components_and_versions_from_the_project() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "components", "name": "Components", "type": "components"},
+                    {"id": "fixVersions", "name": "Fix versions", "type": "fixVersions"},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/components"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "10002", "name": "API"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"id": "10004", "name": "v1"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .and(body_json(serde_json::json!({
+                "editedFieldsInput": {
+                    "multiselectComponents": {"fieldId": "components",
+                        "bulkEditMultiSelectFieldOption": "REPLACE",
+                        "components": [{"componentId": 10002}]},
+                    "multipleVersionPickerFields": [{"fieldId": "fixVersions",
+                        "bulkEditMultiSelectFieldOption": "ADD",
+                        "versions": [{"versionId": "10004"}]}],
+                },
+                "selectedActions": ["components", "fixVersions"],
+                "selectedIssueIdsOrKeys": ["P-1"],
+                "sendBulkNotification": false,
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = field_edit_params(&[("Components", "api")], &[("Fix versions", "V1")]);
+        let yaml = bulk_edit_yaml(&client, &params, None).await.unwrap();
+        assert!(yaml.contains("task_id: '77'"), "{yaml}");
     }
 
     #[tokio::test]

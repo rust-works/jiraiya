@@ -24,7 +24,8 @@ use crate::atlassian::custom_fields::{
     account_id_of, list_elements, number_from_text, parse_set_field, rich_text_scalar_to_api_value,
     user_list_elements,
 };
-use crate::atlassian::jira_bulk::BulkEditableField;
+use crate::atlassian::jira_bulk::{BulkEditableField, BulkFieldOption};
+use crate::atlassian::request_url::path_segment;
 
 /// What a [`FieldEdit`] does to its field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +120,147 @@ pub async fn resolve_field_edits(
     keys: &[String],
     edits: &[FieldEdit],
 ) -> Result<(serde_json::Value, Vec<String>)> {
-    let fields = client.bulk_editable_fields(keys, None).await?;
+    let mut fields = client.bulk_editable_fields(keys, None).await?;
+    add_project_options(client, keys, edits, &mut fields).await?;
     build_field_edits(edits, &fields)
+}
+
+/// The project list that holds a field's values, for the fields whose
+/// values `GET /rest/api/3/bulk/issues/fields` does not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectValues {
+    Components,
+    Versions,
+}
+
+impl ProjectValues {
+    /// The list a field of `field_type` takes its values from, if any.
+    fn of(field_type: &str) -> Option<Self> {
+        match Shape::of(field_type)? {
+            Shape::Multi(Multi::Components) => Some(Self::Components),
+            Shape::Multi(Multi::Versions) | Shape::Single(Kind::Version) => Some(Self::Versions),
+            _ => None,
+        }
+    }
+}
+
+/// Lists the project's components or versions as `options` on the fields
+/// `edits` name by value, so they can be named.
+///
+/// Jira lists no options for components and versions (seen live), and bulk
+/// edits them only on issues of one project, so the project of the first
+/// issue is read, and its list, only when a value that is not a numeric ID
+/// is given. A field Jira already lists options for is left alone.
+///
+/// # Errors
+///
+/// When a request fails.
+async fn add_project_options(
+    client: &AtlassianClient,
+    keys: &[String],
+    edits: &[FieldEdit],
+    fields: &mut [BulkEditableField],
+) -> Result<()> {
+    let mut wanted: Vec<(String, ProjectValues)> = Vec::new();
+    for edit in edits {
+        // A name that matches no field is reported by `build_field_edits`.
+        let Ok(field) = find_field(&edit.name, fields) else {
+            continue;
+        };
+        let Some(list) = ProjectValues::of(&field.field_type) else {
+            continue;
+        };
+        let names = match &edit.value {
+            serde_norway::Value::Null => Vec::new(),
+            value => list_elements(value, &field.name).unwrap_or_default(),
+        };
+        if field.options.is_empty()
+            && names
+                .iter()
+                .any(|n| !n.trim().bytes().all(|b| b.is_ascii_digit()))
+        {
+            wanted.push((field.id.clone(), list));
+        }
+    }
+    let Some(first) = keys.first().filter(|_| !wanted.is_empty()) else {
+        return Ok(());
+    };
+    let project = issue_project(client, first).await?;
+    let mut components: Option<Vec<BulkFieldOption>> = None;
+    let mut versions: Option<Vec<BulkFieldOption>> = None;
+    for (id, list) in wanted {
+        let options = match list {
+            ProjectValues::Components => {
+                if components.is_none() {
+                    let listed = client.get_project_components(&project).await?;
+                    components = Some(
+                        listed
+                            .into_iter()
+                            .map(|c| BulkFieldOption {
+                                id: c.id,
+                                name: c.name,
+                            })
+                            .collect(),
+                    );
+                }
+                components.clone()
+            }
+            ProjectValues::Versions => {
+                if versions.is_none() {
+                    let listed = client.get_project_versions(&project, None, None).await?;
+                    versions = Some(
+                        listed
+                            .versions
+                            .into_iter()
+                            .map(|v| BulkFieldOption {
+                                id: v.id,
+                                name: v.name,
+                            })
+                            .collect(),
+                    );
+                }
+                versions.clone()
+            }
+        };
+        if let Some(field) = fields.iter_mut().find(|f| f.id == id) {
+            field.options = options.unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
+/// The key of the project `key` (an issue key or ID) is in.
+///
+/// # Errors
+///
+/// When the request fails or the issue names no project.
+async fn issue_project(client: &AtlassianClient, key: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct IssueRaw {
+        fields: FieldsRaw,
+    }
+    #[derive(serde::Deserialize)]
+    struct FieldsRaw {
+        project: ProjectRaw,
+    }
+    #[derive(serde::Deserialize)]
+    struct ProjectRaw {
+        key: String,
+    }
+    let url = client.jira_api_url(&format!(
+        "issue/{}?fields=project",
+        path_segment("issue key", key)?
+    ));
+    let response = client
+        .get_json(&url)
+        .await
+        .with_context(|| format!("Failed to read the project of {key}"))?;
+    let issue: IssueRaw = AtlassianClient::parse_json(
+        AtlassianClient::ensure_success(response).await?,
+        "Failed to parse JIRA issue response",
+    )
+    .await?;
+    Ok(issue.fields.project.key)
 }
 
 /// How a field's value is sent, by the field's type: as a multi-value
@@ -557,11 +697,26 @@ fn scalar_text(value: &serde_norway::Value) -> Result<String> {
 }
 
 /// The ID of the option `value` names: an option's ID, its exact name, or
-/// its name in any case. A number is taken as an ID when the field lists no
-/// options, as Jira does not list versions or components.
+/// its name in any case ([`pick_option`]). A number is taken as an ID when
+/// the field lists no options.
 fn resolve_option(field: &BulkEditableField, value: &str) -> Result<String> {
     let value = value.trim();
-    let options = &field.options;
+    if field.options.is_empty() {
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(value.to_string());
+        }
+        bail!("Jira lists no options for it, so name \"{value}\" by its numeric ID");
+    }
+    pick_option(value, &field.options)
+}
+
+/// The ID of the option among `options` that `value` names: by ID, exact
+/// name, or name in any case.
+///
+/// # Errors
+///
+/// When no option matches, or more than one has the name.
+pub(crate) fn pick_option(value: &str, options: &[BulkFieldOption]) -> Result<String> {
     if let Some(option) = options.iter().find(|o| o.id == value) {
         return Ok(option.id.clone());
     }
@@ -576,15 +731,6 @@ fn resolve_option(field: &BulkEditableField, value: &str) -> Result<String> {
     };
     match matches.as_slice() {
         [only] => Ok(only.id.clone()),
-        [] if options.is_empty()
-            && !value.is_empty()
-            && value.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            Ok(value.to_string())
-        }
-        [] if options.is_empty() => {
-            bail!("Jira lists no options for it, so name \"{value}\" by its numeric ID")
-        }
         [] => bail!(
             "\"{value}\" is not one of its options: {}",
             options
@@ -615,7 +761,8 @@ fn numeric_id(id: &str) -> Result<serde_json::Value> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_bulk::BulkFieldOption;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const CUSTOM: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
 
@@ -1177,6 +1324,199 @@ mod tests {
                 op("Tags", "x", FieldEditOp::Add),
             ]
         );
+    }
+
+    /// Mounts `GET /rest/api/3/bulk/issues/fields` listing components, two
+    /// version fields and labels without options, as Jira does, and a select
+    /// field with its options.
+    async fn mount_bulk_fields(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "components", "name": "Components", "type": "components"},
+                    {"id": "fixVersions", "name": "Fix versions", "type": "fixVersions"},
+                    {"id": "customfield_2", "name": "Target", "type": format!("{CUSTOM}version")},
+                    {"id": "labels", "name": "Labels", "type": "labels"},
+                    {"id": "customfield_3", "name": "Team", "type": format!("{CUSTOM}select"),
+                     "fieldOptions": [{"optionId": 30, "value": "Red"}]},
+                ],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Mounts the issue's project and the project's components and
+    /// versions, each expected `reads` times.
+    async fn mount_project_lists(server: &MockServer, reads: u64) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .and(query_param("fields", "project"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "1", "key": "P-1", "fields": {"project": {"key": "P"}}}),
+            ))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/components"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10", "name": "API"},
+                {"id": "11", "name": "UI"},
+            ])))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/P/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "20", "name": "1.0", "released": true, "archived": false},
+                {"id": "21", "name": "2.0", "released": false, "archived": false},
+            ])))
+            .expect(reads)
+            .mount(server)
+            .await;
+    }
+
+    fn client(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap()
+    }
+
+    fn issues() -> Vec<String> {
+        vec!["P-1".to_string(), "P-2".to_string()]
+    }
+
+    #[tokio::test]
+    async fn components_and_versions_are_named_from_the_project() {
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        // Read once each, although two version fields are named.
+        mount_project_lists(&server, 1).await;
+        let (input, actions) = resolve_field_edits(
+            &client(&server),
+            &issues(),
+            &[
+                set("Components", "api, 11"),
+                op("Fix versions", "2.0", FieldEditOp::Add),
+                set("Target", "1.0"),
+                set("Team", "red"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "multiselectComponents": {
+                    "fieldId": "components",
+                    "bulkEditMultiSelectFieldOption": "REPLACE",
+                    "components": [{"componentId": 10}, {"componentId": 11}],
+                },
+                "multipleVersionPickerFields": [{
+                    "fieldId": "fixVersions",
+                    "bulkEditMultiSelectFieldOption": "ADD",
+                    "versions": [{"versionId": "21"}],
+                }],
+                "singleVersionPickerFields": [
+                    {"fieldId": "customfield_2", "version": {"versionId": "20"}},
+                ],
+                "singleSelectFields": [
+                    {"fieldId": "customfield_3", "option": {"optionId": 30}},
+                ],
+            })
+        );
+        assert_eq!(
+            actions,
+            [
+                "components",
+                "fixVersions",
+                "customfield_2",
+                "customfield_3"
+            ]
+        );
+
+        // A name the project lacks is refused with the project's list.
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        mount_project_lists(&server, 1).await;
+        let e = resolve_field_edits(
+            &client(&server),
+            &issues(),
+            &[set("Components", "Docs"), set("Target", "2.0")],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{e:#}")
+                .contains("\"Docs\" is not one of its options: \"API\" (id: 10), \"UI\" (id: 11)"),
+            "{e:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ids_clears_and_other_fields_read_no_project() {
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        mount_project_lists(&server, 0).await;
+        let (input, _) = resolve_field_edits(
+            &client(&server),
+            &issues(),
+            &[
+                set("Components", "10, 12"),
+                set("Fix versions", ""),
+                set("Labels", "x"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            input["multiselectComponents"]["components"],
+            serde_json::json!([{"componentId": 10}, {"componentId": 12}])
+        );
+        assert_eq!(
+            input["multipleVersionPickerFields"][0]["bulkEditMultiSelectFieldOption"],
+            "REMOVE_ALL"
+        );
+        // A field name that matches nothing is left to the builder's error.
+        let e = resolve_field_edits(&client(&server), &issues(), &[set("Nope", "x")])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("No field called \"Nope\""), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_project_read_is_an_error() {
+        let server = MockServer::start().await;
+        mount_bulk_fields(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/P-1"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({"errorMessages": ["Issue does not exist"]})),
+            )
+            .mount(&server)
+            .await;
+        let e = resolve_field_edits(&client(&server), &issues(), &[set("Target", "1.0")])
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("Issue does not exist"), "{e:#}");
+    }
+
+    #[test]
+    fn project_values_cover_components_and_versions() {
+        assert_eq!(
+            ProjectValues::of("components"),
+            Some(ProjectValues::Components)
+        );
+        for versions in ["versions", "fixVersions", &format!("{CUSTOM}multiversion")] {
+            assert_eq!(ProjectValues::of(versions), Some(ProjectValues::Versions));
+        }
+        assert_eq!(
+            ProjectValues::of(&format!("{CUSTOM}version")),
+            Some(ProjectValues::Versions)
+        );
+        assert_eq!(ProjectValues::of("labels"), None);
+        assert_eq!(ProjectValues::of("rank"), None);
     }
 
     #[test]
