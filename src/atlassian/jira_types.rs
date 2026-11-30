@@ -710,14 +710,24 @@ pub struct JiraField {
     pub schema_custom: Option<String>,
 }
 
-/// An option value for a single-select / multi-select JIRA custom field,
-/// returned by `GET /rest/api/3/field/{id}/context/{ctxId}/option`.
+/// An option value for a select, multi-select or cascading-select JIRA
+/// custom field, returned by
+/// `GET /rest/api/3/field/{id}/context/{ctxId}/option`.
 #[derive(Debug, Clone, Serialize)]
 pub struct JiraFieldOption {
     /// Option ID.
     pub id: String,
     /// Option display value.
     pub value: String,
+    /// Whether the option is disabled: kept on issues that have it, but not
+    /// offered for new values.
+    pub disabled: bool,
+    /// For a cascading-select child option, the ID of its parent option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// For a cascading-select child option, the value of its parent option.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_value: Option<String>,
 }
 
 /// A JIRA agile board hit from `GET /rest/agile/1.0/board`.
@@ -2336,6 +2346,11 @@ pub(crate) struct JiraFieldContextEntry {
 pub(crate) struct JiraFieldOptionEntry {
     pub(crate) id: String,
     pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) disabled: bool,
+    /// The parent option of a cascading-select child option.
+    #[serde(rename = "optionId", default)]
+    pub(crate) option_id: Option<String>,
 }
 
 #[derive(Deserialize)]
