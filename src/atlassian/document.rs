@@ -1347,10 +1347,11 @@ mod tests {
             .render()
             .unwrap();
         assert!(rendered.contains("\nparent: TEST-40\n"), "{rendered}");
-        let JfmFrontmatter::Jira(fm) = JfmDocument::parse(&rendered).unwrap().frontmatter else {
-            panic!("Expected Jira frontmatter");
-        };
-        assert_eq!(fm.parent.as_deref(), Some("TEST-40"));
+        let parsed = JfmDocument::parse(&rendered).unwrap().frontmatter;
+        assert!(
+            matches!(&parsed, JfmFrontmatter::Jira(fm) if fm.parent.as_deref() == Some("TEST-40")),
+            "{parsed:?}"
+        );
 
         // No parent, no line.
         let rendered = issue_to_jfm_document(&sample_issue(), "https://org.atlassian.net")

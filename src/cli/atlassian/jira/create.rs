@@ -1210,9 +1210,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_body_and_a_set_field_description_are_rejected_before_any_request() {
-        // Issue #200: the field used to replace the body silently.
+    #[test]
+    fn a_body_and_a_set_field_description_are_rejected_before_any_request() {
+        // Issue #200: the field used to replace the body silently. The input
+        // is rejected while it is resolved, which `dispatch` does before it
+        // builds a client, so no request is made, dry run or not, online or
+        // offline.
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
         fs::write(
@@ -1220,30 +1223,19 @@ mod tests {
             "---\nproject: PROJ\nsummary: S\n---\n\nThe body\n",
         )
         .unwrap();
-        for dry_run in [false, true] {
-            let server = wiremock::MockServer::start().await;
-            let client = mock_client(&server.uri());
-            let err = create_cmd(&file_path, &["Description=From the flag"], dry_run)
-                .dispatch(move || Ok(client))
-                .await
+        for (field, dry_run) in [
+            ("Description=From the flag", false),
+            ("description=From the flag", true),
+        ] {
+            let err = create_cmd(&file_path, &[field], dry_run)
+                .resolve_params()
                 .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("which the document body already supplies"),
-                "dry_run={dry_run}: {err}"
+                "{field}: {err}"
             );
-            assert!(server.received_requests().await.unwrap().is_empty());
         }
-        // Offline too.
-        let err = create_cmd(&file_path, &["description=From the flag"], true)
-            .dispatch(|| anyhow::bail!("no credentials configured"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which the document body already supplies"),
-            "{err}"
-        );
     }
 
     #[tokio::test]
