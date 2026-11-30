@@ -237,13 +237,17 @@ pub(crate) fn summarize_body(body: &str) -> Cow<'_, str> {
 }
 
 /// How to restore a trashed or archived page or blog post before writing
-/// to it again: a page with `confluence restore`, a blog post in Confluence.
+/// to it again: a page with `confluence restore`, a blog post with
+/// `confluence blog restore`.
 fn restore_advice(content_type: ConfluenceContentType, id: &str) -> String {
     match content_type {
         ConfluenceContentType::Page => {
             format!("Restore the page (`jiraiya confluence restore {id}` restores a trashed page)")
         }
-        ConfluenceContentType::BlogPost => "Restore the blog post in Confluence".to_string(),
+        ConfluenceContentType::BlogPost => format!(
+            "Restore the blog post (`jiraiya confluence blog restore {id}` restores a trashed \
+             blog post)"
+        ),
     }
 }
 
@@ -431,6 +435,26 @@ fn format_jira_adf_field_required(fields: &[String], original_message: &str) -> 
 mod tests {
     use super::*;
     use crate::atlassian::adf_schema::Quantifier;
+
+    #[test]
+    fn an_unwritable_item_names_the_command_that_restores_it() {
+        let message = |content_type| {
+            AtlassianError::PageNotWritable {
+                content_type,
+                page_id: "777".to_string(),
+                status: "trashed".to_string(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            message(ConfluenceContentType::BlogPost),
+            "Blog post 777 is trashed, so nothing was written: only current and draft blog \
+             posts can be written. Restore the blog post (`jiraiya confluence blog restore 777` \
+             restores a trashed blog post), then read it again and reapply your change"
+        );
+        assert!(message(ConfluenceContentType::Page)
+            .contains("`jiraiya confluence restore 777` restores a trashed page"));
+    }
 
     #[test]
     fn subtask_delete_hint_explains_a_400() {

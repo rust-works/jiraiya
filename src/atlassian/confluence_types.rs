@@ -374,6 +374,20 @@ pub(crate) struct ConfluencePageResponse {
     pub(crate) body: Option<ConfluenceBody>,
     #[serde(rename = "parentId")]
     pub(crate) parent_id: Option<String>,
+    /// The web link, which for a published blog post carries its date.
+    #[serde(rename = "_links", default)]
+    pub(crate) links: Option<ConfluenceWebLinks>,
+}
+
+impl ConfluencePageResponse {
+    /// The publication date in a blog post's web link, if it has one. A
+    /// draft's link carries none, and neither does a page's.
+    pub(crate) fn link_date(&self) -> Option<jiff::civil::Date> {
+        self.links
+            .as_ref()
+            .and_then(|links| links.webui.as_deref())
+            .and_then(crate::atlassian::blog_date::link_date)
+    }
 }
 
 /// `GET /wiki/api/v2/pages/{id}/ancestors`, ordered from the root down.
@@ -1657,20 +1671,22 @@ pub(crate) struct ConfluenceUpdateVersion {
     pub(crate) message: Option<String>,
 }
 
-/// An update of a page's status that has been checked and is ready to send:
-/// publishing a draft, or restoring a page from the trash.
+/// An update of a page's or blog post's status that has been checked and is
+/// ready to send: publishing a draft, or restoring it from the trash.
 ///
-/// Made by [`ConfluenceApi::plan_publish`] or
-/// [`ConfluenceApi::plan_trash_restore`] and sent by
+/// Made by [`ConfluenceApi::plan_publish_of`] or
+/// [`ConfluenceApi::plan_trash_restore_of`] and sent by
 /// [`ConfluenceApi::send_page_update`], so a dry run or a confirmation prompt
 /// can show what will be sent without reading the page twice.
 ///
-/// [`ConfluenceApi::plan_publish`]: crate::atlassian::confluence_api::ConfluenceApi::plan_publish
-/// [`ConfluenceApi::plan_trash_restore`]: crate::atlassian::confluence_api::ConfluenceApi::plan_trash_restore
+/// [`ConfluenceApi::plan_publish_of`]: crate::atlassian::confluence_api::ConfluenceApi::plan_publish_of
+/// [`ConfluenceApi::plan_trash_restore_of`]: crate::atlassian::confluence_api::ConfluenceApi::plan_trash_restore_of
 /// [`ConfluenceApi::send_page_update`]: crate::atlassian::confluence_api::ConfluenceApi::send_page_update
 #[derive(Debug, Clone)]
 pub struct PageUpdate {
-    /// Page ID.
+    /// Whether the update is of a page or a blog post.
+    pub content_type: ConfluenceContentType,
+    /// Page or blog post ID.
     pub page_id: String,
     /// The title the page will have.
     pub title: String,
@@ -1678,6 +1694,9 @@ pub struct PageUpdate {
     pub version: u32,
     /// The page's version when the update was planned.
     pub based_on: u32,
+    /// Why the title was not checked against the space's blog posts, when
+    /// the date it is compared within could not be told.
+    pub unchecked: Option<String>,
     /// The request body.
     pub(crate) request: ConfluenceUpdateRequest,
 }
@@ -1699,7 +1718,9 @@ impl PageUpdate {
 /// [`ConfluenceApi::send_version_restore`](crate::atlassian::confluence_api::ConfluenceApi::send_version_restore).
 #[derive(Debug, Clone)]
 pub struct VersionRestore {
-    /// Page ID.
+    /// Whether the restore is of a page or a blog post.
+    pub content_type: ConfluenceContentType,
+    /// Page or blog post ID.
     pub page_id: String,
     /// The page's current title.
     pub title: String,
@@ -1710,6 +1731,9 @@ pub struct VersionRestore {
     pub current_version: u32,
     /// The version to restore.
     pub version: u32,
+    /// Why the restored title was not checked against the space's blog
+    /// posts, when the post's date could not be told.
+    pub unchecked: Option<String>,
     /// The page's current body (ADF JSON), which the restore replaces; `None`
     /// when Confluence returned none.
     pub(crate) current_body: Option<String>,

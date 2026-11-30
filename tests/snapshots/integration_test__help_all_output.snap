@@ -259,13 +259,15 @@ Lists, reads, edits, writes, creates and deletes Confluence blog posts
 Usage: blog <COMMAND>
 
 Commands:
-  list    Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
-  read    Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
-  edit    Interactive fetch-edit-push cycle for a blog post
-  write   Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
-  create  Creates a new blog post (mirrors the `confluence_blog_create` MCP tool)
-  delete  Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool)
-  help    Print this message or the help of the given subcommand(s)
+  list     Lists blog posts in a space or across the site (mirrors the `confluence_blog_list` MCP tool)
+  read     Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
+  edit     Interactive fetch-edit-push cycle for a blog post
+  write    Pushes content to a blog post (mirrors the `confluence_blog_write` MCP tool)
+  create   Creates a new blog post (mirrors the `confluence_blog_create` MCP tool)
+  delete   Deletes a blog post (mirrors the `confluence_blog_delete` MCP tool)
+  publish  Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool)
+  restore  Restores a blog post from the trash, or restores an earlier version (mirrors the `confluence_blog_restore` MCP tool)
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
@@ -344,6 +346,23 @@ Options:
 
 ================================================================================
 
+jiraiya confluence blog publish - Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool)
+
+Publishes a draft blog post that has never been published (mirrors the `confluence_blog_publish` MCP tool)
+
+Usage: publish [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence blog post ID (e.g., 12345678)
+
+Options:
+      --force    Skips the confirmation prompt
+      --dry-run  Prints what would be published without publishing it. Reads the blog post and the site's time zone, and looks its title up among the blog posts of the space
+  -h, --help     Print help (see more with '--help')
+
+
+================================================================================
+
 jiraiya confluence blog read - Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
 
 Fetches a blog post and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_blog_read` MCP tool)
@@ -357,6 +376,27 @@ Options:
       --out-file <PATH>    Output file (writes to stdout if omitted)
       --format <FORMAT>    Output format [default: jfm] [possible values: jfm, adf]
       --version <VERSION>  Read a specific historical version instead of the current head (e.g. `--version 3`). Confluence stores each version as an immutable snapshot; omit for the latest. `confluence history --blog` lists them
+  -h, --help               Print help (see more with '--help')
+
+
+================================================================================
+
+jiraiya confluence blog restore - Restores a blog post from the trash, or restores an earlier version (mirrors the `confluence_blog_restore` MCP tool)
+
+Restores a blog post from the trash, or restores an earlier version (mirrors the `confluence_blog_restore` MCP tool)
+
+Usage: restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Confluence blog post ID (e.g., 12345678)
+
+Options:
+      --version <VERSION>  Restores this earlier version of a published blog post, as a new version, instead of restoring the blog post from the trash
+      --message <MESSAGE>  The message of the new version that `--version` makes
+      --restore-title      Also restores the title the version had (with `--version`). Refused when another blog post of the space published on the same date holds that title now
+      --detach-comments    Restores a version that lacks the highlight of open inline comments, detaching them from the text (with `--version`). Without it such a restore is refused
+      --force              Skips the confirmation prompt
+      --dry-run            Prints what would be restored without restoring it. Reads the blog post, and looks up among the blog posts of its date the title a restore from the trash or `--restore-title` brings back. With `--version`, a blog post with inline-comment highlights also has that version's body read, and its inline comments when the restore changes a highlight
   -h, --help               Print help (see more with '--help')
 
 

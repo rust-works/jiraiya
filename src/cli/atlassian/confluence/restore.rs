@@ -1,5 +1,5 @@
-//! CLI command for restoring a Confluence page from the trash, or restoring
-//! an earlier version of it.
+//! CLI command for restoring a Confluence page or blog post from the trash,
+//! or restoring an earlier version of it.
 
 use std::io::{self, BufRead, Write};
 
@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_types::ConfluenceContentType;
 use crate::atlassian::inline_comment::{check_restore_anchors, OnDetach};
 use crate::cli::atlassian::helpers::{create_client, print_write_warnings};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
@@ -60,11 +61,18 @@ pub struct RestoreCommand {
 impl RestoreCommand {
     /// Executes the restore command.
     pub async fn execute(self) -> Result<()> {
+        self.execute_as(ConfluenceContentType::Page).await
+    }
+
+    /// Restores the ID as `content_type`: a page, or a blog post for
+    /// `confluence blog restore`.
+    pub(crate) async fn execute_as(self, content_type: ConfluenceContentType) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
         let mut reader = io::BufReader::new(io::stdin());
         let mut writer = io::stdout();
-        self.execute_with_io(&api, &mut reader, &mut writer).await
+        self.execute_with_io(content_type, &api, &mut reader, &mut writer)
+            .await
     }
 
     /// Asks whether to restore `what`, or previews it on a dry run. True when
@@ -91,13 +99,18 @@ impl RestoreCommand {
     /// Inner form taking explicit API and IO handles, for unit tests.
     async fn execute_with_io(
         self,
+        content_type: ConfluenceContentType,
         api: &ConfluenceApi,
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let Some(version) = self.version else {
-            let update = api.plan_trash_restore(&self.id).await?;
-            let what = format!("page {} ({}) from the trash", self.id, update.title);
+            let update = api.plan_trash_restore_of(content_type, &self.id).await?;
+            print_write_warnings(update.unchecked.as_slice());
+            let what = format!(
+                "{content_type} {} ({}) from the trash",
+                self.id, update.title
+            );
             if self.confirm(&what, reader, writer)? {
                 api.send_page_update(&update).await?;
                 writeln!(writer, "Restored {what}.")?;
@@ -106,7 +119,8 @@ impl RestoreCommand {
         };
 
         let restore = api
-            .plan_version_restore(
+            .plan_version_restore_of(
+                content_type,
                 &self.id,
                 version,
                 self.message.as_deref(),
@@ -118,6 +132,7 @@ impl RestoreCommand {
         } else {
             OnDetach::Refuse(Some("pass --detach-comments"))
         };
+        print_write_warnings(restore.unchecked.as_slice());
         print_write_warnings(&check_restore_anchors(api, &restore, on_detach).await?);
         let title = restore
             .restored_title
@@ -125,14 +140,14 @@ impl RestoreCommand {
             .map(|title| format!(" and its title {title:?}"))
             .unwrap_or_default();
         let what = format!(
-            "version {version}{title} of page {} ({}), now at version {}",
+            "version {version}{title} of {content_type} {} ({}), now at version {}",
             self.id, restore.title, restore.current_version
         );
         if self.confirm(&what, reader, writer)? {
             let made = api.send_version_restore(&restore).await?;
             writeln!(
                 writer,
-                "Restored version {version}{title} of page {} as version {made}.",
+                "Restored version {version}{title} of {content_type} {} as version {made}.",
                 self.id
             )?;
         }
@@ -200,7 +215,9 @@ mod tests {
     async fn run(api: &ConfluenceApi, cmd: RestoreCommand, input: &[u8]) -> (Result<()>, String) {
         let mut reader = Cursor::new(input.to_vec());
         let mut output = Vec::<u8>::new();
-        let result = cmd.execute_with_io(api, &mut reader, &mut output).await;
+        let result = cmd
+            .execute_with_io(ConfluenceContentType::Page, api, &mut reader, &mut output)
+            .await;
         (result, String::from_utf8(output).unwrap())
     }
 
@@ -373,7 +390,12 @@ mod tests {
             let (_server, api) = setup(status).await;
             let mut reader = Cursor::new(Vec::new());
             let err = command(version)
-                .execute_with_io(&api, &mut reader, &mut FailingWriter)
+                .execute_with_io(
+                    ConfluenceContentType::Page,
+                    &api,
+                    &mut reader,
+                    &mut FailingWriter,
+                )
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("simulated write failure"));
@@ -490,6 +512,160 @@ mod tests {
             .map(|r| r.url.query().unwrap_or_default().to_string())
             .collect();
         assert_eq!(gets, ["body-format=atlas_doc_format"]);
+    }
+
+    /// Blog post 777, `status` at version 4 and dated 2026-11-29, whose
+    /// version 2 was titled Old; the blog posts of its space holding a title
+    /// are `holders`.
+    async fn blog_setup(status: &str, holders: serde_json::Value) -> (MockServer, ConfluenceApi) {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        crate::test_support::mount_space_title_holders(&server, "1", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(&server, "1", holders).await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .and(query_param("version", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777", "title": "Old", "status": "historical", "spaceId": "1",
+                "version": {"number": 2}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "777", "title": "Launch", "status": status, "spaceId": "1",
+                "version": {"number": 4},
+                "body": {"atlas_doc_format": {"value": "{\"type\":\"doc\",\"version\":1,\"content\":[]}"}},
+                "_links": {"webui": "/spaces/ENG/blog/2026/11/29/777/launch"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/wiki/api/v2/blogposts/777"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/wiki/rest/api/content/777/version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"number": 5})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    async fn run_blog(
+        api: &ConfluenceApi,
+        cmd: RestoreCommand,
+        input: &[u8],
+    ) -> (Result<()>, String) {
+        let mut reader = Cursor::new(input.to_vec());
+        let mut output = Vec::<u8>::new();
+        let result = cmd
+            .execute_with_io(
+                ConfluenceContentType::BlogPost,
+                api,
+                &mut reader,
+                &mut output,
+            )
+            .await;
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    fn blog_command(version: Option<u32>) -> RestoreCommand {
+        RestoreCommand {
+            id: "777".to_string(),
+            ..command(version)
+        }
+    }
+
+    #[tokio::test]
+    async fn restores_a_trashed_blog_post() {
+        let (server, api) = blog_setup("trashed", serde_json::json!([])).await;
+        let mut cmd = blog_command(None);
+        cmd.force = false;
+        let (result, out) = run_blog(&api, cmd, b"y\n").await;
+        result.unwrap();
+        assert!(out.starts_with("Restore blog post 777 (Launch) from the trash? [y/N] "));
+        assert!(out.ends_with("Restored blog post 777 (Launch) from the trash.\n"));
+        let puts = sent(&server, "PUT").await;
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["status"], "current");
+        assert_eq!(puts[0]["version"]["number"], 5);
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_whose_title_was_taken_on_its_date_is_refused_even_in_a_dry_run() {
+        for dry_run in [true, false] {
+            let (server, api) = blog_setup(
+                "trashed",
+                serde_json::json!([crate::test_support::dated_blog_post(
+                    "555",
+                    "launch",
+                    "2026/11/29"
+                )]),
+            )
+            .await;
+            let mut cmd = blog_command(None);
+            cmd.dry_run = dry_run;
+            let (result, out) = run_blog(&api, cmd, b"").await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "Blog post 777 was not restored from the trash: its title \"Launch\" is \
+                     taken in space ENG on 2026-11-29: blog post 555"
+                ),
+                "{error}"
+            );
+            assert!(out.is_empty(), "{out}");
+            assert!(sent(&server, "PUT").await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn restores_a_blog_post_version_with_its_title() {
+        let (server, api) = blog_setup(
+            "current",
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "555",
+                "Old",
+                "2026/11/28"
+            )]),
+        )
+        .await;
+        let mut cmd = blog_command(Some(2));
+        cmd.restore_title = true;
+        let (result, out) = run_blog(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Restored version 2 and its title \"Old\" of blog post 777 as version 5.\n"
+        );
+        assert_eq!(
+            sent(&server, "POST").await,
+            [serde_json::json!({
+                "operationKey": "restore",
+                "params": {"versionNumber": 2, "restoreTitle": true}
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_blog_post_version_restore_names_the_blog_post() {
+        let (server, api) = blog_setup("current", serde_json::json!([])).await;
+        let mut cmd = blog_command(Some(3));
+        cmd.dry_run = true;
+        let (result, out) = run_blog(&api, cmd, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Would restore version 3 of blog post 777 (Launch), now at version 4.\n"
+        );
+        assert!(sent(&server, "POST").await.is_empty());
     }
 
     #[test]
