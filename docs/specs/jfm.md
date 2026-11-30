@@ -104,8 +104,8 @@ written, unquoted too, even where YAML would read a number or a boolean:
 which is what `jira write --assignee`, the watcher commands and `jira user get`
 take (`jira_write`'s `assignee`, the watcher tools and `jira_user_get` over
 MCP). A key is left out when there is no such person, as for an unassigned
-issue. A user-valued custom field under `custom_fields:` (a user picker) gives
-the person's `name` and `account_id` the same way, as a mapping; see
+issue. A user-valued custom field under `custom_fields:` (a user picker) is a
+mapping of the person's `name` and `account_id`; see
 [Reading Custom Fields](#reading-custom-fields).
 
 ### Confluence Frontmatter Fields
@@ -411,9 +411,10 @@ A name that matches several fields, or none, is an error; pass the ID instead.
 
 The document can be written back as it is: values that have not changed are not
 sent, including those of read-only fields such as comments. A user value with an
-`account_id` is compared by that ID alone, so a display name that changed in
-Jira since the read is not a change; one written by name only is compared by
-display name. A user value that does change is skipped with a warning, as below:
+`account_id` is compared by that ID alone, and its `name` is ignored, so a display
+name that changed in Jira since the read is not a change; one written by name only
+is compared by display name. Keep a read's quotes around an all-digit
+`account_id`. A user value that does change is skipped with a warning, as below:
 a document cannot set a user-valued field.
 
 ### Writing a JIRA Document Back

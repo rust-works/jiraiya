@@ -1051,11 +1051,23 @@ pub(crate) fn extract_custom_field_scalar(
 }
 
 /// The account ID and display name of a user as Jira gives one in a field
-/// value: an object with a non-empty `accountId`. `None` for anything else,
-/// including a user that has no account ID.
+/// value: an object with a non-empty `accountId` and either an `accountType`
+/// or a `self` link to a user. `None` for anything else, including a user that
+/// has no account ID and an app's own object that happens to hold an
+/// `accountId`, which keeps all its keys.
 pub(crate) fn user_account(value: &serde_json::Value) -> Option<(&str, Option<&str>)> {
     let map = value.as_object()?;
     let account_id = map.get("accountId")?.as_str().filter(|id| !id.is_empty())?;
+    let typed = map
+        .get("accountType")
+        .is_some_and(serde_json::Value::is_string);
+    let links_a_user = map
+        .get("self")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|url| url.contains("/user"));
+    if !(typed || links_a_user) {
+        return None;
+    }
     let name = map.get("displayName").and_then(serde_json::Value::as_str);
     Some((account_id, name))
 }
@@ -1677,7 +1689,8 @@ mod tests {
             name: "Reviewer".to_string(),
             value: serde_json::json!({
                 "accountId": "123456:00000000-0000-0000-0000-00000000000c",
-                "displayName": "Carol"
+                "displayName": "Carol",
+                "accountType": "atlassian"
             }),
         });
         issue.custom_fields.push(JiraCustomField {
@@ -1685,7 +1698,8 @@ mod tests {
             name: "Approvers".to_string(),
             value: serde_json::json!([{
                 "accountId": "123456:00000000-0000-0000-0000-00000000000d",
-                "displayName": "Dan"
+                "displayName": "Dan",
+                "accountType": "atlassian"
             }]),
         });
         let rendered = issue_to_jfm_document(&issue, "https://org.atlassian.net")
@@ -1929,22 +1943,28 @@ mod tests {
             "accountId": "123456:00000000-0000-0000-0000-00000000000a",
             "displayName": "Alice",
             "emailAddress": "alice@example.com",
-            "active": true
+            "active": true,
+            "accountType": "atlassian"
         });
         assert_eq!(
             yaml_of(&extract_custom_field_scalar(&value).unwrap()),
             "name: Alice\naccount_id: 123456:00000000-0000-0000-0000-00000000000a\n"
         );
         // Without a display name, the account ID alone.
-        let unnamed =
-            serde_json::json!({"accountId": "123456:00000000-0000-0000-0000-00000000000b"});
+        let unnamed = serde_json::json!({
+            "accountId": "123456:00000000-0000-0000-0000-00000000000b",
+            "accountType": "app"
+        });
         assert_eq!(
             yaml_of(&extract_custom_field_scalar(&unnamed).unwrap()),
             "account_id: 123456:00000000-0000-0000-0000-00000000000b\n"
         );
         // An all-digit account ID stays text.
-        let digits =
-            serde_json::json!({"accountId": "123456789012345678901234", "displayName": "Bob"});
+        let digits = serde_json::json!({
+            "self": "https://example.atlassian.net/rest/api/3/user?accountId=123456789012345678901234",
+            "accountId": "123456789012345678901234",
+            "displayName": "Bob"
+        });
         let extracted = extract_custom_field_scalar(&digits).unwrap();
         assert_eq!(
             extracted
@@ -1960,7 +1980,7 @@ mod tests {
         // one is no account ID either.
         for value in [
             serde_json::json!({"name": "alice", "key": "JIRAUSER10000", "displayName": "Alice"}),
-            serde_json::json!({"accountId": "", "displayName": "Alice"}),
+            serde_json::json!({"accountId": "", "displayName": "Alice", "accountType": "atlassian"}),
         ] {
             assert_eq!(
                 extract_custom_field_scalar(&value),
@@ -1971,10 +1991,28 @@ mod tests {
     }
 
     #[test]
+    fn extract_scalar_keeps_an_app_object_holding_an_account_id_whole() {
+        // Not a user: no account type and no link to a user.
+        let value = serde_json::json!({
+            "accountId": "123456:00000000-0000-0000-0000-00000000000a",
+            "team": "Platform",
+            "self": "https://example.atlassian.net/rest/app/1/thing/7"
+        });
+        let extracted = extract_custom_field_scalar(&value).unwrap();
+        assert_eq!(
+            extracted.get("team").and_then(serde_norway::Value::as_str),
+            Some("Platform")
+        );
+        assert!(extracted.get("account_id").is_none());
+    }
+
+    #[test]
     fn extract_scalar_gives_each_user_of_a_multi_user_picker() {
         let value = serde_json::json!([
-            {"accountId": "123456:00000000-0000-0000-0000-00000000000a", "displayName": "Alice"},
-            {"accountId": "123456:00000000-0000-0000-0000-00000000000b", "displayName": "Bob"}
+            {"accountId": "123456:00000000-0000-0000-0000-00000000000a", "displayName": "Alice",
+             "accountType": "atlassian"},
+            {"accountId": "123456:00000000-0000-0000-0000-00000000000b", "displayName": "Bob",
+             "accountType": "atlassian"}
         ]);
         assert_eq!(
             yaml_of(&extract_custom_field_scalar(&value).unwrap()),
