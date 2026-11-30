@@ -3,14 +3,16 @@ name: Release
 # A pushed `v*` tag releases that commit. The jobs run in a chain, and each
 # starts only when everything before it succeeded:
 #
-#   check-version -> build-release (4 legs) -> publish-release -> publish-crates
+#   check-version -> build-release (4 legs) -+-> publish-release -> publish-crates
+#                 -> check-crate ------------+
 #
-# Nothing public is created until every leg has built and passed its checks:
-# the legs hand their archives to `publish-release` as workflow artifacts, and
-# that job creates the GitHub release with all of them at once. A failed leg
-# therefore leaves no release and no crate, and `gh run rerun --failed`
-# resumes from it. The crate goes to crates.io last, so it never names a
-# version whose archives are missing.
+# Nothing public is created until every leg has built and passed its checks
+# and the crate has packaged: the legs hand their archives to
+# `publish-release` as workflow artifacts, and that job creates the GitHub
+# release with all of them at once. A failed leg therefore leaves no release
+# and no crate, and `gh run rerun --failed` resumes from it. The crate goes to
+# crates.io last, so it never names a version whose archives are missing, and
+# `check-crate` has already packaged and built it the way `cargo publish` will.
 
 on:
   push:
@@ -41,6 +43,20 @@ jobs:
     # with one version and publish the crate as another.
     - name: Check the tag against Cargo.toml
       run: python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+
+  # `cargo publish --dry-run` packages the crate and builds the package, as the
+  # real publish will, so a lockfile or packaging failure stops the run before
+  # the GitHub release exists. (It cannot tell whether crates.io already has
+  # the version; the tag check against Cargo.toml is the guard for that.)
+  check-crate:
+    name: Check Crate Package
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Package and build the crate as crates.io will
+      run: cargo publish --locked --dry-run
 
   build-release:
     name: Build Release
@@ -133,7 +149,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-release
+    needs: [build-release, check-crate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,8 +181,12 @@ jobs:
 
     # `gh` is preinstalled on hosted runners. Given assets, `gh release create`
     # creates a draft, uploads them, and only then publishes it, so the public
-    # release appears with every archive or not at all. `--verify-tag` refuses
-    # to create a tag that does not already exist.
+    # release appears with every archive or not at all. If an earlier attempt
+    # of this job died part-way, its draft is still there; GitHub allows several
+    # drafts per tag, so delete it first rather than leave a stale twin.
+    # `--verify-tag` refuses to create a tag that does not already exist. A
+    # pre-release version (`v1.0.0-rc.1`) is marked as a pre-release, so it
+    # never becomes the repository's Latest release.
     - name: Create the GitHub release
       shell: bash
       working-directory: dist
@@ -174,9 +194,20 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TAG: ${{ github.ref_name }}
       run: |
+        drafts=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+          --jq '.[] | select(.draft and .tag_name == env.TAG) | .id')
+        for id in $drafts; do
+          echo "deleting leftover draft release $id for $TAG"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+        done
+        prerelease=()
+        if [[ "$TAG" == *-* ]]; then
+          prerelease=(--prerelease --latest=false)
+        fi
         gh release create "$TAG" \
           --repo "$GITHUB_REPOSITORY" \
           --verify-tag \
+          "${prerelease[@]}" \
           --title "$TAG" \
           --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md) for the changes in this release." \
           jiraiya-linux.tar.gz jiraiya-linux-arm64.tar.gz jiraiya-macos-arm64.tar.gz jiraiya-windows.zip SHA256SUMS

@@ -12,14 +12,23 @@ build suffix is compared as written, not normalised.
 
 Exit status: 0 when they match, 1 when they differ, 2 when `Cargo.toml` cannot
 be read or has no version.
+
+It parses `Cargo.toml` with `tomllib` (Python 3.11+). On an older Python, such
+as the 3.9 of the macOS command-line tools, it falls back to reading the
+`version = "..."` line of the `[package]` table.
 """
 
 from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None  # type: ignore[assignment]
 
 DEFAULT_MANIFEST = pathlib.Path(__file__).resolve().parent.parent / "Cargo.toml"
 
@@ -28,14 +37,34 @@ class ManifestError(Exception):
     """`Cargo.toml` is missing, unparsable or has no `[package].version`."""
 
 
+TABLE = re.compile(r"^\s*\[")
+VERSION = re.compile(r"""^\s*version\s*=\s*"([^"]*)"\s*(?:#.*)?$""")
+
+
+def package_version_by_line(text: str) -> str | None:
+    """`[package].version` read line by line: the fallback when `tomllib` is missing."""
+    in_package = False
+    for line in text.splitlines():
+        if TABLE.match(line):
+            in_package = line.strip() == "[package]"
+        elif in_package:
+            match = VERSION.match(line)
+            if match:
+                return match.group(1)
+    return None
+
+
 def crate_version(manifest: pathlib.Path) -> str:
     """`[package].version` of the manifest at `manifest`."""
     try:
-        with manifest.open("rb") as file:
-            data = tomllib.load(file)
-    except (OSError, tomllib.TOMLDecodeError) as error:
+        if tomllib is None:
+            version = package_version_by_line(manifest.read_text(encoding="utf-8"))
+        else:
+            with manifest.open("rb") as file:
+                version = tomllib.load(file).get("package", {}).get("version")
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        # `tomllib.TOMLDecodeError` is a `ValueError`.
         raise ManifestError(f"cannot read {manifest}: {error}") from None
-    version = data.get("package", {}).get("version")
     if not isinstance(version, str) or not version:
         raise ManifestError(f"{manifest} has no [package].version string")
     return version

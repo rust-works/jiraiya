@@ -69,6 +69,27 @@ class CheckReleaseTagTests(unittest.TestCase):
         path = self.manifest("[package\nversion = \n")
         self.assertEqual(self.run_main("v0.1.0", "--manifest", str(path))[0], 2)
 
+    def test_the_line_reader_agrees_with_tomllib_on_the_repository_manifest(self) -> None:
+        text = crt.DEFAULT_MANIFEST.read_text(encoding="utf-8")
+        self.assertEqual(crt.package_version_by_line(text), crt.crate_version(crt.DEFAULT_MANIFEST))
+
+    def test_the_line_reader_reads_only_the_package_table(self) -> None:
+        text = (
+            '[workspace.package]\nversion = "9.9.9"\n'
+            '[package]\nname = "x"\nversion = "0.1.0" # the crate\n'
+            '[dependencies]\nversion = "1.0.0"\n'
+        )
+        self.assertEqual(crt.package_version_by_line(text), "0.1.0")
+        self.assertIsNone(crt.package_version_by_line('[dependencies]\nversion = "1"\n'))
+
+    def test_without_tomllib_the_line_reader_is_used(self) -> None:
+        path = self.manifest('[package]\nversion = "0.2.0"\n')
+        saved = crt.tomllib
+        crt.tomllib = None
+        self.addCleanup(setattr, crt, "tomllib", saved)
+        self.assertEqual(crt.crate_version(path), "0.2.0")
+        self.assertEqual(self.run_main("v0.2.0", "--manifest", str(path))[0], 0)
+
     def test_the_repository_manifest_has_a_version(self) -> None:
         version = crt.crate_version(crt.DEFAULT_MANIFEST)
         self.assertRegex(version, r"^\d+\.\d+\.\d+")
@@ -106,7 +127,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_the_jobs_run_as_a_chain(self) -> None:
         self.assertNotIn("needs:", self.jobs["check-version"])
         self.assertEqual(self.needs("build-release"), "check-version")
-        self.assertEqual(self.needs("publish-release"), "build-release")
+        self.assertEqual(self.needs("check-crate"), "check-version")
+        self.assertEqual(self.needs("publish-release"), "[build-release, check-crate]")
         self.assertEqual(self.needs("publish-crates"), "publish-release")
 
     def test_the_tag_is_checked_before_building(self) -> None:
@@ -127,9 +149,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for action in ("actions/create-release", "actions/upload-release-asset"):
             self.assertNotIn(action, self.text)
 
+    def test_the_crate_is_packaged_before_the_release_is_created(self) -> None:
+        self.assertIn("cargo publish --locked --dry-run", self.jobs["check-crate"])
+
     def test_builds_and_publishes_are_locked(self) -> None:
-        commands = re.findall(r"cargo (?:build|publish)\b[^\n]*", self.text)
-        self.assertTrue(commands)
+        # Every such command is a one-line `run:`; comments mention them too.
+        commands = re.findall(r"(?m)^\s*run: (cargo (?:build|publish)\b.*)$", self.text)
+        self.assertEqual(len(commands), 3, commands)
         for command in commands:
             self.assertIn("--locked", command, command)
 
