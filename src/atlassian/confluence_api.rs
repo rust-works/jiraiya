@@ -348,9 +348,9 @@ impl ContentRemoval {
     /// Plans deleting page or blog post `id`, whose status is `status`: with
     /// `draft`, discarding it, and with `purge`, deleting it permanently.
     ///
-    /// Refuses a draft without `draft`, a trashed item without `purge`, and
-    /// with `draft` anything that is not a draft (see [`ensure_discardable`]).
-    /// `draft` wins over `purge`; callers refuse the two together first.
+    /// Refuses `draft` with `purge`, a draft without `draft`, a trashed item
+    /// without `purge`, and with `draft` anything that is not a draft (see
+    /// [`ensure_discardable`]).
     pub fn plan(
         content_type: ConfluenceContentType,
         id: &str,
@@ -358,6 +358,11 @@ impl ContentRemoval {
         purge: bool,
         draft: bool,
     ) -> Result<Self> {
+        if draft && purge {
+            anyhow::bail!(
+                "`draft` and `purge` cannot be combined: a discarded draft is deleted permanently"
+            );
+        }
         if draft {
             ensure_discardable(content_type, id, status)?;
             return Ok(Self::Discard);
@@ -1874,8 +1879,8 @@ impl ConfluenceApi {
     }
 
     /// Reads the status of page or blog post `id` and plans deleting it (with
-    /// `draft`, discarding it).
-    async fn plan_removal(
+    /// `draft`, discarding it), without sending anything.
+    pub async fn plan_removal(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
@@ -1886,10 +1891,11 @@ impl ConfluenceApi {
         ContentRemoval::plan(content_type, id, &status, purge, draft)
     }
 
-    /// Sends the `DELETE` requests of `removal`, in order. Only a purge
-    /// follows another request, the move to the trash, so its failure says
-    /// the item was left in the trash.
-    async fn send_removal(
+    /// Sends the `DELETE` requests of `removal`, planned by
+    /// [`Self::plan_removal`], in order. Only a purge follows another
+    /// request, the move to the trash, so its failure says the item was left
+    /// in the trash.
+    pub async fn send_removal(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
@@ -6914,6 +6920,9 @@ mod tests {
                 );
             }
             assert_eq!(plan("draft", false, true), Ok(Discard));
+            assert!(plan("draft", true, true)
+                .unwrap_err()
+                .contains("cannot be combined"));
             for status in ["current", "archived", "trashed"] {
                 let err = plan(status, false, true).unwrap_err();
                 assert!(err.starts_with(&format!("{what} 1 is ")), "{err}");

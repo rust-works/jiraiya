@@ -65,6 +65,8 @@ impl DeleteCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        // The plan the question was asked about, when one was asked.
+        let mut asked = None;
         if !self.force || self.dry_run {
             let item = api.content(content_type).get_content(&self.id).await?;
             let status = match &item.metadata {
@@ -101,12 +103,27 @@ impl DeleteCommand {
 
             match outcome {
                 GuardOutcome::Cancelled | GuardOutcome::DryRun => return Ok(()),
-                GuardOutcome::Proceed => {}
+                GuardOutcome::Proceed => asked = Some(removal),
             }
         }
 
+        // Read the status again, so a change while the question waited is
+        // caught rather than acted on as if it had not happened.
+        let removal = api
+            .plan_removal(content_type, &self.id, self.purge, self.draft)
+            .await?;
+        if let Some(asked) = asked.filter(|asked| *asked != removal) {
+            anyhow::bail!(
+                "{} {} changed while you were asked, so nothing was deleted: it would now be \
+                 {}, not {}. Run the command again",
+                content_type.capitalized(),
+                self.id,
+                removal.outcome(),
+                asked.outcome()
+            );
+        }
+        api.send_removal(content_type, &self.id, removal).await?;
         if self.draft {
-            api.discard_content(content_type, &self.id).await?;
             writeln!(
                 writer,
                 "Discarded {} {} from {}.",
@@ -115,8 +132,6 @@ impl DeleteCommand {
                 instance_url
             )?;
         } else {
-            api.delete_content(content_type, &self.id, self.purge)
-                .await?;
             writeln!(
                 writer,
                 "Deleted {content_type} {} from {}.",
@@ -857,7 +872,7 @@ mod tests {
         assert!(err.to_string().contains("simulated write failure"));
     }
 
-    // ── Issue #196: the dry run and the question say what the delete does ──
+    // ── rust-works/jiraiya#196: the dry run and question say what it does ──
 
     /// A server holding page 12345 (Notes) or blog post 777 (Launch) in
     /// `status`, that accepts every `DELETE` of it.
@@ -982,6 +997,52 @@ mod tests {
                 assert_eq!(deletes(&server).await, sent, "{case}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_status_that_changes_while_asking_stops_the_delete() {
+        let server = MockServer::start().await;
+        // Current when the question is asked, trashed when it is answered.
+        for status in ["current", "trashed"] {
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "12345", "title": "Notes", "status": status, "spaceId": "98765",
+                    "version": {"number": 1}
+                })))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/wiki/api/v2/spaces/98765"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let api = ConfluenceApi::new(client);
+        let cmd = DeleteCommand {
+            id: "12345".to_string(),
+            force: false,
+            dry_run: false,
+            purge: true,
+            draft: false,
+        };
+
+        let (result, out) = run_with(&api, cmd, b"y\n").await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Page 12345 changed while you were asked, so nothing was deleted: it would now be \
+             purged from the trash (deleted permanently), not moved to the trash, then purged \
+             (deleted permanently). Run the command again"
+        );
+        assert!(
+            out.starts_with("Delete page 12345 (Notes) permanently?"),
+            "{out}"
+        );
+        assert!(deletes(&server).await.is_empty());
     }
 
     #[tokio::test]
