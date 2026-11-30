@@ -264,7 +264,9 @@ edits: check it there before publishing from it (see
 [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
 With a Server or Data Center personal access token, the label tools, the
-children, space list/get/pages and history tools, and the watcher tools (on a
+children, space list/get/pages and history tools, `confluence_blog_list`,
+`confluence_delete` and `confluence_blog_delete` (not `draft: true`),
+`confluence_comment_delete`, the attachment tools, and the watcher tools (on a
 page or space, for yourself) call the v1 REST API (`/rest/api`). Every other
 Confluence tool fails with `... is not supported on Confluence Server/Data
 Center yet` before sending anything, and so does a `dry_run` preview that reads
