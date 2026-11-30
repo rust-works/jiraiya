@@ -1,4 +1,4 @@
-//! CLI commands for managing Confluence page labels.
+//! CLI commands for managing labels on Confluence pages and blog posts.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -6,13 +6,13 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead, Write};
 
 use crate::atlassian::confluence_api::{label_names, ConfluenceApi};
-use crate::atlassian::confluence_types::ConfluenceLabel;
+use crate::atlassian::confluence_types::{ConfluenceContentType, ConfluenceLabel};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
-/// Manages labels on Confluence pages.
+/// Manages labels on Confluence pages and blog posts.
 #[derive(Parser)]
 pub struct LabelCommand {
     /// The label subcommand to execute.
@@ -23,11 +23,11 @@ pub struct LabelCommand {
 /// Label subcommands.
 #[derive(Subcommand)]
 pub enum LabelSubcommands {
-    /// Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool).
+    /// Lists labels on a Confluence page or blog post (mirrors the `confluence_label_list` MCP tool).
     List(ListCommand),
-    /// Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool).
+    /// Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add` MCP tool).
     Add(AddCommand),
-    /// Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool).
+    /// Removes labels from a Confluence page or blog post (mirrors the `confluence_label_remove` MCP tool).
     Remove(RemoveCommand),
 }
 
@@ -42,11 +42,15 @@ impl LabelCommand {
     }
 }
 
-/// Lists labels on a Confluence page.
+/// Lists labels on a Confluence page or blog post.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Output format.
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
@@ -58,13 +62,24 @@ impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_list(&api, &self.id, &self.output).await
+        run_list(
+            &api,
+            ConfluenceContentType::from_blog_flag(self.blog),
+            &self.id,
+            &self.output,
+        )
+        .await
     }
 }
 
-/// Fetches and displays labels for a page.
-async fn run_list(api: &ConfluenceApi, id: &str, output: &OutputFormat) -> Result<()> {
-    let labels = api.get_labels(id).await?;
+/// Fetches and displays labels for a page or blog post.
+async fn run_list(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    output: &OutputFormat,
+) -> Result<()> {
+    let labels = api.get_labels_of(content_type, id).await?;
     display_labels(&labels, output)
 }
 
@@ -77,11 +92,15 @@ fn display_labels(labels: &Vec<ConfluenceLabel>, output: &OutputFormat) -> Resul
     Ok(())
 }
 
-/// Adds labels to a Confluence page.
+/// Adds labels to a Confluence page or blog post.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Comma-separated list of labels to add.
     #[arg(long, value_delimiter = ',', required = true)]
@@ -93,31 +112,49 @@ impl AddCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_add(&api, &self.id, &self.labels).await
+        run_add(
+            &api,
+            ConfluenceContentType::from_blog_flag(self.blog),
+            &self.id,
+            &self.labels,
+        )
+        .await
     }
 }
 
-/// Adds labels to a page and prints confirmation.
-async fn run_add(api: &ConfluenceApi, id: &str, labels: &[String]) -> Result<()> {
+/// Adds labels to a page or blog post and prints confirmation.
+///
+/// The request is the same for either (see [`ConfluenceApi::add_labels`]);
+/// the content type only names it.
+async fn run_add(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    labels: &[String],
+) -> Result<()> {
     let added = api.add_labels(id, labels).await?;
-    print_add_confirmation(&added, id);
+    println!("{}", add_confirmation(&added, content_type, id));
     Ok(())
 }
 
-/// Prints confirmation after adding labels.
-fn print_add_confirmation(added: &[String], id: &str) {
-    println!(
-        "Added {} label(s) to page {id}: {}.",
+/// The confirmation printed after adding labels.
+fn add_confirmation(added: &[String], content_type: ConfluenceContentType, id: &str) -> String {
+    format!(
+        "Added {} label(s) to {content_type} {id}: {}.",
         added.len(),
         added.join(", ")
-    );
+    )
 }
 
-/// Removes labels from a Confluence page.
+/// Removes labels from a Confluence page or blog post.
 #[derive(Parser)]
 pub struct RemoveCommand {
-    /// Confluence page ID (e.g., 12345678).
+    /// Confluence page ID (e.g., 12345678), or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Comma-separated list of labels to remove.
     #[arg(long, value_delimiter = ',', required = true)]
@@ -150,15 +187,16 @@ impl RemoveCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         path_segment("content ID", &self.id)?;
+        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
         let names = label_names(&self.labels)?;
         let joined = names.join(", ");
         let count = names.len();
         let prompt = format!(
-            "Remove {count} label(s) [{joined}] from page {}? [y/N] ",
+            "Remove {count} label(s) [{joined}] from {content_type} {}? [y/N] ",
             self.id
         );
         let dry_run_message = format!(
-            "Would remove {count} label(s) from page {}: {joined}.",
+            "Would remove {count} label(s) from {content_type} {}: {joined}.",
             self.id
         );
 
@@ -175,10 +213,12 @@ impl RemoveCommand {
 
         match outcome {
             GuardOutcome::Proceed => {
-                let removed = api.remove_labels(&self.id, &names).await?;
+                let removed = api
+                    .remove_labels_from(content_type, &self.id, &names)
+                    .await?;
                 writeln!(
                     writer,
-                    "Removed {} label(s) from page {}: {}.",
+                    "Removed {} label(s) from {content_type} {}: {}.",
                     removed.len(),
                     self.id,
                     removed.join(", ")
@@ -245,6 +285,7 @@ mod tests {
         let cmd = LabelCommand {
             command: LabelSubcommands::List(ListCommand {
                 id: "12345".to_string(),
+                blog: false,
                 output: OutputFormat::Table,
             }),
         };
@@ -256,6 +297,7 @@ mod tests {
         let cmd = LabelCommand {
             command: LabelSubcommands::Add(AddCommand {
                 id: "12345".to_string(),
+                blog: false,
                 labels: vec!["architecture".to_string(), "draft".to_string()],
             }),
         };
@@ -267,6 +309,7 @@ mod tests {
         let cmd = LabelCommand {
             command: LabelSubcommands::Remove(RemoveCommand {
                 id: "12345".to_string(),
+                blog: false,
                 labels: vec!["draft".to_string()],
                 force: true,
                 dry_run: false,
@@ -323,12 +366,22 @@ mod tests {
 
     #[test]
     fn print_add_confirmation_single() {
-        print_add_confirmation(&["draft".to_string()], "12345");
+        assert_eq!(
+            add_confirmation(&["draft".to_string()], ConfluenceContentType::Page, "12345"),
+            "Added 1 label(s) to page 12345: draft."
+        );
     }
 
     #[test]
     fn print_add_confirmation_multiple() {
-        print_add_confirmation(&["a".to_string(), "b".to_string()], "12345");
+        assert_eq!(
+            add_confirmation(
+                &["a".to_string(), "b".to_string()],
+                ConfluenceContentType::BlogPost,
+                "12345"
+            ),
+            "Added 2 label(s) to blog post 12345: a, b."
+        );
     }
 
     // ── run_list (wiremock) ──────────────────────────────────
@@ -355,7 +408,14 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        assert!(run_list(&api, "12345", &OutputFormat::Table).await.is_ok());
+        assert!(run_list(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &OutputFormat::Table
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
@@ -379,7 +439,14 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        assert!(run_list(&api, "12345", &OutputFormat::Json).await.is_ok());
+        assert!(run_list(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &OutputFormat::Json
+        )
+        .await
+        .is_ok());
     }
 
     // ── run_add (wiremock) ────────────────────────────────────
@@ -405,7 +472,14 @@ mod tests {
             crate::atlassian::client::AtlassianClient::new(&server.uri(), "u@t.com", "tok")
                 .unwrap();
         let api = ConfluenceApi::new(client);
-        assert!(run_add(&api, "12345", &["arch".to_string()]).await.is_ok());
+        assert!(run_add(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &["arch".to_string()]
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
@@ -417,7 +491,7 @@ mod tests {
         let api = ConfluenceApi::new(client);
         let labels = ["good", "inv:colon", "a&b"].map(String::from);
 
-        let error = run_add(&api, "12345", &labels)
+        let error = run_add(&api, ConfluenceContentType::Page, "12345", &labels)
             .await
             .unwrap_err()
             .to_string();
@@ -457,6 +531,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: true,
             dry_run: false,
@@ -488,6 +563,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string(), "old".to_string()],
             force: true,
             dry_run: false,
@@ -509,6 +585,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string(), "old".to_string()],
             force: false,
             dry_run: true,
@@ -521,6 +598,68 @@ mod tests {
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("Would remove 2 label(s) from page 12345: draft, old."));
         assert!(!out.contains("Removed"));
+    }
+
+    #[tokio::test]
+    async fn labels_of_a_blog_post_are_listed_added_and_removed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/labels",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"id": "1", "name": "news", "prefix": "global"}]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"results": [{"name": "news", "prefix": "global"}]}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .and(wiremock::matchers::query_param("name", "news"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = label_api(&server);
+        let blog = ConfluenceContentType::BlogPost;
+        run_list(&api, blog, "777", &OutputFormat::Table)
+            .await
+            .unwrap();
+        run_add(&api, blog, "777", &["news".to_string()])
+            .await
+            .unwrap();
+        let cmd = RemoveCommand {
+            id: "777".to_string(),
+            blog: true,
+            labels: vec!["news".to_string()],
+            force: false,
+            dry_run: false,
+        };
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut output = Vec::<u8>::new();
+        cmd.execute_with_io(&api, &mut input, &mut output)
+            .await
+            .unwrap();
+        let out = String::from_utf8(output).unwrap();
+        assert!(
+            out.contains("Remove 1 label(s) [news] from blog post 777?"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Removed 1 label(s) from blog post 777: news."),
+            "{out}"
+        );
     }
 
     #[tokio::test]
@@ -539,6 +678,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: false,
             dry_run: false,
@@ -561,6 +701,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: false,
             dry_run: false,
@@ -581,6 +722,7 @@ mod tests {
     fn add_command_fields() {
         let cmd = AddCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["test".to_string()],
         };
         assert_eq!(cmd.id, "12345");
@@ -593,6 +735,7 @@ mod tests {
     fn remove_command_fields() {
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["test".to_string()],
             force: false,
             dry_run: false,
@@ -607,6 +750,7 @@ mod tests {
     fn remove_command_dry_run_field() {
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["test".to_string()],
             force: false,
             dry_run: true,
@@ -629,6 +773,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: true,
             dry_run: false,
@@ -658,6 +803,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: true,
             dry_run: false,
@@ -679,6 +825,7 @@ mod tests {
         let api = label_api(&server);
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: false,
             dry_run: true,
@@ -711,6 +858,7 @@ mod tests {
         let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
         let cmd = RemoveCommand {
             id: "12345".to_string(),
+            blog: false,
             labels: vec!["draft".to_string()],
             force: true,
             dry_run: false,

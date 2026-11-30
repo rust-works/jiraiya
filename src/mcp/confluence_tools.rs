@@ -36,8 +36,8 @@ use crate::atlassian::document::{content_item_to_document, opens_frontmatter, st
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
-    describe_added_comment, describe_added_inline_comment, limit_comments, replies_left_out,
-    reply_notes,
+    describe_added_comment, describe_added_inline_comment, fetch_comments, limit_comments,
+    replies_left_out, reply_notes, CommentKindFilter,
 };
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
@@ -462,8 +462,11 @@ pub struct ConfluenceHistoryParams {
 /// Parameters for the `confluence_comment_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCommentListParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// Which kind of comments to include: `"footer"`, `"inline"`, or
     /// `"all"` (the default — both, merged and sorted by creation time).
     #[serde(default)]
@@ -476,8 +479,11 @@ pub struct ConfluenceCommentListParams {
 /// Parameters for the `confluence_comment_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCommentAddParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// Markdown content of the comment body. Converted to ADF before posting;
     /// the frontmatter of a whole JFM document is dropped. Mutually exclusive
     /// with `content_path`; exactly one is required.
@@ -495,8 +501,11 @@ pub struct ConfluenceCommentAddParams {
 /// Parameters for the `confluence_comment_add_inline` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceCommentAddInlineParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// Markdown content of the comment body. Converted to ADF before posting;
     /// the frontmatter of a whole JFM document is dropped. Mutually exclusive
     /// with `content_path`; exactly one is required.
@@ -509,8 +518,8 @@ pub struct ConfluenceCommentAddInlineParams {
     /// and a leading `~` against the home directory.
     #[serde(default)]
     pub content_path: Option<String>,
-    /// Exact text on the page that the comment should anchor to. Text from
-    /// neighbouring blocks is joined with nothing between.
+    /// Exact text on the page or blog post that the comment should anchor
+    /// to. Text from neighbouring blocks is joined with nothing between.
     pub anchor_text: String,
     /// 1-based occurrence to anchor to when `anchor_text` appears more than
     /// once on the page, not counting code blocks, which cannot hold comments.
@@ -633,8 +642,11 @@ pub struct ConfluenceCommentResolveParams {
 /// Parameters for the `confluence_label_list` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelListParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
     /// Maximum number of labels to return (0 = unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -643,9 +655,12 @@ pub struct ConfluenceLabelListParams {
 /// Parameters for the `confluence_label_add` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelAddParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
-    /// Labels to add to the page. A label cannot contain a space or a comma
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
+    /// Labels to add. A label cannot contain a space or a comma
     /// (Confluence would split it), any of `! # & ( ) * . : ; < > ? @ [ ] ^`,
     /// or other whitespace; such labels are refused before anything is sent.
     pub labels: Vec<String>,
@@ -658,9 +673,12 @@ pub struct ConfluenceLabelAddParams {
 /// explicitly opt in.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConfluenceLabelRemoveParams {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `blog: true`.
     pub id: String,
-    /// Labels to remove from the page.
+    /// The ID is a blog post's. Defaults to `false` (a page).
+    #[serde(default)]
+    pub blog: bool,
+    /// Labels to remove.
     pub labels: Vec<String>,
     /// Must be set to `true` — destructive guard.
     pub confirm: bool,
@@ -1366,21 +1384,17 @@ pub fn parse_comment_kind(raw: &str) -> Result<CommentKind> {
 /// the requested size (matching the CLI `--limit` semantics).
 pub async fn list_comments_yaml(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     kind: CommentKindSelector,
     limit: usize,
 ) -> Result<String> {
-    let comments = match kind {
-        CommentKindSelector::Footer => api.get_page_comments(id).await?,
-        CommentKindSelector::Inline => api.get_page_inline_comments(id).await?,
-        CommentKindSelector::All => {
-            let mut footer = api.get_page_comments(id).await?;
-            let inline = api.get_page_inline_comments(id).await?;
-            footer.extend(inline);
-            footer.sort_by(|a, b| a.created.cmp(&b.created));
-            footer
-        }
+    let kind = match kind {
+        CommentKindSelector::Footer => CommentKindFilter::Footer,
+        CommentKindSelector::Inline => CommentKindFilter::Inline,
+        CommentKindSelector::All => CommentKindFilter::All,
     };
+    let comments = fetch_comments(api, content_type, id, kind).await?;
     limited_comments_yaml(comments, limit)
 }
 
@@ -1421,13 +1435,18 @@ pub async fn list_comment_replies_yaml(
 /// Posts a footer comment to a Confluence page.
 ///
 /// The markdown `content` is converted to ADF before posting.
-pub async fn add_comment_result(api: &ConfluenceApi, id: &str, content: &str) -> Result<String> {
+pub async fn add_comment_result(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    content: &str,
+) -> Result<String> {
     let adf = body_to_validated_adf(content)?;
-    let comment_id = api.add_page_comment(id, &adf).await?;
+    let comment_id = api.add_comment_to(content_type, id, &adf).await?;
 
     let result = CommentAddResult {
         ok: true,
-        message: describe_added_comment(comment_id.as_deref(), id),
+        message: describe_added_comment(comment_id.as_deref(), content_type, id),
         id,
         comment_id: comment_id.as_deref(),
         kind: CommentKind::Footer,
@@ -1441,6 +1460,7 @@ pub async fn add_comment_result(api: &ConfluenceApi, id: &str, content: &str) ->
 /// anchors, `match_index_1based` (1-based) selects which occurrence to bind to.
 pub async fn add_inline_comment_result(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     content: &str,
     anchor_text: &str,
@@ -1448,13 +1468,15 @@ pub async fn add_inline_comment_result(
 ) -> Result<String> {
     let adf = body_to_validated_adf(content)?;
     let anchor = api
-        .resolve_anchor(id, anchor_text, match_index_1based)
+        .resolve_anchor_in(content_type, id, anchor_text, match_index_1based)
         .await?;
-    let comment_id = api.add_inline_page_comment(id, &adf, &anchor).await?;
+    let comment_id = api
+        .add_inline_comment_to(content_type, id, &adf, &anchor)
+        .await?;
 
     let result = CommentAddResult {
         ok: true,
-        message: describe_added_inline_comment(comment_id.as_deref(), id, &anchor),
+        message: describe_added_inline_comment(comment_id.as_deref(), content_type, id, &anchor),
         id,
         comment_id: comment_id.as_deref(),
         kind: CommentKind::Inline,
@@ -1574,8 +1596,13 @@ pub async fn reanchor_comment_result(
 }
 
 /// Builds the YAML output for the `confluence_label_list` tool.
-pub async fn list_labels_yaml(api: &ConfluenceApi, id: &str, limit: usize) -> Result<String> {
-    let mut labels = api.get_labels(id).await?;
+pub async fn list_labels_yaml(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    limit: usize,
+) -> Result<String> {
+    let mut labels = api.get_labels_of(content_type, id).await?;
     if limit > 0 {
         labels.truncate(limit);
     }
@@ -1583,7 +1610,12 @@ pub async fn list_labels_yaml(api: &ConfluenceApi, id: &str, limit: usize) -> Re
 }
 
 /// Adds labels to a Confluence page and returns a YAML confirmation.
-pub async fn add_labels_result(api: &ConfluenceApi, id: &str, labels: &[String]) -> Result<String> {
+pub async fn add_labels_result(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    labels: &[String],
+) -> Result<String> {
     if labels.is_empty() {
         anyhow::bail!("`labels` must contain at least one label");
     }
@@ -1591,7 +1623,7 @@ pub async fn add_labels_result(api: &ConfluenceApi, id: &str, labels: &[String])
     let added = api.add_labels(id, labels).await?;
     let result = MutationResult {
         ok: true,
-        message: format!("Added {} label(s) to page {id}.", added.len()),
+        message: format!("Added {} label(s) to {content_type} {id}.", added.len()),
         id,
         labels: &added,
     };
@@ -1601,6 +1633,7 @@ pub async fn add_labels_result(api: &ConfluenceApi, id: &str, labels: &[String])
 /// Removes labels from a Confluence page and returns a YAML confirmation.
 pub async fn remove_labels_result(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     labels: &[String],
     confirm: bool,
@@ -1610,15 +1643,18 @@ pub async fn remove_labels_result(
     }
     if !confirm {
         anyhow::bail!(
-            "Refusing to remove labels from page {id}: pass `confirm: true` to authorise this destructive operation."
+            "Refusing to remove labels from {content_type} {id}: pass `confirm: true` to authorise this destructive operation."
         );
     }
 
-    let removed = api.remove_labels(id, labels).await?;
+    let removed = api.remove_labels_from(content_type, id, labels).await?;
 
     let result = MutationResult {
         ok: true,
-        message: format!("Removed {} label(s) from page {id}.", removed.len()),
+        message: format!(
+            "Removed {} label(s) from {content_type} {id}.",
+            removed.len()
+        ),
         id,
         labels: &removed,
     };
@@ -2497,8 +2533,10 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Lists comments on a Confluence page.
-    #[tool(description = "List comments on a Confluence page (auto-paginated). \
+    /// Lists comments on a Confluence page or blog post.
+    #[tool(
+        description = "List comments on a Confluence page, or a blog post with \
+                       `blog: true` (auto-paginated). \
                        `kind` selects \"footer\", \"inline\", or \"all\" (default — \
                        both kinds merged and sorted by creation time). `limit` of 0 \
                        returns every comment; the default is 25, and a leading YAML \
@@ -2514,7 +2552,8 @@ impl JiraiyaServer {
                        Comment authors are returned as Atlassian account IDs \
                        (e.g. `557058:...`) — resolve them to display names with \
                        `confluence_user_get` (pass every distinct author ID in one \
-                       call). Mirrors `jiraiya confluence comment list`.")]
+                       call). Mirrors `jiraiya confluence comment list`."
+    )]
     pub async fn confluence_comment_list(
         &self,
         Parameters(params): Parameters<ConfluenceCommentListParams>,
@@ -2522,20 +2561,26 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let kind = CommentKindSelector::parse(params.kind.as_deref()).map_err(tool_error)?;
-        let yaml = list_comments_yaml(&api, &params.id, kind, params.limit.unwrap_or(25))
-            .await
-            .map_err(tool_error)?;
+        let yaml = list_comments_yaml(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+            kind,
+            params.limit.unwrap_or(25),
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
-    /// Posts a footer comment to a Confluence page.
+    /// Posts a footer comment to a Confluence page or blog post.
     #[tool(
         description = "Post a markdown comment to a Confluence page as a page-level \
-                       footer comment. The content is converted to ADF before posting. \
+                       footer comment (to a blog post with `blog: true`). The content is converted to ADF before posting. \
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
                        For inline (anchored) comments, use \
-                       `confluence_comment_add_inline`. Returns YAML with the page's `id` \
+                       `confluence_comment_add_inline`. Returns YAML with the content's `id` \
                        and the new comment's `comment_id`. Mirrors \
                        `jiraiya confluence comment add`."
     )]
@@ -2551,16 +2596,22 @@ impl JiraiyaServer {
         .map_err(tool_error)?;
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = add_comment_result(&api, &params.id, &content)
-            .await
-            .map_err(tool_error)?;
+        let yaml = add_comment_result(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+            &content,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
-    /// Posts an inline (anchored) comment to a Confluence page.
+    /// Posts an inline (anchored) comment to a Confluence page or blog post.
     #[tool(
         description = "Post a markdown comment anchored to a text selection on a \
-                       Confluence page (an inline comment). For a page-level comment not tied \
+                       Confluence page, or a blog post with `blog: true` (an inline \
+                       comment). For a page-level comment not tied \
                        to any text, use `confluence_comment_add` instead. \
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
@@ -2568,7 +2619,7 @@ impl JiraiyaServer {
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
                        does not match or `match_index` is out of range. Returns YAML with \
-                       the page's `id` and the new comment's `comment_id`. Mirrors \
+                       the content's `id` and the new comment's `comment_id`. Mirrors \
                        `jiraiya confluence comment add-inline`."
     )]
     pub async fn confluence_comment_add_inline(
@@ -2585,6 +2636,7 @@ impl JiraiyaServer {
         let api = ConfluenceApi::new(client);
         let yaml = add_inline_comment_result(
             &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
             &params.id,
             &content,
             &params.anchor_text,
@@ -2810,8 +2862,9 @@ impl JiraiyaServer {
         Ok(build_truncated_result(yaml))
     }
 
-    /// Lists labels on a Confluence page.
-    #[tool(description = "List labels on a Confluence page (auto-paginated). \
+    /// Lists labels on a Confluence page or blog post.
+    #[tool(description = "List labels on a Confluence page, or a blog post with \
+                       `blog: true` (auto-paginated). \
                        `limit` of 0 returns every label. Mirrors \
                        `jiraiya confluence label list`.")]
     pub async fn confluence_label_list(
@@ -2820,30 +2873,44 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = list_labels_yaml(&api, &params.id, params.limit.unwrap_or(0))
-            .await
-            .map_err(tool_error)?;
+        let yaml = list_labels_yaml(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+            params.limit.unwrap_or(0),
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
     /// Adds labels to a Confluence page.
-    #[tool(description = "Add one or more labels to a Confluence page. Mirrors \
-                       `jiraiya confluence label add`.")]
+    #[tool(
+        description = "Add one or more labels to a Confluence page, or a blog post with \
+                       `blog: true`. Mirrors \
+                       `jiraiya confluence label add`."
+    )]
     pub async fn confluence_label_add(
         &self,
         Parameters(params): Parameters<ConfluenceLabelAddParams>,
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = add_labels_result(&api, &params.id, &params.labels)
-            .await
-            .map_err(tool_error)?;
+        let yaml = add_labels_result(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+            &params.labels,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
     /// Removes labels from a Confluence page.
     #[tool(
-        description = "Remove one or more labels from a Confluence page. Destructive \
+        description = "Remove one or more labels from a Confluence page, or a blog post \
+                       with `blog: true`. Destructive \
                        operation: callers must explicitly pass `confirm: true` for the \
                        removal to proceed; otherwise the tool refuses with an error. \
                        Mirrors `jiraiya confluence label remove`."
@@ -2854,9 +2921,15 @@ impl JiraiyaServer {
     ) -> Result<CallToolResult, McpError> {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
-        let yaml = remove_labels_result(&api, &params.id, &params.labels, params.confirm)
-            .await
-            .map_err(tool_error)?;
+        let yaml = remove_labels_result(
+            &api,
+            ConfluenceContentType::from_blog_flag(params.blog),
+            &params.id,
+            &params.labels,
+            params.confirm,
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -5211,10 +5284,19 @@ mod tests {
 
         let document = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '12345'\ntitle: T\nspace_key: ENG\n---\n\nBody\n";
         let api = phase2d_mock_api(&server);
-        add_comment_result(&api, "12345", document).await.unwrap();
-        add_inline_comment_result(&api, "12345", document, "the anchored phrase", None)
+        add_comment_result(&api, ConfluenceContentType::Page, "12345", document)
             .await
             .unwrap();
+        add_inline_comment_result(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            document,
+            "the anchored phrase",
+            None,
+        )
+        .await
+        .unwrap();
         edit_comment_result(&api, "c9", CommentKind::Footer, document, None)
             .await
             .unwrap();
@@ -7346,6 +7428,7 @@ mod tests {
 
         let yaml = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             CommentKindSelector::Footer,
             25,
@@ -7376,6 +7459,7 @@ mod tests {
 
         let yaml = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             CommentKindSelector::Footer,
             0,
@@ -7407,6 +7491,7 @@ mod tests {
 
         let yaml = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             CommentKindSelector::Footer,
             1,
@@ -7430,6 +7515,7 @@ mod tests {
 
         let err = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "99",
             CommentKindSelector::Footer,
             25,
@@ -7460,6 +7546,7 @@ mod tests {
 
         let yaml = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             CommentKindSelector::Inline,
             25,
@@ -7502,6 +7589,7 @@ mod tests {
 
         let yaml = list_comments_yaml(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             CommentKindSelector::All,
             25,
@@ -7665,9 +7753,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = add_comment_result(&phase2d_mock_api(&server), "12345", "Hello **world**")
-            .await
-            .unwrap();
+        let yaml = add_comment_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            "Hello **world**",
+        )
+        .await
+        .unwrap();
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
         assert_eq!(parsed["id"].as_str(), Some("12345"));
@@ -7689,9 +7782,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = add_comment_result(&phase2d_mock_api(&server), "12345", "Hello")
-            .await
-            .unwrap();
+        let yaml = add_comment_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            "Hello",
+        )
+        .await
+        .unwrap();
         let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
         assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
         assert!(parsed.get("comment_id").is_none(), "{yaml}");
@@ -7711,9 +7809,14 @@ mod tests {
         // request would be a clear test failure.
         let server = wiremock::MockServer::start().await;
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err = add_comment_result(&phase2d_mock_api(&server), "12345", bad_jfm)
-            .await
-            .unwrap_err();
+        let err = add_comment_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            bad_jfm,
+        )
+        .await
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("invalid ADF nesting"));
         assert!(msg.contains("`expand` cannot be a child of `panel`"));
@@ -7728,9 +7831,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = add_comment_result(&phase2d_mock_api(&server), "12345", "hello")
-            .await
-            .unwrap_err();
+        let err = add_comment_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            "hello",
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -8026,6 +8134,7 @@ mod tests {
 
         let yaml = add_inline_comment_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             "comment body",
             "the anchored phrase",
@@ -8054,6 +8163,7 @@ mod tests {
 
         let err = add_inline_comment_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             "body",
             "the anchored phrase",
@@ -8088,6 +8198,7 @@ mod tests {
 
         let yaml = add_inline_comment_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             "comment body",
             "phrase",
@@ -8103,10 +8214,16 @@ mod tests {
         // Body parses to invalid ADF — short-circuits before any HTTP call.
         let server = wiremock::MockServer::start().await;
         let bad_jfm = ":::panel{type=info}\n:::expand{title=\"x\"}\nbody\n:::\n:::";
-        let err =
-            add_inline_comment_result(&phase2d_mock_api(&server), "12345", bad_jfm, "anchor", None)
-                .await
-                .unwrap_err();
+        let err = add_inline_comment_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            bad_jfm,
+            "anchor",
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("invalid ADF nesting"));
     }
 
@@ -8128,9 +8245,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = list_labels_yaml(&phase2d_mock_api(&server), "12345", 0)
-            .await
-            .unwrap();
+        let yaml = list_labels_yaml(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            0,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("architecture"));
         assert!(yaml.contains("draft"));
     }
@@ -8151,9 +8273,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = list_labels_yaml(&phase2d_mock_api(&server), "12345", 1)
-            .await
-            .unwrap();
+        let yaml = list_labels_yaml(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            1,
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("architecture"));
         assert!(!yaml.contains("draft"));
     }
@@ -8167,9 +8294,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = list_labels_yaml(&phase2d_mock_api(&server), "404", 0)
-            .await
-            .unwrap_err();
+        let err = list_labels_yaml(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "404",
+            0,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("404"));
     }
 
@@ -8191,9 +8323,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let yaml = add_labels_result(&phase2d_mock_api(&server), "12345", &["arch".to_string()])
-            .await
-            .unwrap();
+        let yaml = add_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &["arch".to_string()],
+        )
+        .await
+        .unwrap();
         assert!(yaml.contains("ok: true"));
         assert!(yaml.contains("arch"));
         assert!(yaml.contains("Added 1 label"));
@@ -8202,9 +8339,14 @@ mod tests {
     #[tokio::test]
     async fn add_labels_result_rejects_empty_labels() {
         let server = wiremock::MockServer::start().await;
-        let err = add_labels_result(&phase2d_mock_api(&server), "12345", &[])
-            .await
-            .unwrap_err();
+        let err = add_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &[],
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("at least one label"));
     }
 
@@ -8213,10 +8355,15 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let labels = ["good", "inv:colon", "a&b"].map(String::from);
 
-        let err = add_labels_result(&phase2d_mock_api(&server), "12345", &labels)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = add_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &labels,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
 
         assert!(
             err.starts_with(
@@ -8239,9 +8386,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = add_labels_result(&phase2d_mock_api(&server), "12345", &["x".to_string()])
-            .await
-            .unwrap_err();
+        let err = add_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &["x".to_string()],
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("400"));
     }
 
@@ -8252,6 +8404,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let err = remove_labels_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             &["draft".to_string()],
             false,
@@ -8278,6 +8431,7 @@ mod tests {
 
         let yaml = remove_labels_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             &["draft".to_string(), "old".to_string()],
             true,
@@ -8291,9 +8445,15 @@ mod tests {
     #[tokio::test]
     async fn remove_labels_result_rejects_empty_labels() {
         let server = wiremock::MockServer::start().await;
-        let err = remove_labels_result(&phase2d_mock_api(&server), "12345", &[], true)
-            .await
-            .unwrap_err();
+        let err = remove_labels_result(
+            &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
+            "12345",
+            &[],
+            true,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("at least one label"));
     }
 
@@ -8311,6 +8471,7 @@ mod tests {
 
         let err = remove_labels_result(
             &phase2d_mock_api(&server),
+            ConfluenceContentType::Page,
             "12345",
             &["draft".to_string()],
             true,
@@ -10058,5 +10219,109 @@ mod tests {
             }))
             .await
             .is_err());
+    }
+
+    // ── Blog post comments and labels (#128) ───────────────────────
+
+    #[tokio::test]
+    async fn comment_and_label_helpers_address_a_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        let get = |path: &str, body: serde_json::Value| {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(path.to_string()))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+        };
+        get(
+            "/wiki/api/v2/blogposts/777",
+            serde_json::json!({
+                "id": "777", "title": "Release notes", "status": "current",
+                "spaceId": "98", "version": {"number": 1},
+                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"the anchor\"}]}]}"}}
+            }),
+        )
+        .mount(&server)
+        .await;
+        get("/wiki/api/v2/spaces/98", serde_json::json!({"key": "ENG"}))
+            .mount(&server)
+            .await;
+        get(
+            "/wiki/api/v2/blogposts/777/footer-comments",
+            serde_json::json!({"results": [{"id": "f1", "version": {"number": 1}}]}),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        get(
+            "/wiki/api/v2/blogposts/777/labels",
+            serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        for kind in ["footer-comments", "inline-comments"] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(format!("/wiki/api/v2/{kind}")))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"blogPostId": "777"}),
+                ))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": "c1"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = phase2d_mock_api(&server);
+        let blog = ConfluenceContentType::BlogPost;
+        let yaml = list_comments_yaml(&api, blog, "777", CommentKindSelector::Footer, 0)
+            .await
+            .unwrap();
+        assert!(yaml.contains("f1"), "{yaml}");
+        let yaml = add_comment_result(&api, blog, "777", "Hello")
+            .await
+            .unwrap();
+        assert!(yaml.contains("to blog post 777"), "{yaml}");
+        let yaml = add_inline_comment_result(&api, blog, "777", "Note", "the anchor", None)
+            .await
+            .unwrap();
+        assert!(yaml.contains("to blog post 777"), "{yaml}");
+        let yaml = list_labels_yaml(&api, blog, "777", 0).await.unwrap();
+        assert!(yaml.contains("news"), "{yaml}");
+        let yaml = add_labels_result(&api, blog, "777", &["news".to_string()])
+            .await
+            .unwrap();
+        assert!(yaml.contains("to blog post 777"), "{yaml}");
+        let labels = ["news".to_string()];
+        let err = remove_labels_result(&api, blog, "777", &labels, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Refusing to remove labels from blog post 777"),
+            "{err}"
+        );
+        let yaml = remove_labels_result(&api, blog, "777", &labels, true)
+            .await
+            .unwrap();
+        assert!(yaml.contains("from blog post 777"), "{yaml}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests.iter().any(|r| r.url.path().contains("/pages/")),
+            "{requests:?}"
+        );
     }
 }

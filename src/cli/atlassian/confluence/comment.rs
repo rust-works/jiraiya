@@ -1,4 +1,4 @@
-//! CLI commands for Confluence page comments.
+//! CLI commands for comments on Confluence pages and blog posts.
 
 use std::io::{self, BufRead, Write};
 
@@ -9,7 +9,7 @@ use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{
-    CommentKind, CommentReply, ConfluenceComment, InlineAnchor,
+    CommentKind, CommentReply, ConfluenceComment, ConfluenceContentType, InlineAnchor,
 };
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::inline_comment::{
@@ -32,11 +32,11 @@ pub struct CommentCommand {
 /// Comment subcommands.
 #[derive(Subcommand)]
 pub enum CommentSubcommands {
-    /// Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool).
+    /// Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool).
     List(ListCommand),
-    /// Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool).
+    /// Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool).
     Add(AddCommand),
-    /// Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool).
+    /// Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool).
     AddInline(AddInlineCommand),
     /// Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool).
     Replies(RepliesCommand),
@@ -109,14 +109,18 @@ impl From<CommentKindArg> for CommentKind {
     }
 }
 
-/// Lists comments on a Confluence page.
+/// Lists comments on a Confluence page or blog post.
 ///
 /// Comment authors are returned as Atlassian account IDs — resolve them to
 /// display names with `jiraiya confluence user get`.
 #[derive(Parser)]
 pub struct ListCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Which kind of comments to show.
     #[arg(long, value_enum, default_value_t = CommentKindFilter::All)]
@@ -136,18 +140,30 @@ impl ListCommand {
     pub async fn execute(self) -> Result<()> {
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_list_comments(&api, &self.id, self.kind, self.limit, &self.output).await
+        run_list_comments(
+            &api,
+            ConfluenceContentType::from_blog_flag(self.blog),
+            &self.id,
+            self.kind,
+            self.limit,
+            &self.output,
+        )
+        .await
     }
 }
 
-/// Adds a footer comment to a Confluence page.
+/// Adds a footer comment to a Confluence page or blog post.
 ///
 /// Prints the new comment's ID, which `comment reply`, `comment edit` and
 /// `comment delete` take.
 #[derive(Parser)]
 pub struct AddCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
@@ -164,18 +180,29 @@ impl AddCommand {
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
-        run_add_comment(&api, &self.id, &adf, &mut io::stdout()).await
+        run_add_comment(
+            &api,
+            ConfluenceContentType::from_blog_flag(self.blog),
+            &self.id,
+            &adf,
+            &mut io::stdout(),
+        )
+        .await
     }
 }
 
-/// Adds an inline (anchored) comment to a Confluence page.
+/// Adds an inline (anchored) comment to a Confluence page or blog post.
 ///
 /// Prints the new comment's ID, which `comment reply`, `comment edit`,
 /// `comment delete`, `comment resolve` and `comment reopen` take.
 #[derive(Parser)]
 pub struct AddInlineCommand {
-    /// Confluence page ID.
+    /// Confluence page ID, or blog post ID with `--blog`.
     pub id: String,
+
+    /// The ID is a blog post's.
+    #[arg(long)]
+    pub blog: bool,
 
     /// Input file (reads from stdin if omitted or "-").
     pub file: Option<String>,
@@ -184,12 +211,12 @@ pub struct AddInlineCommand {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// Exact text on the page that the comment should anchor to.
+    /// Exact text on the page or blog post that the comment should anchor to.
     #[arg(long)]
     pub anchor_text: String,
 
     /// 1-based occurrence to anchor to when `--anchor-text` appears more than
-    /// once on the page, not counting code blocks, which cannot hold comments.
+    /// once on the page or blog post, not counting code blocks, which cannot hold comments.
     /// Required for ambiguous anchors; rejected if out of range.
     #[arg(long)]
     pub match_index: Option<usize>,
@@ -202,10 +229,19 @@ impl AddInlineCommand {
 
         let (client, _instance_url) = create_client()?;
         let api = ConfluenceApi::new(client);
+        let content_type = ConfluenceContentType::from_blog_flag(self.blog);
         let anchor = api
-            .resolve_anchor(&self.id, &self.anchor_text, self.match_index)
+            .resolve_anchor_in(content_type, &self.id, &self.anchor_text, self.match_index)
             .await?;
-        run_add_inline_comment(&api, &self.id, &adf, &anchor, &mut io::stdout()).await
+        run_add_inline_comment(
+            &api,
+            content_type,
+            &self.id,
+            &adf,
+            &anchor,
+            &mut io::stdout(),
+        )
+        .await
     }
 }
 
@@ -645,26 +681,39 @@ fn parse_comment_input(file: Option<&str>, format: ContentFormat) -> Result<Vali
     Ok(validated)
 }
 
-/// Fetches and displays comments for a page.
+/// Fetches and displays comments for a page or blog post.
 async fn run_list_comments(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     kind: CommentKindFilter,
     limit: usize,
     output: &OutputFormat,
 ) -> Result<()> {
-    let comments = match kind {
-        CommentKindFilter::Footer => api.get_page_comments(id).await?,
-        CommentKindFilter::Inline => api.get_page_inline_comments(id).await?,
+    let comments = fetch_comments(api, content_type, id, kind).await?;
+    print_limited_comments(comments, limit, output)
+}
+
+/// The comments of `kind` on a page or blog post. Both kinds are merged and
+/// sorted by creation time.
+pub(crate) async fn fetch_comments(
+    api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
+    id: &str,
+    kind: CommentKindFilter,
+) -> Result<Vec<ConfluenceComment>> {
+    let of = |kind| api.get_comments_of(content_type, id, kind);
+    Ok(match kind {
+        CommentKindFilter::Footer => of(CommentKind::Footer).await?,
+        CommentKindFilter::Inline => of(CommentKind::Inline).await?,
         CommentKindFilter::All => {
-            let mut footer = api.get_page_comments(id).await?;
-            let inline = api.get_page_inline_comments(id).await?;
+            let mut footer = of(CommentKind::Footer).await?;
+            let inline = of(CommentKind::Inline).await?;
             footer.extend(inline);
             footer.sort_by(|a, b| a.created.cmp(&b.created));
             footer
         }
-    };
-    print_limited_comments(comments, limit, output)
+    })
 }
 
 /// Keeps the first `limit` comments, 0 keeping them all, and says what was
@@ -730,49 +779,60 @@ pub(crate) fn replies_left_out(limit: usize) -> String {
     format!("Showing the first {limit} replies")
 }
 
-/// Posts a footer comment to a page and reports the new comment's ID.
+/// Posts a footer comment to a page or blog post and reports the new
+/// comment's ID.
 async fn run_add_comment(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     adf: &ValidatedAdfDocument,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let comment_id = api.add_page_comment(id, adf).await?;
+    let comment_id = api.add_comment_to(content_type, id, adf).await?;
     writeln!(
         writer,
         "{}",
-        describe_added_comment(comment_id.as_deref(), id)
+        describe_added_comment(comment_id.as_deref(), content_type, id)
     )?;
     Ok(())
 }
 
-/// Posts an inline comment to a page and reports the new comment's ID.
+/// Posts an inline comment to a page or blog post and reports the new
+/// comment's ID.
 async fn run_add_inline_comment(
     api: &ConfluenceApi,
+    content_type: ConfluenceContentType,
     id: &str,
     adf: &ValidatedAdfDocument,
     anchor: &InlineAnchor,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let comment_id = api.add_inline_page_comment(id, adf, anchor).await?;
+    let comment_id = api
+        .add_inline_comment_to(content_type, id, adf, anchor)
+        .await?;
     writeln!(
         writer,
         "{}",
-        describe_added_inline_comment(comment_id.as_deref(), id, anchor)
+        describe_added_inline_comment(comment_id.as_deref(), content_type, id, anchor)
     )?;
     Ok(())
 }
 
 /// What `comment add` reports: the new footer comment's ID, or that
 /// Confluence did not name it.
-pub(crate) fn describe_added_comment(comment_id: Option<&str>, page_id: &str) -> String {
-    describe_added("footer", comment_id, page_id, String::new())
+pub(crate) fn describe_added_comment(
+    comment_id: Option<&str>,
+    content_type: ConfluenceContentType,
+    page_id: &str,
+) -> String {
+    describe_added("footer", comment_id, content_type, page_id, String::new())
 }
 
 /// What `comment add-inline` reports: the new inline comment's ID, or that
 /// Confluence did not name it, and the text it is anchored to.
 pub(crate) fn describe_added_inline_comment(
     comment_id: Option<&str>,
+    content_type: ConfluenceContentType,
     page_id: &str,
     anchor: &InlineAnchor,
 ) -> String {
@@ -782,17 +842,25 @@ pub(crate) fn describe_added_inline_comment(
         anchor.match_index + 1,
         anchor.match_count
     );
-    describe_added("inline", comment_id, page_id, anchored)
+    describe_added("inline", comment_id, content_type, page_id, anchored)
 }
 
-/// `Added <kind> comment <ID> to page <PAGE><detail>.`, saying so when the
-/// ID is unknown.
-fn describe_added(kind: &str, comment_id: Option<&str>, page_id: &str, detail: String) -> String {
+/// `Added <kind> comment <ID> to page <PAGE><detail>.` (or `to blog post`),
+/// saying so when the ID is unknown.
+fn describe_added(
+    kind: &str,
+    comment_id: Option<&str>,
+    content_type: ConfluenceContentType,
+    page_id: &str,
+    detail: String,
+) -> String {
     match comment_id {
-        Some(comment_id) => format!("Added {kind} comment {comment_id} to page {page_id}{detail}."),
+        Some(comment_id) => {
+            format!("Added {kind} comment {comment_id} to {content_type} {page_id}{detail}.")
+        }
         None => format!(
-            "Added {kind} comment to page {page_id}{detail}. Confluence did not return its ID; \
-             `comment list` shows it."
+            "Added {kind} comment to {content_type} {page_id}{detail}. Confluence did not return \
+             its ID; `comment list` shows it."
         ),
     }
 }
@@ -1183,6 +1251,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::List(ListCommand {
                 id: "12345".to_string(),
+                blog: false,
                 kind: CommentKindFilter::All,
                 limit: 25,
                 output: OutputFormat::Table,
@@ -1196,6 +1265,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::Add(AddCommand {
                 id: "12345".to_string(),
+                blog: false,
                 file: None,
                 format: ContentFormat::Jfm,
             }),
@@ -1208,6 +1278,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::AddInline(AddInlineCommand {
                 id: "12345".to_string(),
+                blog: false,
                 file: None,
                 format: ContentFormat::Jfm,
                 anchor_text: "phrase".to_string(),
@@ -1524,6 +1595,7 @@ mod tests {
         let api = mock_api(&server);
         assert!(run_list_comments(
             &api,
+            ConfluenceContentType::Page,
             "12345",
             CommentKindFilter::Footer,
             25,
@@ -1550,6 +1622,7 @@ mod tests {
         let api = mock_api(&server);
         assert!(run_list_comments(
             &api,
+            ConfluenceContentType::Page,
             "12345",
             CommentKindFilter::Footer,
             25,
@@ -1573,6 +1646,7 @@ mod tests {
         let api = mock_api(&server);
         let err = run_list_comments(
             &api,
+            ConfluenceContentType::Page,
             "99999",
             CommentKindFilter::Footer,
             25,
@@ -1602,6 +1676,7 @@ mod tests {
         let api = mock_api(&server);
         assert!(run_list_comments(
             &api,
+            ConfluenceContentType::Page,
             "12345",
             CommentKindFilter::Inline,
             25,
@@ -1646,6 +1721,7 @@ mod tests {
         let api = mock_api(&server);
         assert!(run_list_comments(
             &api,
+            ConfluenceContentType::Page,
             "12345",
             CommentKindFilter::All,
             25,
@@ -1700,9 +1776,15 @@ mod tests {
         let api = mock_api(&server);
         let adf = ValidatedAdfDocument::empty();
         let mut output = Vec::new();
-        run_add_comment(&api, "12345", &adf, &mut output)
-            .await
-            .unwrap();
+        run_add_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &adf,
+            &mut output,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "Added footer comment 200 to page 12345.\n"
@@ -1721,9 +1803,15 @@ mod tests {
         let api = mock_api(&server);
         let adf = ValidatedAdfDocument::empty();
         let mut output = Vec::new();
-        let err = run_add_comment(&api, "12345", &adf, &mut output)
-            .await
-            .unwrap_err();
+        let err = run_add_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &adf,
+            &mut output,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("403"));
         assert!(output.is_empty());
     }
@@ -1748,9 +1836,16 @@ mod tests {
             match_count: 2,
         };
         let mut output = Vec::new();
-        run_add_inline_comment(&api, "12345", &adf, &anchor, &mut output)
-            .await
-            .unwrap();
+        run_add_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &adf,
+            &anchor,
+            &mut output,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "Added inline comment 300 to page 12345, anchored to \"phrase\" (occurrence 2 of 2).\n"
@@ -1783,6 +1878,7 @@ mod tests {
 
         let cmd = ListCommand {
             id: "12345".to_string(),
+            blog: false,
             kind: CommentKindFilter::All,
             limit: 25,
             output: OutputFormat::Yaml,
@@ -1822,6 +1918,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::List(ListCommand {
                 id: "12345".to_string(),
+                blog: false,
                 kind: CommentKindFilter::All,
                 limit: 25,
                 output: OutputFormat::Json,
@@ -1843,6 +1940,7 @@ mod tests {
 
         let cmd = AddCommand {
             id: "12345".to_string(),
+            blog: false,
             file: Some(body_path.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
         };
@@ -1872,6 +1970,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::Add(AddCommand {
                 id: "12345".to_string(),
+                blog: false,
                 file: Some(body_path.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
             }),
@@ -1892,6 +1991,7 @@ mod tests {
 
         let cmd = AddInlineCommand {
             id: "12345".to_string(),
+            blog: false,
             file: Some(body_path.to_str().unwrap().to_string()),
             format: ContentFormat::Jfm,
             anchor_text: "phrase".to_string(),
@@ -1948,6 +2048,7 @@ mod tests {
         let cmd = CommentCommand {
             command: CommentSubcommands::AddInline(AddInlineCommand {
                 id: "12345".to_string(),
+                blog: false,
                 file: Some(body_path.to_str().unwrap().to_string()),
                 format: ContentFormat::Jfm,
                 anchor_text: "the anchor".to_string(),
@@ -1957,6 +2058,128 @@ mod tests {
         let result = cmd.execute().await;
         clear_atlassian_env();
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn add_inline_command_with_blog_anchors_to_the_blog_post() {
+        let _lock = crate::atlassian::auth::test_util::AUTH_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "777",
+                    "title": "Release notes",
+                    "status": "current",
+                    "spaceId": "98",
+                    "version": {"number": 1},
+                    "body": {"atlas_doc_format": {
+                        "value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"the anchor\"}]}]}"
+                    }}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/spaces/98"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "ENG"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "blogPostId": "777",
+                "inlineCommentProperties": {"textSelection": "the anchor"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "ic1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let body_path = temp_dir.path().join("body.md");
+        fs::write(&body_path, "Inline note").unwrap();
+
+        set_atlassian_env(&server.uri());
+        let cmd = CommentCommand {
+            command: CommentSubcommands::AddInline(AddInlineCommand {
+                id: "777".to_string(),
+                blog: true,
+                file: Some(body_path.to_str().unwrap().to_string()),
+                format: ContentFormat::Jfm,
+                anchor_text: "the anchor".to_string(),
+                match_index: None,
+            }),
+        };
+        let result = cmd.execute().await;
+        clear_atlassian_env();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn run_list_and_add_comments_on_a_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        for kind in ["footer-comments", "inline-comments"] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/blogposts/777/{kind}"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": []})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"blogPostId": "777"}),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "200"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = mock_api(&server);
+        run_list_comments(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            CommentKindFilter::All,
+            25,
+            &OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        let mut output = Vec::new();
+        run_add_comment(
+            &api,
+            ConfluenceContentType::BlogPost,
+            "777",
+            &ValidatedAdfDocument::empty(),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added footer comment 200 to blog post 777.\n"
+        );
     }
 
     #[tokio::test]
@@ -2641,13 +2864,26 @@ mod tests {
         };
 
         let mut writer = FailingWriter { fail_write: true };
-        let err = run_add_comment(&api, "12345", &adf, &mut writer)
-            .await
-            .unwrap_err();
+        let err = run_add_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &adf,
+            &mut writer,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("writer failed"), "{err}");
-        let err = run_add_inline_comment(&api, "12345", &adf, &anchor, &mut writer)
-            .await
-            .unwrap_err();
+        let err = run_add_inline_comment(
+            &api,
+            ConfluenceContentType::Page,
+            "12345",
+            &adf,
+            &anchor,
+            &mut writer,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("writer failed"), "{err}");
     }
 
@@ -2659,7 +2895,7 @@ mod tests {
     #[test]
     fn describe_added_comment_says_when_the_id_is_unknown() {
         assert_eq!(
-            describe_added_comment(None, "12345"),
+            describe_added_comment(None, ConfluenceContentType::Page, "12345"),
             "Added footer comment to page 12345. Confluence did not return its ID; \
              `comment list` shows it."
         );
@@ -2669,7 +2905,7 @@ mod tests {
             match_count: 1,
         };
         assert_eq!(
-            describe_added_inline_comment(None, "12345", &anchor),
+            describe_added_inline_comment(None, ConfluenceContentType::Page, "12345", &anchor),
             "Added inline comment to page 12345, anchored to \"plan\" (occurrence 1 of 1). \
              Confluence did not return its ID; `comment list` shows it."
         );

@@ -841,10 +841,32 @@ pub(crate) struct ConfluenceCommentBody {
     pub(crate) atlas_doc_format: Option<ConfluenceAtlasDoc>,
 }
 
+/// The page or blog post a new comment is added to, serialized as the
+/// request's `pageId` or `blogPostId`.
+#[derive(Serialize)]
+pub(crate) enum CommentContainer {
+    /// A page.
+    #[serde(rename = "pageId")]
+    Page(String),
+    /// A blog post.
+    #[serde(rename = "blogPostId")]
+    BlogPost(String),
+}
+
+impl CommentContainer {
+    /// The `content_type` content `id`.
+    pub(crate) fn new(content_type: ConfluenceContentType, id: &str) -> Self {
+        match content_type {
+            ConfluenceContentType::Page => Self::Page(id.to_string()),
+            ConfluenceContentType::BlogPost => Self::BlogPost(id.to_string()),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct ConfluenceAddCommentRequest {
-    #[serde(rename = "pageId")]
-    pub(crate) page_id: String,
+    #[serde(flatten)]
+    pub(crate) container: CommentContainer,
     pub(crate) body: ConfluenceUpdateBody,
 }
 
@@ -892,8 +914,8 @@ pub struct CommentReply {
 
 #[derive(Serialize)]
 pub(crate) struct ConfluenceAddInlineCommentRequest {
-    #[serde(rename = "pageId")]
-    pub(crate) page_id: String,
+    #[serde(flatten)]
+    pub(crate) container: CommentContainer,
     pub(crate) body: ConfluenceUpdateBody,
     #[serde(rename = "inlineCommentProperties")]
     pub(crate) inline_comment_properties: InlineCommentProperties,

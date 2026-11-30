@@ -105,7 +105,7 @@ Confluence page management, search, and more
 Usage: confluence [OPTIONS] <COMMAND>
 
 Commands:
-  comment      Manages comments on a Confluence page
+  comment      Manages comments on a Confluence page or blog post
   read         Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool)
   write        Pushes content to a Confluence page (mirrors the `confluence_write` MCP tool)
   edit         Interactive fetch-edit-push cycle for a Confluence page
@@ -116,7 +116,7 @@ Commands:
   restore      Restores a Confluence page from the trash, or an earlier version of it (mirrors the `confluence_restore` MCP tool)
   move         Moves or reparents a Confluence page (mirrors the `confluence_move` MCP tool)
   copy         Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool)
-  label        Manages labels on Confluence pages
+  label        Manages labels on Confluence pages and blog posts
   attachment   Manages attachments on Confluence pages
   download     Recursively downloads a Confluence page tree (mirrors the `confluence_download` MCP tool)
   children     Lists child pages of a Confluence page or top-level pages in a space (mirrors the `confluence_children` MCP tool)
@@ -400,16 +400,16 @@ Options:
 
 ================================================================================
 
-jiraiya confluence comment - Manages comments on a Confluence page
+jiraiya confluence comment - Manages comments on a Confluence page or blog post
 
-Manages comments on a Confluence page
+Manages comments on a Confluence page or blog post
 
 Usage: comment <COMMAND>
 
 Commands:
-  list        Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
-  add         Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
-  add-inline  Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
+  list        Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool)
+  add         Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool)
+  add-inline  Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool)
   replies     Lists the replies of a comment (mirrors the `confluence_comment_replies` MCP tool)
   reply       Replies to a footer or inline comment (mirrors the `confluence_comment_reply` MCP tool)
   audit       Audits inline comments for anchor drift (mirrors the `confluence_comment_audit` MCP tool)
@@ -426,37 +426,39 @@ Options:
 
 ================================================================================
 
-jiraiya confluence comment add - Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
+jiraiya confluence comment add - Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool)
 
-Adds a footer comment to a Confluence page (mirrors the `confluence_comment_add` MCP tool)
+Adds a footer comment to a Confluence page or blog post (mirrors the `confluence_comment_add` MCP tool)
 
 Usage: add [OPTIONS] <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID
+  <ID>    Confluence page ID, or blog post ID with `--blog`
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
+      --blog             The ID is a blog post's
       --format <FORMAT>  Input format [default: jfm] [possible values: jfm, adf]
   -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
 
-jiraiya confluence comment add-inline - Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
+jiraiya confluence comment add-inline - Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool)
 
-Adds an inline (anchored) comment to a Confluence page (mirrors the `confluence_comment_add_inline` MCP tool)
+Adds an inline (anchored) comment to a Confluence page or blog post (mirrors the `confluence_comment_add_inline` MCP tool)
 
 Usage: add-inline [OPTIONS] --anchor-text <ANCHOR_TEXT> <ID> [FILE]
 
 Arguments:
-  <ID>    Confluence page ID
+  <ID>    Confluence page ID, or blog post ID with `--blog`
   [FILE]  Input file (reads from stdin if omitted or "-")
 
 Options:
+      --blog                       The ID is a blog post's
       --format <FORMAT>            Input format [default: jfm] [possible values: jfm, adf]
-      --anchor-text <ANCHOR_TEXT>  Exact text on the page that the comment should anchor to
-      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page, not counting code blocks, which cannot hold comments. Required for ambiguous anchors; rejected if out of range
+      --anchor-text <ANCHOR_TEXT>  Exact text on the page or blog post that the comment should anchor to
+      --match-index <MATCH_INDEX>  1-based occurrence to anchor to when `--anchor-text` appears more than once on the page or blog post, not counting code blocks, which cannot hold comments. Required for ambiguous anchors; rejected if out of range
   -h, --help                       Print help (see more with '--help')
 
 
@@ -515,16 +517,17 @@ Options:
 
 ================================================================================
 
-jiraiya confluence comment list - Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
+jiraiya confluence comment list - Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool)
 
-Lists comments on a Confluence page (mirrors the `confluence_comment_list` MCP tool)
+Lists comments on a Confluence page or blog post (mirrors the `confluence_comment_list` MCP tool)
 
 Usage: list [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID
+  <ID>  Confluence page ID, or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
       --kind <KIND>      Which kind of comments to show [default: all] [possible values: footer, inline, all]
       --limit <LIMIT>    Maximum number of comments to display, 0 for unlimited (default: 25) [default: 25]
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
@@ -830,16 +833,16 @@ Options:
 
 ================================================================================
 
-jiraiya confluence label - Manages labels on Confluence pages
+jiraiya confluence label - Manages labels on Confluence pages and blog posts
 
-Manages labels on Confluence pages
+Manages labels on Confluence pages and blog posts
 
 Usage: label <COMMAND>
 
 Commands:
-  list    Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
-  add     Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
-  remove  Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
+  list    Lists labels on a Confluence page or blog post (mirrors the `confluence_label_list` MCP tool)
+  add     Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add` MCP tool)
+  remove  Removes labels from a Confluence page or blog post (mirrors the `confluence_label_remove` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -848,48 +851,51 @@ Options:
 
 ================================================================================
 
-jiraiya confluence label add - Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
+jiraiya confluence label add - Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add` MCP tool)
 
-Adds labels to a Confluence page (mirrors the `confluence_label_add` MCP tool)
+Adds labels to a Confluence page or blog post (mirrors the `confluence_label_add` MCP tool)
 
-Usage: add --labels <LABELS> <ID>
+Usage: add [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
       --labels <LABELS>  Comma-separated list of labels to add
   -h, --help             Print help
 
 
 ================================================================================
 
-jiraiya confluence label list - Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
+jiraiya confluence label list - Lists labels on a Confluence page or blog post (mirrors the `confluence_label_list` MCP tool)
 
-Lists labels on a Confluence page (mirrors the `confluence_label_list` MCP tool)
+Lists labels on a Confluence page or blog post (mirrors the `confluence_label_list` MCP tool)
 
 Usage: list [OPTIONS] <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
   -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
 
-jiraiya confluence label remove - Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
+jiraiya confluence label remove - Removes labels from a Confluence page or blog post (mirrors the `confluence_label_remove` MCP tool)
 
-Removes labels from a Confluence page (mirrors the `confluence_label_remove` MCP tool)
+Removes labels from a Confluence page or blog post (mirrors the `confluence_label_remove` MCP tool)
 
 Usage: remove [OPTIONS] --labels <LABELS> <ID>
 
 Arguments:
-  <ID>  Confluence page ID (e.g., 12345678)
+  <ID>  Confluence page ID (e.g., 12345678), or blog post ID with `--blog`
 
 Options:
+      --blog             The ID is a blog post's
       --labels <LABELS>  Comma-separated list of labels to remove
       --force            Skips the confirmation prompt
       --dry-run          Prints what would be removed without making any API calls
