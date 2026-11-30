@@ -9341,6 +9341,29 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// An empty comment on a new worklog is left out rather than sent as an
+    /// empty document.
+    #[tokio::test]
+    async fn add_worklog_leaves_out_an_empty_comment() {
+        let server = wiremock::MockServer::start().await;
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/worklog"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"timeSpent": "2h"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .add_worklog("PROJ-1", "2h", None, Some(&ValidatedAdfDocument::empty()))
+            .await
+            .unwrap();
+    }
+
     /// The update sends the comment's ADF, and only the fields given.
     #[tokio::test]
     async fn update_worklog_sends_comment_adf() {
@@ -10564,7 +10587,8 @@ impl AtlassianClient {
     /// Adds a worklog entry to a JIRA issue.
     ///
     /// The comment is an ADF document (converted from JFM by the caller), the
-    /// same representation [`Self::get_worklogs`] renders back as JFM.
+    /// same representation [`Self::get_worklogs`] renders back as JFM. An empty
+    /// document (from an empty comment) is left out, as no comment.
     pub async fn add_worklog(
         &self,
         key: &str,
@@ -10582,7 +10606,7 @@ impl AtlassianClient {
             body["started"] = serde_json::Value::String(started.to_string());
         }
 
-        if let Some(adf) = comment {
+        if let Some(adf) = comment.filter(|adf| !adf.content.is_empty()) {
             body["comment"] =
                 serde_json::to_value(adf).context("Failed to serialize worklog comment")?;
         }

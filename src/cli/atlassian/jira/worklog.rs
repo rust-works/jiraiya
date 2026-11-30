@@ -112,7 +112,8 @@ impl AddCommand {
 }
 
 /// Converts a JFM worklog comment to validated ADF, as `comment add` does. An
-/// empty comment converts to an empty document, which clears it on an edit.
+/// empty comment converts to an empty document: no comment on an add, and on
+/// an edit it clears the comment.
 fn comment_adf(comment: Option<&str>) -> Result<Option<ValidatedAdfDocument>> {
     comment.map(body_to_validated_adf).transpose()
 }
