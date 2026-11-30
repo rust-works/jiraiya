@@ -666,6 +666,45 @@ pub struct BulkEditableField {
     /// Why the field cannot be edited for these issues, when it cannot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+    /// The values the field offers, when Jira lists them (priorities, issue
+    /// types, select options).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<BulkFieldOption>,
+}
+
+/// A value a [`BulkEditableField`] offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BulkFieldOption {
+    /// The ID a bulk edit sends.
+    pub id: String,
+    /// The option's name.
+    pub name: String,
+}
+
+impl BulkFieldOption {
+    /// Reads one of Jira's `fieldOptions`, whose shape depends on the field:
+    /// `{id, priority}`, `{id, issueType}` and `{optionId, value}` have been
+    /// seen. `None` for an entry with no ID.
+    fn from_raw(raw: &serde_json::Value) -> Option<Self> {
+        let first = |keys: &[&str]| {
+            keys.iter()
+                .filter_map(|k| raw.get(*k))
+                .find(|v| v.is_string() || v.is_number())
+                .map(id_string)
+        };
+        let id = first(&[
+            "optionId",
+            "id",
+            "versionId",
+            "componentId",
+            "priorityId",
+            "issueTypeId",
+            "statusId",
+        ])?;
+        let name = first(&["value", "name", "priority", "issueType", "status"])
+            .unwrap_or_else(|| id.clone());
+        Some(Self { id, name })
+    }
 }
 
 /// `GET /rest/api/3/bulk/issues/fields` as sent.
@@ -692,6 +731,8 @@ struct BulkEditFieldRaw {
     multi_select_field_options: Option<Vec<String>>,
     #[serde(default)]
     unavailable_message: Option<String>,
+    #[serde(default)]
+    field_options: Option<Vec<serde_json::Value>>,
 }
 
 impl From<BulkEditFieldRaw> for BulkEditableField {
@@ -707,6 +748,12 @@ impl From<BulkEditFieldRaw> for BulkEditableField {
                 .unavailable_message
                 .map(|m| m.replace("{0}", "").replace("{1}", ""))
                 .filter(|m| !m.is_empty()),
+            options: raw
+                .field_options
+                .unwrap_or_default()
+                .iter()
+                .filter_map(BulkFieldOption::from_raw)
+                .collect(),
         }
     }
 }
@@ -1924,6 +1971,50 @@ mod tests {
         );
         assert!(fields[1].required);
         assert_eq!(fields[1].unavailable, None);
+    }
+
+    #[tokio::test]
+    async fn editable_fields_normalise_their_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/bulk/issues/fields"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": [
+                    {"id": "priority", "name": "Priority", "type": "priority",
+                     "fieldOptions": [
+                        {"priority": "High", "id": "2", "description": "x"},
+                        {"description": "no id"},
+                        {"id": null, "optionId": 5},
+                     ]},
+                    {"id": "issuetype", "name": "Issue Type", "type": "issuetype",
+                     "fieldOptions": [{"id": "10114", "issueType": "Task"}]},
+                    {"id": "customfield_1", "name": "Flagged", "type": "x",
+                     "fieldOptions": [{"optionId": 10000, "value": "Impediment",
+                                       "isDisabled": false}]},
+                ],
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let fields = client
+            .bulk_editable_fields(&keys(&["P-1"]), None)
+            .await
+            .unwrap();
+        let options = |n: usize| {
+            fields[n]
+                .options
+                .iter()
+                .map(|o| (o.id.as_str(), o.name.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(options(0), [("2", "High"), ("5", "5")]);
+        assert_eq!(options(1), [("10114", "Task")]);
+        assert_eq!(options(2), [("10000", "Impediment")]);
+        let yaml = serde_norway::to_string(&fields[2]).unwrap();
+        assert!(
+            yaml.contains("options:\n- id: '10000'\n  name: Impediment"),
+            "{yaml}"
+        );
     }
 
     #[tokio::test]

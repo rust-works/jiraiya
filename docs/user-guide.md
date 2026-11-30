@@ -415,6 +415,8 @@ jiraiya jira bulk transition --jql "sprint in openSprints() AND status = Review"
 
 # Edit fields on many issues
 jiraiya jira bulk fields PROJ-1 PROJ-2
+jiraiya jira bulk edit PROJ-1 PROJ-2 --set-field Priority=High --add-field Labels=triaged
+jiraiya jira bulk edit --jql "project = PROJ AND labels = stale" --remove-field Labels=stale
 jiraiya jira bulk edit PROJ-1 PROJ-2 --edits labels.yaml --no-notify
 
 # Follow a task
@@ -431,10 +433,28 @@ jiraiya jira bulk create batch.yaml
 - `jira bulk transition` offers only transitions that need no field input;
   `jira bulk transitions` lists them, one group per workflow. It refuses issues
   Jira offers no bulk transition for, naming them.
-- `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object, as
-  JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
-  options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`). The fields to change are
-  taken from the file; `--action FIELD_ID` names them instead. To add a label:
+- `jira bulk edit` names fields by name (any case) or ID, as `jira bulk fields`
+  lists them for the issues:
+  - `--set-field NAME=VALUE` sets a field. VALUE is text read by the field's
+    type, as for `jira write --set-field`: list fields (labels, components,
+    versions, multi-selects, users, groups) take `a,b` or `[a, b]` and replace
+    what the issues have; priorities, issue types, select options, components
+    and versions are named (any case) or given by ID; rich-text fields take
+    JFM; numbers, dates (`2026-12-31`), URLs, estimates (`2h`) and account IDs
+    are taken as written. An empty VALUE clears a list, number, date or user
+    field.
+  - `--add-field NAME=VALUE` and `--remove-field NAME=VALUE` add values to, or
+    remove them from, a labels, components or versions field. Each field can
+    be named once per command.
+  - A field whose type takes no value this way (a cascading select, a sprint,
+    rank, ...) is refused, as is one Jira says cannot be bulk edited on these
+    issues, with its reason.
+- `jira bulk edit --edits FILE` takes Jira's `editedFieldsInput` object instead,
+  as JSON or YAML. `jira bulk fields` lists the field IDs and the multi-value
+  options (`ADD`, `REMOVE`, `REPLACE`, `REMOVE_ALL`); `-o yaml` adds the
+  options a field offers (`options`, with the IDs the edit sends). The fields to
+  change are taken from the file; `--action FIELD_ID` names them instead. To
+  add a label:
 
   ```yaml
   labelsFields:

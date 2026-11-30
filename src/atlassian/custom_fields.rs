@@ -46,7 +46,7 @@ pub fn resolve_custom_fields(
     for (key, value) in scalars {
         let (id, field) = lookup_field(editmeta, key)?;
         if field.is_adf_rich_text() {
-            let payload = rich_text_scalar_to_api_value(value, field, &id)?;
+            let payload = rich_text_scalar_to_api_value(value, &field.name, &id)?;
             out.insert(id, payload);
             continue;
         }
@@ -209,9 +209,12 @@ fn resolve_section_field<'a>(
 /// the empty RHS as null (not a string), so a "clear the field" invocation
 /// arrives here as `Value::Null`. A `--set-field` value is text, so a raw ADF
 /// document arrives as text that reads as a `{type: doc, ...}` mapping.
-fn rich_text_scalar_to_api_value(
+///
+/// `name` and `id` name the field in errors. The bulk edit
+/// ([`crate::atlassian::jira_bulk_edit`]) reads its rich-text values here too.
+pub(crate) fn rich_text_scalar_to_api_value(
     value: &serde_norway::Value,
-    field: &EditMetaField,
+    name: &str,
     id: &str,
 ) -> Result<serde_json::Value> {
     let s = match value {
@@ -221,49 +224,36 @@ fn rich_text_scalar_to_api_value(
             Some(mapping)
                 if mapping.get("type").and_then(serde_norway::Value::as_str) == Some("doc") =>
             {
-                return adf_mapping_to_api_value(&mapping, field, id);
+                return adf_mapping_to_api_value(&mapping, name, id);
             }
             _ => s.clone(),
         },
         serde_norway::Value::Null => String::new(),
-        serde_norway::Value::Mapping(_) => return adf_mapping_to_api_value(value, field, id),
+        serde_norway::Value::Mapping(_) => return adf_mapping_to_api_value(value, name, id),
         _ => bail!(
-            "Field '{}' ({}) is a rich-text field; supply JFM markdown as a string or use a `<!-- field: {} ({}) -->` body section",
-            field.name,
-            id,
-            field.name,
-            id
+            "Field '{name}' ({id}) is a rich-text field; supply JFM markdown as a string or use a `<!-- field: {name} ({id}) -->` body section"
         ),
     };
-    string_to_rich_text_api_value(&s, &field.name, id)
+    string_to_rich_text_api_value(&s, name, id)
 }
 
 /// Validates and forwards a raw ADF document supplied for a rich-text field.
 fn adf_mapping_to_api_value(
     value: &serde_norway::Value,
-    field: &EditMetaField,
+    name: &str,
     id: &str,
 ) -> Result<serde_json::Value> {
     let json = yaml_to_json(value)?;
     if json.get("type").and_then(serde_json::Value::as_str) != Some("doc") {
         bail!(
-            "Field '{}' ({}) is a rich-text field; a mapping value must be a raw ADF document with `type: doc` (or supply JFM markdown as a string)",
-            field.name,
-            id
+            "Field '{name}' ({id}) is a rich-text field; a mapping value must be a raw ADF document with `type: doc` (or supply JFM markdown as a string)"
         );
     }
     let doc: AdfDocument = serde_json::from_value(json).with_context(|| {
-        format!(
-            "Custom field '{}' ({}) value is not a valid ADF document",
-            field.name, id
-        )
+        format!("Custom field '{name}' ({id}) value is not a valid ADF document")
     })?;
-    let validated = ValidatedAdfDocument::try_new(doc).with_context(|| {
-        format!(
-            "Custom field '{}' ({}) failed ADF nesting validation",
-            field.name, id
-        )
-    })?;
+    let validated = ValidatedAdfDocument::try_new(doc)
+        .with_context(|| format!("Custom field '{name}' ({id}) failed ADF nesting validation"))?;
     serde_json::to_value(&validated).context("Failed to serialize custom field ADF document")
 }
 
@@ -371,40 +361,7 @@ fn scalar_to_api_value(
                 None | Some("option") => |s| serde_json::json!({ "value": s }),
                 Some(other) => return Err(unsupported_array(field, other)),
             };
-            // A scalar is accepted as comma-separated shorthand for a
-            // sequence (split on ',', trim, drop empties), so
-            // `Labels=a,b,c` works alongside `Labels=[a, b, c]`. Sequence
-            // elements are never split — `Labels=["a,b"]` is the escape
-            // hatch for a literal comma inside one element.
-            let listed = match value {
-                serde_norway::Value::String(s) => flow_collection(s).filter(serde_norway::Value::is_sequence),
-                _ => None,
-            };
-            let elements: Vec<String> = match listed.as_ref().unwrap_or(value) {
-                serde_norway::Value::Sequence(seq) => seq
-                    .iter()
-                    .map(|v| {
-                        yaml_as_string(v).with_context(|| {
-                            format!(
-                                "expected a string array element for field '{}'",
-                                field.name
-                            )
-                        })
-                    })
-                    .collect::<Result<_>>()?,
-                serde_norway::Value::String(_)
-                | serde_norway::Value::Number(_)
-                | serde_norway::Value::Bool(_) => yaml_as_string(value)?
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(String::from)
-                    .collect(),
-                _ => bail!(
-                    "expected a sequence (e.g. [a, b]) or comma-separated string (e.g. a,b) for array field '{}'",
-                    field.name
-                ),
-            };
+            let elements = list_elements(value, &field.name)?;
             let labels = is_labels_field(field);
             let items: Vec<serde_json::Value> = elements
                 .into_iter()
@@ -474,6 +431,49 @@ fn issue_reference(
     }
 }
 
+/// Reads a list field's value: a YAML sequence element by element, text
+/// written as a flow sequence (`[a, b]`) the same way, and any other text (or
+/// a number or boolean) as comma-separated values, trimmed, with empties
+/// dropped. So `a,b,c` and `[a, b, c]` are the same list, and `["a,b"]` is the
+/// escape hatch for a comma inside one element.
+///
+/// `field_name` names the field in errors. The bulk edit and move
+/// ([`crate::atlassian::jira_bulk_edit`], [`crate::atlassian::jira_bulk`])
+/// read their list values here too.
+///
+/// # Errors
+///
+/// When an element is not a scalar, or the value is a mapping or null.
+pub(crate) fn list_elements(value: &serde_norway::Value, field_name: &str) -> Result<Vec<String>> {
+    let listed = match value {
+        serde_norway::Value::String(s) => {
+            flow_collection(s).filter(serde_norway::Value::is_sequence)
+        }
+        _ => None,
+    };
+    match listed.as_ref().unwrap_or(value) {
+        serde_norway::Value::Sequence(seq) => seq
+            .iter()
+            .map(|v| {
+                yaml_as_string(v).with_context(|| {
+                    format!("expected a string array element for field '{field_name}'")
+                })
+            })
+            .collect(),
+        serde_norway::Value::String(_)
+        | serde_norway::Value::Number(_)
+        | serde_norway::Value::Bool(_) => Ok(yaml_as_string(value)?
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(String::from)
+            .collect()),
+        _ => bail!(
+            "expected a sequence (e.g. [a, b]) or comma-separated string (e.g. a,b) for array field '{field_name}'"
+        ),
+    }
+}
+
 /// The error for an array field whose items cannot be set from a value.
 fn unsupported_array(field: &EditMetaField, items: &str) -> anyhow::Error {
     if field.schema.custom.as_deref() == Some(SPRINT_CUSTOM_TYPE) {
@@ -500,7 +500,7 @@ const SPRINT_CUSTOM_TYPE: &str = "com.pyxis.greenhopper.jira:gh-sprint";
 
 /// Parses a number written as text: an integer when it is one, otherwise a
 /// finite decimal.
-fn number_from_text(text: &str) -> Option<serde_json::Value> {
+pub(crate) fn number_from_text(text: &str) -> Option<serde_json::Value> {
     let text = text.trim();
     if let Ok(n) = text.parse::<i64>() {
         return Some(n.into());
