@@ -72,6 +72,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [features]
 mcp = ["dep:rmcp"]
+# Builds the Confluence link tables and the live probe that replays them
+# against a real site (`tests/live_link_probe.rs`). Never needed to use jiraiya.
+live-probe = []
 
 [dev-dependencies]
 anyhow = "1.0"
@@ -107,6 +110,12 @@ required-features = []
 name = "adf-schema-codegen"
 path = "src/bin/adf_schema_codegen.rs"
 required-features = []
+
+# Replays the Confluence link tables against a real site; see the test file.
+[[test]]
+name = "live_link_probe"
+path = "tests/live_link_probe.rs"
+required-features = ["live-probe"]
 
 [lints.rust]
 unsafe_code = "deny"
