@@ -104,7 +104,9 @@ conflict. With a PAT, Jira commands use REST API v2 where it matches Cloud's
 v3; those that need rich text (ADF), Cloud-only endpoints or account IDs are
 refused before anything is sent. See
 [what works on Jira Server and Data Center](docs/user-guide.md#jira-server-and-data-center).
-Confluence commands still call Cloud endpoints.
+Confluence commands use the v1 REST API where it matches Cloud's, and refuse the
+rest the same way: see
+[what works on Confluence Server and Data Center](docs/user-guide.md#confluence-server-and-data-center).
 
 ### Profiles and instance override
 

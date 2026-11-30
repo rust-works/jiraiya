@@ -1102,7 +1102,8 @@ These are refused until each gets its Server/Data Center form:
   `watcher list/add/remove`, `filter share add/list/remove`, and shares or
   editors on `filter create/update`.
 
-Confluence commands still call Cloud endpoints with a personal access token.
+Confluence commands with a personal access token are listed in
+[Confluence Server and Data Center](#confluence-server-and-data-center).
 
 ## Confluence
 
@@ -1774,6 +1775,44 @@ jiraiya confluence attachment delete att98765                  # to the trash
   `--overwrite`.
 - `delete --purge` permanently removes an attachment that is already in the
   trash.
+
+### Confluence Server and Data Center
+
+With a personal access token (`--auth-mode bearer`, `ATLASSIAN_PAT`), jiraiya
+treats the site as Confluence Server or Data Center. Those serve only the v1
+REST API, at `/rest/api` under the instance URL (which holds any context path),
+not Cloud's `/wiki/rest/api` or REST API v2 (`/wiki/api/v2`). They store bodies
+in storage format rather than ADF, and name users by user name rather than
+account ID. A command either calls the v1 endpoint, or is refused before
+anything is sent:
+
+```text
+Error: Reading a Confluence page or blog post is not supported on Confluence Server/Data Center yet: it reads or writes the body as ADF, and Server and Data Center use storage format instead, so nothing was sent. See "Confluence Server and Data Center" in the user guide for what works there
+```
+
+These commands, and their MCP tools, work with a personal access token:
+
+| Area     | Commands                                                       |
+|----------|----------------------------------------------------------------|
+| Labels   | `label add`, `label remove`                                    |
+| Watchers | `watcher status/add/remove` on a page or a space, for yourself |
+| Other    | `auth status --service confluence`                             |
+
+These are refused until each gets its Server/Data Center form:
+
+- **Bodies** (ADF on Cloud, storage format there): `read`, `write`, `edit`,
+  `create`, `publish`, `restore` from the trash, `download`, `compare`, every
+  `blog` command that reads or writes a body, and
+  `comment list/replies/add/add-inline/edit/reply/audit/reanchor`.
+- **REST API v2, whose v1 form differs**: `delete`, `blog delete`, `blog list`,
+  `children`, `space list/get/pages`, `history`, `label list`,
+  `comment delete` and every `attachment` command.
+- **Cloud-only endpoints**: `move`, `copy`, `restore --version`, every
+  `folder` and `task` command, `comment resolve/reopen`,
+  `restriction get/grant/revoke`, `group search`, `user search`, and
+  `watcher` on a label.
+- **A different request or response**: `search` and `long-task status`.
+- **Account IDs**: `user get`, and `watcher` with `--account-id`.
 
 ## Offline conversion
 

@@ -154,9 +154,12 @@ find a page with id`, is followed by a hint to check the credentials.
 
 With a personal access token, a Jira command either calls REST API v2 or is
 refused with `... is not supported on Jira Server/Data Center yet`, before
-anything is sent. The user guide lists
-[what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
-Confluence commands still call Cloud endpoints. See also
+anything is sent. A Confluence command either calls the v1 REST API
+(`/rest/api`) or is refused with `... is not supported on Confluence
+Server/Data Center yet`. The user guide lists what works on
+[Jira](user-guide.md#jira-server-and-data-center) and
+[Confluence](user-guide.md#confluence-server-and-data-center) Server and Data
+Center. See also
 [Server and Data Center](configuration.md#server-and-data-center-personal-access-tokens).
 
 ## A write or delete is refused
