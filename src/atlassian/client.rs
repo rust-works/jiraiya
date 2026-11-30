@@ -16416,8 +16416,8 @@ impl AtlassianClient {
     /// Each ID is fetched independently via [`Self::get_jira_user`]; per-ID
     /// failures become stub records, so the batch only errors on a genuine auth
     /// failure (or transport error). A value that cannot be an account ID
-    /// (see [`crate::atlassian::account_id`]) is not sent, and becomes a stub
-    /// that says so. Results preserve request order.
+    /// (in none of the forms Atlassian accounts use) is not sent, and
+    /// becomes a stub that says so. Results preserve request order.
     pub async fn get_jira_users(&self, account_ids: &[String]) -> Result<JiraUserGetResults> {
         // A value that cannot be an account ID is not sent; its stub says why.
         // Server and Data Center name users by user name instead.
