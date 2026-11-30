@@ -502,6 +502,16 @@ mod tests {
     }
 
     #[test]
+    fn a_title_in_parentheses_and_an_autolink_are_checked_like_any_link() {
+        // rust-works/jiraiya#123: both are read as links.
+        let doc = markdown_to_adf("[a](https://example.com (t)) and <tel:+1555>").unwrap();
+        let warnings = link_warnings(&doc);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], LINK_TITLE_WARNING);
+        assert!(warnings[1].contains("\"tel:+1555\""), "{warnings:?}");
+    }
+
+    #[test]
     fn a_plain_document_has_no_link_warnings() {
         let doc = markdown_to_adf("[a](https://example.com) and [b](#top) and text").unwrap();
         assert!(link_warnings(&doc).is_empty());
