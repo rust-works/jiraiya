@@ -882,15 +882,29 @@ async fn run_reply_comment(
 /// What `comment reply` reports: the new comment's ID, the thread it joined
 /// when that is not the comment named, and a resolved thread that stays so.
 pub(crate) fn describe_reply(reply: &CommentReply) -> String {
-    let mut out = format!(
-        "Added reply {} to {} comment {}.",
-        reply.id, reply.kind, reply.parent_id
-    );
+    let mut out = reply_headline(reply, "`jiraiya confluence comment replies`");
     for note in reply_notes(reply, "`jiraiya confluence comment reopen`") {
         out.push('\n');
         out.push_str(&note);
     }
     out
+}
+
+/// `Added reply <ID> to <kind> comment <PARENT>.`, saying so when the ID is
+/// unknown and pointing at `replies` (the surface's command that lists the
+/// thread's replies) to find it.
+pub(crate) fn reply_headline(reply: &CommentReply, replies: &str) -> String {
+    match &reply.id {
+        Some(id) => format!(
+            "Added reply {id} to {} comment {}.",
+            reply.kind, reply.parent_id
+        ),
+        None => format!(
+            "Added reply to {} comment {}. Confluence did not return its ID; \
+             {replies} on comment {} shows it.",
+            reply.kind, reply.parent_id, reply.parent_id
+        ),
+    }
 }
 
 /// Notes on where a reply landed: the thread an inline reply to a reply joined, and
@@ -2667,7 +2681,7 @@ mod tests {
 
     fn sample_reply() -> CommentReply {
         CommentReply {
-            id: "900".to_string(),
+            id: Some("900".to_string()),
             kind: CommentKind::Inline,
             requested_parent_id: "555".to_string(),
             parent_id: "555".to_string(),
@@ -2681,6 +2695,24 @@ mod tests {
         assert_eq!(
             describe_reply(&sample_reply()),
             "Added reply 900 to inline comment 555."
+        );
+    }
+
+    #[test]
+    fn describe_reply_says_when_the_id_is_unknown() {
+        let reply = CommentReply {
+            id: None,
+            requested_parent_id: "777".to_string(),
+            thread_resolution_status: Some("resolved".to_string()),
+            ..sample_reply()
+        };
+        assert_eq!(
+            describe_reply(&reply),
+            "Added reply to inline comment 555. Confluence did not return its ID; \
+             `jiraiya confluence comment replies` on comment 555 shows it.\n\
+             Comment 777 is a reply, so the reply joined the thread of comment 555.\n\
+             The thread stays resolved; `jiraiya confluence comment reopen` on comment 555 \
+             reopens it."
         );
     }
 
@@ -2946,6 +2978,42 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "Added reply 900 to footer comment 555.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_reply_comment_succeeds_when_the_response_names_no_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/555"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "555", "version": {"number": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"parentCommentId": "555"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // The reply was posted, so a missing ID is no failure to retry.
+        let api = mock_api(&server);
+        let adf = ValidatedAdfDocument::empty();
+        let mut output = Vec::new();
+        run_reply_comment(&api, "555", CommentKind::Footer, &adf, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Added reply to footer comment 555. Confluence did not return its ID; \
+             `jiraiya confluence comment replies` on comment 555 shows it.\n"
         );
     }
 

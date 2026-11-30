@@ -37,7 +37,7 @@ use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_co
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
     describe_added_comment, describe_added_inline_comment, fetch_comments, limit_comments,
-    replies_left_out, reply_notes, CommentKindFilter,
+    replies_left_out, reply_headline, reply_notes, CommentKindFilter,
 };
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
@@ -1065,8 +1065,10 @@ struct CommentAddResult<'a> {
 struct CommentReplyResult<'a> {
     ok: bool,
     message: String,
-    /// The new comment's ID.
-    id: &'a str,
+    /// The new comment's ID; absent when Confluence's response did not name
+    /// it, although the reply was posted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
     /// `footer` or `inline`.
     kind: CommentKind,
     /// The comment the reply was attached to: the thread's first comment when
@@ -1498,11 +1500,8 @@ pub async fn reply_comment_result(
     let reply = api.add_comment_reply(comment_id, kind, &adf).await?;
     let result = CommentReplyResult {
         ok: true,
-        message: format!(
-            "Added reply {} to {} comment {}.",
-            reply.id, reply.kind, reply.parent_id
-        ),
-        id: &reply.id,
+        message: reply_headline(&reply, "`confluence_comment_replies`"),
+        id: reply.id.as_deref(),
         kind: reply.kind,
         parent_comment_id: &reply.parent_id,
         notes: reply_notes(&reply, "`confluence_comment_reopen`"),
@@ -2750,7 +2749,8 @@ impl JiraiyaServer {
                        `content` (inline) OR `content_path` (a filesystem path the server \
                        reads) — not both. A footer reply to a reply nests under it; an inline \
                        reply to a reply joins the thread's first comment. A reply to a resolved \
-                       inline thread leaves it resolved. Returns YAML with the new comment's `id` and the \
+                       inline thread leaves it resolved. Returns YAML with the new comment's `id` (absent, with a note in \
+                       `message`, if Confluence did not name it) and the \
                        `parent_comment_id` it was attached to. Mirrors \
                        `jiraiya confluence comment reply`."
     )]
@@ -7903,6 +7903,51 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Comment r1 is a reply, so the reply joined the thread of comment c1"));
+    }
+
+    #[tokio::test]
+    async fn reply_comment_result_reports_a_reply_confluence_did_not_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments/c1"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "c1", "version": {"number": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"parentCommentId": "c1"}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let yaml = reply_comment_result(
+            &phase2d_mock_api(&server),
+            "c1",
+            CommentKind::Footer,
+            "Thanks",
+        )
+        .await
+        .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
+        assert!(parsed.get("id").is_none(), "{yaml}");
+        assert_eq!(parsed["kind"].as_str(), Some("footer"));
+        assert_eq!(parsed["parent_comment_id"].as_str(), Some("c1"));
+        assert_eq!(
+            parsed["message"].as_str(),
+            Some(
+                "Added reply to footer comment c1. Confluence did not return its ID; \
+                 `confluence_comment_replies` on comment c1 shows it."
+            )
+        );
+        assert!(parsed.get("notes").is_none(), "{yaml}");
     }
 
     #[tokio::test]
