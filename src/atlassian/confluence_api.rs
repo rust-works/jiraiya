@@ -2740,7 +2740,7 @@ impl ConfluenceApi {
         let item = self.content(content_type).get_content(id).await?;
         let status = match &item.metadata {
             ContentMetadata::Confluence { status, .. } => status.clone(),
-            ContentMetadata::Jira { .. } => None,
+            ContentMetadata::Jira { .. } => None, // patchcov: coverage ignore-line reason="unreachable: a Confluence content read always returns Confluence metadata"
         };
         Ok((item.title, status.unwrap_or_else(|| "current".to_string())))
     }

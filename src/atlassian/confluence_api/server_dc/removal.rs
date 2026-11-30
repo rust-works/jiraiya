@@ -234,6 +234,7 @@ mod tests {
         let server = MockServer::start().await;
         content(&server, "12345", item("blogpost", "current")).await;
         content(&server, "777", item("page", "trashed")).await;
+        content(&server, "att1", item("attachment", "current")).await;
         deletes(&server, 204).await;
         let api = pat(&server);
         for (id, expected) in [
@@ -242,6 +243,10 @@ mod tests {
                 "Confluence content 12345 is a blog post, not a page, so nothing was deleted",
             ),
             ("777", "Page 777 is already in the trash"),
+            (
+                "att1",
+                "Confluence content att1 is an attachment, not a page, so nothing was deleted",
+            ),
             ("404", "Page 404 not found or insufficient permissions"),
         ] {
             let error = api.delete_page(id, false).await.unwrap_err().to_string();
