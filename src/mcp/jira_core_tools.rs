@@ -30,7 +30,8 @@ use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_types::{
-    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange, JiraVisibilityType,
+    AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
+    JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
@@ -251,8 +252,8 @@ pub struct JiraWriteParams {
     #[serde(default)]
     pub format: Option<String>,
     /// Assignee `accountId`. The empty string `""` clears the assignee;
-    /// `"-1"` triggers JIRA automatic assignment. Use `jira_user_search` to
-    /// resolve a name or email to an `accountId`.
+    /// `"-1"` triggers JIRA automatic assignment. Use `jira_user_assignable`
+    /// (or `jira_user_search`) to resolve a name or email to an `accountId`.
     #[serde(default)]
     pub assignee: Option<String>,
     /// Reporter `accountId`. The empty string `""` clears it where the project
@@ -520,6 +521,30 @@ pub struct JiraUserSearchParams {
     /// name (`al` finds "Alice Smith", `lic` does not); a full email address
     /// also finds its user. It is not a general substring search.
     pub query: String,
+    /// Maximum number of results (`0` = unlimited). Defaults to 25.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Parameters for the `jira_user_assignable` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraUserAssignableParams {
+    /// The issue to assign (e.g. `PROJ-123`). Give this or `projects`, not both.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// The project of a new issue, by key (case-sensitive). Several keys list
+    /// the users who can be assigned issues in those projects. Give this or
+    /// `key`, not both.
+    #[serde(default)]
+    pub projects: Option<Vec<String>>,
+    /// Search text, matched like `jira_user_search`'s. Without it (and without
+    /// `account_id`), every assignable user is listed.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Checks one account: it is listed only if it can be assigned. Not with
+    /// `query`.
+    #[serde(default)]
+    pub account_id: Option<String>,
     /// Maximum number of results (`0` = unlimited). Defaults to 25.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -1365,6 +1390,34 @@ async fn run_jira_user_search(client: &AtlassianClient, query: &str, limit: u32)
     yaml_result(&result)
 }
 
+/// Lists the JIRA users who can be assigned an issue, or issues in one or more
+/// projects, and returns the result as YAML.
+async fn run_jira_user_assignable(
+    client: &AtlassianClient,
+    params: &JiraUserAssignableParams,
+) -> Result<String> {
+    let scope = match (&params.key, &params.projects) {
+        (Some(_), Some(_)) => anyhow::bail!("Give `key` or `projects`, not both"),
+        (Some(key), None) => AssignableScope::Issue(key.clone()),
+        (None, Some(projects)) => AssignableScope::Projects(projects.clone()),
+        (None, None) => {
+            anyhow::bail!("Give `key` (an issue to assign) or `projects` (for a new issue)")
+        }
+    };
+    if params.query.is_some() && params.account_id.is_some() {
+        anyhow::bail!("Give `query` or `account_id`, not both");
+    }
+    let result = client
+        .search_assignable_jira_users(
+            &scope,
+            params.query.as_deref(),
+            params.account_id.as_deref(),
+            params.limit.unwrap_or(25),
+        )
+        .await?;
+    yaml_result(&result)
+}
+
 /// Resolves JIRA account IDs to user records and returns the result as YAML.
 async fn run_jira_user_get(client: &AtlassianClient, account_ids: &[String]) -> Result<String> {
     let result = client.get_jira_users(account_ids).await?;
@@ -1597,7 +1650,8 @@ impl JiraiyaServer {
                        the canonical hierarchy surface. `assignee`/`reporter` \
                        accept an `accountId` (use the empty string `\"\"` to clear, where the \
                        project allows it; `\"-1\"` assigns automatically, for `assignee` only); \
-                       call `jira_user_search` first if you only have a name or email. `fields` is an escape hatch — a map of canonical \
+                       call `jira_user_assignable` (the users this issue can be assigned) or \
+                       `jira_user_search` first if you only have a name or email. `fields` is an escape hatch — a map of canonical \
                        JIRA field id to its API JSON value (e.g. `{\"priority\": {\"name\": \
                        \"High\"}}`) — for fields without a typed parameter. String values \
                        targeting rich-text custom fields (e.g. Acceptance Criteria) are \
@@ -1932,6 +1986,40 @@ impl JiraiyaServer {
         let limit = params.limit.unwrap_or(25);
         let (client, _instance_url) = create_client().map_err(tool_error)?;
         let text = run_jira_user_search(&client, &params.query, limit)
+            .await
+            .map_err(tool_error)?;
+        ok_text(text)
+    }
+
+    /// Tool: list the JIRA users who can be assigned an issue or project.
+    #[tool(
+        description = "List the JIRA users who can be assigned an issue (`key`), or a new \
+                       issue in a project (`projects: [KEY]`; several keys list the users who \
+                       can be assigned issues in those projects). Unlike `jira_user_search`, \
+                       it leaves out the accounts Jira would refuse, such as users without \
+                       permission to be assigned there and deactivated accounts. Returns YAML like \
+                       `jira_user_search`: each entry has `account_id`, `display_name`, \
+                       `email_address` (often redacted), `active` and `account_type`; pass an \
+                       `account_id` to `jira_write`'s `assignee`. `query` narrows the list \
+                       (matched against the start of each word of a display name, or a full \
+                       email address); without it every assignable user is listed. \
+                       `account_id` checks one account, which comes back only if it can be \
+                       assigned. `limit` defaults to 25; pass `0` for unlimited. Mirrors \
+                       `jiraiya jira user assignable`.",
+        annotations(
+            title = "List assignable Jira users",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_user_assignable(
+        &self,
+        Parameters(params): Parameters<JiraUserAssignableParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (client, _instance_url) = create_client().map_err(tool_error)?;
+        let text = run_jira_user_assignable(&client, &params)
             .await
             .map_err(tool_error)?;
         ok_text(text)
@@ -7107,6 +7195,128 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
+    }
+
+    // ── run_jira_user_assignable ───────────────────────────────────────────
+
+    fn assignable_params() -> JiraUserAssignableParams {
+        JiraUserAssignableParams {
+            key: None,
+            projects: None,
+            query: None,
+            account_id: None,
+            limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jira_user_assignable_searches_an_issue() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("issueKey", "PROJ-1"))
+            .and(query_param("query", "alice"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "accountId": "abc123",
+                    "displayName": "Alice Smith",
+                    "active": true,
+                    "accountType": "atlassian"
+                }
+            ])))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = JiraUserAssignableParams {
+            key: Some("PROJ-1".to_string()),
+            query: Some("alice".to_string()),
+            ..assignable_params()
+        };
+
+        let yaml = run_jira_user_assignable(&client, &params).await.unwrap();
+
+        assert!(yaml.contains("account_id: abc123"), "{yaml}");
+        assert!(yaml.contains("count: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_user_assignable_searches_several_projects_up_to_the_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/multiProjectSearch"))
+            .and(query_param("projectKeys", "ONE,TWO"))
+            .and(query_param("accountId", "abc123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"accountId": "abc123", "displayName": "Alice", "active": true},
+                {"accountId": "def456", "displayName": "Bob", "active": true}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let params = JiraUserAssignableParams {
+            projects: Some(vec!["ONE".to_string(), "TWO".to_string()]),
+            account_id: Some("abc123".to_string()),
+            limit: Some(1),
+            ..assignable_params()
+        };
+
+        let yaml = run_jira_user_assignable(&client, &params).await.unwrap();
+
+        assert!(yaml.contains("count: 1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn run_jira_user_assignable_rejects_a_bad_combination_before_any_request() {
+        let client = mock_client("http://127.0.0.1:1");
+        let both_scopes = JiraUserAssignableParams {
+            key: Some("PROJ-1".to_string()),
+            projects: Some(vec!["PROJ".to_string()]),
+            ..assignable_params()
+        };
+        let both_filters = JiraUserAssignableParams {
+            key: Some("PROJ-1".to_string()),
+            query: Some("al".to_string()),
+            account_id: Some("abc123".to_string()),
+            ..assignable_params()
+        };
+        for (params, message) in [
+            (both_scopes, "Give `key` or `projects`, not both"),
+            (
+                assignable_params(),
+                "Give `key` (an issue to assign) or `projects` (for a new issue)",
+            ),
+            (both_filters, "Give `query` or `account_id`, not both"),
+        ] {
+            let err = run_jira_user_assignable(&client, &params)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_user_assignable_handler_success_path_via_mock() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .and(query_param("project", "PROJ"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let result = make_server()
+            .jira_user_assignable(Parameters(JiraUserAssignableParams {
+                projects: Some(vec!["PROJ".to_string()]),
+                ..assignable_params()
+            }))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
     }
 
     // ── run_jira_user_get ───────────────────────────────────────────────────
