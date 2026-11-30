@@ -3160,7 +3160,7 @@ Options:
       --filter <ID>          Runs the JQL of this saved filter (from `jira filter list`)
       --limit <LIMIT>        Maximum number of results, 0 for unlimited (default: 50) [default: 50]
       --fields <FIELDS>      Fields to show for each issue (comma-separated), each a field ID (e.g. `duedate`, `customfield_10016`) or name (e.g. `"Story Points"`). The table adds a column per field; JSON and YAML list them under `custom_fields`
-      --count                Prints an estimate of how many issues match instead of listing them. Jira refuses a query with no restriction here
+      --count                Prints how many issues match instead of listing them: an estimate on Jira Cloud, which refuses a query with no restriction here, and the exact count on Server and Data Center
   -o, --output <OUTPUT>      Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
   -h, --help                 Print help (see more with '--help')
 

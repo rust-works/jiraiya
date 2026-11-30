@@ -46,18 +46,19 @@ use crate::atlassian::jira_types::{
     JiraIssueCount, JiraIssueEnvelope, JiraIssueIdResponse, JiraIssueLink, JiraIssueLinksResponse,
     JiraIssueSubtasks, JiraIssueSubtasksResponse, JiraIssueType, JiraIssueTypeEntry,
     JiraIssueTypeStatuses, JiraLinkType, JiraLinkTypesResponse, JiraListValueEntry,
-    JiraListValuesPage, JiraOffsetPage, JiraPriority, JiraProject, JiraProjectDetails,
-    JiraProjectDetailsEntry, JiraProjectList, JiraProjectSearchResponse, JiraProjectStatusesEntry,
-    JiraProjectVersion, JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink,
-    JiraRemoteIssueLinkEntry, JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject,
-    JiraRemoteLinkCreateResponse, JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse,
-    JiraSearchResult, JiraStatus, JiraStatusEntry, JiraTransition, JiraTransitionEntry,
-    JiraTransitionToStatus, JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord,
-    JiraUserSearchEntry, JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount,
-    JiraVersionDetails, JiraVersionIssueCounts, JiraVersionRelatedCountsResponse,
-    JiraVersionRelease, JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange,
-    JiraVotes, JiraWatcherList, JiraWorklog, JiraWorklogEntry, JiraWorklogList,
-    JiraWorklogResponse, RankPosition, SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
+    JiraListValuesPage, JiraOffsetPage, JiraOffsetSearchResponse, JiraPriority, JiraProject,
+    JiraProjectDetails, JiraProjectDetailsEntry, JiraProjectEntry, JiraProjectList,
+    JiraProjectSearchResponse, JiraProjectStatusesEntry, JiraProjectVersion,
+    JiraProjectVersionEntry, JiraProjectVersionList, JiraRemoteIssueLink, JiraRemoteIssueLinkEntry,
+    JiraRemoteIssueLinkIcon, JiraRemoteIssueLinkObject, JiraRemoteLinkCreateResponse,
+    JiraRemoteLinkWrite, JiraResolution, JiraSearchResponse, JiraSearchResult, JiraStatus,
+    JiraStatusEntry, JiraTransition, JiraTransitionEntry, JiraTransitionToStatus,
+    JiraTransitionsResponse, JiraUser, JiraUserGetResults, JiraUserRecord, JiraUserSearchEntry,
+    JiraUserSearchResult, JiraUserSearchResults, JiraVersionCustomFieldCount, JiraVersionDetails,
+    JiraVersionIssueCounts, JiraVersionRelatedCountsResponse, JiraVersionRelease,
+    JiraVersionUnresolvedCount, JiraVisibility, JiraVisibilityChange, JiraVotes, JiraWatcherList,
+    JiraWorklog, JiraWorklogEntry, JiraWorklogList, JiraWorklogResponse, RankPosition,
+    SoftwareIssuePage, TEXTAREA_CUSTOM_TYPE,
 };
 use crate::atlassian::jira_types::{JiraProfileTimeZone, WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
@@ -269,6 +270,17 @@ fn listed_issue(
             .unwrap_or(usize::MAX)
     });
     listed
+}
+
+/// Converts one project of a project listing.
+fn listed_project(p: JiraProjectEntry) -> JiraProject {
+    JiraProject {
+        id: p.id,
+        key: p.key,
+        name: p.name,
+        project_type: p.project_type_key,
+        lead: p.lead.and_then(|l| l.display_name),
+    }
 }
 
 /// `(total, has_more)` for a `startAt`-paged listing that stopped with
@@ -3304,8 +3316,8 @@ mod tests {
             priorities[0].description.as_deref(),
             Some("Drop everything.")
         );
-        assert!(!priorities[0].is_default);
-        assert!(priorities[1].is_default);
+        assert_eq!(priorities[0].is_default, Some(false));
+        assert_eq!(priorities[1].is_default, Some(true));
         assert!(priorities[1].description.is_none());
         // No project was named, so no project was read and no filter sent.
         let requests = server.received_requests().await.unwrap();
@@ -3387,9 +3399,9 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let resolutions = client.get_resolutions().await.unwrap();
         assert_eq!(resolutions.len(), 2);
-        assert!(resolutions[0].is_default);
+        assert_eq!(resolutions[0].is_default, Some(true));
         assert_eq!(resolutions[1].name, "Won't Fix");
-        assert!(!resolutions[1].is_default);
+        assert_eq!(resolutions[1].is_default, Some(false));
     }
 
     #[tokio::test]
@@ -14769,19 +14781,35 @@ impl AtlassianClient {
 
     /// Lists issue priorities: all of them, or those of one project.
     ///
-    /// Pages `GET /rest/api/3/priority/search`. That endpoint filters by
-    /// project ID, so a project is first resolved with
-    /// [`get_project`](Self::get_project).
+    /// On Jira Cloud this pages `GET /rest/api/3/priority/search`. That
+    /// endpoint filters by project ID, so a project is first resolved with
+    /// [`get_project`](Self::get_project). Server and Data Center read the
+    /// unpaged `GET /rest/api/2/priority`, which has no project filter, so a
+    /// project is refused there before anything is sent; their priorities
+    /// carry no default (`is_default` is `None`).
     pub async fn get_priorities(&self, project_key: Option<&str>) -> Result<Vec<JiraPriority>> {
-        self.require_jira_cloud("Listing Jira priorities", ServerDcGap::CloudOnly)?;
-        let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
-        if let Some(key) = project_key {
-            let project = self.get_project(key).await?;
-            base.push_str(&format!("?projectId={}", query_value(&project.id)));
+        if project_key.is_some() {
+            self.require_jira_cloud(
+                "Listing one project's Jira priorities",
+                ServerDcGap::CloudOnly,
+            )?;
         }
-        Ok(self
-            .get_list_values(&base, "Failed to parse JIRA priorities response")
-            .await?
+        let values = match self.auth_mode {
+            AuthMode::Basic => {
+                let mut base = format!("{}/rest/api/3/priority/search", self.instance_url);
+                if let Some(key) = project_key {
+                    let project = self.get_project(key).await?;
+                    base.push_str(&format!("?projectId={}", query_value(&project.id)));
+                }
+                self.get_list_values(&base, "Failed to parse JIRA priorities response")
+                    .await?
+            }
+            AuthMode::Bearer => {
+                self.get_list_array("priority", "Failed to parse JIRA priorities response")
+                    .await?
+            }
+        };
+        Ok(values
             .into_iter()
             .map(|v| JiraPriority {
                 id: v.id,
@@ -14794,13 +14822,19 @@ impl AtlassianClient {
 
     /// Lists issue resolutions.
     ///
-    /// Pages `GET /rest/api/3/resolution/search`.
+    /// On Jira Cloud this pages `GET /rest/api/3/resolution/search`. Server
+    /// and Data Center read the unpaged `GET /rest/api/2/resolution`, whose
+    /// resolutions carry no default (`is_default` is `None`).
     pub async fn get_resolutions(&self) -> Result<Vec<JiraResolution>> {
-        self.require_jira_cloud("Listing Jira resolutions", ServerDcGap::CloudOnly)?;
-        let base = format!("{}/rest/api/3/resolution/search", self.instance_url);
-        Ok(self
-            .get_list_values(&base, "Failed to parse JIRA resolutions response")
-            .await?
+        let context = "Failed to parse JIRA resolutions response";
+        let values = match self.auth_mode {
+            AuthMode::Basic => {
+                let base = format!("{}/rest/api/3/resolution/search", self.instance_url);
+                self.get_list_values(&base, context).await?
+            }
+            AuthMode::Bearer => self.get_list_array("resolution", context).await?,
+        };
+        Ok(values
             .into_iter()
             .map(|v| JiraResolution {
                 id: v.id,
@@ -14811,8 +14845,21 @@ impl AtlassianClient {
             .collect())
     }
 
-    /// Pages a `priority/search` or `resolution/search` URL to the end.
-    /// `context` is the error message for a response that does not parse.
+    /// Reads the bare array `GET /rest/api/2/{path}` answers on Server and
+    /// Data Center (`priority`, `resolution`). `context` is the error message
+    /// for a response that does not parse.
+    async fn get_list_array(
+        &self,
+        path: &str,
+        context: &'static str,
+    ) -> Result<Vec<JiraListValueEntry>> {
+        let response = self.get_json(&self.jira_api_url(path)).await?;
+        Self::parse_json(Self::ensure_success(response).await?, context).await
+    }
+
+    /// Pages a Cloud `priority/search` or `resolution/search` URL to the end,
+    /// giving each value with no `isDefault` a `false` one. `context` is the
+    /// error message for a response that does not parse.
     async fn get_list_values(
         &self,
         base: &str,
@@ -14829,7 +14876,10 @@ impl AtlassianClient {
             let page: JiraListValuesPage =
                 Self::parse_json(Self::ensure_success(response).await?, context).await?;
             let page_count = page.values.len();
-            values.extend(page.values);
+            values.extend(page.values.into_iter().map(|mut v| {
+                v.is_default = Some(v.is_default.unwrap_or(false));
+                v
+            }));
             let last = match page.is_last {
                 Some(is_last) => is_last || page_count == 0,
                 None => {
@@ -15466,13 +15516,100 @@ impl AtlassianClient {
     /// `limit` controls total results: 0 means unlimited. `fields` are field
     /// IDs (see [`Self::resolve_field_ids`]) requested on top of the standard
     /// listing fields; they come back in each issue's `custom_fields`.
+    ///
+    /// Jira Cloud pages `POST /rest/api/3/search/jql` by token; Server and
+    /// Data Center page `GET /rest/api/2/search` by offset.
     pub async fn search_issues(
         &self,
         jql: &str,
         limit: u32,
         fields: &[String],
     ) -> Result<JiraSearchResult> {
-        self.require_jira_cloud("Searching Jira issues by JQL", ServerDcGap::CloudOnly)?;
+        match self.auth_mode {
+            AuthMode::Basic => self.search_issues_by_token(jql, limit, fields).await,
+            AuthMode::Bearer => self.search_issues_by_offset(jql, limit, fields).await,
+        }
+    }
+
+    /// [`Self::search_issues`] on Server and Data Center:
+    /// `GET /rest/api/2/search`, paged by `startAt`. Each page reports the
+    /// exact `total`, so no separate count is needed. The JQL goes in the
+    /// query string because only the GET form takes `expand=names`.
+    async fn search_issues_by_offset(
+        &self,
+        jql: &str,
+        limit: u32,
+        fields: &[String],
+    ) -> Result<JiraSearchResult> {
+        let base = self.jira_api_url("search");
+        let effective_limit = if limit == 0 { u32::MAX } else { limit };
+        let requested = listing_fields(fields).join(",");
+        let mut all_issues = Vec::new();
+        let mut reported = None;
+        let mut reached_limit = false;
+
+        // Every page adds issues or ends the search, and Jira's total bounds it.
+        loop {
+            let remaining = effective_limit.saturating_sub(all_issues.len() as u32);
+            if remaining == 0 {
+                reached_limit = true;
+                break;
+            }
+            let start = all_issues.len().to_string();
+            let page_size = remaining.min(PAGE_SIZE).to_string();
+            let mut params = vec![
+                ("jql", jql),
+                ("startAt", &start),
+                ("maxResults", &page_size),
+                ("fields", &requested),
+            ];
+            if !fields.is_empty() {
+                params.push(("expand", "names"));
+            }
+            let url = reqwest::Url::parse_with_params(&base, &params)
+                .context("Failed to build JIRA search URL")?;
+            let response = self
+                .get_json(url.as_str())
+                .await
+                .context("Failed to send search request to JIRA API")?;
+            let page: JiraOffsetSearchResponse = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA search response",
+            )
+            .await?;
+
+            reported = page.total.or(reported);
+            let page_count = page.issues.len();
+            // A page can be longer than asked for; never return more than the limit.
+            let take = (effective_limit as usize).saturating_sub(all_issues.len());
+            all_issues.extend(
+                page.issues
+                    .into_iter()
+                    .take(take)
+                    .map(|issue| listed_issue(issue, &page.names, fields)),
+            );
+            let counted_all = reported.is_some_and(|total| all_issues.len() >= total as usize);
+            if page_count == 0 || counted_all {
+                break;
+            }
+        }
+
+        let (total, has_more) = listing_count(all_issues.len(), reached_limit, reported);
+        Ok(JiraSearchResult {
+            issues: all_issues,
+            total,
+            has_more,
+        })
+    }
+
+    /// [`Self::search_issues`] on Jira Cloud: `POST /rest/api/3/search/jql`,
+    /// paged by `nextPageToken`.
+    async fn search_issues_by_token(
+        &self,
+        jql: &str,
+        limit: u32,
+        fields: &[String],
+    ) -> Result<JiraSearchResult> {
         let url = format!("{}/rest/api/3/search/jql", self.instance_url);
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let requested = listing_fields(fields);
@@ -15553,11 +15690,34 @@ impl AtlassianClient {
 
     /// Estimates how many issues a JQL query matches, without fetching them.
     ///
-    /// `POST /rest/api/3/search/approximate-count`. Jira answers with an
-    /// approximate count and refuses unbounded JQL (a query with no
-    /// restriction, such as a bare `ORDER BY`).
+    /// On Jira Cloud, `POST /rest/api/3/search/approximate-count`: Jira
+    /// answers with an approximate count and refuses unbounded JQL (a query
+    /// with no restriction, such as a bare `ORDER BY`). Server and Data
+    /// Center have no such endpoint; `GET /rest/api/2/search` with
+    /// `maxResults=0` returns no issues and the exact `total`.
     pub async fn count_issues(&self, jql: &str) -> Result<JiraIssueCount> {
-        self.require_jira_cloud("Counting Jira issues by JQL", ServerDcGap::CloudOnly)?;
+        if self.auth_mode == AuthMode::Bearer {
+            let url = reqwest::Url::parse_with_params(
+                &self.jira_api_url("search"),
+                &[("jql", jql), ("maxResults", "0")],
+            )
+            .context("Failed to build JIRA count URL")?;
+            let response = self
+                .get_json(url.as_str())
+                .await
+                .context("Failed to send count request to JIRA API")?;
+            let page: JiraOffsetSearchResponse = Self::parse_json(
+                Self::ensure_success(response).await?,
+                "Failed to parse JIRA count response",
+            )
+            .await?;
+            let count = page
+                .total
+                .context("Jira's search response has no total to count")?;
+            return Ok(JiraIssueCount {
+                count: u64::from(count),
+            });
+        }
         let url = format!("{}/rest/api/3/search/approximate-count", self.instance_url);
         let response = self
             .post_json(&url, &serde_json::json!({ "jql": jql }))
@@ -18248,8 +18408,14 @@ impl AtlassianClient {
     }
 
     /// Lists JIRA projects.
+    ///
+    /// Jira Cloud pages `GET /rest/api/3/project/search`. Server and Data
+    /// Center answer `GET /rest/api/2/project` with every project at once, so
+    /// the limit is applied here and `total` is the number Jira sent.
     pub async fn get_projects(&self, limit: u32) -> Result<JiraProjectList> {
-        self.require_jira_cloud("Listing Jira projects", ServerDcGap::CloudOnly)?;
+        if self.auth_mode == AuthMode::Bearer {
+            return self.get_projects_unpaged(limit).await;
+        }
         let effective_limit = if limit == 0 { u32::MAX } else { limit };
         let mut all_projects = Vec::new();
         let mut start_at: u32 = 0;
@@ -18279,15 +18445,7 @@ impl AtlassianClient {
 
             let page_count = resp.values.len() as u32;
             reported = resp.total.or(reported);
-            for p in resp.values {
-                all_projects.push(JiraProject {
-                    id: p.id,
-                    key: p.key,
-                    name: p.name,
-                    project_type: p.project_type_key,
-                    lead: p.lead.and_then(|l| l.display_name),
-                });
-            }
+            all_projects.extend(resp.values.into_iter().map(listed_project));
 
             if resp.is_last || page_count == 0 {
                 break;
@@ -18300,6 +18458,34 @@ impl AtlassianClient {
             projects: all_projects,
             total,
             has_more,
+        })
+    }
+
+    /// [`Self::get_projects`] on Server and Data Center:
+    /// `GET /rest/api/2/project?expand=lead`, which is not paged.
+    async fn get_projects_unpaged(&self, limit: u32) -> Result<JiraProjectList> {
+        let response = self
+            .get_json(&self.jira_api_url("project?expand=lead"))
+            .await?;
+        let entries: Vec<JiraProjectEntry> = Self::parse_json(
+            Self::ensure_success(response).await?,
+            "Failed to parse project list response",
+        )
+        .await?;
+        let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        let effective_limit = if limit == 0 {
+            usize::MAX
+        } else {
+            limit as usize
+        };
+        Ok(JiraProjectList {
+            has_more: entries.len() > effective_limit,
+            projects: entries
+                .into_iter()
+                .take(effective_limit)
+                .map(listed_project)
+                .collect(),
+            total,
         })
     }
 
@@ -18951,6 +19137,436 @@ mod pat_tests {
             assert!(!format!("{err:#}").contains("private-pat"));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
+    }
+}
+
+/// The Server and Data Center forms of search, count and the priority,
+/// resolution and project lists. Each mock answers only the v2 request the
+/// Jira 9.12 REST reference documents, with a body in its shape: users
+/// without `accountId`, rich text as wiki markup, bare arrays for the lists.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod server_dc_tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn pat(server: &MockServer) -> AtlassianClient {
+        AtlassianClient::with_auth(
+            &server.uri(),
+            &AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// An issue as `GET /rest/api/2/search` lists it on Server/Data Center.
+    fn issue(key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "10001",
+            "key": key,
+            "fields": {
+                "summary": format!("{key} summary"),
+                "status": {"name": "Open"},
+                "issuetype": {"name": "Bug"},
+                "assignee": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred F. User"},
+                "priority": {"name": "Major"},
+                "labels": ["triage"]
+            }
+        })
+    }
+
+    fn search() -> wiremock::MockBuilder {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/search"))
+            .and(header("authorization", "Bearer pat"))
+            .and(query_param("jql", "project = PROJ"))
+    }
+
+    fn page(total: u32, issues: &[&str]) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "expand": "schema,names",
+            "startAt": 0,
+            "maxResults": issues.len(),
+            "total": total,
+            "issues": issues.iter().map(|k| issue(k)).collect::<Vec<_>>()
+        }))
+    }
+
+    #[tokio::test]
+    async fn search_pages_the_v2_search_by_offset() {
+        let server = MockServer::start().await;
+        // The server returns fewer than asked (its `maxResults` cap), so the
+        // second page starts after what came back.
+        search()
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "100"))
+            .and(query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels",
+            ))
+            .and(query_param_is_missing("expand"))
+            .respond_with(page(3, &["PROJ-3", "PROJ-2"]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        search()
+            .and(query_param("startAt", "2"))
+            .and(query_param("maxResults", "100"))
+            .respond_with(page(3, &["PROJ-1"]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat(&server)
+            .search_issues("project = PROJ", 0, &[])
+            .await
+            .unwrap();
+        let keys: Vec<&str> = result.issues.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["PROJ-3", "PROJ-2", "PROJ-1"]);
+        assert_eq!(result.total, 3);
+        assert!(!result.has_more);
+        let first = &result.issues[0];
+        assert_eq!(first.summary, "PROJ-3 summary");
+        assert_eq!(first.status.as_deref(), Some("Open"));
+        assert_eq!(first.assignee.as_deref(), Some("Fred F. User"));
+        assert_eq!(first.assignee_account_id, None);
+        assert_eq!(first.labels, ["triage"]);
+    }
+
+    #[tokio::test]
+    async fn search_cut_short_by_the_limit_reports_jiras_total() {
+        let server = MockServer::start().await;
+        search()
+            .and(query_param("startAt", "0"))
+            .and(query_param("maxResults", "2"))
+            .respond_with(page(5, &["PROJ-5", "PROJ-4"]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat(&server)
+            .search_issues("project = PROJ", 2, &[])
+            .await
+            .unwrap();
+        assert_eq!(result.issues.len(), 2);
+        assert_eq!(result.total, 5);
+        assert!(result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_never_returns_more_than_the_limit() {
+        let server = MockServer::start().await;
+        search()
+            .and(query_param("maxResults", "1"))
+            .respond_with(page(1, &["PROJ-2", "PROJ-1"]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat(&server)
+            .search_issues("project = PROJ", 1, &[])
+            .await
+            .unwrap();
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.total, 1);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_with_no_match_sends_one_request() {
+        let server = MockServer::start().await;
+        search()
+            .respond_with(page(0, &[]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat(&server)
+            .search_issues("project = PROJ", 0, &[])
+            .await
+            .unwrap();
+        assert!(result.issues.is_empty());
+        assert_eq!(result.total, 0);
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_stops_at_an_empty_page_without_a_total() {
+        let server = MockServer::start().await;
+        search()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = pat(&server)
+            .search_issues("project = PROJ", 0, &[])
+            .await
+            .unwrap();
+        assert!(result.issues.is_empty());
+        assert!(!result.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_with_fields_expands_names_and_keeps_wiki_markup() {
+        let server = MockServer::start().await;
+        search()
+            .and(query_param(
+                "fields",
+                "summary,status,issuetype,assignee,priority,labels,description,customfield_10010",
+            ))
+            .and(query_param("expand", "names"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0,
+                "maxResults": 100,
+                "total": 1,
+                "issues": [{
+                    "key": "PROJ-1",
+                    "fields": {
+                        "summary": "One",
+                        "description": "h1. Wiki *markup*",
+                        "customfield_10010": 5
+                    }
+                }],
+                "names": {"description": "Description", "customfield_10010": "Story Points"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let fields = ["description".to_string(), "customfield_10010".to_string()];
+        let result = pat(&server)
+            .search_issues("project = PROJ", 0, &fields)
+            .await
+            .unwrap();
+        let issue = &result.issues[0];
+        assert_eq!(issue.description_adf, None);
+        let custom: Vec<(&str, &str, &serde_json::Value)> = issue
+            .custom_fields
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str(), &f.value))
+            .collect();
+        assert_eq!(
+            custom,
+            [
+                (
+                    "description",
+                    "Description",
+                    &serde_json::json!("h1. Wiki *markup*")
+                ),
+                ("customfield_10010", "Story Points", &serde_json::json!(5)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_reports_jiras_refusal() {
+        let server = MockServer::start().await;
+        search()
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": ["The value 'NOPE' does not exist for the field 'project'."]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server)
+            .search_issues("project = PROJ", 0, &[])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn count_reads_the_total_of_an_empty_page() {
+        let server = MockServer::start().await;
+        search()
+            .and(query_param("maxResults", "0"))
+            .and(query_param_is_missing("startAt"))
+            .respond_with(page(42, &[]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let count = pat(&server).count_issues("project = PROJ").await.unwrap();
+        assert_eq!(count.count, 42);
+    }
+
+    #[tokio::test]
+    async fn count_without_a_total_is_an_error() {
+        let server = MockServer::start().await;
+        search()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server)
+            .count_issues("project = PROJ")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no total"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn priorities_read_the_unpaged_v2_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/priority"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "self": "https://jira.example.com/rest/api/2/priority/3",
+                    "statusColor": "#009900",
+                    "description": "Major loss of function.",
+                    "iconUrl": "https://jira.example.com/images/icons/priorities/major.png",
+                    "name": "Major",
+                    "id": "3"
+                },
+                {"name": "Trivial", "id": "5", "description": " "}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let priorities = pat(&server).get_priorities(None).await.unwrap();
+        let got: Vec<(&str, &str, Option<&str>, Option<bool>)> = priorities
+            .iter()
+            .map(|p| {
+                (
+                    p.id.as_str(),
+                    p.name.as_str(),
+                    p.description.as_deref(),
+                    p.is_default,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("3", "Major", Some("Major loss of function."), None),
+                ("5", "Trivial", None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolutions_read_the_unpaged_v2_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/resolution"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "self": "https://jira.example.com/rest/api/2/resolution/1",
+                    "description": "A fix for this issue is checked into the tree and tested.",
+                    "name": "Fixed",
+                    "id": "1"
+                },
+                {"name": "Works as designed", "id": "3"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resolutions = pat(&server).get_resolutions().await.unwrap();
+        let got: Vec<(&str, &str, Option<bool>)> = resolutions
+            .iter()
+            .map(|r| (r.id.as_str(), r.name.as_str(), r.is_default))
+            .collect();
+        assert_eq!(
+            got,
+            [("1", "Fixed", None), ("3", "Works as designed", None)]
+        );
+        assert!(resolutions[0].description.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_list_that_does_not_parse_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/resolution"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = pat(&server).get_resolutions().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to parse JIRA resolutions response"),
+            "{err:#}"
+        );
+    }
+
+    async fn projects_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/2/project"))
+            .and(query_param("expand", "lead"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "self": "https://jira.example.com/rest/api/2/project/EX",
+                    "id": "10000",
+                    "key": "EX",
+                    "name": "Example",
+                    "projectTypeKey": "software",
+                    "lead": {"name": "fred", "key": "JIRAUSER10100", "displayName": "Fred F. User"}
+                },
+                {"id": "10001", "key": "ABC", "name": "Alphabetical"},
+                {"id": "10002", "key": "OPS", "name": "Operations", "projectTypeKey": "business"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn projects_read_the_unpaged_v2_list() {
+        let server = projects_server().await;
+        let list = pat(&server).get_projects(0).await.unwrap();
+        let got: Vec<(&str, &str, Option<&str>, Option<&str>)> = list
+            .projects
+            .iter()
+            .map(|p| {
+                (
+                    p.key.as_str(),
+                    p.name.as_str(),
+                    p.project_type.as_deref(),
+                    p.lead.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("EX", "Example", Some("software"), Some("Fred F. User")),
+                ("ABC", "Alphabetical", None, None),
+                ("OPS", "Operations", Some("business"), None),
+            ]
+        );
+        assert_eq!(list.total, 3);
+        assert!(!list.has_more);
+    }
+
+    #[tokio::test]
+    async fn projects_apply_the_limit_to_the_whole_list() {
+        let server = projects_server().await;
+        let list = pat(&server).get_projects(2).await.unwrap();
+        let keys: Vec<&str> = list.projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["EX", "ABC"]);
+        assert_eq!(list.total, 3);
+        assert!(list.has_more);
+        assert_eq!(
+            list.truncation_note().as_deref(),
+            Some("Showing 2 of 3 projects. Raise --limit, or pass 0 for all, to see more.")
+        );
     }
 }
 

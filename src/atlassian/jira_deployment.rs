@@ -754,12 +754,8 @@ mod tests {
         let gap = ServerDcGap::CloudOnly;
         let keys = ["PROJ-1".to_string()];
 
-        refused!(s, |c| c.search_issues("project = PROJ", 1, &[]), gap);
-        refused!(s, |c| c.count_issues("project = PROJ"), gap);
         refused!(s, |c| c.get_changelog("PROJ-1", 1), gap);
-        refused!(s, |c| c.get_priorities(None), gap);
-        refused!(s, |c| c.get_resolutions(), gap);
-        refused!(s, |c| c.get_projects(1), gap);
+        refused!(s, |c| c.get_priorities(Some("PROJ")), gap);
         refused!(s, |c| c.get_field_contexts("customfield_10010"), gap);
         refused!(s, |c| c.get_field_options("customfield_10010", None), gap);
         refused!(
