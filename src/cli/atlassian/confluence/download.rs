@@ -349,13 +349,14 @@ pub async fn run_download(
             continue;
         }
 
-        let relative_path = task
-            .dir
-            .strip_prefix(&params.output_dir)
-            .unwrap_or(&task.dir)
-            .join(format!("index.{}", config.ext))
-            .to_string_lossy()
-            .to_string();
+        let relative_path = portable_path(
+            &task
+                .dir
+                .strip_prefix(&params.output_dir)
+                .unwrap_or(&task.dir)
+                .join(format!("index.{}", config.ext))
+                .to_string_lossy(),
+        );
 
         // Resume: check manifest for ID-based skip
         let previous = old_manifest.get(&task.id).filter(|_| params.resume);
@@ -1153,11 +1154,29 @@ async fn backup_file(source: &Path, backup_dir: &Path, relative_path: &str) -> R
     Ok(())
 }
 
+/// `path`, a page's path below the output directory, as the manifest records
+/// it: separated by `/` on every platform, so that a manifest written on
+/// Windows resumes elsewhere and the reverse.
+///
+/// A `\` can only be a Windows separator here: the directory names are
+/// [`id_component`]s and [`slugify`]d titles, which never contain one.
+/// Windows accepts `/`, so the result still joins onto the output directory
+/// there.
+fn portable_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 /// The manifest in `output_dir`, or `None` if there is no readable one.
+///
+/// Its paths are read as [`portable_path`]s, so an entry an earlier version
+/// wrote on Windows, with `\`, matches the page it names.
 fn read_manifest(output_dir: &Path) -> Option<BTreeMap<String, ManifestEntry>> {
-    std::fs::read_to_string(output_dir.join(MANIFEST_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    let text = std::fs::read_to_string(output_dir.join(MANIFEST_FILE)).ok()?;
+    let mut manifest: BTreeMap<String, ManifestEntry> = serde_json::from_str(&text).ok()?;
+    for entry in manifest.values_mut() {
+        entry.path = portable_path(&entry.path);
+    }
+    Some(manifest)
 }
 
 /// Loads an existing manifest from the output directory.
@@ -1434,6 +1453,29 @@ mod tests {
         let manifest = load_manifest(dir.path());
         assert_eq!(manifest.len(), 1);
         assert_eq!(manifest["12345"].title, "Page");
+    }
+
+    #[test]
+    fn load_manifest_reads_either_separator_as_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"1":{"title":"Unix","path":"1-unix/2-child/index.md"},
+                "3":{"title":"Windows","path":"3-windows\\4-child\\index.md"}}"#,
+        )
+        .unwrap();
+        let manifest = load_manifest(dir.path());
+        assert_eq!(manifest["1"].path, "1-unix/2-child/index.md");
+        assert_eq!(manifest["3"].path, "3-windows/4-child/index.md");
+    }
+
+    #[test]
+    fn portable_path_separates_with_slashes() {
+        assert_eq!(portable_path("1-a\\2-b\\index.md"), "1-a/2-b/index.md");
+        assert_eq!(portable_path("1-a/2-b/index.md"), "1-a/2-b/index.md");
+        // A path joined with the platform's separator, `\` on Windows.
+        let joined = Path::new("1-a").join("2-b").join("index.md");
+        assert_eq!(portable_path(&joined.to_string_lossy()), "1-a/2-b/index.md");
     }
 
     #[test]
@@ -2277,38 +2319,54 @@ mod tests {
     async fn run_download_resume_skip() {
         let server = wiremock::MockServer::start().await;
         mock_leaf_page(&server, "12345").await;
-
         let api = build_arc_api(&server);
-        let temp = tempfile::tempdir().unwrap();
 
-        // Seed an existing manifest so resume takes the skip path. The
-        // manifest records the path with the platform's separator.
-        let mut manifest = BTreeMap::new();
-        manifest.insert(
-            "12345".to_string(),
-            ManifestEntry {
-                title: "Root Page".to_string(),
-                path: Path::new("12345-root-page")
-                    .join("index.md")
-                    .to_string_lossy()
-                    .into_owned(),
-                parent_id: None,
-            },
-        );
-        let manifest_path = temp.path().join("manifest.json");
-        std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+        // A manifest written on Unix records `/`, and one an earlier version
+        // wrote on Windows `\`. Either resumes on every platform.
+        for separator in ["/", "\\"] {
+            let temp = tempfile::tempdir().unwrap();
+            let at = |path: &str| temp.path().join(path);
+            let manifest = serde_json::json!({
+                "12345": {
+                    "title": "Root Page",
+                    "path": format!("12345-root-page{separator}index.md"),
+                },
+                "999": {
+                    "title": "Other",
+                    "path": format!("999-other{separator}index.md"),
+                },
+            });
+            std::fs::write(at("manifest.json"), manifest.to_string()).unwrap();
+            for page in ["12345-root-page", "999-other"] {
+                std::fs::create_dir_all(at(page)).unwrap();
+                std::fs::write(at(page).join("index.md"), "kept").unwrap();
+                std::fs::write(at(page).join("meta.json"), "{}").unwrap();
+            }
 
-        let mut params = base_params(temp.path(), server.uri());
-        params.resume = true;
-        std::fs::create_dir_all(temp.path().join("12345-root-page")).unwrap();
-        std::fs::write(temp.path().join("12345-root-page/index.md"), "kept").unwrap();
-        std::fs::write(temp.path().join("12345-root-page/meta.json"), "{}").unwrap();
+            let mut params = base_params(temp.path(), server.uri());
+            params.resume = true;
+            let found = run_download(&api, &params).await.unwrap();
 
-        assert!(run_download(&api, &params).await.is_ok());
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("12345-root-page/index.md")).unwrap(),
-            "kept"
-        );
+            assert_eq!(
+                std::fs::read_to_string(at("12345-root-page/index.md")).unwrap(),
+                "kept",
+                "{separator}"
+            );
+            assert_eq!(found["12345"].path, "12345-root-page/index.md");
+            let log = std::fs::read_to_string(at("download.log")).unwrap();
+            assert!(
+                log.contains("[skipped]  12345  12345-root-page/index.md  (resume)"),
+                "{separator}: {log}"
+            );
+            assert!(!log.contains("[moved]"), "{separator}: {log}");
+            // The rewritten manifest records `/`, for this run's page and an
+            // earlier run's alike.
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(at("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(written["12345"]["path"], "12345-root-page/index.md");
+            assert_eq!(written["999"]["path"], "999-other/index.md");
+        }
     }
 
     #[tokio::test]
@@ -2496,6 +2554,8 @@ mod tests {
         let manifest = load_manifest(temp.path());
         assert_eq!(manifest.keys().collect::<Vec<_>>(), ["100", "400"]);
         assert_eq!(manifest["400"].parent_id.as_deref(), Some("300"));
+        // Separated by `/` on every platform.
+        assert_eq!(manifest["400"].path, format!("{deep}/index.md"));
         let asked_for_folder_as_page = server
             .received_requests()
             .await
