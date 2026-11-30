@@ -1766,6 +1766,9 @@ async fn list_tools_includes_confluence_extensions() -> Result<()> {
         "confluence_space_list",
         "confluence_compare",
         "confluence_compare_section",
+        "confluence_folder_create",
+        "confluence_folder_get",
+        "confluence_folder_delete",
     ] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
