@@ -10,6 +10,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_plain_text;
 use crate::atlassian::custom_fields::parse_set_field;
+use crate::atlassian::error::AtlassianError;
 use crate::atlassian::jira_types::{
     JiraAuthoredComment, JiraComment, JiraTransition, JiraVisibility,
 };
@@ -240,8 +241,8 @@ pub(crate) enum CommentBefore {
         newest_id: Option<String>,
         account_id: String,
     },
-    /// A restricted comment the screen does not take, already posted: its ID
-    /// and the line reporting it.
+    /// A restricted comment for a transition without a screen, already
+    /// posted: its ID and the line reporting it.
     Posted { id: String, report: String },
 }
 
@@ -292,10 +293,29 @@ impl TransitionComment {
         err: anyhow::Error,
     ) -> anyhow::Error {
         if comment.is_some() && on_screen {
-            return err.context(format!(
-                "the transition carried its comment, so Jira refused both: {key} was not \
-                 transitioned and the comment was not added"
-            ));
+            // Jira answered with a refusal (a 4xx, rejected credentials), so
+            // the request changed nothing. Without an answer, or after a
+            // server error, it may have been applied.
+            let refused = err
+                .chain()
+                .find_map(|e| e.downcast_ref::<AtlassianError>())
+                .is_some_and(|e| match e {
+                    AtlassianError::ApiRequestFailed { status, .. } => (400..500).contains(status),
+                    AtlassianError::CredentialsRejected { .. } => true,
+                    _ => false,
+                });
+            return err.context(if refused {
+                format!(
+                    "the transition carried its comment, so Jira refused both: {key} was not \
+                     transitioned and the comment was not added"
+                )
+            } else {
+                format!(
+                    "the transition carried its comment, and Jira did not confirm it: check \
+                     {key}'s status and comments before trying again, since both may have \
+                     been applied"
+                )
+            });
         }
         before.transition_failed(key, err)
     }
@@ -363,8 +383,8 @@ impl TransitionComment {
         })
     }
 
-    /// After the transition: posts an unrestricted comment the screen did not
-    /// take, or finds a restricted one that rode in the transition, and
+    /// After the transition: posts an unrestricted comment for a transition
+    /// without a screen, or finds a restricted one that rode in the transition, and
     /// returns the line reporting the comment with the restriction Jira
     /// applied. An unrestricted comment that rode in the transition is not
     /// read back, so it has no line. A restriction missing from, or different
@@ -978,10 +998,10 @@ mod tests {
             .await;
     }
 
-    /// A transition refused with its comment in it leaves both undone, and
-    /// says so.
-    #[tokio::test]
-    async fn a_refused_transition_carrying_its_comment_says_neither_applied() {
+    /// Runs a transition carrying an unrestricted comment that Jira answers
+    /// with `response`, and returns the error chain. No separate comment is
+    /// posted.
+    async fn failed_transition_with_comment(response: wiremock::ResponseTemplate) -> String {
         let server = wiremock::MockServer::start().await;
         mount_expanded_transitions(&server, assignee_field()).await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -991,10 +1011,7 @@ mod tests {
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "update": {"comment": [{"add": {"body": {"type": "doc"}}}]}
             })))
-            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
-                serde_json::json!({"errorMessages": [], "errors": {"comment": "Invalid role level specified"}}),
-            ))
-            .expect(1)
+            .respond_with(response)
             .mount(&server)
             .await;
         refuse_comment_post(&server).await;
@@ -1010,15 +1027,50 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let err = format!("{err:#}");
+        format!("{err:#}")
+    }
+
+    const REFUSED_BOTH: &str = "the transition carried its comment, so Jira refused both: PROJ-1 \
+                                was not transitioned and the comment was not added: ";
+
+    /// A transition Jira refused with its comment in it leaves both undone,
+    /// and says so.
+    #[tokio::test]
+    async fn a_refused_transition_carrying_its_comment_says_neither_applied() {
+        let err = failed_transition_with_comment(
+            wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": [],
+                "errors": {"comment": "Invalid role level specified"}
+            })),
+        )
+        .await;
+        assert!(err.starts_with(REFUSED_BOTH), "{err}");
+        assert!(err.contains("Invalid role level specified"), "{err}");
+
+        // Rejected credentials change nothing either.
+        let err = failed_transition_with_comment(
+            wiremock::ResponseTemplate::new(401)
+                .insert_header("X-Seraph-LoginReason", "AUTHENTICATED_FAILED"),
+        )
+        .await;
+        assert!(err.starts_with(REFUSED_BOTH), "{err}");
+    }
+
+    /// A transition with its comment that Jira did not answer with a refusal
+    /// may have been applied, so the error does not say it was not.
+    #[tokio::test]
+    async fn a_transition_carrying_its_comment_without_a_refusal_may_have_applied() {
+        let err = failed_transition_with_comment(
+            wiremock::ResponseTemplate::new(500).set_body_string("boom"),
+        )
+        .await;
         assert!(
             err.starts_with(
-                "the transition carried its comment, so Jira refused both: PROJ-1 was not \
-                 transitioned and the comment was not added: "
+                "the transition carried its comment, and Jira did not confirm it: check PROJ-1's \
+                 status and comments before trying again, since both may have been applied: "
             ),
             "{err}"
         );
-        assert!(err.contains("Invalid role level specified"), "{err}");
     }
 
     #[tokio::test]
