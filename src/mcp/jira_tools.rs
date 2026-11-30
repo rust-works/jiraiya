@@ -3852,6 +3852,24 @@ mod tests {
         );
     }
 
+    /// `~` alone names the home directory, which is refused before any request.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn attachment_upload_yaml_refuses_the_home_directory() {
+        let home = crate::test_support::HomeGuard::new();
+        let server = MockServer::start().await;
+
+        let client = mock_client(&server.uri());
+        let error = attachment_upload_yaml(&client, "PROJ-1", &["~".to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot upload {}: it is a directory", home.path().display())
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn attachment_upload_yaml_names_the_parameter_of_an_invalid_path() {
         let client = mock_client("https://example.atlassian.net");
