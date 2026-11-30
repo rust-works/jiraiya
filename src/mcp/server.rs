@@ -42,7 +42,7 @@ impl Default for JiraiyaServer {
 impl JiraiyaServer {
     /// Constructs a new server with all tool routers combined.
     pub fn new() -> Self {
-        let tool_router = Self::jira_tool_router()
+        let mut tool_router = Self::jira_tool_router()
             + Self::jira_core_tool_router()
             + Self::jira_bulk_tool_router()
             + Self::jira_filter_tool_router()
@@ -51,7 +51,6 @@ impl JiraiyaServer {
             + Self::atlassian_tool_router()
             + Self::config_tool_router()
             + Self::log_tool_router();
-        let mut tool_router = tool_router;
         // Every tool refuses arguments it does not take (#153); say so in the
         // advertised schema, which `call_tool` then checks against.
         for route in tool_router.map.values_mut() {
@@ -103,16 +102,15 @@ impl ServerHandler for JiraiyaServer {
         request_log::CTX
             .scope(ctx, async move {
                 let started = std::time::Instant::now();
-                let (result, reported, rejected) = if let Some(message) = rejection {
-                    let result = CallToolResult::error(vec![Content::text(message.clone())]);
-                    (Ok(result.into()), Vec::new(), Some(message))
+                let (result, reported) = if let Some(message) = rejection {
+                    let result = CallToolResult::error(vec![Content::text(message)]);
+                    (Ok(result.into()), Vec::new())
                 } else {
                     let tcc =
                         rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-                    let (result, reported) = warnings::collect(self.tool_router.call(tcc)).await;
-                    (result, reported, None)
+                    warnings::collect(self.tool_router.call(tcc)).await
                 };
-                let error = rejected.or_else(|| result.as_ref().err().map(ToString::to_string));
+                let error = invocation_error(&result);
                 let exit_code = i32::from(error.is_some());
                 request_log::record_invocation(request_log::InvocationOutcome {
                     command: vec![tool],
@@ -248,6 +246,25 @@ fn yaml_quoted(text: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+/// The error a tool call is logged with: a protocol error, or a tool error
+/// result (`isError`), as rmcp returns an argument the tool refused and
+/// [`params_check`] an argument it does not take. `None` when the call
+/// succeeded.
+fn invocation_error(result: &Result<CallToolResponse, McpError>) -> Option<String> {
+    match result {
+        Err(err) => Some(err.to_string()),
+        Ok(CallToolResponse::Complete(result)) if result.is_error == Some(true) => Some(
+            result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Ok(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -686,6 +703,24 @@ mod tests {
                 "{name}: refused a declared parameter"
             );
         }
+    }
+
+    /// Issue #153: the request log records a refused argument as a failed
+    /// call, whether rmcp or the unknown-argument check refused it.
+    #[test]
+    fn invocation_error_counts_tool_errors_as_failures() {
+        let refused: Result<CallToolResponse, McpError> =
+            Ok(CallToolResult::error(vec![Content::text("unknown parameter")]).into());
+        assert_eq!(
+            invocation_error(&refused).as_deref(),
+            Some("unknown parameter")
+        );
+        let failed: Result<CallToolResponse, McpError> =
+            Err(McpError::internal_error("boom", None));
+        assert!(invocation_error(&failed).unwrap().contains("boom"));
+        let ok: Result<CallToolResponse, McpError> =
+            Ok(CallToolResult::success(vec![Content::text("done")]).into());
+        assert_eq!(invocation_error(&ok), None);
     }
 
     /// Issue #153: map-valued parameters stay open; only the top-level
