@@ -22,8 +22,8 @@ pub struct SearchCommand {
     pub space: Option<String>,
 
     /// Filter by words in the title. Confluence's `title ~` text search
-    /// matches whole words, not parts of words; for a prefix use --cql with
-    /// a wildcard (e.g. `title ~ "chil*"`).
+    /// matches whole words, not parts of words; end a word with `*` for a
+    /// prefix (e.g. `chil*`).
     #[arg(long)]
     pub title: Option<String>,
 
@@ -63,7 +63,8 @@ impl SearchCommand {
 ///
 /// Returns the raw `cql` verbatim when present; otherwise ANDs a page-type
 /// clause with the `space`/`title` clauses, each value quoted as a CQL
-/// literal. Returns `None` when neither a raw query nor any filter is
+/// literal (a `*` in `title` stays a wildcard). A blank value counts as
+/// absent. Returns `None` when neither a raw query nor any filter is
 /// supplied, leaving the "nothing provided" error to the caller — the CLI and
 /// the MCP `confluence_search` tool word it differently. Shared so both
 /// surfaces build identical CQL from the same inputs.
@@ -76,6 +77,12 @@ pub(crate) fn build_cql_from_filters(
     space: Option<&str>,
     title: Option<&str>,
 ) -> Result<Option<String>> {
+    // A blank value counts as absent: MCP clients often send "" for an
+    // optional parameter they do not mean to use.
+    fn present(value: Option<&str>) -> Option<&str> {
+        value.filter(|v| !v.trim().is_empty())
+    }
+    let (cql, space, title) = (present(cql), present(space), present(title));
     if let Some(cql) = cql {
         if space.is_some() || title.is_some() {
             anyhow::bail!(
@@ -284,6 +291,26 @@ mod tests {
     #[test]
     fn build_cql_from_filters_without_input_is_none() {
         assert_eq!(build_cql_from_filters(None, None, None).unwrap(), None);
+        assert_eq!(
+            build_cql_from_filters(Some(""), Some(" "), Some("")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn build_cql_from_filters_ignores_blank_values() {
+        assert_eq!(
+            build_cql_from_filters(Some(""), Some("ENG"), Some("  "))
+                .unwrap()
+                .as_deref(),
+            Some(r#"type = "page" AND space = "ENG""#)
+        );
+        assert_eq!(
+            build_cql_from_filters(Some("type = page"), Some(""), None)
+                .unwrap()
+                .as_deref(),
+            Some("type = page")
+        );
     }
 
     // ── print_search_results ───────────────────────────────────────

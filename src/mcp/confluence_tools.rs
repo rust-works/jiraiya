@@ -96,9 +96,9 @@ pub struct ConfluenceSearchParams {
     #[serde(default)]
     pub space: Option<String>,
     /// Convenience filter: words in the page title, matched by Confluence's
-    /// `title ~` text search — whole words, not parts of words. For a prefix
-    /// use `cql` with a wildcard (e.g. `title ~ "chil*"`). ANDed with `space`
-    /// when `cql` is not provided.
+    /// `title ~` text search — whole words, not parts of words. End a word
+    /// with `*` for a prefix (e.g. `chil*`). ANDed with `space` when `cql` is
+    /// not provided.
     #[serde(default)]
     pub title: Option<String>,
     /// Maximum number of results. Defaults to 20.
@@ -1886,7 +1886,8 @@ impl JiraiyaServer {
                        string, or the convenience filters `space` / `title` (ANDed together, \
                        pages only, and not combinable with `cql`) — one of the two is required. \
                        `title` is Confluence's word search: it matches whole words, not parts of \
-                       words; for a prefix use `cql` with a wildcard (`title ~ \"chil*\"`). \
+                       words; end a word with `*` for a prefix (`chil*`). An empty string counts \
+                       as not given. \
                        Returns YAML with matching page IDs, titles, and space keys — feed an ID \
                        into `confluence_read` for the body. Use \
                        `confluence_children`/`confluence_space_pages` instead when you want to \
