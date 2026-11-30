@@ -232,22 +232,37 @@ fn yaml_quoted(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The text of each content block of a completed call; none for a call
+    /// that did not complete.
+    fn texts(response: &CallToolResponse) -> Vec<String> {
+        let CallToolResponse::Complete(done) = response else {
+            return Vec::new();
+        };
+        done.content
+            .iter()
+            .map(|block| block.as_text().unwrap().text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_call_that_did_not_complete_is_passed_through() {
+        let pending = Ok(CallToolResponse::InputRequired(
+            rmcp::model::InputRequiredResult::new(None, Some("state".to_string())),
+        ));
+        let response = with_warnings(pending, &["dropped x".to_string()]).unwrap();
+        assert!(matches!(response, CallToolResponse::InputRequired(_)));
+        assert!(texts(&response).is_empty());
+    }
+
     #[test]
     fn warnings_follow_the_tools_own_content() {
         let result: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
             rmcp::model::CallToolResult::success(vec![Content::text("{\"a\": 1}")]),
         ));
         let warnings = ["An image has no title, so \"t\" is dropped".to_string()];
-        let Ok(CallToolResponse::Complete(done)) = with_warnings(result, &warnings) else {
-            panic!("expected a complete result");
-        };
-        let texts: Vec<&str> = done
-            .content
-            .iter()
-            .map(|block| block.as_text().unwrap().text.as_str())
-            .collect();
+        let texts = texts(&with_warnings(result, &warnings).unwrap());
         assert_eq!(texts[0], "{\"a\": 1}");
-        let parsed: serde_norway::Value = serde_norway::from_str(texts[1]).unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&texts[1]).unwrap();
         assert_eq!(
             parsed["warnings"][0].as_str(),
             Some("An image has no title, so \"t\" is dropped")
@@ -291,10 +306,7 @@ mod tests {
         let ok: Result<CallToolResponse, McpError> = Ok(CallToolResponse::Complete(
             rmcp::model::CallToolResult::success(vec![Content::text("x")]),
         ));
-        let Ok(CallToolResponse::Complete(done)) = with_warnings(ok, &[]) else {
-            panic!("expected a complete result");
-        };
-        assert_eq!(done.content.len(), 1);
+        assert_eq!(texts(&with_warnings(ok, &[]).unwrap()), ["x"]);
         let err = with_warnings(Err(McpError::internal_error("e", None)), &[]).unwrap_err();
         assert_eq!(err.message, "e");
     }
