@@ -265,18 +265,30 @@ fn agile_issue_result(entry: AgileIssueStatusEntry) -> AgileIssueResult {
 }
 
 /// The context for a move or rank request that failed after earlier requests
-/// succeeded: how many issues those already `done`, and which they did not.
-fn partial_batch_summary(results: &[AgileIssueResult], total: usize, done: &str) -> String {
+/// succeeded: how many issues those already `done`, which issues they carried
+/// (`sent`, the start of the `total` given), and which of those they did not do.
+fn partial_batch_summary(
+    results: &[AgileIssueResult],
+    sent: &[&str],
+    total: usize,
+    done: &str,
+) -> String {
     let succeeded = results.iter().filter(|r| r.ok).count();
     let mut summary =
         format!("{succeeded} of {total} issues were already {done} before this request failed");
+    if let (Some(first), Some(last)) = (sent.first(), sent.last()) {
+        summary.push_str(&format!(
+            ": the first {} given, {first} to {last}",
+            sent.len()
+        ));
+    }
     let failed: Vec<&str> = results
         .iter()
         .filter(|r| !r.ok)
         .map(|r| r.issue.as_str())
         .collect();
     if !failed.is_empty() {
-        summary.push_str(&format!(", and these were not: {}", failed.join(", ")));
+        summary.push_str(&format!(", except {}", failed.join(", ")));
     }
     summary
 }
@@ -5750,8 +5762,108 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let result = client.add_issues_to_sprint(10, &["PROJ-1", "PROJ-2"]).await;
-        assert!(result.is_ok());
+        let results = client
+            .add_issues_to_sprint(10, &["PROJ-1", "PROJ-2"])
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (2, 0));
+        assert_eq!(results.issues[1].issue, "PROJ-2");
+    }
+
+    #[tokio::test]
+    async fn add_issues_to_sprint_sends_at_most_fifty_issues_a_request() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=120);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client.add_issues_to_sprint(10, &refs).await.unwrap();
+        assert_eq!((results.succeeded, results.failed), (120, 0));
+
+        let bodies = received_bodies(&server).await;
+        let sent: Vec<Vec<&str>> = bodies
+            .iter()
+            .map(|b| {
+                b["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|k| k.as_str().unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [50, 50, 20]);
+        assert_eq!(sent.concat(), refs);
+        assert!(bodies
+            .iter()
+            .all(|b| b.as_object().unwrap().keys().eq(["issues"])));
+    }
+
+    #[tokio::test]
+    async fn add_issues_to_sprint_names_the_issues_added_before_a_request_failed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_string("Sprint closed"))
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=120);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let message = format!(
+            "{:#}",
+            client.add_issues_to_sprint(10, &refs).await.unwrap_err()
+        );
+        assert!(
+            message.contains(
+                "100 of 120 issues were already added to sprint 10 before this request failed: \
+                 the first 100 given, PROJ-1 to PROJ-100"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Sprint closed"), "{message}");
+        assert_eq!(received_bodies(&server).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn add_issues_to_sprint_reports_each_issue_of_a_partial_answer() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_json(serde_json::json!({
+                    "entries": [
+                        {"issueKey": "PROJ-1", "status": 200},
+                        {"issueKey": "PROJ-2", "status": 400,
+                         "errors": ["Issue can't be moved to a closed sprint"]}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let results = client
+            .add_issues_to_sprint(10, &["PROJ-1", "PROJ-2"])
+            .await
+            .unwrap();
+        assert_eq!((results.succeeded, results.failed), (1, 1));
+        assert!(!results.issues[1].ok);
+        assert!(results.issues[1].errors[0].contains("closed sprint"));
     }
 
     #[tokio::test]
@@ -6760,7 +6872,7 @@ mod tests {
         assert!(
             message.contains(
                 "49 of 60 issues were already moved to the board's backlog before this request \
-                 failed, and these were not: PROJ-3"
+                 failed: the first 50 given, PROJ-1 to PROJ-50, except PROJ-3"
             ),
             "{message}"
         );
@@ -12369,20 +12481,26 @@ impl AtlassianClient {
         .await
     }
 
-    /// Adds issues to an agile sprint.
-    pub async fn add_issues_to_sprint(&self, sprint_id: u64, issue_keys: &[&str]) -> Result<()> {
+    /// Moves issues into an agile sprint
+    /// (`POST /rest/agile/1.0/sprint/{sprintId}/issue`), at most 50 issues
+    /// per request, and reports the outcome for each issue.
+    pub async fn add_issues_to_sprint(
+        &self,
+        sprint_id: u64,
+        issue_keys: &[&str],
+    ) -> Result<AgileIssueResults> {
         let url = format!(
             "{}/rest/agile/1.0/sprint/{}/issue",
             self.instance_url, sprint_id
         );
-
-        let body = serde_json::json!({ "issues": issue_keys });
-
-        let response = self.post_json(&url, &body).await?;
-
-        Self::ensure_success(response).await?;
-
-        Ok(())
+        self.agile_issue_batches(
+            Method::POST,
+            &url,
+            issue_keys,
+            None,
+            &format!("added to sprint {sprint_id}"),
+        )
+        .await
     }
 
     /// Creates a new sprint on an agile board.
@@ -12786,7 +12904,8 @@ impl AtlassianClient {
     /// Jira answers 204 when every issue of a request succeeded and 207 with
     /// a status per issue when only some did. Any other answer fails the call;
     /// the error then says how many issues earlier requests had already
-    /// `done`, since those are not undone, and names any they had not.
+    /// `done`, since those are not undone: the issues those requests carried,
+    /// less any they did not do, which it names.
     ///
     /// Ranking keeps the given order across requests: every batch ranked
     /// before an issue lands just after the batch before it, and a batch
@@ -12802,7 +12921,7 @@ impl AtlassianClient {
     ) -> Result<AgileIssueResults> {
         let mut results = Vec::with_capacity(issues.len());
         let mut after_anchor: Option<String> = None;
-        for batch in issues.chunks(AGILE_ISSUE_BATCH) {
+        for (index, batch) in issues.chunks(AGILE_ISSUE_BATCH).enumerate() {
             let mut body = serde_json::json!({ "issues": batch });
             match position {
                 Some(RankPosition::Before(anchor)) => {
@@ -12834,7 +12953,13 @@ impl AtlassianClient {
                 Ok(entries) => entries,
                 Err(error) if results.is_empty() => return Err(error),
                 Err(error) => {
-                    return Err(error.context(partial_batch_summary(&results, issues.len(), done)))
+                    let sent = &issues[..index * AGILE_ISSUE_BATCH];
+                    return Err(error.context(partial_batch_summary(
+                        &results,
+                        sent,
+                        issues.len(),
+                        done,
+                    )));
                 }
             };
             let batch_start = results.len();
