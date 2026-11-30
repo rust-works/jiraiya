@@ -32,7 +32,7 @@ pub(crate) fn holds_a_file(path: &Path) -> bool {
 }
 
 /// Whether `path` is how Unix names a process's own streams.
-fn names_a_stream(path: &Path) -> bool {
+pub(crate) fn names_a_stream(path: &Path) -> bool {
     cfg!(unix)
         && (path == Path::new("/dev/stdout")
             || path == Path::new("/dev/stderr")

@@ -76,7 +76,8 @@ pub struct JiraReadParams {
     /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
     #[serde(default)]
     pub all_fields: Option<bool>,
-    /// Replaces a file already at `output_file`. Defaults to false.
+    /// Replaces a file already at `output_file`; ignored without it.
+    /// Defaults to false.
     #[serde(default)]
     pub overwrite: Option<bool>,
 }

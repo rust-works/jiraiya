@@ -14,14 +14,18 @@
 //!   assistant cannot see. The summary therefore reports the absolute,
 //!   canonical path that was written.
 //! - An existing file is replaced only with `overwrite`, as the download tools
-//!   do, so a name already in use does not destroy what is there.
+//!   do, so a name already in use does not destroy what is there. The new
+//!   file is renamed into place, so a symbolic link there is replaced rather
+//!   than written through.
+//! - The server's own streams are refused: its standard output carries the
+//!   MCP protocol, which the content would corrupt.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::utils::download::{ensure_not_overwritten, save_download};
+use crate::utils::download::{ensure_not_overwritten, names_a_stream, save_download};
 
 /// Summary returned to the assistant when a read tool wrote its output to a
 /// file rather than returning the content inline.
@@ -47,6 +51,13 @@ impl OutputFile {
     /// there, unless `overwrite`.
     pub fn prepare(path: &str, overwrite: bool) -> Result<Self> {
         let path = resolve_output_path(path, dirs::home_dir().as_deref())?;
+        if names_a_stream(&path) {
+            anyhow::bail!(
+                "output_file {} names one of the MCP server's own streams, which carry the \
+                 protocol. Choose a file.",
+                path.display()
+            );
+        }
         ensure_not_overwritten(&path, overwrite)?;
         Ok(Self { path, overwrite })
     }
@@ -82,15 +93,13 @@ pub fn prepare_output_file(
 /// Expands a leading `~` to `home` and makes `path` absolute against the
 /// current directory.
 fn resolve_output_path(path: &str, home: Option<&Path>) -> Result<PathBuf> {
-    let rest = if path == "~" {
-        Some("")
-    } else {
-        path.strip_prefix("~/")
-    };
+    let rest = path
+        .strip_prefix('~')
+        .filter(|rest| rest.chars().next().is_none_or(std::path::is_separator));
     let expanded = match rest {
         Some(rest) => home
             .context("Cannot expand `~` in output_file: no home directory is known")?
-            .join(rest),
+            .join(rest.trim_start_matches(std::path::is_separator)),
         None => PathBuf::from(path),
     };
     std::path::absolute(&expanded).with_context(|| format!("Invalid output_file {path:?}"))
@@ -200,6 +209,15 @@ mod tests {
             resolve_output_path("/tmp/~/a.md", Some(home)).unwrap(),
             Path::new("/tmp/~/a.md")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_servers_own_streams_are_refused() {
+        for path in ["/dev/stdout", "/dev/stderr", "/dev/fd/1"] {
+            let error = OutputFile::prepare(path, true).unwrap_err();
+            assert!(error.to_string().contains("own streams"), "{path}: {error}");
+        }
     }
 
     #[test]

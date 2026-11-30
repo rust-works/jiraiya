@@ -118,7 +118,7 @@ corresponding CLI subcommand's `--help` names its tool, following
 
 | Tool                   | Purpose                                                                                                                                                                                                            |
 |------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file`, and `fields` (IDs or names) or `all_fields` for custom and other fields.                                                                                     |
+| `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file` (with `overwrite`), and `fields` (IDs or names) or `all_fields` for custom and other fields.                                                                  |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns an estimate. |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                             |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                    |
@@ -208,7 +208,10 @@ which the client chooses, and a leading `~` against the home directory. The
 summary's `path` is the absolute, canonical path that was written, so pass an
 absolute path or read the file back from `path`. An existing file is refused,
 before the issue or page is fetched, unless `overwrite` is `true`; with it the
-file is replaced whole.
+file is replaced whole, and a symbolic link there is replaced rather than
+written through. Reading the same document again into the same file therefore
+needs `overwrite: true`. The server's own standard streams (`/dev/stdout` and
+the like) are refused, since its output carries the protocol.
 
 ### Downloads
 
@@ -403,8 +406,8 @@ by `mcp.max_response_bytes` in `settings.json`; `0` disables it.
 
 Those three return a document whole, since one cut short and written back would
 delete the rest of the issue or page. To keep a large document out of the
-assistant's context, pass `output_file` to `jira_read` or `confluence_read`, and
-ask searches and listings for fewer results with `limit`.
+assistant's context, pass `output_file` to `jira_read` or `confluence_read` (with
+`overwrite: true` to refresh a file written earlier), and ask searches and listings for fewer results with `limit`.
 
 ## Troubleshooting
 
