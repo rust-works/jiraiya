@@ -326,6 +326,11 @@ mod tests {
             .collect()
     }
 
+    /// Whether `response` is a completed call marked `isError`.
+    fn is_error_result(response: &CallToolResponse) -> bool {
+        matches!(response, CallToolResponse::Complete(done) if done.is_error == Some(true))
+    }
+
     #[test]
     fn a_call_that_did_not_complete_is_passed_through() {
         let pending = Ok(CallToolResponse::InputRequired(
@@ -371,10 +376,7 @@ mod tests {
             None,
         ));
         let response = tool_failure_as_result(failed, true).unwrap();
-        let CallToolResponse::Complete(done) = &response else {
-            panic!("expected a completed call: {response:?}");
-        };
-        assert_eq!(done.is_error, Some(true));
+        assert!(is_error_result(&response), "{response:?}");
         assert_eq!(texts(&response), ["Invalid direction\n  Caused by: x"]);
 
         let with_data = Err(McpError::invalid_params(
@@ -420,10 +422,7 @@ mod tests {
         let failed = Err(McpError::internal_error("validation failed", None));
         let result = tool_failure_as_result(failed, true);
         let response = with_warnings(result, &["dropped x".to_string()]).unwrap();
-        let CallToolResponse::Complete(done) = &response else {
-            panic!("expected a completed call: {response:?}");
-        };
-        assert_eq!(done.is_error, Some(true));
+        assert!(is_error_result(&response), "{response:?}");
         assert_eq!(
             texts(&response),
             ["validation failed", "warnings:\n- \"dropped x\"\n"]
