@@ -15,7 +15,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::atlassian::jira::visibility::{
-    self, check_visibility_applied, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
+    self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
@@ -246,7 +246,7 @@ async fn run_add_worklog(
     let created = client
         .add_worklog(key, time_spent, started, comment, options)
         .await?;
-    check_worklog_added(key, &created, options.visibility.as_ref())?;
+    check_worklog_added(key, &created, options.visibility.as_ref(), Caller::Cli)?;
     println!("{}", worklog_added_message(key, time_spent, &created));
     Ok(())
 }
@@ -266,15 +266,18 @@ fn worklog_added_message(key: &str, time_spent: &str, created: &JiraWorklog) -> 
 /// Checks that a new worklog, as Jira returned it, has the restriction that
 /// was asked for: one asked for but missing from Jira's answer leaves the
 /// worklog visible to everyone who can see the issue, and one other than asked
-/// for may show it to the wrong people.
+/// for may show it to the wrong people. The error names `caller`'s commands
+/// or tools as the fix.
 pub(crate) fn check_worklog_added(
     key: &str,
     created: &JiraWorklog,
     requested: Option<&JiraVisibilityChange>,
+    caller: Caller,
 ) -> Result<()> {
     let id = &created.id;
     check_visibility_applied(
         RestrictedItem::Worklog,
+        caller,
         &format!("added worklog {id} to {key}"),
         created.visibility.as_ref(),
         requested,
@@ -285,15 +288,18 @@ pub(crate) fn check_worklog_added(
 /// change that was asked for: a restriction asked for but missing leaves the
 /// worklog visible to everyone who can see the issue, one other than asked
 /// for may show it to the wrong people, and one asked to be removed but still
-/// there leaves it hidden from them.
+/// there leaves it hidden from them. The error names `caller`'s commands or
+/// tools as the fix.
 pub(crate) fn check_worklog_edited(
     key: &str,
     updated: &JiraWorklog,
     change: Option<&JiraVisibilityChange>,
+    caller: Caller,
 ) -> Result<()> {
     let id = &updated.id;
     check_visibility_applied(
         RestrictedItem::Worklog,
+        caller,
         &format!("updated worklog {id} on {key}"),
         updated.visibility.as_ref(),
         change,
@@ -400,7 +406,7 @@ async fn run_edit_worklog(
     let updated = client
         .update_worklog(key, worklog_id, time_spent, started, comment, options)
         .await?;
-    check_worklog_edited(key, &updated, options.visibility.as_ref())?;
+    check_worklog_edited(key, &updated, options.visibility.as_ref(), Caller::Cli)?;
     println!("Worklog {worklog_id} updated on {key}.");
     Ok(())
 }
@@ -2200,11 +2206,22 @@ mod tests {
     #[test]
     fn check_worklog_added_fails_when_jira_did_not_restrict_it() {
         let restrict = restrict_admins();
-        check_worklog_added("PROJ-1", &returned_worklog(false), None).unwrap();
-        check_worklog_added("PROJ-1", &returned_worklog(true), Some(&restrict)).unwrap();
-        let err = check_worklog_added("PROJ-1", &returned_worklog(false), Some(&restrict))
-            .unwrap_err()
-            .to_string();
+        check_worklog_added("PROJ-1", &returned_worklog(false), None, Caller::Cli).unwrap();
+        check_worklog_added(
+            "PROJ-1",
+            &returned_worklog(true),
+            Some(&restrict),
+            Caller::Cli,
+        )
+        .unwrap();
+        let err = check_worklog_added(
+            "PROJ-1",
+            &returned_worklog(false),
+            Some(&restrict),
+            Caller::Cli,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             "Jira added worklog 10010 to PROJ-1 but did not restrict it to role \
@@ -2218,19 +2235,36 @@ mod tests {
         let restrict = restrict_admins();
         let remove = JiraVisibilityChange::Remove;
         // No change asked for: whatever Jira reports is kept.
-        check_worklog_edited("PROJ-1", &returned_worklog(false), None).unwrap();
-        check_worklog_edited("PROJ-1", &returned_worklog(true), None).unwrap();
+        check_worklog_edited("PROJ-1", &returned_worklog(false), None, Caller::Cli).unwrap();
+        check_worklog_edited("PROJ-1", &returned_worklog(true), None, Caller::Cli).unwrap();
         // The change applied.
-        check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&restrict)).unwrap();
-        check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&remove)).unwrap();
+        check_worklog_edited(
+            "PROJ-1",
+            &returned_worklog(true),
+            Some(&restrict),
+            Caller::Cli,
+        )
+        .unwrap();
+        check_worklog_edited(
+            "PROJ-1",
+            &returned_worklog(false),
+            Some(&remove),
+            Caller::Cli,
+        )
+        .unwrap();
         // A different restriction from the one asked for.
         let developers = JiraVisibilityChange::Restrict(JiraVisibility {
             ty: JiraVisibilityType::Role,
             target: JiraVisibilityTarget::Name("Developers".to_string()),
         });
-        let err = check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&developers))
-            .unwrap_err()
-            .to_string();
+        let err = check_worklog_edited(
+            "PROJ-1",
+            &returned_worklog(true),
+            Some(&developers),
+            Caller::Cli,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             "Jira updated worklog 10010 on PROJ-1 but restricted it to role Administrators, not \
@@ -2238,9 +2272,14 @@ mod tests {
              with `jira worklog edit` or remove it with `jira worklog delete`"
         );
         // The change ignored.
-        let err = check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&restrict))
-            .unwrap_err()
-            .to_string();
+        let err = check_worklog_edited(
+            "PROJ-1",
+            &returned_worklog(false),
+            Some(&restrict),
+            Caller::Cli,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.starts_with(
                 "Jira updated worklog 10010 on PROJ-1 but did not restrict it to role \
@@ -2248,13 +2287,19 @@ mod tests {
             ),
             "{err}"
         );
-        let err = check_worklog_edited("PROJ-1", &returned_worklog(true), Some(&remove))
-            .unwrap_err()
-            .to_string();
+        let err = check_worklog_edited(
+            "PROJ-1",
+            &returned_worklog(true),
+            Some(&remove),
+            Caller::Cli,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             "Jira updated worklog 10010 on PROJ-1 but kept its restriction to role \
-             Administrators, so only they can see it"
+             Administrators, so only they can see it. Clear the restriction with `jira worklog \
+             edit --clear-visibility` or delete the worklog with `jira worklog delete`"
         );
     }
 

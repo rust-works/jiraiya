@@ -12,7 +12,7 @@ use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
 use crate::cli::atlassian::jira::visibility::{
-    self, check_visibility_applied, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
+    self, check_visibility_applied, Caller, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
 };
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -257,7 +257,10 @@ async fn run_add_comment(
     visibility: Option<&JiraVisibility>,
 ) -> Result<()> {
     let created = client.add_comment(key, adf, visibility).await?;
-    println!("{}", comment_added_message(key, &created, visibility)?);
+    println!(
+        "{}",
+        comment_added_message(key, &created, visibility, Caller::Cli)?
+    );
     Ok(())
 }
 
@@ -265,15 +268,18 @@ async fn run_add_comment(
 /// comment) reports: the new comment's ID and the restriction Jira says it
 /// applied. A restriction that was asked for but is missing from Jira's
 /// answer is an error, since the comment is then visible to everyone who can
-/// see the issue, and so is one other than the restriction asked for.
+/// see the issue, and so is one other than the restriction asked for; the
+/// error names `caller`'s commands or tools as the fix.
 pub(crate) fn comment_added_message(
     key: &str,
     created: &JiraComment,
     requested: Option<&JiraVisibility>,
+    caller: Caller,
 ) -> Result<String> {
     let id = &created.id;
     check_visibility_applied(
         RestrictedItem::Comment,
+        caller,
         &format!("added comment {id} to {key}"),
         created.visibility.as_ref(),
         requested
@@ -291,15 +297,18 @@ pub(crate) fn comment_added_message(
 /// change that was asked for: a restriction asked for but missing leaves the
 /// comment visible to everyone who can see the issue, one other than asked
 /// for may show it to the wrong people, and one asked to be removed but still
-/// there leaves it hidden from them.
+/// there leaves it hidden from them. The error names `caller`'s commands or
+/// tools as the fix.
 pub(crate) fn check_comment_edited(
     key: &str,
     updated: &JiraComment,
     change: Option<&JiraVisibilityChange>,
+    caller: Caller,
 ) -> Result<()> {
     let id = &updated.id;
     check_visibility_applied(
         RestrictedItem::Comment,
+        caller,
         &format!("updated comment {id} on {key}"),
         updated.visibility.as_ref(),
         change,
@@ -318,7 +327,7 @@ async fn run_edit_comment(
     let updated = client
         .update_comment(key, comment_id, adf, visibility)
         .await?;
-    check_comment_edited(key, &updated, visibility)?;
+    check_comment_edited(key, &updated, visibility, Caller::Cli)?;
     println!("Comment {comment_id} updated on {key}.");
     let yaml =
         serde_norway::to_string(&updated).context("Failed to serialize updated comment as YAML")?;
@@ -876,27 +885,31 @@ mod tests {
             (&restricted, Some(&restrict)),
             (&public, Some(&remove)),
         ] {
-            check_comment_edited("PROJ-1", updated, change).unwrap();
+            check_comment_edited("PROJ-1", updated, change, Caller::Cli).unwrap();
         }
-        let err = check_comment_edited("PROJ-1", &public, Some(&restrict)).unwrap_err();
+        let err =
+            check_comment_edited("PROJ-1", &public, Some(&restrict), Caller::Cli).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Jira updated comment 10010 on PROJ-1 but did not restrict it to role \
              Administrators, so everyone who can see the issue can read it. Restrict it with \
              `jira comment edit` or remove it with `jira comment delete`"
         );
-        let err = check_comment_edited("PROJ-1", &restricted, Some(&remove)).unwrap_err();
+        let err =
+            check_comment_edited("PROJ-1", &restricted, Some(&remove), Caller::Cli).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Jira updated comment 10010 on PROJ-1 but kept its restriction to role \
-             Administrators, so only they can read it"
+             Administrators, so only they can read it. Clear the restriction with `jira comment \
+             edit --clear-visibility` or delete the comment with `jira comment delete`"
         );
         // A restriction other than the one asked for (#318).
         let developers = JiraVisibilityChange::Restrict(JiraVisibility {
             ty: JiraVisibilityType::Role,
             target: JiraVisibilityTarget::Name("Developers".to_string()),
         });
-        let err = check_comment_edited("PROJ-1", &restricted, Some(&developers)).unwrap_err();
+        let err = check_comment_edited("PROJ-1", &restricted, Some(&developers), Caller::Cli)
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Jira updated comment 10010 on PROJ-1 but restricted it to role Administrators, not \
@@ -922,7 +935,7 @@ mod tests {
     #[test]
     fn added_message_names_the_comment_and_the_applied_restriction() {
         assert_eq!(
-            comment_added_message("PROJ-1", &created_comment(None), None).unwrap(),
+            comment_added_message("PROJ-1", &created_comment(None), None, Caller::Cli).unwrap(),
             "Comment 10010 added to PROJ-1."
         );
         let applied = JiraReportedVisibility {
@@ -934,7 +947,8 @@ mod tests {
             comment_added_message(
                 "PROJ-1",
                 &created_comment(Some(applied)),
-                Some(&role_visibility())
+                Some(&role_visibility()),
+                Caller::Cli
             )
             .unwrap(),
             "Comment 10010 added to PROJ-1 (restricted to role Administrators)."
@@ -943,14 +957,27 @@ mod tests {
 
     #[test]
     fn added_message_fails_when_jira_dropped_the_restriction() {
-        let err = comment_added_message("PROJ-1", &created_comment(None), Some(&role_visibility()))
-            .unwrap_err()
-            .to_string();
+        let err = comment_added_message(
+            "PROJ-1",
+            &created_comment(None),
+            Some(&role_visibility()),
+            Caller::Mcp,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("did not restrict it to role Administrators"),
             "{err}"
         );
         assert!(err.contains("comment 10010"), "{err}");
+        // An MCP caller is pointed at the MCP tools.
+        assert!(
+            err.ends_with(
+                "Restrict it with `jira_comment_edit` (`visibility`) or remove it with \
+                 `jira_comment_delete`"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -964,6 +991,7 @@ mod tests {
             "PROJ-1",
             &created_comment(Some(developers)),
             Some(&role_visibility()),
+            Caller::Cli,
         )
         .unwrap_err()
         .to_string();
