@@ -303,7 +303,10 @@ jiraiya jira filter list --name bugs             # names containing "bugs"; also
 jiraiya jira filter list --mine                  # or --favourite
 jiraiya jira filter show 10000                   # name, owner, description, JQL, URL and shares
 jiraiya jira filter create --name "Open bugs" --jql 'project = PROJ AND type = Bug' --favourite
+jiraiya jira filter create --name "Team bugs" --jql 'type = Bug' --share project:PROJ --editor project:PROJ:Developers
 jiraiya jira filter update 10000 --jql 'project = PROJ AND type = Bug ORDER BY priority'
+jiraiya jira filter update 10000 --share project:PROJ --share group-id:GROUP_ID   # replaces every share
+jiraiya jira filter update 10000 --private --no-editors   # removes every share and every editor
 jiraiya jira filter favourite 10000              # or unfavourite
 jiraiya jira filter delete 10000
 jiraiya jira search --filter 10000
@@ -318,6 +321,9 @@ jiraiya jira filter share add 10000 --project PROJ --role Developers
 jiraiya jira filter share add 10000 --group-id GROUP_ID             # or --group NAME, --user ACCOUNT_ID
 jiraiya jira filter share add 10000 --authenticated                 # every logged-in user; also --global
 jiraiya jira filter share remove 10000 20002
+jiraiya jira filter share list 10000 --edit                         # who else can edit it
+jiraiya jira filter share add 10000 --project PROJ --role Developers --edit
+jiraiya jira filter share remove 10000 20003 --edit
 jiraiya jira filter share default                                   # your default for new filters and dashboards
 jiraiya jira filter share default --set private                     # or authenticated, global
 ```
@@ -327,8 +333,15 @@ jiraiya jira filter share default --set private                     # or authent
   combined. `--owner` takes an account ID, which
   [`jira user search`](#users) finds.
 - A filter name must be unique among your filters. A new filter gets your
-  default share scope (`filter share default`); `filter share` changes who it
-  is shared with afterwards.
+  default share scope (`filter share default`) unless `create` names its
+  shares; `filter share` changes who it is shared with afterwards.
+- `--share` and `--editor` take a target as `SPEC`: `project:KEY` (a key or
+  ID), `project:KEY:ROLE` (a role name, in any case, or ID), `group:NAME`,
+  `group-id:ID`, `user:ACCOUNT_ID`, and for `--share` also `authenticated`
+  (every logged-in user) or `global` (everyone). Repeat the flag for more. On
+  `update` they replace the filter's current shares or editors; `--private`
+  and `--no-editors` remove them all. To add one share and keep the rest, use
+  `filter share add`.
 - `share add` takes exactly one target. `--project` takes a key or ID, and
   `--role` a role name (in any case) or ID of that project. Only the owner can
   change a filter's shares, sharing with a role needs you to be in that role,
@@ -340,8 +353,20 @@ jiraiya jira filter share default --set private                     # or authent
   is not among them, and names the share in its question. After you answer, it
   checks the ID still names that share before removing it. Run `share list`
   again for the current IDs.
-- `show` lists the shares with their IDs, and who else can edit the filter.
-  jiraiya does not grant or remove edit permissions.
+- `show` lists the shares and the edit permissions, each with its ID.
+- `--edit` makes `share list`, `share add` and `share remove` work on who can
+  edit the filter instead of who can see it. An editor can also see the filter,
+  and Jira then lists that target among the editors only: letting a project
+  edit a filter shared with it replaces the share, and removing the edit
+  permission later leaves the project with neither. Edit permissions go to a
+  project, project role, group or user, not to every logged-in user or
+  everyone.
+- Jira has no request that adds or removes one edit permission, so `--edit`
+  reads the filter's edit permissions and writes back the whole list with one
+  added or removed. `share remove --edit` refuses an ID the filter does not
+  have, and after you answer, checks it still names the same permission. If
+  the filter has an edit permission jiraiya cannot write back (one for a
+  project you cannot see), it changes nothing and says so.
 - `update` changes only the fields given and keeps the others;
   `--description ""` clears the description. Only the owner can update a
   filter, and only the owner or a Jira administrator can delete one.
