@@ -13,11 +13,12 @@ use clap::{Parser, Subcommand};
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::{BlogPostSummaryPage, ConfluenceContentType};
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
-use crate::cli::atlassian::helpers::{create_client, render_content_item, run_edit, run_read};
+use crate::cli::atlassian::helpers::{create_client, run_edit};
 
 use super::create::CreateCommand;
 use super::delete::DeleteCommand;
 use super::publish::PublishCommand;
+use super::read::run_read_content;
 use super::restore::RestoreCommand;
 use super::write::WriteCommand;
 
@@ -274,25 +275,16 @@ async fn run_read_blog_post(
     cmd: &ReadCommand,
     instance_url: &str,
 ) -> Result<()> {
-    let out_file = cmd.out_file.as_deref();
-    match cmd.version {
-        Some(version) => {
-            let item = api
-                .get_content_at_version(ConfluenceContentType::BlogPost, &cmd.id, version)
-                .await?;
-            render_content_item(&item, out_file, &cmd.format, instance_url)
-        }
-        None => {
-            run_read(
-                &cmd.id,
-                out_file,
-                &cmd.format,
-                &api.content(ConfluenceContentType::BlogPost),
-                instance_url,
-            )
-            .await
-        }
-    }
+    run_read_content(
+        api,
+        ConfluenceContentType::BlogPost,
+        &cmd.id,
+        cmd.version,
+        cmd.out_file.as_deref(),
+        &cmd.format,
+        instance_url,
+    )
+    .await
 }
 
 /// Interactive fetch-edit-push cycle for a Confluence blog post.
@@ -555,6 +547,7 @@ mod tests {
     use super::*;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_types::BlogPostSummary;
+    use crate::cli::atlassian::helpers::run_read;
 
     fn list_command(space: Option<&str>, output: OutputFormat) -> ListCommand {
         ListCommand {
