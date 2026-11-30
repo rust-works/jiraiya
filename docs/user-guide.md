@@ -207,6 +207,9 @@ assigns automatically.
   labels, use [`jira label`](#labels-components-and-versions).
 - **Rich text.** Rich-text fields, including `Description`, take JFM Markdown.
   A value that is a YAML mapping with `type: doc` is sent as a raw ADF document.
+  `jira write` sets `Description` this way only without a document (no file, or
+  `--no-content`): a document's body is the description, so giving both is an
+  error.
 - **Issue links.** A parent or issue-link field takes an issue key, or a YAML
   mapping such as `{id: '10001'}` sent as written.
 - **Other types.** Users, sprints, attachments and other structured fields
