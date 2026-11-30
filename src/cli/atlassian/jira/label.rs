@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::jira_label::{
-    add_issue_labels, plan_label_removal, remove_planned_labels, requested_labels,
+    add_issue_labels, check_labels, plan_label_removal, remove_planned_labels, requested_labels,
 };
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
@@ -52,6 +52,13 @@ fn require_labels(labels: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Rejects a `--labels` list for `add` that names no label, or a label JIRA
+/// would refuse, before anything else is done.
+fn require_addable_labels(labels: &[String]) -> Result<()> {
+    require_labels(labels)?;
+    check_labels(&requested_labels(labels))
+}
+
 /// Adds labels to a JIRA issue.
 ///
 /// Reports the labels added and those already on the issue; only the new
@@ -69,7 +76,7 @@ pub struct AddCommand {
 impl AddCommand {
     /// Adds the labels.
     pub async fn execute(self) -> Result<()> {
-        require_labels(&self.labels)?;
+        require_addable_labels(&self.labels)?;
         let (client, _instance_url) = create_client()?;
         self.execute_with_io(&client, &mut io::stdout()).await
     }
@@ -135,7 +142,11 @@ impl RemoveCommand {
             writeln!(writer, "{line}")?;
         }
         if plan.removed.is_empty() {
-            writeln!(writer, "{}", plan.removed_line())?;
+            if self.dry_run {
+                writeln!(writer, "Would remove no labels from {}.", plan.key)?;
+            } else {
+                writeln!(writer, "{}", plan.removed_line())?;
+            }
             return Ok(());
         }
         let what = plan.what();
@@ -196,6 +207,13 @@ mod tests {
             let err = cmd.execute().await.unwrap_err();
             assert!(err.to_string().contains("No labels supplied"));
         }
+        // A label JIRA would refuse is rejected before credentials are read.
+        let cmd = AddCommand {
+            key: "PROJ-1".to_string(),
+            labels: vec!["ok".to_string(), "two words".to_string()],
+        };
+        let err = cmd.execute().await.unwrap_err();
+        assert!(err.to_string().contains("cannot contain spaces"), "{err}");
     }
 
     #[tokio::test]
@@ -318,16 +336,15 @@ mod tests {
         );
         assert_eq!(
             sent,
-            [serde_json::json!({"update": {"labels": [{"add": "new"}]}})]
+            [serde_json::json!({"update": {"labels": [{"add": "new"}, {"add": "a"}]}})]
         );
 
-        let (result, out, sent) = run_add(&["a", "old"]).await;
+        let (result, out, _) = run_add(&["a", "old"]).await;
         result.unwrap();
         assert_eq!(
             out,
             "Added no labels to PROJ-1.\nAlready on PROJ-1: a, old.\n"
         );
-        assert!(sent.is_empty());
 
         let (result, out, sent) = run_add(&["two words"]).await;
         assert!(result
@@ -403,7 +420,7 @@ mod tests {
         );
         assert_eq!(
             sent,
-            [serde_json::json!({"update": {"labels": [{"remove": "a"}]}})]
+            [serde_json::json!({"update": {"labels": [{"remove": "a"}, {"remove": "nope"}]}})]
         );
 
         // Nothing to remove: no prompt and no update, even without --force.
@@ -412,6 +429,17 @@ mod tests {
         assert_eq!(
             out,
             "Not on PROJ-1: nope, A.\nRemoved no labels from PROJ-1.\n"
+        );
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_dry_run_of_absent_labels_says_nothing_would_be_removed() {
+        let (result, out, sent) = run_remove(&["nope"], false, true, b"").await;
+        result.unwrap();
+        assert_eq!(
+            out,
+            "Not on PROJ-1: nope.\nWould remove no labels from PROJ-1.\n"
         );
         assert!(sent.is_empty());
     }

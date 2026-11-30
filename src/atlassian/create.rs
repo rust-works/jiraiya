@@ -1465,7 +1465,7 @@ mod tests {
         assert!(err.to_string().contains("no parent page"), "{err}");
     }
 
-    // ── priority and labels (issue #135) ──────────────────────────────
+    // ── priority and labels (rust-works/jiraiya#135) ──────────────────
 
     #[tokio::test]
     async fn a_priority_is_checked_against_the_project_and_sent_as_spelled_there() {

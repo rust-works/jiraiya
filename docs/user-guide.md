@@ -620,11 +620,11 @@ jiraiya jira label add PROJ-123 --labels backend,urgent
 jiraiya jira label remove PROJ-123 --labels stale
 ```
 
-Both read the issue's labels first and send only what changes. `label add`
+Both read the issue's labels first, to report what changed. `label add`
 reports the labels it added and those already on the issue, and refuses a label
-containing a space, which Jira rejects. `label remove` asks about, and removes,
-only the labels the issue has, and names those it does not have; when it has
-none of them, nothing is sent. Labels are case-sensitive: `INV-A` and `inv-a`
+containing a space, which Jira rejects. `label remove` asks about only the
+labels the issue has, and names those it does not have; when it has none of
+them, nothing is sent. Labels are case-sensitive: `INV-A` and `inv-a`
 are different labels. The MCP tools report the same, as `added` and
 `already_present`, or `removed` and `not_present`.
 

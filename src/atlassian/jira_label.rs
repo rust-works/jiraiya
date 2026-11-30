@@ -2,10 +2,13 @@
 //! an issue so that the answer says what changed.
 //!
 //! `jira label add`/`remove` and the `jira_label_add`/`jira_label_remove` MCP
-//! tools read the issue's labels first and send only the labels that change,
-//! so they can report which labels were added or removed and which were
-//! already in the state asked for. Jira answers an update that changes
-//! nothing with success, so without the read a typo looks like a removal.
+//! tools read the issue's labels first, so they can report which labels were
+//! added or removed and which were already in the state asked for. Jira
+//! answers an update that changes nothing with success, so without the read a
+//! typo looks like a removal. The update still names every requested label
+//! (both verbs are idempotent), so a change made by someone else between the
+//! read and the update cannot leave the issue in a state other than the one
+//! asked for; only the report can be out of date.
 
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -99,6 +102,28 @@ pub struct LabelsRemoved {
     pub not_present: Vec<String>,
 }
 
+impl LabelsAdded {
+    /// Every requested label, as the update names them.
+    fn requested(&self) -> Vec<String> {
+        self.added
+            .iter()
+            .chain(&self.already_present)
+            .cloned()
+            .collect()
+    }
+}
+
+impl LabelsRemoved {
+    /// Every requested label, as the update names them.
+    fn requested(&self) -> Vec<String> {
+        self.removed
+            .iter()
+            .chain(&self.not_present)
+            .cloned()
+            .collect()
+    }
+}
+
 impl LabelsRemoved {
     /// Splits `requested` into the labels to remove and those `existing` lacks.
     pub fn plan(key: &str, existing: &[String], requested: Vec<String>) -> Self {
@@ -141,11 +166,12 @@ impl LabelsRemoved {
     }
 }
 
-/// Adds `labels` to issue `key`, sending only those it does not have.
+/// Adds `labels` to issue `key`, reporting which it already had.
 ///
 /// The labels are taken as [`requested_labels`] reads them, and each must pass
-/// [`check_label`] before anything is sent. When every label is already on
-/// the issue, no update is sent.
+/// [`check_label`] before anything is sent. The update names every requested
+/// label, so the issue ends with all of them even if one was removed after
+/// the read.
 pub async fn add_issue_labels(
     client: &AtlassianClient,
     key: &str,
@@ -158,9 +184,9 @@ pub async fn add_issue_labels(
     check_labels(&requested)?;
     let existing = client.get_issue_labels(key).await?;
     let result = LabelsAdded::plan(key, &existing, requested);
-    if !result.added.is_empty() {
-        client.modify_issue_labels(key, &result.added, &[]).await?;
-    }
+    client
+        .modify_issue_labels(key, &result.requested(), &[])
+        .await?;
     Ok(result)
 }
 
@@ -179,12 +205,15 @@ pub async fn plan_label_removal(
     Ok(LabelsRemoved::plan(key, &existing, requested))
 }
 
-/// Removes the labels [`plan_label_removal`] found on the issue. Sends nothing
-/// when there are none.
+/// Applies a removal [`plan_label_removal`] planned.
+///
+/// When the issue had some of the labels, the update names every requested
+/// label, so one added after the read is removed too. When it had none,
+/// nothing is sent.
 pub async fn remove_planned_labels(client: &AtlassianClient, plan: &LabelsRemoved) -> Result<()> {
     if !plan.removed.is_empty() {
         client
-            .modify_issue_labels(&plan.key, &[], &plan.removed)
+            .modify_issue_labels(&plan.key, &[], &plan.requested())
             .await?;
     }
     Ok(())
@@ -317,27 +346,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_sends_only_the_new_labels() {
+    async fn add_reports_the_new_labels_and_sends_every_label() {
         let server = site(&["old"]).await;
         let added = add_issue_labels(&client(&server), "PROJ-1", &strings(&["new", "old"]))
             .await
             .unwrap();
         assert_eq!(added.added, strings(&["new"]));
         assert_eq!(added.already_present, strings(&["old"]));
+        // A label present at the read is still sent, in case it was removed
+        // since: adding a label the issue has changes nothing.
         assert_eq!(
             updates(&server).await,
-            [serde_json::json!({"update": {"labels": [{"add": "new"}]}})]
+            [serde_json::json!({"update": {"labels": [{"add": "new"}, {"add": "old"}]}})]
         );
     }
 
     #[tokio::test]
-    async fn add_of_present_labels_sends_no_update() {
+    async fn add_of_present_labels_reports_nothing_added() {
         let server = site(&["old"]).await;
         let added = add_issue_labels(&client(&server), "PROJ-1", &strings(&["old"]))
             .await
             .unwrap();
         assert!(added.added.is_empty());
-        assert!(updates(&server).await.is_empty());
+        assert_eq!(
+            updates(&server).await,
+            [serde_json::json!({"update": {"labels": [{"add": "old"}]}})]
+        );
     }
 
     #[tokio::test]
@@ -366,9 +400,10 @@ mod tests {
         assert_eq!(plan.not_present, strings(&["nope"]));
         assert!(updates(&server).await.is_empty());
         remove_planned_labels(&c, &plan).await.unwrap();
+        // Every requested label is named, in case one was added since.
         assert_eq!(
             updates(&server).await,
-            [serde_json::json!({"update": {"labels": [{"remove": "stale"}]}})]
+            [serde_json::json!({"update": {"labels": [{"remove": "stale"}, {"remove": "nope"}]}})]
         );
 
         let none = plan_label_removal(&c, "PROJ-1", &strings(&["nope"]))
