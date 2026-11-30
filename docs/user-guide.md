@@ -267,10 +267,11 @@ least one of the five is required. [`jira project statuses`](#projects) lists a
 project's status names. The table shows key, status, assignee and summary. When
 the limit cuts the results short, `total` in YAML or JSON output is Jira's
 approximate count of every match, and the table says how many it shows of how
-many; otherwise `total` is the number of issues returned. For `jira board list`,
-`jira board issues`, `jira sprint list`, `jira sprint issues` and
-`jira project list`, `total` is the count Jira reports (the number returned only
-if Jira reports none), whatever the limit.
+many; otherwise `total` is the number of issues returned. For
+`jira board issues` and `jira sprint issues`, `total` is the count Jira reports.
+For `jira board list`, `jira sprint list` and `jira project list` it is the
+count Jira reports when the limit cuts the list (the number returned if Jira
+reports none), and otherwise the number returned, which is then every match.
 
 `--fields` adds fields to every issue, without reading each one: the table gets
 a column per field, and YAML or JSON lists them under each issue's
