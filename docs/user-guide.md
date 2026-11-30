@@ -614,6 +614,14 @@ jiraiya jira worklog add PROJ-123 --time-spent "2h 30m" --comment "Investigated 
 jiraiya jira worklog add PROJ-123 --time-spent 1d --started "2027-01-04T09:00:00.000+0000"
 jiraiya jira worklog edit PROJ-123 10010 --time-spent 3h
 jiraiya jira worklog delete PROJ-123 10010
+
+# Remaining estimate, notification and visibility
+jiraiya jira worklog add PROJ-123 --time-spent 2h --adjust-estimate new --new-estimate 1d
+jiraiya jira worklog add PROJ-123 --time-spent 2h --adjust-estimate manual --reduce-by 1h
+jiraiya jira worklog add PROJ-123 --time-spent 30m --adjust-estimate leave --no-notify
+jiraiya jira worklog add PROJ-123 --time-spent 1h \
+  --visibility-type role --visibility-value Administrators
+jiraiya jira worklog delete PROJ-123 10010 --adjust-estimate manual --increase-by 2h
 ```
 
 For watchers, `--user` takes an account ID, not a name or email address:
@@ -626,6 +634,22 @@ Markdown, as `comment add` does, and `worklog list` shows each comment in the
 same form, so a listed comment can be passed back to `worklog edit --comment`
 unchanged. Escape a character you mean literally (`\*`). On `worklog edit`,
 `--comment ""` clears the comment.
+
+By default Jira adjusts the issue's remaining estimate itself: logging work
+reduces it by the time logged, editing a worklog by the change, and deleting
+one increases it by the time removed. `--adjust-estimate` changes that on
+`add`, `edit` and `delete`: `leave` keeps the estimate, `new` sets it to
+`--new-estimate`, and `manual` reduces it by `--reduce-by` (`add`) or increases
+it by `--increase-by` (`delete`); `edit` has no `manual`. A duration flag
+without its mode, or a mode without its duration, is refused before anything
+is sent. `--no-notify` keeps Jira from emailing the issue's watchers.
+
+`--visibility-type role|group` restricts a worklog on `add` and `edit`, with
+`--visibility-value NAME` for a role or group name, or `--visibility-id ID`
+for a group ID. A role is given by name only.
+`worklog list` adds a `VISIBLE TO` column when a listed worklog is restricted,
+and its JSON and YAML output carry Jira's `visibility` object. Jira refuses a
+group restriction when group-level visibility is turned off for the site.
 
 ### Attachments
 
