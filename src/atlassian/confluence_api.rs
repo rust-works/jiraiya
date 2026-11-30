@@ -135,6 +135,14 @@ fn confluence_write_error(status: u16, body: String, body_adf: &AdfDocument) -> 
     AtlassianError::ApiRequestFailed { status, body }.into()
 }
 
+/// Reads the new comment's ID from a successful create-comment response.
+async fn created_comment_id(response: reqwest::Response) -> Result<String> {
+    let created: ConfluenceCreatedComment =
+        AtlassianClient::parse_json(response, "Failed to parse the created Confluence comment")
+            .await?;
+    Ok(created.id)
+}
+
 /// Whether an update was rejected because its version number does not follow
 /// the page's current one.
 fn is_version_conflict(status: u16, body: &str) -> bool {
@@ -1570,12 +1578,12 @@ impl ConfluenceApi {
             .await
     }
 
-    /// Lists the replies (child comments) of a comment.
+    /// Lists the direct replies (child comments) of a comment.
     ///
     /// `kind` selects which Confluence v2 endpoint to hit: footer replies and
     /// inline replies live on separate URLs. The returned comments are stamped
     /// with the same `kind` as the parent — Confluence treats reply chains as
-    /// homogenous.
+    /// homogenous — and with `comment_id` as their parent.
     pub async fn get_comment_replies(
         &self,
         comment_id: &str,
@@ -1585,7 +1593,49 @@ impl ConfluenceApi {
             "{}/children?body-format=atlas_doc_format",
             self.comment_url(comment_id, kind)?
         );
-        self.fetch_comments_paginated(url, kind).await
+        let mut replies = self.fetch_comments_paginated(url, kind).await?;
+        for reply in &mut replies {
+            reply.parent_comment_id = Some(comment_id.to_string());
+        }
+        Ok(replies)
+    }
+
+    /// Lists the replies of a comment at every depth, up to `max_depth`
+    /// levels (0 for all of them).
+    ///
+    /// Confluence nests a footer reply to a reply under that reply, and the
+    /// `children` endpoint lists direct replies only, so a footer thread is
+    /// walked: each reply is followed by its own replies (depth-first, in
+    /// order), and carries the comment it answers as its parent. An inline
+    /// reply is always attached to the thread's first comment, so an inline
+    /// thread is one listing, with no request per reply.
+    pub async fn get_comment_reply_tree(
+        &self,
+        comment_id: &str,
+        kind: CommentKind,
+        max_depth: u32,
+    ) -> Result<Vec<ConfluenceComment>> {
+        let replies = self.get_comment_replies(comment_id, kind).await?;
+        if kind == CommentKind::Inline || max_depth == 1 {
+            return Ok(replies);
+        }
+        let mut visited = HashSet::from([comment_id.to_string()]);
+        // A stack of (reply, depth), popped in listing order.
+        let mut pending: Vec<(ConfluenceComment, u32)> =
+            replies.into_iter().rev().map(|reply| (reply, 1)).collect();
+        let mut all = Vec::new();
+        while let Some((reply, depth)) = pending.pop() {
+            // A malformed listing that repeats a comment must not loop.
+            if !visited.insert(reply.id.clone()) {
+                continue;
+            }
+            if max_depth == 0 || depth < max_depth {
+                let nested = self.get_comment_replies(&reply.id, kind).await?;
+                pending.extend(nested.into_iter().rev().map(|r| (r, depth + 1)));
+            }
+            all.push(reply);
+        }
+        Ok(all)
     }
 
     /// Shared paginated GET for the comments and replies endpoints.
@@ -1633,6 +1683,7 @@ impl ConfluenceApi {
                 resolution_status: c.resolution_status,
                 inline_marker_ref,
                 inline_original_selection,
+                parent_comment_id: None,
             });
         }
 
@@ -1658,12 +1709,13 @@ impl ConfluenceApi {
         .await
     }
 
-    /// Adds a footer comment to a Confluence page.
+    /// Adds a footer comment to a Confluence page and returns the new
+    /// comment's ID.
     pub async fn add_page_comment(
         &self,
         page_id: &str,
         body_adf: &ValidatedAdfDocument,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
@@ -1690,10 +1742,11 @@ impl ConfluenceApi {
             return Err(confluence_write_error(status, body, body_adf));
         }
 
-        Ok(())
+        created_comment_id(response).await
     }
 
-    /// Adds an inline comment anchored to a text selection on a Confluence page.
+    /// Adds an inline comment anchored to a text selection on a Confluence
+    /// page and returns the new comment's ID.
     ///
     /// `anchor` is typically produced by [`Self::resolve_anchor`], which counts
     /// occurrences on the live page and validates that a 1-based `match_index`
@@ -1703,7 +1756,7 @@ impl ConfluenceApi {
         page_id: &str,
         body_adf: &ValidatedAdfDocument,
         anchor: &InlineAnchor,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
@@ -1735,7 +1788,7 @@ impl ConfluenceApi {
             return Err(confluence_write_error(status, body, body_adf));
         }
 
-        Ok(())
+        created_comment_id(response).await
     }
 
     /// Replies to a footer or inline comment.
@@ -1775,14 +1828,28 @@ impl ConfluenceApi {
             })?;
         // Only the comment that starts an inline thread carries its
         // resolution status, and an inline reply to a reply joins that thread.
-        let thread = match (kind, &parent.parent_comment_id) {
-            (CommentKind::Inline, Some(root)) => self.get_comment_detail(root, kind).await?,
-            _ => None,
-        };
-        let thread_resolution_status = match thread {
-            Some(root) => root.resolution_status,
-            None => parent.resolution_status,
-        };
+        // A footer comment cannot be resolved, so any status it carries is
+        // not one `reopen` can act on. The status only adds a note to the
+        // output, so a failed read of the thread's first comment leaves it
+        // unknown rather than stopping the reply.
+        let (thread_resolution_status, thread_status_unknown) =
+            match (kind, &parent.parent_comment_id) {
+                (CommentKind::Footer, _) => (None, false),
+                (CommentKind::Inline, None) => (parent.resolution_status.clone(), false),
+                (CommentKind::Inline, Some(root)) => {
+                    match self.get_comment_detail(root, kind).await {
+                        Ok(Some(thread)) => (thread.resolution_status, false),
+                        Ok(None) => (None, true),
+                        Err(err) => {
+                            debug!(
+                                error = %err,
+                                "Could not read the first comment of an inline thread"
+                            );
+                            (None, true)
+                        }
+                    }
+                }
+            };
 
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
@@ -1809,20 +1876,19 @@ impl ConfluenceApi {
             debug!(status, body = %body, "Confluence add_comment_reply non-success");
             return Err(confluence_write_error(status, body, body_adf));
         }
-        let created: ConfluenceCreatedComment =
-            AtlassianClient::parse_json(response, "Failed to parse the created Confluence comment")
-                .await?;
+        let id = created_comment_id(response).await?;
 
         let attached_to = match kind {
             CommentKind::Footer => None,
             CommentKind::Inline => parent.parent_comment_id,
         };
         Ok(CommentReply {
-            id: created.id,
+            id,
             kind,
             requested_parent_id: parent_id.to_string(),
             parent_id: attached_to.unwrap_or_else(|| parent_id.to_string()),
             thread_resolution_status,
+            thread_status_unknown,
         })
     }
 
@@ -3464,7 +3530,10 @@ mod tests {
                     "textSelectionMatchIndex": 1
                 }
             })))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "ic1"})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -3662,9 +3731,11 @@ mod tests {
             match_index: 1,
             match_count: 2,
         };
-        api.add_inline_page_comment("12345", &adf, &anchor)
+        let id = api
+            .add_inline_page_comment("12345", &adf, &anchor)
             .await
             .unwrap();
+        assert_eq!(id, "ic1");
     }
 
     #[tokio::test]
@@ -3759,6 +3830,7 @@ mod tests {
                     requested_parent_id: "555".to_string(),
                     parent_id: "555".to_string(),
                     thread_resolution_status: None,
+                    thread_status_unknown: false,
                 }
             );
 
@@ -3895,6 +3967,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.thread_resolution_status.as_deref(), Some("resolved"));
+    }
+
+    #[tokio::test]
+    async fn add_comment_reply_ignores_a_status_on_a_footer_comment() {
+        // Footer comments cannot be resolved or reopened, so a status
+        // Confluence reports on one must not lead to a `reopen` note.
+        let server = wiremock::MockServer::start().await;
+        mount_reply_parent(
+            &server,
+            CommentKind::Footer,
+            "c1",
+            serde_json::json!({"id": "c1", "resolutionStatus": "resolved"}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "n1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let reply = mock_confluence_api(&server)
+            .add_comment_reply("c1", CommentKind::Footer, &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        assert_eq!(reply.thread_resolution_status, None);
+        assert!(!reply.thread_status_unknown);
+    }
+
+    /// Mounts an inline reply `r1` whose thread starts at `c1`, the read of
+    /// `c1` answering `root_status`, and the reply's POST.
+    async fn mount_inline_reply_to_reply(server: &wiremock::MockServer, root_status: u16) {
+        mount_reply_parent(
+            server,
+            CommentKind::Inline,
+            "r1",
+            serde_json::json!({"id": "r1", "parentCommentId": "c1", "resolutionStatus": "open"}),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/c1"))
+            .respond_with(wiremock::ResponseTemplate::new(root_status).set_body_string("no"))
+            .expect(1)
+            .mount(server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "n1"})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn add_comment_reply_posts_when_the_thread_cannot_be_read() {
+        // The thread's status only adds a note, so a failed read of its first
+        // comment leaves the status unknown instead of stopping the reply.
+        let server = wiremock::MockServer::start().await;
+        mount_inline_reply_to_reply(&server, 403).await;
+
+        let reply = mock_confluence_api(&server)
+            .add_comment_reply("r1", CommentKind::Inline, &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        assert_eq!(reply.id, "n1");
+        assert_eq!(reply.parent_id, "c1");
+        assert_eq!(reply.thread_resolution_status, None);
+        assert!(reply.thread_status_unknown);
+    }
+
+    #[tokio::test]
+    async fn add_comment_reply_does_not_take_a_missing_thread_for_an_open_one() {
+        // The reply's own status is not the thread's, so a first comment that
+        // cannot be found leaves the status unknown rather than `open`.
+        let server = wiremock::MockServer::start().await;
+        mount_inline_reply_to_reply(&server, 404).await;
+
+        let reply = mock_confluence_api(&server)
+            .add_comment_reply("r1", CommentKind::Inline, &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        assert_eq!(reply.thread_resolution_status, None);
+        assert!(reply.thread_status_unknown);
     }
 
     #[tokio::test]
@@ -4069,6 +4228,163 @@ mod tests {
             .unwrap();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].kind, CommentKind::Inline);
+        assert_eq!(replies[0].parent_comment_id.as_deref(), Some("abc"));
+    }
+
+    /// Mounts the `children` listing of each footer comment, each expected
+    /// `expect` times.
+    async fn mount_footer_children(
+        server: &wiremock::MockServer,
+        listings: &[(&str, serde_json::Value)],
+        expect: u64,
+    ) {
+        for (parent, children) in listings {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/footer-comments/{parent}/children"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": children})),
+                )
+                .expect(expect)
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// The `(id, parent)` of each comment, in order.
+    fn ids_and_parents(comments: &[ConfluenceComment]) -> Vec<(&str, &str)> {
+        comments
+            .iter()
+            .map(|c| (c.id.as_str(), c.parent_comment_id.as_deref().unwrap()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_lists_a_two_level_footer_thread_in_order() {
+        // c1 ── r1 ── r2
+        //    └─ r3
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(
+            &server,
+            &[
+                ("c1", serde_json::json!([{"id": "r1"}, {"id": "r3"}])),
+                ("r1", serde_json::json!([{"id": "r2"}])),
+                ("r2", serde_json::json!([])),
+                ("r3", serde_json::json!([])),
+            ],
+            1,
+        )
+        .await;
+
+        let replies = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_and_parents(&replies),
+            [("r1", "c1"), ("r2", "r1"), ("r3", "c1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_stops_at_max_depth() {
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(
+            &server,
+            &[
+                ("c1", serde_json::json!([{"id": "r1"}])),
+                ("r1", serde_json::json!([{"id": "r2"}])),
+            ],
+            1,
+        )
+        .await;
+        // r2 is at the last level asked for, so its replies are not read.
+        mount_footer_children(&server, &[("r2", serde_json::json!([]))], 0).await;
+
+        let api = mock_confluence_api(&server);
+        let replies = api
+            .get_comment_reply_tree("c1", CommentKind::Footer, 2)
+            .await
+            .unwrap();
+        assert_eq!(ids_and_parents(&replies), [("r1", "c1"), ("r2", "r1")]);
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_max_depth_one_lists_direct_replies_only() {
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
+        mount_footer_children(&server, &[("r1", serde_json::json!([]))], 0).await;
+
+        let replies = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 1)
+            .await
+            .unwrap();
+        assert_eq!(ids_and_parents(&replies), [("r1", "c1")]);
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_lists_an_inline_thread_without_walking_it() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/inline-comments/c1/children",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": [{"id": "r1"}, {"id": "r2"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let replies = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Inline, 0)
+            .await
+            .unwrap();
+        assert_eq!(ids_and_parents(&replies), [("r1", "c1"), ("r2", "c1")]);
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_lists_a_repeated_reply_once() {
+        // A malformed listing that names a comment's ancestor as its reply
+        // must not loop.
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(
+            &server,
+            &[
+                ("c1", serde_json::json!([{"id": "r1"}])),
+                ("r1", serde_json::json!([{"id": "c1"}, {"id": "r1"}])),
+            ],
+            1,
+        )
+        .await;
+
+        let replies = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 0)
+            .await
+            .unwrap();
+        assert_eq!(ids_and_parents(&replies), [("r1", "c1")]);
+    }
+
+    #[tokio::test]
+    async fn get_comment_reply_tree_propagates_a_failed_nested_listing() {
+        let server = wiremock::MockServer::start().await;
+        mount_footer_children(&server, &[("c1", serde_json::json!([{"id": "r1"}]))], 1).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/footer-comments/r1/children",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("upstream"))
+            .mount(&server)
+            .await;
+
+        let err = mock_confluence_api(&server)
+            .get_comment_reply_tree("c1", CommentKind::Footer, 0)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
     }
 
     #[test]
@@ -7260,8 +7576,29 @@ mod tests {
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let api = ConfluenceApi::new(client);
         let adf = ValidatedAdfDocument::empty();
-        let result = api.add_page_comment("12345", &adf).await;
-        assert!(result.is_ok());
+        let id = api.add_page_comment("12345", &adf).await.unwrap();
+        assert_eq!(id, "200");
+    }
+
+    #[tokio::test]
+    async fn add_page_comment_requires_the_new_id_in_the_response() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = mock_confluence_api(&server)
+            .add_page_comment("12345", &ValidatedAdfDocument::empty())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse the created Confluence comment"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

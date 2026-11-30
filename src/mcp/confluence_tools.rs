@@ -34,7 +34,9 @@ use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
 use crate::atlassian::document::{content_item_to_document, opens_frontmatter, strip_bom};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
-use crate::cli::atlassian::confluence::comment::{limit_comments, reply_notes};
+use crate::cli::atlassian::confluence::comment::{
+    describe_added_comment, describe_added_inline_comment, limit_comments, reply_notes,
+};
 use crate::cli::atlassian::confluence::download::{
     run_download, DownloadParams, ManifestEntry, OnConflict,
 };
@@ -490,6 +492,11 @@ pub struct ConfluenceCommentRepliesParams {
     /// `"footer"` or `"inline"` — Confluence stores reply chains on a
     /// kind-specific endpoint, so the caller must commit to one.
     pub kind: String,
+    /// Levels of footer replies to list (0 = every level, the default; 1 =
+    /// direct replies only). Each level below the first costs a request per
+    /// reply.
+    #[serde(default)]
+    pub max_depth: Option<u32>,
     /// Maximum number of replies to return (0 = unlimited).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -968,6 +975,20 @@ struct MutationResult<'a> {
     labels: &'a [String],
 }
 
+/// YAML response of the `confluence_comment_add` and
+/// `confluence_comment_add_inline` tools.
+#[derive(Debug, Serialize)]
+struct CommentAddResult<'a> {
+    ok: bool,
+    message: String,
+    /// Page ID the comment was added to.
+    id: &'a str,
+    /// The new comment's ID.
+    comment_id: &'a str,
+    /// `footer` or `inline`.
+    kind: CommentKind,
+}
+
 /// YAML response of the `confluence_comment_reply` tool.
 #[derive(Debug, Serialize)]
 struct CommentReplyResult<'a> {
@@ -1315,14 +1336,18 @@ fn limited_comments_yaml(mut comments: Vec<ConfluenceComment>, limit: usize) -> 
     })
 }
 
-/// Builds the YAML output for the `confluence_comment_replies` tool.
+/// Builds the YAML output for the `confluence_comment_replies` tool: the
+/// replies `max_depth` levels deep (0 for all), each naming its parent.
 pub async fn list_comment_replies_yaml(
     api: &ConfluenceApi,
     comment_id: &str,
     kind: CommentKind,
+    max_depth: u32,
     limit: usize,
 ) -> Result<String> {
-    let replies = api.get_comment_replies(comment_id, kind).await?;
+    let replies = api
+        .get_comment_reply_tree(comment_id, kind, max_depth)
+        .await?;
     limited_comments_yaml(replies, limit)
 }
 
@@ -1331,13 +1356,14 @@ pub async fn list_comment_replies_yaml(
 /// The markdown `content` is converted to ADF before posting.
 pub async fn add_comment_result(api: &ConfluenceApi, id: &str, content: &str) -> Result<String> {
     let adf = body_to_validated_adf(content)?;
-    api.add_page_comment(id, &adf).await?;
+    let comment_id = api.add_page_comment(id, &adf).await?;
 
-    let result = MutationResult {
+    let result = CommentAddResult {
         ok: true,
-        message: format!("Comment added to page {id}."),
+        message: describe_added_comment(&comment_id, id),
         id,
-        labels: &[],
+        comment_id: &comment_id,
+        kind: CommentKind::Footer,
     };
     to_yaml(&result)
 }
@@ -1357,18 +1383,14 @@ pub async fn add_inline_comment_result(
     let anchor = api
         .resolve_anchor(id, anchor_text, match_index_1based)
         .await?;
-    api.add_inline_page_comment(id, &adf, &anchor).await?;
+    let comment_id = api.add_inline_page_comment(id, &adf, &anchor).await?;
 
-    let result = MutationResult {
+    let result = CommentAddResult {
         ok: true,
-        message: format!(
-            "Inline comment added to page {id} anchored to {:?} (occurrence {} of {}).",
-            anchor.text,
-            anchor.match_index + 1,
-            anchor.match_count
-        ),
+        message: describe_added_inline_comment(&comment_id, id, &anchor),
         id,
-        labels: &[],
+        comment_id: &comment_id,
+        kind: CommentKind::Inline,
     };
     to_yaml(&result)
 }
@@ -2385,7 +2407,8 @@ impl JiraiyaServer {
                        Supply the body as `content` (inline) OR `content_path` (a filesystem \
                        path the server reads) — not both. \
                        For inline (anchored) comments, use \
-                       `confluence_comment_add_inline`. Mirrors \
+                       `confluence_comment_add_inline`. Returns YAML with the page's `id` \
+                       and the new comment's `comment_id`. Mirrors \
                        `jiraiya confluence comment add`."
     )]
     pub async fn confluence_comment_add(
@@ -2416,7 +2439,8 @@ impl JiraiyaServer {
                        `anchor_text` must match the on-page text \
                        exactly; if it appears multiple times, pass `match_index` \
                        (1-based) to pick which occurrence. Errors if the anchor \
-                       does not match or `match_index` is out of range. Mirrors \
+                       does not match or `match_index` is out of range. Returns YAML with \
+                       the page's `id` and the new comment's `comment_id`. Mirrors \
                        `jiraiya confluence comment add-inline`."
     )]
     pub async fn confluence_comment_add_inline(
@@ -2572,8 +2596,12 @@ impl JiraiyaServer {
         description = "List the replies (child comments) of a Confluence comment. \
                        `kind` must be \"footer\" or \"inline\" — Confluence stores \
                        reply chains on kind-specific endpoints, so the caller must \
-                       commit to one. `limit` of 0 returns every reply. Mirrors \
-                       `jiraiya confluence comment replies`."
+                       commit to one. A footer reply to a reply nests under it, so footer \
+                       replies are listed at every depth, each followed by its own replies; \
+                       `max_depth` (0 = every level, the default; 1 = direct replies only) \
+                       limits the walk, which costs a request per reply. Each reply's \
+                       `parent_comment_id` names the comment it answers. `limit` of 0 \
+                       returns every reply. Mirrors `jiraiya confluence comment replies`."
     )]
     pub async fn confluence_comment_replies(
         &self,
@@ -2582,10 +2610,15 @@ impl JiraiyaServer {
         let (client, _url) = create_client().map_err(tool_error)?;
         let api = ConfluenceApi::new(client);
         let kind = parse_comment_kind(&params.kind).map_err(tool_error)?;
-        let yaml =
-            list_comment_replies_yaml(&api, &params.comment_id, kind, params.limit.unwrap_or(25))
-                .await
-                .map_err(tool_error)?;
+        let yaml = list_comment_replies_yaml(
+            &api,
+            &params.comment_id,
+            kind,
+            params.max_depth.unwrap_or(0),
+            params.limit.unwrap_or(25),
+        )
+        .await
+        .map_err(tool_error)?;
         Ok(build_truncated_result(yaml))
     }
 
@@ -6987,12 +7020,55 @@ mod tests {
             &phase2d_mock_api(&server),
             "parent1",
             CommentKind::Inline,
+            0,
             25,
         )
         .await
         .unwrap();
         assert!(yaml.contains("id: r1"));
         assert!(yaml.contains("kind: inline"));
+        assert!(yaml.contains("parent_comment_id: parent1"), "{yaml}");
+    }
+
+    #[tokio::test]
+    async fn list_comment_replies_yaml_lists_a_reply_to_a_footer_reply() {
+        let server = wiremock::MockServer::start().await;
+        for (parent, children) in [
+            ("c1", serde_json::json!([{"id": "r1"}, {"id": "r3"}])),
+            ("r1", serde_json::json!([{"id": "r2"}])),
+            ("r2", serde_json::json!([])),
+            ("r3", serde_json::json!([])),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/wiki/api/v2/footer-comments/{parent}/children"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"results": children})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let yaml =
+            list_comment_replies_yaml(&phase2d_mock_api(&server), "c1", CommentKind::Footer, 0, 0)
+                .await
+                .unwrap();
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        let listed: Vec<(&str, &str)> = parsed
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["id"].as_str().unwrap(),
+                    r["parent_comment_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(listed, [("r1", "c1"), ("r2", "r1"), ("r3", "c1")]);
     }
 
     #[test]
@@ -7009,6 +7085,7 @@ mod tests {
             resolution_status: Some("open".to_string()),
             inline_marker_ref: None,
             inline_original_selection: None,
+            parent_comment_id: None,
         };
         let all = limited_comments_yaml(vec![comment("1"), comment("2")], 0).unwrap();
         assert!(!all.contains('#'), "{all}");
@@ -7040,9 +7117,15 @@ mod tests {
         let yaml = add_comment_result(&phase2d_mock_api(&server), "12345", "Hello **world**")
             .await
             .unwrap();
-        assert!(yaml.contains("ok: true"));
-        assert!(yaml.contains("id: '12345'") || yaml.contains("id: \"12345\""));
-        assert!(yaml.contains("Comment added"));
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
+        assert_eq!(parsed["id"].as_str(), Some("12345"));
+        assert_eq!(parsed["comment_id"].as_str(), Some("c9"));
+        assert_eq!(parsed["kind"].as_str(), Some("footer"));
+        assert_eq!(
+            parsed["message"].as_str(),
+            Some("Added footer comment c9 to page 12345.")
+        );
     }
 
     #[tokio::test]
@@ -7086,6 +7169,14 @@ mod tests {
             .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/r1"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"id": "r1", "parentCommentId": "c1", "version": {"number": 1}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/inline-comments/c1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "c1", "resolutionStatus": "open", "version": {"number": 1}}),
             ))
             .expect(1)
             .mount(&server)
@@ -7366,9 +7457,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(yaml.contains("ok: true"));
-        assert!(yaml.contains("Inline comment added"));
-        assert!(yaml.contains("occurrence 1 of 1"));
+        let parsed: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+        assert_eq!(parsed["ok"], serde_norway::Value::Bool(true));
+        assert_eq!(parsed["id"].as_str(), Some("12345"));
+        assert_eq!(parsed["comment_id"].as_str(), Some("ic1"));
+        assert_eq!(parsed["kind"].as_str(), Some("inline"));
+        assert_eq!(
+            parsed["message"].as_str(),
+            Some(
+                "Added inline comment ic1 to page 12345, anchored to \"the anchored phrase\" \
+                 (occurrence 1 of 1)."
+            )
+        );
     }
 
     #[tokio::test]

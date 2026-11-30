@@ -1483,7 +1483,12 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         )
         .await?;
     assert!(!comment_add.is_error.unwrap_or(false));
-    assert!(confluence_tool_text(&comment_add).contains("Comment added"));
+    let add_text = confluence_tool_text(&comment_add);
+    assert!(
+        add_text.contains("Added footer comment c9 to page 12345."),
+        "{add_text}"
+    );
+    assert!(add_text.contains("comment_id: c9"), "{add_text}");
 
     // `kind: "footer"` exercises the non-default branch of
     // `CommentKindSelector::parse` through the tool handler.
@@ -1515,7 +1520,15 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         )
         .await?;
     assert!(!comment_add_inline.is_error.unwrap_or(false));
-    assert!(confluence_tool_text(&comment_add_inline).contains("Inline comment added"));
+    let add_inline_text = confluence_tool_text(&comment_add_inline);
+    assert!(
+        add_inline_text.contains("Added inline comment ic1 to page 12345"),
+        "{add_inline_text}"
+    );
+    assert!(
+        add_inline_text.contains("comment_id: ic1"),
+        "{add_inline_text}"
+    );
 
     let comment_reply = client
         .call_tool(
@@ -1546,7 +1559,12 @@ async fn confluence_tools_success_paths_via_wiremock() -> Result<()> {
         )
         .await?;
     assert!(!comment_replies.is_error.unwrap_or(false));
-    assert!(confluence_tool_text(&comment_replies).contains("id: r1"));
+    let replies_text = confluence_tool_text(&comment_replies);
+    assert!(replies_text.contains("id: r1"), "{replies_text}");
+    assert!(
+        replies_text.contains("parent_comment_id: parent1"),
+        "{replies_text}"
+    );
 
     let labels = client
         .call_tool(
