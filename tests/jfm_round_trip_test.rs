@@ -2482,3 +2482,87 @@ fn a_url_resembling_a_title_survives() {
         assert_eq!(round_trip_difference(&doc), None, "{text:?}");
     }
 }
+
+// ── Code blocks in nested lists ─────────────────────────────────────
+
+/// The document of issue #191: a panel holding a list whose first item opens
+/// a code block three list levels down, and whose second item ends with a code
+/// block holding `:::`.  That `:::` closed the panel.
+#[test]
+fn a_code_block_in_a_nested_list_keeps_its_container_open() {
+    let code = |text: &str| code_block(None, text);
+    let list = |items: Vec<Vec<AdfNode>>| {
+        AdfNode::bullet_list(items.into_iter().map(AdfNode::list_item).collect())
+    };
+    let inner = list(vec![
+        vec![list(vec![vec![code("x")]])],
+        vec![text_paragraph("b"), code(":::")],
+    ]);
+    let mut report = Report::default();
+    for (name, place) in block_contexts() {
+        report.check(name, &document(place(list(vec![vec![inner.clone()]]))));
+    }
+    report.assert_clean();
+}
+
+/// Lines of code that close, open or end something when they are read as
+/// anything but code.
+const NESTED_CODE_LINES: &[&str] = &[
+    "x",
+    ":::",
+    "::::",
+    ":::panel{type=info}",
+    "```",
+    "````",
+    "~~~",
+    "  ```",
+    "    ```",
+    "- bullet",
+    "1. ordered",
+    "",
+];
+
+/// A list of up to three items, each holding up to three blocks: paragraphs,
+/// code blocks, and lists down to `depth` more levels.
+fn random_list(rng: &mut Rng, depth: usize) -> AdfNode {
+    let items = (0..=rng.below(3))
+        .map(|_| {
+            let blocks = (0..=rng.below(3))
+                .map(|_| match rng.below(if depth > 0 { 4 } else { 2 }) {
+                    0 => text_paragraph("p"),
+                    1 => {
+                        let lines = (0..=rng.below(3))
+                            .map(|_| *rng.pick(NESTED_CODE_LINES))
+                            .collect::<Vec<_>>();
+                        code_block(None, &lines.join("\n"))
+                    }
+                    _ => random_list(rng, depth - 1),
+                })
+                .collect();
+            AdfNode::list_item(blocks)
+        })
+        .collect();
+    if rng.below(3) == 0 {
+        AdfNode::ordered_list(items, None)
+    } else {
+        AdfNode::bullet_list(items)
+    }
+}
+
+/// Code blocks at any depth of nested lists, in every container, keep their
+/// lines and leave the container open (issue #191).
+#[test]
+fn code_blocks_in_random_nested_lists_survive_everywhere() {
+    let mut report = Report::default();
+    let mut rng = Rng(0x0191_5eed_0191_5eed);
+    let contexts = block_contexts();
+    for _ in 0..5_000 {
+        let (name, place) = rng.pick(&contexts);
+        let list = random_list(&mut rng, 3);
+        let doc = document(place(list));
+        if validate_nesting(&doc) {
+            report.check(name, &doc);
+        }
+    }
+    report.assert_clean();
+}

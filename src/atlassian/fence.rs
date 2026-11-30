@@ -105,12 +105,16 @@ pub(crate) enum FenceLine {
 /// the blocks in between: what they are looking for does not count when it is a
 /// line of code.
 ///
-/// Fences opened inside list items, at any depth, are followed too.  A fence
-/// that is never closed is treated as plain text, so that a stray fence does
-/// not hide the closing line of the container around it.
+/// Fences opened inside list items, at any depth, are followed too, as the
+/// list parser reads them: each list level indents its items' lines two
+/// columns past its marker, whatever the marker's width, so a code block's
+/// lines belong to the innermost item whose column they reach.  A fence that is
+/// never closed is treated as plain text, so that a stray fence does not hide
+/// the closing line of the container around it.
 #[derive(Debug, Default)]
 pub(crate) struct FenceScanner {
-    in_list: bool,
+    /// The column each open list item's lines start at, innermost last.
+    items: Vec<usize>,
     after_hard_break: bool,
 }
 
@@ -139,25 +143,24 @@ impl FenceScanner {
         let continues_text = std::mem::take(&mut self.after_hard_break);
 
         let (marker_end, markers) = skip_list_markers(line);
-        if markers > 0 {
-            self.in_list = true;
-        } else if indent == 0 && !line.trim().is_empty() {
-            self.in_list = false;
+        if !line.trim().is_empty() {
+            // A line ends every item whose column it does not reach, and its
+            // markers open an item each, two columns apart.
+            while self.items.last().is_some_and(|&column| column > indent) {
+                self.items.pop();
+            }
+            self.items
+                .extend((1..=markers).map(|level| indent + 2 * level));
         }
-        let nested = markers > 0 || (self.in_list && indent >= 2);
+        // The indentation the code must keep for the list item holding the
+        // fence to continue.
+        let content_indent = self.items.last().copied();
+        let nested = markers > 0 || content_indent.is_some();
         // An indented line after a hard break is the rest of a paragraph.
-        let is_text_continuation = continues_text && !self.in_list && indent >= 2;
+        let is_text_continuation = continues_text && !nested && indent >= 2;
         if !is_text_continuation && (nested || indent <= MAX_FENCE_INDENT) {
             if let Some((fence, _)) = CodeFence::open_at(line, marker_end) {
-                // The indentation the code must keep for the list item holding
-                // the fence to continue.
-                let content_indent = if markers > 0 {
-                    indent + 2
-                } else if nested {
-                    2
-                } else {
-                    0
-                };
+                let content_indent = content_indent.unwrap_or(0);
                 if let Some(block) = fence.find_end(lines, idx + 1, content_indent) {
                     return Some(block);
                 }
@@ -341,6 +344,56 @@ mod tests {
         assert_eq!(
             classify_lines(&lines),
             [Open, Content, Close, Text, Open, Content, Close, Open, Content, Close]
+        );
+    }
+
+    /// Each marker indents the item's lines two more columns, so the code of a
+    /// fence on a three-level marker line is closed at column 6 (issue #191).
+    #[test]
+    fn classifies_a_fence_on_a_line_of_several_markers() {
+        let lines = [
+            "- - - ```",
+            "      x",
+            "      ```",
+            "  - b",
+            "    ```",
+            "    :::",
+            "    ```",
+            ":::",
+        ];
+        assert_eq!(
+            classify_lines(&lines),
+            [Open, Content, Close, Text, Open, Content, Close, Text]
+        );
+    }
+
+    /// A fence on a later line of an item belongs to the innermost item whose
+    /// column it reaches, and is closed relative to that column.
+    #[test]
+    fn classifies_fences_in_deeper_items_by_their_column() {
+        let lines = [
+            "- a",
+            "  - b",
+            "    - c",
+            "      ```",
+            "      ```x",
+            "         ```",
+            "  ```",
+            "  :::",
+            "  ```",
+        ];
+        assert_eq!(
+            classify_lines(&lines),
+            [Text, Text, Text, Open, Content, Close, Open, Content, Close]
+        );
+    }
+
+    #[test]
+    fn a_line_short_of_a_deep_items_column_ends_its_fence() {
+        let lines = ["- - - ```", "      x", "    :::", "```", "y", "```"];
+        assert_eq!(
+            classify_lines(&lines),
+            [Open, Content, Text, Open, Content, Close]
         );
     }
 
