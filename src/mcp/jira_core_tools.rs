@@ -7854,6 +7854,23 @@ mod tests {
             "{err}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A blank one checks no account, as before.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user/assignable/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        let blank = JiraUserAssignableParams {
+            account_id: Some(" ".to_string()),
+            ..params
+        };
+        run_jira_user_assignable(&client, &blank).await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        assert!(
+            !sent[0].url.query().unwrap_or("").contains("accountId"),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]
