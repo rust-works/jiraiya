@@ -1298,8 +1298,8 @@ mod tests {
         );
         assert!(
             err.contains(
-                "Jira added comment 10 to PROJ-1 restricted to role Developers, not to role \
-                 Administrators as asked"
+                "Jira added comment 10 to PROJ-1 but restricted it to role Developers, not role \
+                 Administrators, so people it was meant to be hidden from"
             ),
             "{err}"
         );

@@ -442,9 +442,10 @@ removes it, so everyone who can see the issue can read the comment, and an
 with `--visibility-value`, or give a group's ID with `--visibility-id`
 (Atlassian prefers IDs for groups, since a group can be renamed; a role is
 always given by name). `comment add` prints the new comment's ID and the
-restriction Jira applied, and fails if Jira did not apply the one asked for;
-`comment edit` likewise fails if Jira's answer does not show the restriction
-set or removed.
+restriction Jira applied, and fails if Jira did not apply the one asked for (no
+restriction, or a different group or role); `comment edit` likewise fails if
+Jira's answer does not show the restriction asked for (missing, or a different
+group or role) or still shows one asked to be removed.
 Jira refuses a role you do not hold, and a group restriction when the site has
 turned off group-level comment visibility.
 
@@ -845,8 +846,10 @@ other changes); an `edit` without either flag keeps the current one.
 `worklog add` prints the new worklog's ID and the restriction Jira applied,
 and fails if Jira did not apply the one asked for (no restriction, or a
 different group or role); `worklog edit` likewise fails if Jira's answer does
-not show the restriction set or removed. The MCP `jira_worklog_add` and
-`jira_worklog_update` tools check the same way.
+not show the restriction asked for or still shows one asked to be removed. The
+MCP `jira_worklog_add` and `jira_worklog_update` tools check the same way, and
+return the worklog as Jira returned it (`id`, `time_spent`, `visibility`, ...)
+next to `status: ok`.
 
 ### Attachments
 

@@ -14,7 +14,9 @@ use crate::atlassian::jira_types::{
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::OutputFormat;
 use crate::cli::atlassian::helpers::create_client;
-use crate::cli::atlassian::jira::visibility::{self, VisibilityArgs, VisibilityEditArgs};
+use crate::cli::atlassian::jira::visibility::{
+    self, check_visibility_applied, RestrictedItem, VisibilityArgs, VisibilityEditArgs,
+};
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 use crate::cli::format::write_output;
 
@@ -261,56 +263,39 @@ fn worklog_added_message(key: &str, time_spent: &str, created: &JiraWorklog) -> 
 
 /// Checks that a new worklog, as Jira returned it, has the restriction that
 /// was asked for: one asked for but missing from Jira's answer leaves the
-/// worklog visible to everyone who can see the issue.
+/// worklog visible to everyone who can see the issue, and one other than asked
+/// for may show it to the wrong people.
 pub(crate) fn check_worklog_added(
     key: &str,
     created: &JiraWorklog,
     requested: Option<&JiraVisibilityChange>,
 ) -> Result<()> {
     let id = &created.id;
-    check_worklog_visibility(&format!("added worklog {id} to {key}"), created, requested)
+    check_visibility_applied(
+        RestrictedItem::Worklog,
+        &format!("added worklog {id} to {key}"),
+        created.visibility.as_ref(),
+        requested,
+    )
 }
 
 /// Checks that an edited worklog, as Jira returned it, has the restriction
 /// change that was asked for: a restriction asked for but missing leaves the
-/// worklog visible to everyone who can see the issue, and one asked to be
-/// removed but still there leaves it hidden from them.
+/// worklog visible to everyone who can see the issue, one other than asked
+/// for may show it to the wrong people, and one asked to be removed but still
+/// there leaves it hidden from them.
 pub(crate) fn check_worklog_edited(
     key: &str,
     updated: &JiraWorklog,
     change: Option<&JiraVisibilityChange>,
 ) -> Result<()> {
     let id = &updated.id;
-    check_worklog_visibility(&format!("updated worklog {id} on {key}"), updated, change)
-}
-
-/// Compares the restriction Jira reports on `worklog` with `change`; `done`
-/// says what Jira did (`"added worklog 10010 to PROJ-123"`). No change asked
-/// for always passes.
-fn check_worklog_visibility(
-    done: &str,
-    worklog: &JiraWorklog,
-    change: Option<&JiraVisibilityChange>,
-) -> Result<()> {
-    match (change, &worklog.visibility) {
-        (Some(JiraVisibilityChange::Restrict(requested)), None) => anyhow::bail!(
-            "Jira {done} but did not restrict it to {requested}, so everyone who can see the \
-             issue can see it. Restrict it with `jira worklog edit` or remove it with \
-             `jira worklog delete`"
-        ),
-        (Some(JiraVisibilityChange::Restrict(requested)), Some(applied))
-            if !applied.may_be(requested) =>
-        {
-            anyhow::bail!(
-                "Jira {done} but restricted it to {applied}, not {requested}. Restrict it with \
-                 `jira worklog edit` or remove it with `jira worklog delete`"
-            )
-        }
-        (Some(JiraVisibilityChange::Remove), Some(kept)) => {
-            anyhow::bail!("Jira {done} but kept its restriction to {kept}, so only they can see it")
-        }
-        _ => Ok(()),
-    }
+    check_visibility_applied(
+        RestrictedItem::Worklog,
+        &format!("updated worklog {id} on {key}"),
+        updated.visibility.as_ref(),
+        change,
+    )
 }
 
 /// Edits an existing worklog entry on a JIRA issue.
@@ -2194,8 +2179,8 @@ mod tests {
         assert_eq!(
             err,
             "Jira updated worklog 10010 on PROJ-1 but restricted it to role Administrators, not \
-             role Developers. Restrict it with `jira worklog edit` or remove it with \
-             `jira worklog delete`"
+             role Developers, so people it was meant to be hidden from may see it. Restrict it \
+             with `jira worklog edit` or remove it with `jira worklog delete`"
         );
         // The change ignored.
         let err = check_worklog_edited("PROJ-1", &returned_worklog(false), Some(&restrict))
