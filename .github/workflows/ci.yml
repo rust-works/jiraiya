@@ -145,6 +145,12 @@ jobs:
     - uses: Swatinem/rust-cache@v2
     - name: Build binaries (release, mcp)
       run: cargo build --release --features mcp --bin jiraiya --bin jiraiya-mcp
+    # The secret prompt's echo guard has Windows-only code (the console mode,
+    # rust-works/jiraiya#240) that the Linux test and coverage jobs never
+    # compile. Run its unit tests here. `--show-output` prints whether the
+    # runner gave the tests a real console to check against.
+    - name: Test the secret prompt's console guard
+      run: cargo test --lib --features mcp cli::atlassian::auth::hidden_input -- --show-output
 
   fmt:
     name: Rustfmt
