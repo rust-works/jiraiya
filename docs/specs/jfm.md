@@ -615,8 +615,8 @@ when an `href` is one Confluence replaces with `#`, and still send it as
 written, so a page as Confluence stored it writes back. These are, as observed
 on Confluence Cloud:
 
-- an empty `href`, or one holding a line break, a tab or another control
-  character, or `<`, `>`, `|` or a backtick;
+- an empty `href`, or one holding a line break, a tab, U+007F, a C1 control
+  character such as U+0085, U+2028 or U+2029, or `<`, `>`, `|` or a backtick;
 - a scheme other than `http`, `https`, `mailto`, `ftp`, `ftps`, `file`, `news`,
   `nntp`, `irc`, `smb`, `ssh`, `git`, `svn`, `feed`, `itms`, `skype`, `notes`,
   `facetime`, `urn` and `mvn` (so `tel:`, `javascript:`, `data:`, `sftp:` and
@@ -629,9 +629,14 @@ on Confluence Cloud:
   parenthesis (`a(b)`). An absolute URL may hold either, and a relative one
   `%20`, `%28` and `%29`.
 
-A bare `#` becomes the page's own address, and is not reported. An `href` with
-a control character other than a line break or a tab makes Confluence refuse
-the whole page.
+A bare `#` becomes the page's own address, and is not reported.
+
+An `href` holding any other control character, one of U+0000 to U+001F except a
+tab, a line feed and a carriage return, makes Confluence refuse the whole page
+or comment with an HTTP 400 that names nothing, so jiraiya refuses it before
+any request, naming the link's text and the character. Percent-encode it
+(`%01` for U+0001) or remove it. See
+[Control characters on Confluence](#control-characters-on-confluence).
 
 A link cannot hold another link. As in CommonMark, the inner one is the link and
 the outer brackets and destination are text: `[a [b](https://example.com/in) c](https://example.com/out)`
@@ -865,6 +870,28 @@ As of `SCHEMA_VERSION 57.6.19-2026-10-01`, the validator covers:
 
 Status badge `color` accepts `neutral`, `purple`, `blue`, `red`, `yellow`,
 `green`, or a six-digit hex color such as `#aB12Cd`.
+
+### Control characters on Confluence
+
+Confluence converts a body to its XML storage format, and XML 1.0 has no place
+for the control characters U+0000 to U+0008, U+000B, U+000C and U+000E to
+U+001F. Observed on Confluence Cloud:
+
+- **In an attribute**, such as a link's `href` or `title`, an `inlineCard` or
+  `blockCard` `url`, a `codeBlock` `language` or an `emoji` `shortName`, one of
+  them makes Confluence refuse the whole page or comment with an HTTP 400
+  (`Error converting ADF to storage format`, or `Could not create content with
+  type comment`). A few attributes, such as a `status` `text` or an `expand`
+  `title`, are stored without the character instead.
+- **In text**, Confluence drops them, keeping tabs and line feeds and turning a
+  carriage return into a line feed. A page read back from Confluence never
+  holds one.
+
+So a Confluence page write, create or comment (CLI and MCP) refuses a body
+that holds one of them in any attribute of a node or mark, at any depth, before
+any request. The message names each attribute: a link by its text, any other
+node or mark by its type. Text is not checked. Jira stores all of these as
+written, in text and in attributes, so a Jira write is not checked.
 
 ### Nesting depth limit
 
