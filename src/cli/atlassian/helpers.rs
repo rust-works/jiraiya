@@ -221,6 +221,18 @@ pub enum FieldPreview<'a> {
 }
 
 impl FieldPreview<'_> {
+    /// Whether the previewed fields set the issue description. A resolved
+    /// preview names it by field ID; an unchecked one can only be matched by
+    /// the plain name (or ID) `description`, ignoring case.
+    fn sets_description(&self) -> bool {
+        match self {
+            Self::Resolved(fields) => fields.contains_key("description"),
+            Self::Unchecked { scalars, .. } => scalars
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("description")),
+        }
+    }
+
     /// Renders the preview; empty when there are no fields.
     fn describe(&self) -> Result<String> {
         let mut out = String::new();
@@ -386,7 +398,31 @@ pub fn print_jira_fields_dry_run(
     reporter: Option<&str>,
     fields: FieldPreview<'_>,
 ) -> Result<()> {
-    println!("Dry run for {key}:");
+    print!(
+        "{}",
+        describe_jira_fields_dry_run(key, adf.is_some(), assignee, reporter, fields)?
+    );
+    match adf {
+        Some(adf) => print_adf_and_validation(adf, None),
+        None => Ok(()),
+    }
+}
+
+/// Renders the dry run of a JIRA write that carries no document, up to the
+/// description body: the user fields, what happens to the description, and
+/// the field preview.
+///
+/// A body (`has_body`) is shown in full after this text, so it gets no line
+/// here. Otherwise the description is overwritten when the fields set it
+/// (issue #201) and unchanged when they do not.
+fn describe_jira_fields_dry_run(
+    key: &str,
+    has_body: bool,
+    assignee: Option<&str>,
+    reporter: Option<&str>,
+    fields: FieldPreview<'_>,
+) -> Result<String> {
+    let mut out = format!("Dry run for {key}:\n");
     for (label, value) in [("Assignee", assignee), ("Reporter", reporter)] {
         if let Some(value) = value {
             let rendered = if value.is_empty() {
@@ -394,17 +430,22 @@ pub fn print_jira_fields_dry_run(
             } else {
                 value
             };
-            println!("  {label}: {rendered}");
+            out.push_str(&format!("  {label}: {rendered}\n"));
         }
     }
-    if adf.is_none() {
-        println!("  Description: (unchanged)");
+    if !has_body {
+        out.push_str(if fields.sets_description() {
+            "  Description: (will overwrite, from --set-field)\n"
+        } else {
+            "  Description: (unchanged)\n"
+        });
     }
-    fields.print()?;
-    match adf {
-        Some(adf) => print_adf_and_validation(adf, None),
-        None => Ok(()),
+    let preview = fields.describe()?;
+    if !preview.is_empty() {
+        out.push('\n');
+        out.push_str(&preview);
     }
+    Ok(out)
 }
 
 /// Renders the field changes and description effect of a JIRA document write.
@@ -1672,6 +1713,108 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("ADF validation failed"), "{err}");
+    }
+
+    #[test]
+    fn fields_dry_run_reports_a_set_field_description_as_overwritten() {
+        // Issue #201: the line said "(unchanged)" above the description it sent.
+        let fields = BTreeMap::from([(
+            "description".to_string(),
+            serde_json::json!({ "type": "doc", "version": 1, "content": [] }),
+        )]);
+        let text = describe_jira_fields_dry_run(
+            "ACME-1",
+            false,
+            None,
+            None,
+            FieldPreview::Resolved(&fields),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "Dry run for ACME-1:\n  Description: (will overwrite, from --set-field)\n\n\
+                 Fields to send:\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\"description\""), "{text}");
+        assert!(!text.contains("(unchanged)"), "{text}");
+    }
+
+    #[test]
+    fn fields_dry_run_keeps_the_description_when_other_fields_are_set() {
+        let fields = BTreeMap::from([(
+            "customfield_10001".to_string(),
+            serde_json::json!({ "value": "Unplanned" }),
+        )]);
+        let text = describe_jira_fields_dry_run(
+            "ACME-1",
+            false,
+            Some("abc123"),
+            Some(""),
+            FieldPreview::Resolved(&fields),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with(
+                "Dry run for ACME-1:\n  Assignee: abc123\n  Reporter: <unassign>\n  \
+                 Description: (unchanged)\n\nFields to send:\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn fields_dry_run_matches_an_unchecked_description_by_name() {
+        for name in ["Description", "description", "DESCRIPTION"] {
+            let scalars = BTreeMap::from([(
+                name.to_string(),
+                serde_norway::Value::String("new text".to_string()),
+            )]);
+            let text = describe_jira_fields_dry_run(
+                "ACME-1",
+                false,
+                None,
+                None,
+                FieldPreview::Unchecked {
+                    scalars: &scalars,
+                    sections: &[],
+                },
+            )
+            .unwrap();
+            assert!(
+                text.starts_with(
+                    "Dry run for ACME-1:\n  Description: (will overwrite, from --set-field)\n\n\
+                     Field values (not validated):\n"
+                ),
+                "{name}: {text}"
+            );
+        }
+        let text = describe_jira_fields_dry_run(
+            "ACME-1",
+            false,
+            None,
+            None,
+            FieldPreview::Unchecked {
+                scalars: &scalar_values(),
+                sections: &[],
+            },
+        )
+        .unwrap();
+        assert!(text.contains("  Description: (unchanged)\n"), "{text}");
+    }
+
+    #[test]
+    fn fields_dry_run_with_a_body_has_no_description_line() {
+        let text = describe_jira_fields_dry_run(
+            "ACME-1",
+            true,
+            None,
+            None,
+            FieldPreview::Resolved(&BTreeMap::new()),
+        )
+        .unwrap();
+        assert_eq!(text, "Dry run for ACME-1:\n");
     }
 
     #[tokio::test]
