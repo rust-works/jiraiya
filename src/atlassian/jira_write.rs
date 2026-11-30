@@ -593,14 +593,18 @@ pub(crate) fn site_spelling(requested: &str, names: &[String]) -> Option<String>
         .cloned()
 }
 
+/// The most users the site-wide lookup of an `assignee` reads: the thousand
+/// that the assignable search also looks at.
+const SITE_SEARCH_LIMIT: u32 = 1000;
+
 /// Finds the one active user a frontmatter `assignee` names among the users
 /// who can be assigned `scope`. `otherwise` tells the caller what to do when
 /// there is no such single user.
 ///
 /// Jira's assignable search never lists app accounts by name, though some can
 /// be assigned. So when it matches no one, the name is looked up site-wide,
-/// and a single match is used once Jira confirms, by its account ID, that it
-/// can be assigned `scope`.
+/// each match is checked by account ID, and the one Jira confirms can be
+/// assigned `scope` is used.
 pub(crate) async fn resolve_assignee(
     client: &AtlassianClient,
     assignee: &str,
@@ -613,21 +617,34 @@ pub(crate) async fn resolve_assignee(
         .await
         .with_context(lookup)?;
     let matches = exact_matches(&found.users, assignee);
-    if let [user] = matches.as_slice() {
-        return Ok(user.account_id.clone());
-    }
-    if matches.is_empty() {
-        if let Some(account_id) = assignable_site_match(client, assignee, scope)
-            .await
-            .with_context(lookup)?
-        {
-            return Ok(account_id);
+    let (assignable, refused) = match matches.as_slice() {
+        [user] => return Ok(user.account_id.clone()),
+        [] => {
+            let site = assignable_site_matches(client, assignee, scope)
+                .await
+                .with_context(lookup)?;
+            if let [account_id] = site.assignable.as_slice() {
+                return Ok(account_id.clone());
+            }
+            (site.assignable.len(), site.refused)
         }
-    }
+        several => (several.len(), 0),
+    };
+    let refused = match refused {
+        0 => String::new(),
+        1 => format!(
+            " 1 active account of that name on the site cannot be assigned {} either.",
+            scope.describe()
+        ),
+        n => format!(
+            " {n} active accounts of that name on the site cannot be assigned {} either.",
+            scope.describe()
+        ),
+    };
     bail!(
-        "assignee `{assignee}` matches {} active users who can be assigned {}, so it cannot be \
-         applied; `jira user assignable {}` (`jira_user_assignable`) lists them. {otherwise}",
-        matches.len(),
+        "assignee `{assignee}` matches {assignable} active users who can be assigned {}, so it \
+         cannot be applied; `jira user assignable {}` (`jira_user_assignable`) lists \
+         them.{refused} {otherwise}",
         scope.describe(),
         scope.cli_flag(),
     )
@@ -652,26 +669,45 @@ fn exact_matches<'a>(
         .collect()
 }
 
-/// The account ID of the one active user on the site that `assignee` names,
-/// if Jira confirms it can be assigned `scope`. This finds an app account,
-/// which the assignable search leaves out unless asked by account ID.
-async fn assignable_site_match(
+/// What the site-wide lookup of an `assignee` found among its exact matches.
+struct SiteMatches {
+    /// The account IDs Jira confirms can be assigned the scope.
+    assignable: Vec<String>,
+    /// How many it refused.
+    refused: usize,
+}
+
+/// Looks `assignee` up among the site's active users and checks each exact
+/// match by account ID against `scope`. This finds an app account, which the
+/// assignable search leaves out unless asked by account ID.
+async fn assignable_site_matches(
     client: &AtlassianClient,
     assignee: &str,
     scope: &AssignableScope,
-) -> Result<Option<String>> {
-    let found = client.search_jira_users(assignee, 0).await?;
-    let [user] = exact_matches(&found.users, assignee)[..] else {
-        return Ok(None);
-    };
-    let checked = client
-        .search_assignable_jira_users(scope, None, Some(&user.account_id), 0)
+) -> Result<SiteMatches> {
+    let found = client
+        .search_jira_users(assignee, SITE_SEARCH_LIMIT)
         .await?;
-    let assignable = checked
-        .users
-        .iter()
-        .any(|u| u.active && u.account_id == user.account_id);
-    Ok(assignable.then(|| user.account_id.clone()))
+    let candidates = exact_matches(&found.users, assignee);
+    let checks = candidates.iter().map(|user| async move {
+        let checked = client
+            .search_assignable_jira_users(scope, None, Some(&user.account_id), 0)
+            .await?;
+        let assignable = checked
+            .users
+            .iter()
+            .any(|u| u.active && u.account_id == user.account_id);
+        Ok::<_, anyhow::Error>(assignable.then(|| user.account_id.clone()))
+    });
+    let assignable: Vec<String> = futures::future::try_join_all(checks)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok(SiteMatches {
+        refused: candidates.len() - assignable.len(),
+        assignable,
+    })
 }
 
 /// Plans the `custom_fields:` map and the rich-text body sections.
@@ -1444,6 +1480,7 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("`jira_user_assignable`"), "{err}");
+        assert!(err.contains("lists them. Give"), "{err}");
     }
 
     /// Mounts the site-wide user search for `query`, expected once.
@@ -1543,6 +1580,10 @@ mod tests {
             err.contains("matches 0 active users who can be assigned PROJ-1"),
             "{err}"
         );
+        assert!(
+            err.contains("1 active account of that name on the site cannot be assigned PROJ-1"),
+            "{err}"
+        );
         assert!(err.contains("`jira write --assignee`"), "{err}");
     }
 
@@ -1563,24 +1604,74 @@ mod tests {
         assert!(err.contains("matches 0 active users"), "{err}");
     }
 
+    /// The site's two active accounts named `Deploy Bot`.
+    fn two_deploy_bots() -> serde_json::Value {
+        serde_json::json!([
+            {"accountId": "app-1", "displayName": "Deploy Bot", "active": true},
+            {"accountId": "human-1", "displayName": "deploy bot", "active": true}
+        ])
+    }
+
     #[tokio::test]
-    async fn a_name_shared_on_the_site_is_not_checked() {
+    async fn a_name_shared_on_the_site_resolves_to_the_one_that_can_be_assigned() {
         let server = MockServer::start().await;
         mount_no_assignable_match(&server, "Deploy Bot").await;
-        mount_site_users(
+        mount_site_users(&server, "Deploy Bot", two_deploy_bots()).await;
+        mount_account_check(
             &server,
-            "Deploy Bot",
-            serde_json::json!([
-                {"accountId": "app-1", "displayName": "Deploy Bot", "active": true},
-                {"accountId": "app-2", "displayName": "deploy bot", "active": true}
-            ]),
+            "app-1",
+            serde_json::json!([{"accountId": "app-1", "displayName": "Deploy Bot", "active": true}]),
+            1,
         )
         .await;
-        mount_account_check(&server, "app-1", serde_json::json!([]), 0).await;
-        mount_account_check(&server, "app-2", serde_json::json!([]), 0).await;
+        mount_account_check(&server, "human-1", serde_json::json!([]), 1).await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"assignee": {"accountId": "app-1"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_two_site_accounts_can_be_assigned_by_is_ambiguous() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        mount_site_users(&server, "Deploy Bot", two_deploy_bots()).await;
+        for id in ["app-1", "human-1"] {
+            mount_account_check(
+                &server,
+                id,
+                serde_json::json!([{"accountId": id, "displayName": "Deploy Bot", "active": true}]),
+                1,
+            )
+            .await;
+        }
         let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
         let err = plan(&server, &doc).await.unwrap_err().to_string();
-        assert!(err.contains("matches 0 active users"), "{err}");
+        assert!(
+            err.contains("matches 2 active users who can be assigned PROJ-1"),
+            "{err}"
+        );
+        assert!(!err.contains("either"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn site_accounts_that_cannot_be_assigned_are_counted() {
+        let server = MockServer::start().await;
+        mount_no_assignable_match(&server, "Deploy Bot").await;
+        mount_site_users(&server, "Deploy Bot", two_deploy_bots()).await;
+        mount_account_check(&server, "app-1", serde_json::json!([]), 1).await;
+        mount_account_check(&server, "human-1", serde_json::json!([]), 1).await;
+        let doc = document("summary: Old summary\nassignee: Deploy Bot\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "lists them. 2 active accounts of that name on the site cannot be assigned \
+                 PROJ-1 either. Give"
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]
