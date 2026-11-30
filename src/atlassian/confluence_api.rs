@@ -1246,10 +1246,7 @@ impl ConfluenceApi {
             }
             ConfluenceContentType::BlogPost => {
                 let Some(date) = self.blog_post_date(page_id).await? else {
-                    debug!(
-                        page_id,
-                        "The blog post's link carries no date; title not checked"
-                    );
+                    debug!(page_id, "No date in the blog post's link: title unchecked");
                     return Ok(());
                 };
                 match self
