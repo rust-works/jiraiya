@@ -138,15 +138,17 @@ pub fn load_credentials_with_instance(
     // The CLI refuses an unknown profile before any command runs, but the MCP
     // server does not: rather than suggest a login that would create a
     // misspelt profile, say that it does not exist.
-    if let (Err(e), Some(profile)) = (&loaded, env.active_profile()) {
-        if matches!(
-            e.downcast_ref(),
-            Some(AtlassianError::CredentialsNotFound { .. })
-        ) {
-            settings.validate_profile(profile)?;
+    match (&loaded, env.active_profile()) {
+        (Err(e), Some(profile))
+            if matches!(
+                e.downcast_ref(),
+                Some(AtlassianError::CredentialsNotFound { .. })
+            ) =>
+        {
+            settings.validate_profile(profile).and(loaded)
         }
+        _ => loaded,
     }
-    loaded
 }
 
 /// Resolves credentials through an injected layered environment source.
@@ -173,27 +175,26 @@ pub(crate) fn load_credentials_from(
         .map(|url| validate_instance_url(&url, allow_insecure_http))
         .transpose()?;
     let missing = missing_credentials(&scope, instance_url.is_some());
-    let not_found = |missing: Vec<String>| AtlassianError::CredentialsNotFound {
-        nothing_set: scope.configuration_state == ConfigurationState::Missing
-            && instance_override.is_none(),
-        missing,
-        profile: profile.map(str::to_owned),
-    };
     let Some(instance_url) = instance_url.filter(|_| missing.is_empty()) else {
-        return Err(not_found(missing).into());
+        return Err(AtlassianError::CredentialsNotFound {
+            nothing_set: scope.configuration_state == ConfigurationState::Missing
+                && instance_override.is_none(),
+            missing,
+            profile: profile.map(str::to_owned),
+        }
+        .into());
     };
-    // A source that is set always resolves to a value or an error, so the
-    // `None` arms below are only a guard.
+    // Every value checked above is set, and a set secret source resolves to
+    // a value or an error; the blank fallbacks are only a guard, which
+    // `validate` refuses.
     let auth = if scope.has_pat {
         AtlassianAuth::Bearer {
-            token: secret_var(env, ATLASSIAN_PAT)?
-                .ok_or_else(|| not_found(vec![ATLASSIAN_PAT.to_string()]))?,
+            token: secret_var(env, ATLASSIAN_PAT)?.unwrap_or(Secret::from("")),
         }
     } else {
         AtlassianAuth::Basic {
             email: env.var(ATLASSIAN_EMAIL).unwrap_or_default(),
-            api_token: secret_var(env, ATLASSIAN_API_TOKEN)?
-                .ok_or_else(|| not_found(vec![ATLASSIAN_API_TOKEN.to_string()]))?,
+            api_token: secret_var(env, ATLASSIAN_API_TOKEN)?.unwrap_or(Secret::from("")),
         }
     };
     auth.validate()?;
