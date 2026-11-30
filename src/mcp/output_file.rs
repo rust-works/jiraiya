@@ -1,10 +1,12 @@
-//! Shared helper for MCP read-style tools that optionally write to disk.
+//! Shared helper for the MCP `*_to_file` tools, which write a read to disk.
 //!
 //! Large pages returned inline by MCP tools can blow past the assistant's
-//! context window. When a caller supplies an `output_file`, the rendered
-//! content is written to disk and the tool returns a short YAML summary
-//! pointing at the file so the assistant can page through it via its
-//! filesystem read tool. See issue #631 for the motivating use case.
+//! context window. The `*_to_file` sibling of a read tool takes an
+//! `output_file`: the rendered content is written to disk and the tool
+//! returns a short YAML summary pointing at the file, so the assistant can
+//! page through it via its filesystem read tool. See issue #631 for the
+//! motivating use case. The read tools themselves write nothing, so they can
+//! be advertised as read-only (#177).
 //!
 //! The destination is resolved and checked by [`OutputFile::prepare`] before
 //! anything is fetched:
@@ -80,15 +82,10 @@ impl OutputFile {
     }
 }
 
-/// Resolves a read tool's optional `output_file` parameter with
+/// Resolves a `*_to_file` tool's `output_file` parameter with
 /// [`OutputFile::prepare`]; `overwrite` defaults to false.
-pub fn prepare_output_file(
-    output_file: Option<&str>,
-    overwrite: Option<bool>,
-) -> Result<Option<OutputFile>> {
-    output_file
-        .map(|path| OutputFile::prepare(path, overwrite.unwrap_or(false)))
-        .transpose()
+pub fn prepare_output_file(output_file: &str, overwrite: Option<bool>) -> Result<OutputFile> {
+    OutputFile::prepare(output_file, overwrite.unwrap_or(false))
 }
 
 #[cfg(test)]

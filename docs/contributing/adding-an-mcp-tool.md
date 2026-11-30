@@ -128,8 +128,10 @@ In the CLI command's doc comment, add the reverse reference,
 
 - A text body parameter gets a `_path` sibling, resolved with
   [`content_input`](../../src/mcp/content_input.rs).
-- A tool that returns a document can take `output_file`
-  ([`output_file`](../../src/mcp/output_file.rs)).
+- A tool that returns a document gets a `*_to_file` sibling that takes
+  `output_file` ([`output_file`](../../src/mcp/output_file.rs)), as
+  `jira_read_to_file` does for `jira_read`. The read tool itself writes
+  nothing, so it stays read-only.
 - [`build_truncated_result`](../../src/mcp/truncate.rs) caps a result at
   `mcp.max_response_bytes` and says that it did. Use it for output that can be
   large; at present only `log_search` does.

@@ -626,6 +626,33 @@ mod tests {
         assert!(destructive >= 30, "{destructive} destructive tools");
     }
 
+    /// Each document read stays read-only, and its `*_to_file` sibling,
+    /// which writes the document to a local file, is named in its
+    /// description (#177).
+    #[test]
+    fn each_read_tool_names_its_to_file_sibling() {
+        let server = JiraiyaServer::new();
+        for read in ["jira_read", "confluence_read", "confluence_blog_read"] {
+            let sibling = format!("{read}_to_file");
+            let tool = server.tool_router.get(read).unwrap();
+            let to_file = server.tool_router.get(&sibling).unwrap();
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(true),
+                "{read}"
+            );
+            assert_eq!(
+                to_file.annotations.as_ref().unwrap().read_only_hint,
+                Some(false),
+                "{sibling}"
+            );
+            assert!(
+                tool.description.as_deref().unwrap().contains(&sibling),
+                "{read} does not name {sibling}"
+            );
+        }
+    }
+
     /// The annotations reach `tools/list` under the protocol's camelCase
     /// names.
     #[test]
@@ -796,6 +823,7 @@ mod tests {
         let server = JiraiyaServer::new();
         for name in [
             "confluence_read",
+            "confluence_read_to_file",
             "confluence_search",
             "confluence_create",
             "confluence_write",
@@ -806,6 +834,7 @@ mod tests {
             "confluence_download",
             "confluence_blog_list",
             "confluence_blog_read",
+            "confluence_blog_read_to_file",
             "confluence_blog_create",
             "confluence_blog_write",
             "confluence_blog_delete",
@@ -859,6 +888,7 @@ mod tests {
         let server = JiraiyaServer::new();
         for name in [
             "jira_read",
+            "jira_read_to_file",
             "jira_search",
             "jira_create",
             "jira_write",

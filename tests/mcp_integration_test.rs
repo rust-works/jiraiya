@@ -109,6 +109,7 @@ async fn list_tools_includes_all_jira_tools() -> Result<()> {
     let names: Vec<_> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
     for expected in [
         "jira_read",
+        "jira_read_to_file",
         "jira_search",
         "jira_create",
         "jira_bulk_create",
@@ -250,6 +251,7 @@ async fn list_tools_includes_confluence_and_atlassian_tools() -> Result<()> {
     let names: Vec<_> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
     for expected in [
         "confluence_read",
+        "confluence_read_to_file",
         "confluence_search",
         "confluence_create",
         "confluence_write",

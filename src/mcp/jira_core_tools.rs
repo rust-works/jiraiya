@@ -56,16 +56,6 @@ pub struct JiraReadParams {
     /// frontmatter; `adf` returns the raw ADF description payload as JSON.
     #[serde(default)]
     pub format: Option<String>,
-    /// When set, writes the rendered content to this path and returns a
-    /// short YAML summary (path/bytes/format) instead of the inline body.
-    /// Useful for large issues that would otherwise blow past the context
-    /// window — the assistant can then read the file with offset/limit. A
-    /// relative path resolves against the MCP server's working directory and
-    /// a leading `~` against the home directory; the summary's `path` is the
-    /// absolute path written. Fails, before fetching, if a file is already
-    /// there, unless `overwrite` is true.
-    #[serde(default)]
-    pub output_file: Option<String>,
     /// Fields to include beyond the standard ones, each a field ID (e.g.
     /// `customfield_10088`, `duedate`) or name (e.g. `Acceptance Criteria`).
     /// They appear under `custom_fields:` in the frontmatter (rich-text ones
@@ -78,8 +68,22 @@ pub struct JiraReadParams {
     /// with `fields`. Mirrors `jiraiya jira read --all-fields`.
     #[serde(default)]
     pub all_fields: Option<bool>,
-    /// Replaces a file already at `output_file`; ignored without it.
-    /// Defaults to false.
+}
+
+/// Parameters for the `jira_read_to_file` tool: those of `jira_read`, plus
+/// where to write the result.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JiraReadToFileParams {
+    /// The issue to read and how, as for `jira_read`.
+    #[serde(flatten)]
+    pub read: JiraReadParams,
+    /// The file to write the rendered content to (e.g. `~/PROJ-123.md`). A
+    /// relative path resolves against the MCP server's working directory and
+    /// a leading `~` against the home directory; the summary's `path` is the
+    /// absolute path written. Fails, before fetching, if a file is already
+    /// there, unless `overwrite` is true.
+    pub output_file: String,
+    /// Replaces a file already at `output_file`. Defaults to false.
     #[serde(default)]
     pub overwrite: Option<bool>,
 }
@@ -1333,6 +1337,23 @@ async fn run_jira_user_get(client: &AtlassianClient, account_ids: &[String]) -> 
     yaml_result(&result)
 }
 
+/// The body of `jira_read` and `jira_read_to_file`: checks the arguments,
+/// then fetches the issue, writing it to `output_file` when one is given.
+async fn read_issue(params: &JiraReadParams, output_file: Option<&OutputFile>) -> Result<String> {
+    let format = ReadFormat::parse(params.format.as_deref())?;
+    let selection = read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))?;
+    let (client, instance_url) = create_client()?;
+    run_jira_read(
+        &client,
+        &instance_url,
+        &params.key,
+        format,
+        output_file,
+        selection,
+    )
+    .await
+}
+
 // ── tool router ────────────────────────────────────────────────────────────
 
 #[allow(missing_docs)] // #[tool_router] generates a pub `jira_core_tool_router` fn.
@@ -1343,11 +1364,9 @@ impl JiraiyaServer {
         description = "Fetch a JIRA issue by key (e.g. `PROJ-123`). Returns JFM markdown \
                        (default, AI-friendly GitHub-style markdown — see resource \
                        `jiraiya://specs/jfm`) or the raw ADF description JSON when \
-                       `format = \"adf\"`. When `output_file` is set, the content is written \
-                       to that path and the tool returns a short YAML summary \
-                       (path/bytes/format, with the absolute path written) — useful for large \
-                       issues. A relative `output_file` resolves against the server's working \
-                       directory. An existing file is refused unless `overwrite` is true. Assignee/reporter and \
+                       `format = \"adf\"`. The whole document is returned inline; for an issue \
+                       too large for that, `jira_read_to_file` writes it to a file instead. \
+                       Assignee/reporter and \
                        other people fields are Atlassian account IDs — resolve them to \
                        display names with `jira_user_get`. `fields` adds fields by ID or name \
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
@@ -1356,8 +1375,8 @@ impl JiraiyaServer {
                        Mirrors `jiraiya jira read`.",
         annotations(
             title = "Read Jira issue",
-            read_only_hint = false,
-            destructive_hint = true,
+            read_only_hint = true,
+            destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -1366,24 +1385,39 @@ impl JiraiyaServer {
         &self,
         Parameters(params): Parameters<JiraReadParams>,
     ) -> Result<CallToolResult, McpError> {
-        let format = ReadFormat::parse(params.format.as_deref()).map_err(tool_error)?;
-        let selection =
-            read_selection(params.fields.as_deref(), params.all_fields.unwrap_or(false))
-                .map_err(tool_error)?;
-        let output_file = prepare_output_file(params.output_file.as_deref(), params.overwrite)
-            .map_err(tool_error)?;
-        let (client, instance_url) = create_client().map_err(tool_error)?;
-        let text = run_jira_read(
-            &client,
-            &instance_url,
-            &params.key,
-            format,
-            output_file.as_ref(),
-            selection,
-        )
-        .await
-        .map_err(tool_error)?;
+        let text = read_issue(&params, None).await.map_err(tool_error)?;
         Ok(whole_document_result(text))
+    }
+
+    /// Tool: fetch a JIRA issue into a local file.
+    #[tool(
+        description = "Fetch a JIRA issue as `jira_read` does (same `key`, `format`, `fields` \
+                       and `all_fields`) and write it to the local file `output_file` instead \
+                       of returning it, for an issue too large to return inline. Returns a \
+                       short YAML summary (path/bytes/format, with the absolute path written); \
+                       the assistant can then read the file with offset/limit. A leading `~` \
+                       in `output_file` names the home directory and a relative path resolves \
+                       against the server's working directory. An existing file is refused, \
+                       before fetching, unless `overwrite` is true. Mirrors `jiraiya jira \
+                       read` with its output redirected to a file.",
+        annotations(
+            title = "Read Jira issue to a file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn jira_read_to_file(
+        &self,
+        Parameters(params): Parameters<JiraReadToFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let output_file =
+            prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
+        let summary = read_issue(&params.read, Some(&output_file))
+            .await
+            .map_err(tool_error)?;
+        Ok(build_truncated_result(summary))
     }
 
     /// Tool: search JIRA issues by JQL.
@@ -2218,17 +2252,17 @@ mod tests {
         std::fs::write(&out_path, "keep me").unwrap();
         let path_str = out_path.to_str().unwrap();
 
-        let error = prepare_output_file(Some(path_str), None).unwrap_err();
+        let error = prepare_output_file(path_str, None).unwrap_err();
         assert!(error.to_string().contains("overwrite: true"), "{error}");
         assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
 
-        let output = prepare_output_file(Some(path_str), Some(true)).unwrap();
+        let output = prepare_output_file(path_str, Some(true)).unwrap();
         run_jira_read(
             &client,
             &server.uri(),
             "PROJ-1",
             ReadFormat::Jfm,
-            output.as_ref(),
+            Some(&output),
             FieldSelection::Standard,
         )
         .await
@@ -2240,7 +2274,7 @@ mod tests {
     /// The refusal comes before the issue is fetched: the server sees no request.
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)]
-    async fn jira_read_handler_refuses_existing_output_file_before_fetching() {
+    async fn jira_read_to_file_handler_refuses_existing_output_file_before_fetching() {
         use crate::atlassian::auth::test_util::EnvGuard;
         use rmcp::handler::server::wrapper::Parameters;
 
@@ -2257,12 +2291,14 @@ mod tests {
         std::fs::write(&out_path, "keep me").unwrap();
 
         let error = JiraiyaServer::new()
-            .jira_read(Parameters(JiraReadParams {
-                key: "PROJ-1".to_string(),
-                format: None,
-                output_file: Some(out_path.to_str().unwrap().to_string()),
-                fields: None,
-                all_fields: None,
+            .jira_read_to_file(Parameters(JiraReadToFileParams {
+                read: JiraReadParams {
+                    key: "PROJ-1".to_string(),
+                    format: None,
+                    fields: None,
+                    all_fields: None,
+                },
+                output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
             }))
             .await
@@ -2270,6 +2306,47 @@ mod tests {
 
         assert!(error.message.contains("Refusing to overwrite"), "{error:?}");
         assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
+    }
+
+    /// `jira_read_to_file` writes the issue `jira_read` would return and
+    /// answers with the summary, not the document (#177).
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn jira_read_to_file_handler_writes_the_issue_and_returns_a_summary() {
+        use crate::atlassian::auth::test_util::EnvGuard;
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let server = MockServer::start().await;
+        mount_issue_response(&server, "PROJ-1", sample_issue_body()).await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("issue.md");
+        let read = || JiraReadParams {
+            key: "PROJ-1".to_string(),
+            format: None,
+            fields: None,
+            all_fields: None,
+        };
+
+        let result = JiraiyaServer::new()
+            .jira_read_to_file(Parameters(JiraReadToFileParams {
+                read: read(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        let inline = JiraiyaServer::new()
+            .jira_read(Parameters(read()))
+            .await
+            .unwrap();
+
+        let summary = &result.content[0].as_text().unwrap().text;
+        assert!(summary.contains("format: jfm"), "{summary}");
+        assert!(!summary.contains("Hello from JIRA"), "{summary}");
+        let written = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(written, inline.content[0].as_text().unwrap().text);
     }
 
     #[test]
@@ -5766,10 +5843,8 @@ mod tests {
             .jira_read(Parameters(JiraReadParams {
                 key: "PROJ-1".to_string(),
                 format: None,
-                output_file: None,
                 fields: None,
                 all_fields: None,
-                overwrite: None,
             }))
             .await
             .unwrap_err();

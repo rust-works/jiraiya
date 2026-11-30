@@ -65,7 +65,8 @@ pub(crate) fn build_truncated_result(text: String) -> CallToolResult {
 /// Wraps a document that the caller may edit and write back — the output of
 /// `jira_read`, `confluence_read` and `atlassian_convert` — in a
 /// `CallToolResult` without the response cap: a document cut short would, once
-/// written back, delete the rest of the issue or page. `output_file` keeps a
+/// written back, delete the rest of the issue or page. The `*_to_file` sibling
+/// of each read tool (`jira_read_to_file`, `confluence_read_to_file`) keeps a
 /// large one out of the caller's context instead.
 pub(crate) fn whole_document_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![Content::text(text)])

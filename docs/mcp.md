@@ -114,11 +114,12 @@ description ends with a `Mirrors \`jiraiya <subcommand>\`` reference, and each
 corresponding CLI subcommand's `--help` names its tool, following
 [STYLE-0029](STYLE_GUIDE.md#style-0029-mcp-tool--parameter-description-checklist).
 
-### Jira: core (14 tools)
+### Jira: core (15 tools)
 
 | Tool                   | Purpose                                                                                                                                                                                                                                                        |
 |------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `jira_read`            | Fetch an issue as JFM or ADF. Supports `output_file` (with `overwrite`), and `fields` (IDs or names) or `all_fields` for custom and other fields.                                                                                                              |
+| `jira_read`            | Fetch an issue as JFM or ADF. `fields` (IDs or names) or `all_fields` add custom and other fields.                                                                                                                                                             |
+| `jira_read_to_file`    | `jira_read` into a local file (`output_file`, with `overwrite`); returns a summary. See [`*_to_file` tools](#_to_file-tools).                                                                                                                                  |
 | `jira_search`          | JQL search. Pass raw `jql`, or the `project` / `assignee` / `status` filters (AND-ed), not both, or a saved filter's `filter_id` on its own. `has_more` says the limit cut the results. `fields` adds fields to each issue; `count: true` returns an estimate. |
 | `jira_create`          | Create an issue. `custom_fields` takes a `{name-or-id: value}` map resolved against the create screen.                                                                                                                                                         |
 | `jira_bulk_create`     | Create many issues and link them in one call. See [Bulk create](#bulk-create-jira_bulk_create).                                                                                                                                                                |
@@ -165,12 +166,13 @@ are served from the cached board list ([ADR-0024](adrs/adr-0024.md)). `board_typ
 takes `scrum`, `kanban` or `simple`, in any case, or a comma-separated list such as
 `scrum,kanban`; any other type is an error, as it is from Jira.
 
-### Confluence (52 tools)
+### Confluence (54 tools)
 
 | Family       | Tools                                                                                                                                                                                                                                                                                                                                       |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Pages        | `confluence_read`, `confluence_search` (CQL, or `space`/`title`/`text`/`type`), `confluence_create`, `confluence_write`, `confluence_delete`, `confluence_publish`, `confluence_restore`, `confluence_move`, `confluence_copy`, `confluence_children`, `confluence_download` (recursive, to disk)                                           |
 | Blog posts   | `confluence_blog_list`, `confluence_blog_read`, `confluence_blog_create`, `confluence_blog_write`, `confluence_blog_delete`                                                                                                                                                                                                                 |
+| To file      | `confluence_read_to_file`, `confluence_blog_read_to_file` (a read into a local file; see [`*_to_file` tools](#_to_file-tools))                                                                                                                                                                                                              |
 | Versions     | `confluence_history`, `confluence_compare` (structural diff; `detail`: `summary`, `outline` or `full`; returns drill-in cursors), `confluence_compare_section` (one section via a cursor; `format`: `unified`, `side_by_side` or `markdown_inline`)                                                                                         |
 | Comments     | `confluence_comment_list`, `confluence_comment_replies`, `confluence_comment_add`, `confluence_comment_add_inline`, `confluence_comment_reply`, `confluence_comment_edit`, `confluence_comment_delete`, `confluence_comment_resolve`, `confluence_comment_reopen`, `confluence_comment_audit` (anchor drift), `confluence_comment_reanchor` |
 | Labels       | `confluence_label_list`, `confluence_label_add`, `confluence_label_remove`                                                                                                                                                                                                                                                                  |
@@ -206,10 +208,10 @@ so a client can run reads without asking and ask before anything destructive.
 Each has a `title` (such as "Search Jira issues") and sets all four hints:
 
 - `readOnlyHint` is `true` for reads, searches, listings, comparisons and
-  audits, `atlassian_convert`, `atlassian_auth_status` and `log_search`. A
-  tool that can write a local file is not read-only: the downloads, and
-  `jira_read`, `confluence_read` and `confluence_blog_read`, which take
-  [`output_file`](#output_file-on-read-tools).
+  audits (`jira_read`, `confluence_read` and `confluence_blog_read` among
+  them), `atlassian_convert`, `atlassian_auth_status` and `log_search`. A
+  tool that can write a local file is not read-only: the downloads and the
+  [`*_to_file` tools](#_to_file-tools).
 - `destructiveHint` is `true` for a call that can delete, remove or revoke
   something, overwrite existing content or field values, or run a workflow
   transition. `confluence_restore` (whose `version` form replaces the body)
@@ -296,10 +298,12 @@ It is returned as a tool error (`isError: true`), like a missing or mistyped
 argument. Keys inside a map-valued parameter, such as `fields` or `set_fields`,
 are not checked, and a `_meta` key inside the arguments is ignored.
 
-### `output_file` on read tools
+### `*_to_file` tools
 
-`jira_read` and `confluence_read` accept an optional `output_file` path. When
-set, the content is written to that file and the tool returns a short YAML
+`jira_read_to_file`, `confluence_read_to_file` and
+`confluence_blog_read_to_file` take the parameters of `jira_read`,
+`confluence_read` and `confluence_blog_read`, plus a required `output_file`
+path. The content is written to that file and the tool returns a short YAML
 summary (`path`, `bytes`, `format`) instead of the body, so a large page does
 not fill the assistant's context. The assistant can then read the file in
 parts. `confluence_download` and `jira_attachment_download` write to disk by
@@ -353,7 +357,7 @@ the assistant does not have to emit a large body token by token. Each body
 parameter has a `_path` sibling; the two are mutually exclusive, and where a
 body is required exactly one must be given. The path resolves as `output_file`
 does: a relative path against the MCP server's working directory and a leading
-`~` against the home directory, so the file `confluence_read` wrote to
+`~` against the home directory, so the file `confluence_read_to_file` wrote to
 `output_file: "~/page.md"` can be sent back with `content_path: "~/page.md"`.
 A file that cannot be read is reported by its resolved, absolute path.
 
@@ -616,7 +620,7 @@ by `mcp.max_response_bytes` in `settings.json`; `0` disables it.
 
 Those three return a document whole, since one cut short and written back would
 delete the rest of the issue or page. To keep a large document out of the
-assistant's context, pass `output_file` to `jira_read` or `confluence_read` (with
+assistant's context, use `jira_read_to_file` or `confluence_read_to_file` (with
 `overwrite: true` to refresh a file written earlier), and ask searches and listings for fewer results with `limit`.
 
 ## Troubleshooting

@@ -71,26 +71,30 @@ pub struct ConfluenceReadParams {
     /// (raw ADF JSON).
     #[serde(default)]
     pub format: Option<String>,
-    /// When set, writes the rendered content to this path and returns a
-    /// short YAML summary (path/bytes/format) instead of the inline body.
-    /// Useful for large pages that would otherwise blow past the context
-    /// window — the assistant can then read the file with offset/limit. A
-    /// relative path resolves against the MCP server's working directory and
-    /// a leading `~` against the home directory; the summary's `path` is the
-    /// absolute path written. Fails, before fetching, if a file is already
-    /// there, unless `overwrite` is true.
-    #[serde(default)]
-    pub output_file: Option<String>,
-    /// Replaces a file already at `output_file`; ignored without it.
-    /// Defaults to false.
-    #[serde(default)]
-    pub overwrite: Option<bool>,
     /// Read a specific historical version instead of the current head (e.g.
     /// `3`). Confluence stores each version as an immutable snapshot; omit for
     /// the latest. Useful for seeing what a reviewer was reading when they
     /// posted a comment.
     #[serde(default)]
     pub version: Option<u32>,
+}
+
+/// Parameters for the `confluence_read_to_file` tool: those of
+/// `confluence_read`, plus where to write the result.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConfluenceReadToFileParams {
+    /// The page to read and how, as for `confluence_read`.
+    #[serde(flatten)]
+    pub read: ConfluenceReadParams,
+    /// The file to write the rendered content to (e.g. `~/page.md`). A
+    /// relative path resolves against the MCP server's working directory and
+    /// a leading `~` against the home directory; the summary's `path` is the
+    /// absolute path written. Fails, before fetching, if a file is already
+    /// there, unless `overwrite` is true.
+    pub output_file: String,
+    /// Replaces a file already at `output_file`. Defaults to false.
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// Parameters for the `confluence_search` tool.
@@ -213,7 +217,7 @@ pub struct ConfluenceWriteParams {
     pub content: Option<String>,
     /// Filesystem path the server reads the body from, instead of `content`.
     /// Prefer this when the body is already on disk (e.g. edited via
-    /// `confluence_read`'s `output_file`): the assistant avoids re-emitting the
+    /// `confluence_read_to_file`): the assistant avoids re-emitting the
     /// whole page inline, which for large pages is slow. Mutually exclusive with
     /// `content`.
     /// A relative path resolves against the MCP server's working directory
@@ -2056,10 +2060,8 @@ impl JiraiyaServer {
                        (the on-the-wire document model) only when you need exact node structure. \
                        Pass `version` to read a specific historical version (an immutable snapshot) instead \
                        of the current head — useful for seeing what a reviewer was reading when they \
-                       commented. When `output_file` is set, the content is written to that path and the \
-                       tool returns a short YAML summary (path/bytes/format, with the absolute path written) \
-                       — useful for large pages. A relative `output_file` resolves against the server's \
-                       working directory; an existing file is refused unless `overwrite` is true. This \
+                       commented. The whole document is returned inline; for a page too large for \
+                       that, `confluence_read_to_file` writes it to a file instead. This \
                        reads a single page; to fetch a whole page tree or an entire space to disk, use \
                        `confluence_download` instead. \
                        NOTE: inline-comment anchors do NOT follow text edits — to detect/repair drifted \
@@ -2069,8 +2071,8 @@ impl JiraiyaServer {
                        Mirrors `jiraiya confluence read`.",
         annotations(
             title = "Read Confluence page",
-            read_only_hint = false,
-            destructive_hint = true,
+            read_only_hint = true,
+            destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = true
         )
@@ -2080,13 +2082,48 @@ impl JiraiyaServer {
         Parameters(params): Parameters<ConfluenceReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let format = parse_format(params.format.as_deref()).map_err(tool_error)?;
-        let output_file = prepare_output_file(params.output_file.as_deref(), params.overwrite)
+        let rendered = run_confluence_read(&params.id, format, None, params.version)
+            .await
             .map_err(tool_error)?;
-        let rendered =
-            run_confluence_read(&params.id, format, output_file.as_ref(), params.version)
-                .await
-                .map_err(tool_error)?;
         Ok(whole_document_result(rendered))
+    }
+
+    /// Tool: fetch a Confluence page into a local file.
+    #[tool(
+        description = "Fetch a Confluence page as `confluence_read` does (same `id`, `format` \
+                       and `version`) and write it to the local file `output_file` instead of \
+                       returning it, for a page too large to return inline. Returns a short \
+                       YAML summary (path/bytes/format, with the absolute path written); the \
+                       assistant can then read the file with offset/limit, and send it back \
+                       with `confluence_write`'s `content_path`. A leading `~` in \
+                       `output_file` names the home directory and a relative path resolves \
+                       against the server's working directory. An existing file is refused, \
+                       before fetching, unless `overwrite` is true. Mirrors \
+                       `jiraiya confluence read` with its output redirected to a file.",
+        annotations(
+            title = "Read Confluence page to a file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn confluence_read_to_file(
+        &self,
+        Parameters(params): Parameters<ConfluenceReadToFileParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let format = parse_format(params.read.format.as_deref()).map_err(tool_error)?;
+        let output_file =
+            prepare_output_file(&params.output_file, params.overwrite).map_err(tool_error)?;
+        let summary = run_confluence_read(
+            &params.read.id,
+            format,
+            Some(&output_file),
+            params.read.version,
+        )
+        .await
+        .map_err(tool_error)?;
+        Ok(build_truncated_result(summary))
     }
 
     /// Tool: search Confluence content by CQL.
@@ -4918,12 +4955,12 @@ mod tests {
         std::fs::write(&out_path, "keep me").unwrap();
         let path_str = out_path.to_str().unwrap();
 
-        let error = prepare_output_file(Some(path_str), None).unwrap_err();
+        let error = prepare_output_file(path_str, None).unwrap_err();
         assert!(error.to_string().contains("overwrite: true"), "{error}");
         assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "keep me");
 
-        let output = prepare_output_file(Some(path_str), Some(true)).unwrap();
-        run_confluence_read("12345", ContentFormat::Jfm, output.as_ref(), None)
+        let output = prepare_output_file(path_str, Some(true)).unwrap();
+        run_confluence_read("12345", ContentFormat::Jfm, Some(&output), None)
             .await
             .unwrap();
         let written = std::fs::read_to_string(&out_path).unwrap();
@@ -6450,8 +6487,6 @@ mod tests {
         let params = ConfluenceReadParams {
             id: "12345".to_string(),
             format: Some("xml".to_string()),
-            output_file: None,
-            overwrite: None,
             version: None,
         };
         let result = server.confluence_read(Parameters(params)).await;
@@ -6475,8 +6510,6 @@ mod tests {
             .confluence_read(Parameters(ConfluenceReadParams {
                 id: "12345".to_string(),
                 format: Some("jfm".to_string()),
-                output_file: None,
-                overwrite: None,
                 version: None,
             }))
             .await
@@ -6484,8 +6517,62 @@ mod tests {
         assert!(!result.is_error.unwrap_or(false));
     }
 
+    /// `confluence_read_to_file` writes the page `confluence_read` would
+    /// return and answers with the summary, not the document (#177).
     #[tokio::test(flavor = "current_thread")]
-    async fn confluence_read_handler_refuses_existing_output_file_before_fetching() {
+    async fn confluence_read_to_file_handler_writes_the_page_and_returns_a_summary() {
+        let _lock = env_lock();
+        let srv = wiremock::MockServer::start().await;
+        mock_page(&srv, "12345").await;
+        let _env = EnvGuard::set(&srv.uri());
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("page.md");
+        let read = || ConfluenceReadParams {
+            id: "12345".to_string(),
+            format: None,
+            version: None,
+        };
+
+        let result = make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: read(),
+                output_file: out_path.to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap();
+        let inline = make_server()
+            .confluence_read(Parameters(read()))
+            .await
+            .unwrap();
+
+        let summary = &result.content[0].as_text().unwrap().text;
+        assert!(summary.contains("format: jfm"), "{summary}");
+        assert!(!summary.contains("Mocked"), "{summary}");
+        let written = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(written, inline.content[0].as_text().unwrap().text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_read_to_file_handler_invalid_format_returns_tool_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = make_server()
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: ConfluenceReadParams {
+                    id: "12345".to_string(),
+                    format: Some("xml".to_string()),
+                    version: None,
+                },
+                output_file: tmp.path().join("page.md").to_str().unwrap().to_string(),
+                overwrite: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Invalid format"), "{}", err.message);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_read_to_file_handler_refuses_existing_output_file_before_fetching() {
         let _lock = env_lock();
         let srv = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
@@ -6499,12 +6586,14 @@ mod tests {
         std::fs::write(&out_path, "keep me").unwrap();
 
         let err = make_server()
-            .confluence_read(Parameters(ConfluenceReadParams {
-                id: "12345".to_string(),
-                format: None,
-                output_file: Some(out_path.to_str().unwrap().to_string()),
+            .confluence_read_to_file(Parameters(ConfluenceReadToFileParams {
+                read: ConfluenceReadParams {
+                    id: "12345".to_string(),
+                    format: None,
+                    version: None,
+                },
+                output_file: out_path.to_str().unwrap().to_string(),
                 overwrite: None,
-                version: None,
             }))
             .await
             .unwrap_err();
