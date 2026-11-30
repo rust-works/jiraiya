@@ -528,7 +528,8 @@ mod tests {
             );
             assert!(
                 error.contains(&format!(
-                    "Invalid label name \"{long}\" (256 long): Confluence allows at most 255"
+                    "Invalid label name \"{}…\" (256 long): Confluence allows at most 255",
+                    long.chars().take(40).collect::<String>()
                 )),
                 "{error}"
             );

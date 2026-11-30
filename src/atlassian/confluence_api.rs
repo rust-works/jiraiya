@@ -3995,9 +3995,10 @@ fn is_label_whitespace(c: char) -> bool {
 /// Whether Confluence refuses `c` in a label, leaving aside the space and the
 /// comma, at which it splits a label instead.
 ///
-/// NUL is refused too: Confluence fails on it with an HTTP 500 rather than
-/// naming it. It accepts every other control character that is not
-/// whitespace.
+/// NUL is refused too, wherever it is: Confluence fails on a leading or inner
+/// one with an HTTP 500 rather than naming it, and drops a trailing one, so
+/// the label would not be stored as given. It accepts every other control
+/// character that is not whitespace.
 fn is_forbidden_label_char(c: char) -> bool {
     c != ' ' && (c == '\0' || LABEL_FORBIDDEN_PUNCTUATION.contains(c) || is_label_whitespace(c))
 }
@@ -4015,6 +4016,18 @@ fn label_length(name: &str) -> usize {
     name.to_lowercase().encode_utf16().count()
 }
 
+/// How many characters of a label an error quotes before eliding the rest.
+const LABEL_QUOTE_CHARS: usize = 40;
+
+/// A label quoted for an error, cut short with "…" past
+/// [`LABEL_QUOTE_CHARS`] characters so a long one does not flood it.
+fn quoted_label(name: &str) -> String {
+    match name.char_indices().nth(LABEL_QUOTE_CHARS) {
+        Some((end, _)) => format!("{:?}", format!("{}…", &name[..end])),
+        None => format!("{name:?}"),
+    }
+}
+
 /// Rejects the names Confluence would not store as one label each: those it
 /// splits (at a space or a comma), and those it refuses (with a forbidden
 /// character, or for being too long). Every such name is named, so one run
@@ -4024,12 +4037,16 @@ fn check_labels_can_be_added(names: &[String]) -> Result<()> {
     let mut forbidden = Vec::new();
     let mut too_long = Vec::new();
     for name in names {
+        let quoted = quoted_label(name);
         if name.contains([' ', ',']) {
-            split.push(format!("{name:?}"));
-        }
-        let length = label_length(name);
-        if length > LABEL_MAX_LENGTH {
-            too_long.push(format!("{name:?} ({length} long)"));
+            split.push(quoted.clone());
+        } else {
+            // A name Confluence splits is not measured whole: it would store
+            // the parts.
+            let length = label_length(name);
+            if length > LABEL_MAX_LENGTH {
+                too_long.push(format!("{quoted} ({length} long)"));
+            }
         }
         let mut chars: Vec<char> = Vec::new();
         for c in name.chars().filter(|&c| is_forbidden_label_char(c)) {
@@ -4039,7 +4056,7 @@ fn check_labels_can_be_added(names: &[String]) -> Result<()> {
         }
         if !chars.is_empty() {
             let chars: Vec<String> = chars.iter().map(|c| format!("{c:?}")).collect();
-            forbidden.push(format!("{name:?} (has {})", chars.join(", ")));
+            forbidden.push(format!("{quoted} (has {})", chars.join(", ")));
         }
     }
 
@@ -10120,6 +10137,41 @@ mod tests {
     }
 
     #[test]
+    fn quoted_label_cuts_a_long_name_short() {
+        assert_eq!(quoted_label("draft"), "\"draft\"");
+        assert_eq!(
+            quoted_label(&"日".repeat(40)),
+            format!("\"{}\"", "日".repeat(40))
+        );
+        assert_eq!(
+            quoted_label(&"日".repeat(41)),
+            format!("\"{}…\"", "日".repeat(40))
+        );
+        assert_eq!(
+            quoted_label(&format!("{}a\0b", "x".repeat(38))),
+            format!("\"{}a\\0…\"", "x".repeat(38))
+        );
+    }
+
+    #[tokio::test]
+    async fn add_labels_does_not_measure_a_name_it_would_split() {
+        let server = wiremock::MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        // Two labels of 200 to Confluence, not one of 401.
+        let labels = [format!("{} {}", "a".repeat(200), "b".repeat(200))];
+
+        let error = ConfluenceApi::new(client)
+            .add_labels("12345", &labels)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Confluence splits a label"), "{error}");
+        assert!(!error.contains("long)"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
     fn label_length_counts_utf16_units_of_the_lowercased_name() {
         assert_eq!(label_length("abc"), 3);
         assert_eq!(label_length("ABC"), 3);
@@ -10151,10 +10203,11 @@ mod tests {
         for (bad, length) in &too_long {
             let labels = ["fine".to_string(), bad.clone()];
             let error = api.add_labels("12345", &labels).await.unwrap_err();
+            let quoted = format!("{}…", bad.chars().take(40).collect::<String>());
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Invalid label name {bad:?} ({length} long): Confluence allows at most 255 \
+                    "Invalid label name {quoted:?} ({length} long): Confluence allows at most 255 \
                      characters in a label, counting one outside the Basic Multilingual Plane \
                      (such as an emoji) as two. Nothing was added."
                 ),
@@ -10217,9 +10270,10 @@ mod tests {
                  commas, so it would add several. Join the words with \"-\" or \"_\", or list \
                  the labels separately. Invalid label name \"nul\\0\" (has '\\0'): Confluence \
                  does not allow any of ! # & ( ) * . : ; < > ? @ [ ] ^, NUL, or whitespace other \
-                 than a space in a label. Invalid label name \"{long}\" (300 long): Confluence \
+                 than a space in a label. Invalid label name \"{}…\" (300 long): Confluence \
                  allows at most 255 characters in a label, counting one outside the Basic \
-                 Multilingual Plane (such as an emoji) as two. Nothing was added."
+                 Multilingual Plane (such as an emoji) as two. Nothing was added.",
+                "x".repeat(40)
             )
         );
         assert!(server.received_requests().await.unwrap().is_empty());
