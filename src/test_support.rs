@@ -242,14 +242,14 @@ pub(crate) static HOME_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new((
 ///
 /// For tests of a path parameter that expands `~`. Unix only: on Windows the
 /// home directory does not come from `HOME`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "mcp"))]
 pub(crate) struct HomeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<std::ffi::OsString>,
     home: tempfile::TempDir,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "mcp"))]
 impl HomeGuard {
     pub(crate) fn new() -> Self {
         let lock = HOME_ENV_MUTEX
@@ -271,12 +271,12 @@ impl HomeGuard {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "mcp"))]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
         match self.previous.take() {
             Some(previous) => std::env::set_var("HOME", previous),
-            None => std::env::remove_var("HOME"),
+            None => std::env::remove_var("HOME"), // patchcov: coverage ignore-line reason="runs only if the test process started without HOME; a test cannot unset it safely while other tests read it"
         }
     }
 }
