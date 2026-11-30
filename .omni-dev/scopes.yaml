@@ -46,7 +46,7 @@ scopes:
   - name: "docs"
     description: "Documentation and planning"
     examples: ["docs: document the JFM table syntax", "docs: add an ADR for the MCP dry-run mode"]
-    file_patterns: ["docs/**", "*.md", "README.md"]
+    file_patterns: ["docs/**", "*.md", "README.md", "scripts/mascot.py"]
   - name: "changelog"
     description: "Changelog fragments and CHANGELOG.md entries"
     examples: ["changelog: add a fragment for the sprint command", "changelog: correct the v0.1.0 notes"]
