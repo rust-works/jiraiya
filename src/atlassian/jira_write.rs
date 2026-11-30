@@ -560,6 +560,13 @@ async fn plan_custom_fields(
             resolve_custom_fields(&BTreeMap::new(), one, editmeta)?,
             &section.name,
         )?;
+        if id == "description" {
+            bail!(
+                "The body section for `{}` is the description; put that text in the document \
+                 body, before any field section",
+                section.name
+            );
+        }
         if explicit.contains_key(&id) {
             plan.overridden(&section.name);
             continue;
@@ -842,6 +849,43 @@ mod tests {
             &mut None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_document_cannot_give_the_description_twice() {
+        // Issue #187: the body is the description, so a custom field entry or
+        // a body section for it would silently replace the body.
+        let server = MockServer::start().await;
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]["description"] = serde_json::json!({
+            "name": "Description",
+            "schema": {"type": "string", "system": "description"}
+        });
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(&server)
+            .await;
+
+        for (doc, wanted) in [
+            (
+                document(
+                    "summary: Old summary\ncustom_fields:\n  Description: Other\n",
+                    "Body\n",
+                ),
+                "`Description` is the description",
+            ),
+            (
+                document(
+                    "summary: Old summary\n",
+                    "Body\n\n---\n<!-- field: Description (description) -->\n\nOther\n",
+                ),
+                "The body section for `Description` is the description",
+            ),
+        ] {
+            let err = plan(&server, &doc).await.unwrap_err().to_string();
+            assert!(err.contains(wanted), "{err}");
+        }
     }
 
     const UNCHANGED: &str = "key: PROJ-1\nsummary: Old summary\nstatus: To Do\nissue_type: Task\n\

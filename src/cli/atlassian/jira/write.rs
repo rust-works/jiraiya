@@ -23,6 +23,11 @@ use crate::cli::atlassian::helpers::{
 /// `--set-field` values keyed by the field name or ID they were given for.
 type Scalars = std::collections::BTreeMap<String, serde_norway::Value>;
 
+/// Why a document cannot be written with a `--set-field` for the description.
+const DESCRIPTION_TWICE: &str = "--set-field sets the description, which the document body \
+    already supplies; edit the body, or pass --no-content to set the description with \
+    --set-field";
+
 /// Pushes content to a JIRA issue.
 ///
 /// With a JFM document, the body becomes the description and every writable
@@ -256,6 +261,13 @@ impl WriteCommand {
                 // A dry run stays usable as an offline check of the document;
                 // it just cannot say which values differ from the issue.
                 Err(err) => {
+                    // Names cannot be resolved offline; catch the plain one.
+                    if scalars
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case("description"))
+                    {
+                        anyhow::bail!(DESCRIPTION_TWICE);
+                    }
                     eprintln!(
                         "warning: the current issue was not read ({err:#}); showing the \
                          document's values rather than the changes"
@@ -276,6 +288,14 @@ impl WriteCommand {
             make_client()?
         };
 
+        let mut editmeta = None;
+        let explicit = self
+            .explicit_fields(&client, scalars, &mut editmeta)
+            .await?;
+        // Issue #187: one of the two would be silently lost.
+        if explicit.contains_key("description") {
+            anyhow::bail!(DESCRIPTION_TWICE);
+        }
         // A `--set-field` value is compared with, and shown next to, the
         // issue's current value, which only a read of every field includes.
         let selection = if scalars.is_empty() {
@@ -284,17 +304,6 @@ impl WriteCommand {
             FieldSelection::All
         };
         let current = client.get_issue_with_fields(&self.key, selection).await?;
-        let mut editmeta = None;
-        let explicit = self
-            .explicit_fields(&client, scalars, &mut editmeta)
-            .await?;
-        // Issue #187: one of the two would be silently lost.
-        if explicit.contains_key("description") {
-            anyhow::bail!(
-                "--set-field sets the description, which the document body already supplies; \
-                 edit the body, or pass --no-content to set the description with --set-field"
-            );
-        }
         let plan = plan_document_fields(
             &client,
             &self.key,
@@ -1282,11 +1291,26 @@ mod tests {
                     .contains("which the document body already supplies"),
                 "dry_run={dry_run}: {err}"
             );
+            // Only the edit screen is read, to resolve the name.
             let requests = server.received_requests().await.unwrap();
-            assert!(requests
-                .iter()
-                .all(|r| r.method == wiremock::http::Method::GET));
+            let paths: Vec<_> = requests.iter().map(|r| r.url.path()).collect();
+            assert_eq!(paths, ["/rest/api/3/issue/PROJ-1/editmeta"]);
         }
+    }
+
+    #[tokio::test]
+    async fn offline_document_dry_run_with_set_field_description_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cmd("PROJ-1");
+        c.file = Some(write_jfm_file(&dir, "from the body"));
+        c.set_fields = vec!["description=from set-field".to_string()];
+        c.dry_run = true;
+        let err = c.dispatch(no_credentials).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which the document body already supplies"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

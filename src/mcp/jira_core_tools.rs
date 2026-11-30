@@ -975,8 +975,8 @@ async fn run_jira_write(
     // Issue #187: one of the two would be silently lost.
     if adf.is_some() && merged.contains_key("description") {
         anyhow::bail!(
-            "`description` inside `fields` collides with `content`, which is the description; \
-             supply the description once, in `content`"
+            "`description` inside `fields` collides with `content` (or `content_path`), which \
+             is the description; supply the description once, in `content` or `content_path`"
         );
     }
 
@@ -3351,7 +3351,7 @@ mod tests {
                 let err = write_description_twice(&server, content, format, dry_run).await;
                 assert!(
                     err.to_string()
-                        .contains("supply the description once, in `content`"),
+                        .contains("supply the description once, in `content` or"),
                     "{err}"
                 );
             }
