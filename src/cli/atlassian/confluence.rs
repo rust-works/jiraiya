@@ -23,6 +23,7 @@ pub(crate) mod restriction;
 pub(crate) mod search;
 pub(crate) mod space;
 pub(crate) mod task;
+pub(crate) mod template;
 pub(crate) mod user;
 pub(crate) mod watcher;
 pub(crate) mod write;
@@ -109,6 +110,8 @@ pub enum ConfluenceSubcommands {
     Restriction(restriction::RestrictionCommand),
     /// Lists, completes and reopens Confluence tasks (action items).
     Task(task::TaskCommand),
+    /// Lists and reads Confluence page templates; `create --template` creates a page from one.
+    Template(template::TemplateCommand),
 }
 
 impl ConfluenceCommand {
@@ -142,6 +145,7 @@ impl ConfluenceCommand {
             ConfluenceSubcommands::Watcher(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Restriction(cmd) => cmd.execute().await,
             ConfluenceSubcommands::Task(cmd) => cmd.execute().await,
+            ConfluenceSubcommands::Template(cmd) => cmd.execute().await,
         }
     }
 }
@@ -240,6 +244,8 @@ mod tests {
                 title: Some("Test".to_string()),
                 parent: None,
                 dry_run: false,
+                template: None,
+                vars: vec![],
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),
         };

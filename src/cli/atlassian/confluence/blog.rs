@@ -412,6 +412,8 @@ impl From<CreateBlogCommand> for CreateCommand {
             title: cmd.title,
             parent: None,
             dry_run: cmd.dry_run,
+            template: None,
+            vars: vec![],
         }
     }
 }

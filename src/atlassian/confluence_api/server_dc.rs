@@ -345,7 +345,7 @@ fn cursor_offset(cursor: Option<&str>) -> Result<Option<u64>> {
 /// The cursor for the response after one that started at `start` and held
 /// `count` entries: the `start` of `next`, its `_links.next`, or `start +
 /// count` if that link has none. `None` when there is no next response.
-fn next_cursor(next: Option<&str>, start: u64, count: usize) -> Option<String> {
+pub(super) fn next_cursor(next: Option<&str>, start: u64, count: usize) -> Option<String> {
     let next = next?;
     let offset = next
         .split_once('?')

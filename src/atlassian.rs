@@ -24,6 +24,7 @@ pub mod confluence_link_probe;
 pub mod confluence_link_tables;
 pub mod confluence_links;
 pub mod confluence_task;
+pub mod confluence_template;
 pub mod confluence_types;
 pub mod confluence_write;
 pub mod convert;
