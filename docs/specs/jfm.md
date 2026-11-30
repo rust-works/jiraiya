@@ -262,6 +262,17 @@ document cannot express (comments, worklogs, attachments, issue links, users,
 time tracking and similar), is skipped with a warning. An unknown field name is
 an error.
 
+Values are checked before anything is sent, so a dry run fails where the write
+would. A label must not be empty or contain whitespace. A changed `priority`
+must be one of the project's priorities, and a changed `issue_type` one the edit
+screen offers; each is matched ignoring case and sent as the site spells it,
+since Jira matches these names exactly (and ignores an unknown issue type
+without an error). An `issue_type` the edit screen does not have is skipped
+with a warning. A date field takes `YYYY-MM-DD`, and a date-time field a date
+and time with a UTC offset, which is sent in Jira's form
+(`2026-12-24T10:00:00.000+1100`). A create checks `labels` and `priority` the
+same way.
+
 Explicit values (`--assignee`, `--reporter`, `--set-field`, or the
 `assignee`, `reporter` and `fields` parameters) take precedence over the
 document, with a warning. The description is the exception: the body already

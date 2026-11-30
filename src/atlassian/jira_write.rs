@@ -26,6 +26,7 @@ use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, CustomFieldSection,
     JfmDocument, JfmFrontmatter, JiraFrontmatter,
 };
+use crate::atlassian::jira_label::check_labels;
 use crate::atlassian::jira_types::{EditMeta, FieldSelection, JiraIssue};
 
 /// Frontmatter keys a `type: jira` document may carry.
@@ -127,6 +128,8 @@ impl JiraDocument {
                 FRONTMATTER_KEYS.join(", ")
             );
         }
+
+        check_labels(&frontmatter.labels).context("Invalid frontmatter `labels`")?;
 
         let present = mapping
             .keys()
@@ -230,6 +233,15 @@ impl FieldPlan {
         );
     }
 
+    /// Sends field `id`, already planned, as the name `name`.
+    fn rename(&mut self, id: &str, name: String) {
+        if let Some(change) = self.changes.get_mut(id) {
+            change.to = preview_str(&name);
+        }
+        self.fields
+            .insert(id.to_string(), serde_json::json!({ "name": name }));
+    }
+
     /// Notes that a document value lost to an explicit flag or parameter.
     fn overridden(&mut self, name: &str) {
         self.warnings.push(format!(
@@ -277,6 +289,7 @@ pub async fn plan_document_fields(
         )
         .await?;
     }
+    check_named_fields(client, key, current, explicit, editmeta, &mut plan).await?;
 
     for (id, value) in explicit {
         if plan.fields.contains_key(id) {
@@ -467,6 +480,101 @@ async fn plan_parent(
         );
     }
     Ok(())
+}
+
+/// Checks the `priority` and `issue_type` the document changes against the
+/// site, and sends each name as the site spells it.
+///
+/// JIRA matches these names case-sensitively. An unknown priority is answered
+/// with HTTP 400 (`Specify the Priority (name) in the string format`), but an
+/// unknown issue type is answered with success and changes nothing, so both
+/// are checked here. A priority is one of the project's priorities (it can be
+/// set even when the edit screen does not list it); an issue type is one the
+/// edit screen allows, and when the screen has no issue type the change is
+/// reported and not sent. A value an explicit one overrides is not checked.
+async fn check_named_fields(
+    client: &AtlassianClient,
+    key: &str,
+    current: &JiraIssue,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    editmeta: &mut Option<EditMeta>,
+    plan: &mut FieldPlan,
+) -> Result<()> {
+    if let Some(requested) = planned_name(plan, explicit, "priority") {
+        let project = current.key.rsplit_once('-').map_or(key, |(p, _)| p);
+        let names: Vec<String> = client
+            .get_priorities(Some(project))
+            .await
+            .context("Failed to read the priorities, to check `priority`")?
+            .into_iter()
+            .map(|priority| priority.name)
+            .collect();
+        let found = site_spelling(&requested, &names).ok_or_else(|| {
+            anyhow!(
+                "`priority: {requested}` is not a priority of project {project}; use one of: {}",
+                names.join(", ")
+            )
+        })?;
+        plan.rename("priority", found);
+    }
+
+    if let Some(requested) = planned_name(plan, explicit, "issuetype") {
+        let meta = match editmeta {
+            Some(meta) => meta,
+            None => editmeta.insert(client.get_editmeta(key).await?),
+        };
+        match meta.fields.get("issuetype") {
+            None => {
+                plan.fields.remove("issuetype");
+                plan.changes.remove("issuetype");
+                plan.warnings.push(read_only_warning("issue_type"));
+            }
+            // Nothing to check against.
+            Some(field) if field.allowed_values.is_empty() => {}
+            Some(field) => {
+                let found = site_spelling(&requested, &field.allowed_values).ok_or_else(|| {
+                    anyhow!(
+                        "`issue_type: {requested}` is not an issue type {key} can be changed to; \
+                         use one of: {}",
+                        field.allowed_values.join(", ")
+                    )
+                })?;
+                plan.rename("issuetype", found);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `{"name": …}` the plan sends for field `id` from the document, unless an
+/// explicit value replaces it.
+fn planned_name(
+    plan: &FieldPlan,
+    explicit: &BTreeMap<String, serde_json::Value>,
+    id: &str,
+) -> Option<String> {
+    if explicit.contains_key(id) {
+        return None;
+    }
+    plan.fields
+        .get(id)?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The entry of `names` that is `requested` ignoring case, preferring an exact
+/// match.
+pub(crate) fn site_spelling(requested: &str, names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .find(|name| *name == requested)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(requested))
+        })
+        .cloned()
 }
 
 /// Finds the one active user a frontmatter `assignee` names. `otherwise` tells
@@ -886,9 +994,14 @@ mod tests {
                 "allowedValues": [{"value": "Low"}, {"value": "High"}]},
             "customfield_3": {"name": "Notes",
                 "schema": {"type": "string", "custom": textarea}},
-            "priority": {"name": "Priority", "schema": {"type": "priority"}}
+            "priority": {"name": "Priority", "schema": {"type": "priority"}},
+            "issuetype": {"name": "Issue Type", "schema": {"type": "issuetype"},
+                "allowedValues": [{"name": "Task"}, {"name": "Bug"}, {"name": "Story"}]}
         }})
     }
+
+    /// The priorities of project `PROJ` in the tests.
+    const PRIORITIES: [&str; 4] = ["Highest", "High", "Medium", "Low"];
 
     async fn mount_editmeta(server: &MockServer) {
         Mock::given(method("GET"))
@@ -998,6 +1111,8 @@ mod tests {
             ])))
             .mount(&server)
             .await;
+        mount_editmeta(&server).await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &PRIORITIES).await;
         let doc = document(
             "key: PROJ-1\nsummary: New summary\nissue_type: Bug\nassignee: Bob Example\n\
              priority: High\nlabels:\n- gamma\n",
@@ -1019,6 +1134,145 @@ mod tests {
             plan.changes["labels"].to_string(),
             r#"labels: ["alpha","beta"] -> ["gamma"]"#
         );
+    }
+
+    #[tokio::test]
+    async fn priority_and_issue_type_are_sent_as_the_site_spells_them() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &PRIORITIES).await;
+        let doc = document(
+            "summary: Old summary\nissue_type: bug\npriority: HIGH\n",
+            "Body\n",
+        );
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"issuetype": {"name": "Bug"}, "priority": {"name": "High"}})
+        );
+        assert_eq!(
+            plan.changes["priority"].to_string(),
+            r#"priority: "Medium" -> "High""#
+        );
+        assert_eq!(
+            plan.changes["issuetype"].to_string(),
+            r#"issue_type: "Task" -> "Bug""#
+        );
+        let requests = server.received_requests().await.unwrap();
+        let mut paths: Vec<_> = requests.iter().map(|r| r.url.path().to_string()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/rest/api/3/issue/PROJ-1/editmeta",
+                "/rest/api/3/priority/search",
+                "/rest/api/3/project/PROJ"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_priority_or_issue_type_is_rejected() {
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &PRIORITIES).await;
+
+        let doc = document("summary: Old summary\npriority: Blocker\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "`priority: Blocker` is not a priority of project PROJ; use one of: Highest, High, \
+             Medium, Low"
+        );
+
+        let doc = document("summary: Old summary\nissue_type: Nonexistent\n", "Body\n");
+        let err = plan(&server, &doc).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "`issue_type: Nonexistent` is not an issue type PROJ-1 can be changed to; use one \
+             of: Task, Bug, Story"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issue_type_the_edit_screen_lacks_is_reported_not_sent() {
+        let server = MockServer::start().await;
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("issuetype");
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(&server)
+            .await;
+        let doc = document("summary: New summary\nissue_type: Bug\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"summary": "New summary"})
+        );
+        assert!(!plan.changes.contains_key("issuetype"));
+        assert_eq!(plan.warnings, [read_only_warning("issue_type")]);
+    }
+
+    #[tokio::test]
+    async fn an_issue_type_without_listed_values_is_sent_unchecked() {
+        let server = MockServer::start().await;
+        let mut editmeta = editmeta_body();
+        editmeta["fields"]["issuetype"] =
+            serde_json::json!({"name": "Issue Type", "schema": {"type": "issuetype"}});
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(editmeta))
+            .mount(&server)
+            .await;
+        let doc = document("summary: Old summary\nissue_type: Bug\n", "Body\n");
+        let plan = plan(&server, &doc).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"issuetype": {"name": "Bug"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_priority_is_not_checked_against_the_document() {
+        // The document's priority is overridden, so nothing is read for it.
+        let server = MockServer::start().await;
+        let doc = document("summary: Old summary\npriority: Nonexistent\n", "Body\n");
+        let explicit = BTreeMap::from([("priority".to_string(), serde_json::json!({"id": "1"}))]);
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue(),
+            &explicit,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.fields["priority"], serde_json::json!({"id": "1"}));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn labels_with_spaces_or_empty_labels_are_rejected() {
+        for labels in ["[a, two words]", "[a, '']"] {
+            let input = format!(
+                "---\ntype: jira\ninstance: {SITE}\nsummary: S\nlabels: {labels}\n---\n\nBody\n"
+            );
+            let err = format!("{:#}", JiraDocument::parse(&input).unwrap_err());
+            assert!(err.contains("Invalid frontmatter `labels`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn site_spelling_prefers_an_exact_match() {
+        let names = ["High".to_string(), "HIGH".to_string()];
+        assert_eq!(site_spelling("HIGH", &names).as_deref(), Some("HIGH"));
+        assert_eq!(site_spelling("high", &names).as_deref(), Some("High"));
+        assert_eq!(site_spelling("Low", &names), None);
     }
 
     #[tokio::test]

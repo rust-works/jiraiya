@@ -2709,8 +2709,10 @@ mod tests {
     #[tokio::test]
     async fn run_jira_create_document_dry_run_applies_priority_and_reports_skips() {
         let doc =
-            "---\ntype: jira\nproject: PROJ\nsummary: S\npriority: Major\nstatus: Done\n---\n\nB\n";
-        let client = mock_client("http://127.0.0.1:1");
+            "---\ntype: jira\nproject: PROJ\nsummary: S\npriority: major\nstatus: Done\n---\n\nB\n";
+        let server = MockServer::start().await;
+        crate::test_support::mount_project_priorities(&server, "PROJ", &["Major"]).await;
+        let client = mock_client(&server.uri());
         let mut params = jira_create_doc_params(doc, None);
         params.dry_run = true;
 
