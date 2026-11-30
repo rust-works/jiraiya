@@ -192,7 +192,8 @@ impl JiraNotification {
             );
         }
         let body = markdown_body(body)?;
-        let body = body.trim_end();
+        // A blank line after the frontmatter is layout, not text.
+        let body = body.trim_start_matches(['\n', '\r']).trim_end();
         let (text_body, html_body) = if body.trim().is_empty() {
             (None, None)
         } else {
@@ -321,8 +322,10 @@ impl NotifySent {
 ///
 /// Block and inline structure (paragraphs, headings, lists, quotes, code,
 /// tables, rules, line breaks) and the common marks become their HTML
-/// elements. A node with no HTML form is rendered as its text, so nothing the
-/// reader wrote is dropped. All text and attributes are escaped, and a link
+/// elements. A node with no HTML form is rendered through its text and its
+/// children, so what was written is kept even where its form is lost (media,
+/// which an email cannot show, is left out). All text and attributes are
+/// escaped, and a link
 /// keeps its target only when it is `http`, `https` or `mailto`.
 #[must_use]
 pub fn adf_to_html(doc: &AdfDocument) -> String {
@@ -348,6 +351,25 @@ fn render_children(node: &AdfNode, out: &mut String) {
 /// Renders `node`'s children inside `<tag>`.
 fn wrap(tag: &str, node: &AdfNode, out: &mut String) {
     out.push_str(&format!("<{tag}>"));
+    render_children(node, out);
+    out.push_str(&format!("</{tag}>"));
+}
+
+/// Renders a table cell as `<tag>`, keeping a span of more than one column
+/// or row.
+fn cell(tag: &str, node: &AdfNode, out: &mut String) {
+    out.push_str(&format!("<{tag}"));
+    for span in ["colspan", "rowspan"] {
+        let value = node
+            .attrs
+            .as_ref()
+            .and_then(|a| a.get(span))
+            .and_then(serde_json::Value::as_u64);
+        if let Some(n) = value.filter(|n| *n > 1) {
+            out.push_str(&format!(" {span}=\"{n}\""));
+        }
+    }
+    out.push('>');
     render_children(node, out);
     out.push_str(&format!("</{tag}>"));
 }
@@ -390,8 +412,8 @@ fn render_node(node: &AdfNode, out: &mut String) {
         }
         "table" => wrap("table", node, out),
         "tableRow" => wrap("tr", node, out),
-        "tableHeader" => wrap("th", node, out),
-        "tableCell" => wrap("td", node, out),
+        "tableHeader" => cell("th", node, out),
+        "tableCell" => cell("td", node, out),
         "panel" | "expand" | "nestedExpand" => {
             out.push_str("<div>");
             if let Some(title) = attr(node, "title").filter(|t| !t.is_empty()) {
@@ -408,13 +430,17 @@ fn render_node(node: &AdfNode, out: &mut String) {
             let text = attr(node, "text").or_else(|| attr(node, "shortName"));
             out.push_str(&escape(text.unwrap_or_default()));
         }
-        "status" => out.push_str(&escape(attr(node, "text").unwrap_or_default())),
+        "status" | "placeholder" => out.push_str(&escape(attr(node, "text").unwrap_or_default())),
         "date" => {
             let timestamp = attr(node, "timestamp").unwrap_or_default();
             out.push_str(&escape(&epoch_ms_to_iso_date(timestamp)));
         }
         "inlineCard" | "blockCard" | "embedCard" => {
-            if let Some(url) = attr(node, "url") {
+            let data_url = node
+                .attrs
+                .as_ref()
+                .and_then(|a| a.get("data")?.get("url")?.as_str());
+            if let Some(url) = attr(node, "url").or(data_url) {
                 push_link(url, &escape(url), out);
             }
         }
@@ -619,6 +645,14 @@ mod tests {
         .unwrap();
         assert_eq!(n.text_body.as_deref(), Some("Hello"));
         assert_eq!(n.html_body.as_deref(), Some("<p>Hello</p>"));
+
+        let n = JiraNotification::from_jfm(
+            "S",
+            "---\ntype: jira\nkey: PROJ-1\n---\n\n    indented code\n",
+            to_reporter(),
+        )
+        .unwrap();
+        assert_eq!(n.text_body.as_deref(), Some("    indented code"));
     }
 
     #[test]
@@ -705,9 +739,12 @@ mod tests {
                 {"type": "date", "attrs": {"timestamp": "1700000000000"}},
                 {"type": "inlineCard", "attrs": {"url": "https://example.com/a"}},
                 {"type": "inlineCard", "attrs": {"data": {}}},
+                {"type": "blockCard", "attrs": {"data": {"url": "https://example.com/b"}}},
+                {"type": "placeholder", "attrs": {"text": "Type here"}},
             ]}])),
             "<p>@Ann &lt;A&gt;b2😄:x:DONE2023-11-14\
-             <a href=\"https://example.com/a\">https://example.com/a</a></p>"
+             <a href=\"https://example.com/a\">https://example.com/a</a>\
+             <a href=\"https://example.com/b\">https://example.com/b</a>Type here</p>"
         );
     }
 
@@ -739,6 +776,22 @@ mod tests {
              <ul><li>[x] done</li><li>[ ] todo</li></ul>\
              <ul><li>d</li></ul>\
              <h6>h</h6>raw!"
+        );
+    }
+
+    #[test]
+    fn merged_cells_keep_their_span() {
+        assert_eq!(
+            render(serde_json::json!([{"type": "table", "content": [
+                {"type": "tableRow", "content": [
+                    {"type": "tableHeader", "attrs": {"colspan": 2, "rowspan": 1}, "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "h"}]}]}]},
+                {"type": "tableRow", "content": [
+                    {"type": "tableCell", "attrs": {"rowspan": 3}, "content": []},
+                    {"type": "tableCell", "content": []}]},
+            ]}])),
+            "<table><tr><th colspan=\"2\"><p>h</p></th></tr>\
+             <tr><td rowspan=\"3\"></td><td></td></tr></table>"
         );
     }
 
