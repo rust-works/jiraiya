@@ -10,7 +10,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 
-use super::{cursor_offset, id_string, next_cursor, V1Listing, V1Ref};
+use super::{cursor_offset, ensure_type, id_string, next_cursor, V1Listing, V1Ref};
 use crate::atlassian::confluence_api::{page_limit, ConfluenceApi, ContentRemoval};
 use crate::atlassian::confluence_types::{
     ConfluenceAttachment, ConfluenceAttachmentEntry, ConfluenceAttachmentPage,
@@ -101,7 +101,7 @@ impl ConfluenceApi {
     fn v1_attachments_url(&self, id: &str, limit: u32) -> Result<String> {
         Ok(self.client.confluence_rest_url(&format!(
             "content/{}/child/attachment?limit={limit}&{EXPAND}",
-            path_segment("page ID", id)?
+            path_segment("content ID", id)?
         )))
     }
 
@@ -202,13 +202,13 @@ fn attachment(entry: V1Attachment) -> ConfluenceAttachment {
 
 /// Fails unless content `id`, of v1 type `found`, is an attachment.
 fn ensure_attachment(id: &str, found: Option<&str>) -> Result<()> {
-    match found {
-        Some(found) if found != ATTACHMENT_TYPE => anyhow::bail!(
-            "Confluence content {id} is a {}, not an attachment, so nothing was done",
-            super::type_noun(found)
-        ),
-        _ => Ok(()),
-    }
+    ensure_type(
+        id,
+        found,
+        ATTACHMENT_TYPE,
+        "an attachment",
+        "nothing was done",
+    )
 }
 
 #[cfg(test)]

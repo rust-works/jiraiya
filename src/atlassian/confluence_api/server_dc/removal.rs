@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::type_noun;
+use super::ensure_type;
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{is_not_found, ConfluenceApi, ContentRemoval};
 use crate::atlassian::confluence_types::{CommentKind, ConfluenceContentType};
@@ -64,20 +64,18 @@ impl ConfluenceApi {
         let Some(found) = self.v1_content::<V1Removable>(id, "?status=any").await? else {
             anyhow::bail!(
                 "{} {id} not found or insufficient permissions. Confluence returns 404 when the \
-                 API user cannot see the {content_type}.",
+                 API user cannot see the {content_type}, and on Server/Data Center for a draft \
+                 that has never been published, which jiraiya cannot delete there yet.",
                 content_type.capitalized()
             );
         };
-        if let Some(found) = found
-            .content_type
-            .as_deref()
-            .filter(|found| *found != content_type.as_str())
-        {
-            anyhow::bail!(
-                "Confluence content {id} is a {}, not a {content_type}, so nothing was deleted",
-                type_noun(found)
-            );
-        }
+        ensure_type(
+            id,
+            found.content_type.as_deref(),
+            content_type.as_str(),
+            &format!("a {content_type}"),
+            "nothing was deleted",
+        )?;
         let status = found.status.unwrap_or_else(|| "current".to_string());
         Ok((found.title, status))
     }
@@ -133,13 +131,13 @@ impl ConfluenceApi {
         let Some(found) = self.v1_content::<V1Removable>(id, "").await? else {
             anyhow::bail!("No Confluence comment has ID {id}, so nothing was deleted");
         };
-        match found.content_type.as_deref() {
-            Some("comment") | None => {}
-            Some(other) => anyhow::bail!(
-                "Confluence content {id} is a {}, not a comment, so nothing was deleted",
-                type_noun(other)
-            ),
-        }
+        ensure_type(
+            id,
+            found.content_type.as_deref(),
+            "comment",
+            "a comment",
+            "nothing was deleted",
+        )?;
         if let Some(location) = found.extensions.and_then(|x| x.location) {
             let footer = location == "footer";
             if footer != (kind == CommentKind::Footer) {
@@ -286,15 +284,29 @@ mod tests {
     #[tokio::test]
     async fn the_subject_of_a_removal_is_read_without_its_body() {
         let server = MockServer::start().await;
-        content(&server, "12345", json!({"id": "12345", "title": "A title"})).await;
+        content(
+            &server,
+            "12345",
+            json!({"id": "12345", "type": "page", "title": "A title"}),
+        )
+        .await;
+        content(&server, "777", json!({"id": "777", "title": "Untyped"})).await;
         let api = pat(&server);
         assert_eq!(
             api.removal_subject(Page, "12345").await.unwrap(),
             ("A title".to_string(), "current".to_string())
         );
+        let error = api.removal_subject(Page, "777").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Confluence did not say what content 777 is, so nothing was deleted"
+        );
         assert_eq!(
             sent(&server).await,
-            ["GET /confluence/rest/api/content/12345?status=any"]
+            [
+                "GET /confluence/rest/api/content/12345?status=any",
+                "GET /confluence/rest/api/content/777?status=any"
+            ]
         );
     }
 
@@ -306,8 +318,8 @@ mod tests {
                 .removal_paths(BlogPost, "12345", TrashThenPurge)
                 .unwrap(),
             [
-                "/rest/api/content/12345",
-                "/rest/api/content/12345?status=trashed"
+                "/confluence/rest/api/content/12345",
+                "/confluence/rest/api/content/12345?status=trashed"
             ]
         );
         let cloud = ConfluenceApi::new(
@@ -378,6 +390,7 @@ mod tests {
             json!({"id": "c2", "type": "comment", "extensions": {"location": "inline"}}),
         )
         .await;
+        content(&server, "c4", json!({"id": "c4"})).await;
         content(&server, "12345", item("page", "current")).await;
         deletes(&server, 204).await;
         for (id, kind, expected) in [
@@ -400,6 +413,11 @@ mod tests {
                 "404",
                 CommentKind::Footer,
                 "No Confluence comment has ID 404",
+            ),
+            (
+                "c4",
+                CommentKind::Footer,
+                "Confluence did not say what content c4 is, so nothing was deleted",
             ),
         ] {
             let error = api

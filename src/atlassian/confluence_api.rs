@@ -2745,9 +2745,10 @@ impl ConfluenceApi {
         Ok((item.title, status.unwrap_or_else(|| "current".to_string())))
     }
 
-    /// The path, under the instance URL, of each `DELETE` that `removal` of
-    /// page or blog post `id` sends, in order: under `/wiki/api/v2` on
-    /// Confluence Cloud and `/rest/api/content` on Server and Data Center.
+    /// The path of each `DELETE` that `removal` of page or blog post `id`
+    /// sends, in order: under `/wiki/api/v2` on Confluence Cloud, and on
+    /// Server and Data Center under `/rest/api/content`, after any context
+    /// path the instance URL has.
     pub fn removal_paths(
         &self,
         content_type: ConfluenceContentType,
@@ -2755,10 +2756,13 @@ impl ConfluenceApi {
         removal: ContentRemoval,
     ) -> Result<Vec<String>> {
         let (path, queries) = if self.client.is_confluence_server_dc() {
-            (
-                format!("/rest/api/content/{}", path_segment("content ID", id)?),
-                server_dc::v1_queries(removal),
-            )
+            // The instance URL is absolute: the path starts after its host.
+            let url = self.content_url(id)?;
+            let path = url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+                .map_or_else(|| url.clone(), str::to_string);
+            (path, server_dc::v1_queries(removal))
         } else {
             let what = match content_type {
                 ConfluenceContentType::Page => "page ID",
