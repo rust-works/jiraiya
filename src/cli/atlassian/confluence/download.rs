@@ -183,7 +183,7 @@ pub struct DownloadParams {
     /// How the caller says the ID is a blog post's or a page's, named when a
     /// download is given the other type's ID: [`BLOG_FLAG_CLI`] or
     /// [`crate::atlassian::confluence_api::BLOG_FLAG_MCP`].
-    pub blog_flag: ContentTypeHint,
+    pub content_type_hint: ContentTypeHint,
     /// Space key — download all top-level pages in the space.
     pub space: Option<String>,
     /// Target directory for downloaded files.
@@ -212,7 +212,7 @@ impl DownloadParams {
         Self {
             id: cmd.id,
             blog: cmd.blog,
-            blog_flag: BLOG_FLAG_CLI,
+            content_type_hint: BLOG_FLAG_CLI,
             space: cmd.space,
             output_dir: cmd.output_dir,
             format: cmd.format,
@@ -286,7 +286,7 @@ pub async fn run_download(
     let roots = match params.id.as_deref() {
         Some(id) => {
             let content_type = ConfluenceContentType::from_blog_flag(params.blog);
-            api.hint_content_type(roots, content_type, id, params.blog_flag)
+            api.hint_content_type(roots, content_type, id, params.content_type_hint)
                 .await?
         }
         None => roots?,
@@ -1994,7 +1994,7 @@ mod tests {
         DownloadParams {
             id: Some("12345".to_string()),
             blog: false,
-            blog_flag: BLOG_FLAG_CLI,
+            content_type_hint: BLOG_FLAG_CLI,
             space: None,
             output_dir: output_dir.to_path_buf(),
             format: ContentFormat::Jfm,
@@ -3437,7 +3437,7 @@ mod tests {
                 let params = DownloadParams {
                     id: Some("777".to_string()),
                     blog,
-                    blog_flag: flag,
+                    content_type_hint: flag,
                     ..base_params(temp.path(), server.uri())
                 };
                 let err = run_download(&api, &params).await.unwrap_err();

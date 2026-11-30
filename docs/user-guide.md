@@ -1398,7 +1398,8 @@ the error offers `--blog` as a possibility instead: "If 23456789 is a blog post,
 pass `--blog` for a blog post".
 
 It works the other way round too. Given `--blog` and a page's ID, those
-commands ask once whether a page has the ID, and the error says so:
+commands ask once, after the blog post request fails, whether a page has the
+ID, and the error says so:
 
 ```text
 Error: 12345678 is a page, not a blog post: drop `--blog` for a page
