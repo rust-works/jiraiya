@@ -387,8 +387,13 @@ work across several Atlassian sites; you do not need one server per profile.
   It must also be a site that is already configured: an `ATLASSIAN_INSTANCE_URL`
   in the server's environment, in `settings.json` or in one of its profiles, or
   `JIRAIYA_INSTANCE`. URLs are compared as whole origins after normalising (case
-  of the host, default port, trailing slash). Without `profile`, the server's own
-  credentials are sent to that site, as with `--instance`.
+  of the host, default port, trailing slash). The site must also belong to the
+  credentials the call uses: the selected profile's own site, or, without
+  `profile`, one of the server's own sites (`ATLASSIAN_INSTANCE_URL`,
+  `JIRAIYA_INSTANCE`). The one exception is Cloud API-token credentials
+  (email and token), which may go to another configured Atlassian Cloud site,
+  since the token works on every site of the account and Atlassian runs them
+  all. A PAT never leaves its own site.
 
 `atlassian_auth_status` lists every profile under `profiles`, with the same
 presence flags as the server's own scope. It never resolves a secret, so no
@@ -419,9 +424,14 @@ and content it reads can steer them.
   secrets still go through `_FILE` and `_COMMAND` as usual (see
   [secret commands](secret-commands.md)), and its own
   `JIRAIYA_ALLOW_INSECURE_HTTP` decides whether `http://` is allowed.
-- **An instance that is not configured is refused.** Otherwise a prompt
-  injection such as `instance: https://evil.example` would receive your
-  credentials. Configure a new site as a profile first.
+- **An instance that is not configured, or that belongs to other
+  credentials, is refused.** Otherwise a prompt injection such as
+  `instance: https://evil.example` would receive your credentials. The same
+  goes for a self-hosted site you configured for a different profile. To
+  reach a new site, configure it as a profile first.
+- **Only credentials are isolated.** jiraiya's other settings, such as
+  `JIRAIYA_SECRET_COMMAND_TIMEOUT_SECS`, still come from the server's
+  environment first.
 
 Without either parameter a call uses the server's own selection
 (`JIRAIYA_PROFILE`, `JIRAIYA_INSTANCE`), exactly as before. Resource reads
