@@ -429,7 +429,8 @@ pub fn plan_field_mappings(
 /// select option, version, component, priority, ...), matched by ID, exact
 /// name, or name in any case: a move takes IDs, and refuses an option or
 /// version given by name (seen live). A field that lists no allowed values,
-/// or a cascading select, gets `value` as written.
+/// a cascading select, or a numeric ID the field does not list (createmeta
+/// can leave out archived versions) gets `value` as written.
 ///
 /// # Errors
 ///
@@ -449,6 +450,12 @@ fn allowed_value_id(field: &CreateMetaField, value: &str) -> Result<String> {
         })
         .collect();
     if options.is_empty() {
+        return Ok(value.to_string());
+    }
+    // An ID the screen leaves out (an archived version, say) goes as written,
+    // for Jira to judge.
+    let listed = options.iter().any(|o| o.id == value || o.name == value);
+    if !listed && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(value.to_string());
     }
     pick_option(value, &options).with_context(|| {
@@ -764,7 +771,7 @@ mod tests {
         ];
         let planned = plan_field_mappings(
             &[
-                text("Fix versions", "2.0, 10004"),
+                text("Fix versions", "2.0, 10004, 99999"),
                 text("Team", "blue"),
                 text("Size", "7"),
                 text("Mood", "anything"),
@@ -774,7 +781,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             planned["fixVersions"]["value"],
-            serde_json::json!(["10005", "10004"])
+            serde_json::json!(["10005", "10004", "99999"])
         );
         assert_eq!(
             planned["customfield_2"]["value"],
