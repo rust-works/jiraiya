@@ -1146,11 +1146,28 @@ Usage: space <COMMAND>
 
 Commands:
   list   Lists Confluence spaces (mirrors the `confluence_space_list` MCP tool)
+  get    Shows one Confluence space with its description, labels and the operations you may perform there (mirrors the `confluence_space_get` MCP tool)
   pages  Enumerates pages within a Confluence space (mirrors the `confluence_space_pages` MCP tool)
   help   Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya confluence space get - Shows one Confluence space with its description, labels and the operations you may perform there (mirrors the `confluence_space_get` MCP tool)
+
+Shows one Confluence space with its description, labels and the operations you may perform there (mirrors the `confluence_space_get` MCP tool)
+
+Usage: get [OPTIONS] <SPACE>
+
+Arguments:
+  <SPACE>  Space key (e.g. `ENG`) or space ID (all digits)
+
+Options:
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -1356,9 +1373,9 @@ Manages watchers on Confluence pages
 Usage: watcher <COMMAND>
 
 Commands:
-  status  Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
-  add     Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
-  remove  Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
+  status  Reports whether a user watches a page, space or label (mirrors the `confluence_watcher_status` MCP tool)
+  add     Adds a watcher to a page, space or label (mirrors the `confluence_watcher_add` MCP tool)
+  remove  Removes a watcher from a page, space or label (mirrors the `confluence_watcher_remove` MCP tool)
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1367,32 +1384,36 @@ Options:
 
 ================================================================================
 
-jiraiya confluence watcher add - Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
+jiraiya confluence watcher add - Adds a watcher to a page, space or label (mirrors the `confluence_watcher_add` MCP tool)
 
-Adds a watcher to a page (mirrors the `confluence_watcher_add` MCP tool)
+Adds a watcher to a page, space or label (mirrors the `confluence_watcher_add` MCP tool)
 
-Usage: add [OPTIONS] <ID>
+Usage: add [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
 
 Options:
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
 
 
 ================================================================================
 
-jiraiya confluence watcher remove - Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
+jiraiya confluence watcher remove - Removes a watcher from a page, space or label (mirrors the `confluence_watcher_remove` MCP tool)
 
-Removes a watcher from a page (mirrors the `confluence_watcher_remove` MCP tool)
+Removes a watcher from a page, space or label (mirrors the `confluence_watcher_remove` MCP tool)
 
-Usage: remove [OPTIONS] <ID>
+Usage: remove [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
 
 Options:
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
       --force                    Skips the confirmation prompt
       --dry-run                  Prints what would be removed without making any API calls
@@ -1401,16 +1422,18 @@ Options:
 
 ================================================================================
 
-jiraiya confluence watcher status - Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
+jiraiya confluence watcher status - Reports whether a user watches a page, space or label (mirrors the `confluence_watcher_status` MCP tool)
 
-Reports whether a user watches a page (mirrors the `confluence_watcher_status` MCP tool)
+Reports whether a user watches a page, space or label (mirrors the `confluence_watcher_status` MCP tool)
 
-Usage: status [OPTIONS] <ID>
+Usage: status [OPTIONS] <ID|--space <SPACE>|--label <LABEL>>
 
 Arguments:
-  <ID>  Confluence page (content) ID
+  [ID]  Confluence page (content) ID. Give this, `--space` or `--label`
 
 Options:
+      --space <SPACE>            Key of a space (e.g. `ENG`), instead of a page
+      --label <LABEL>            Name of a label, instead of a page
       --account-id <ACCOUNT_ID>  Atlassian `accountId` of the user. Defaults to the authenticated user
   -h, --help                     Print help
 

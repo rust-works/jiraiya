@@ -224,7 +224,9 @@ mod builder_tests {
     use crate::atlassian::api::AtlassianApi;
     use crate::atlassian::client::AtlassianClient;
     use crate::atlassian::confluence_api::ConfluenceApi;
-    use crate::atlassian::confluence_types::{CommentKind, CrossSpaceMove, MovePosition};
+    use crate::atlassian::confluence_types::{
+        CommentKind, CrossSpaceMove, MovePosition, WatchTarget,
+    };
     use crate::atlassian::jira_types::{FieldSelection, WorklogWriteOptions};
 
     /// Holds every character that could change what a URL means.
@@ -849,18 +851,33 @@ mod builder_tests {
         );
         sends!(
             s,
-            api.is_watching_content(RAW, Some(RAW)),
+            api.watch_status(WatchTarget::Content(RAW), Some(RAW)),
             format!("GET /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
         );
         sends!(
             s,
-            api.add_content_watcher(RAW, None),
+            api.add_watcher(WatchTarget::Content(RAW), None),
             format!("POST /wiki/rest/api/user/watch/content/{ENC}")
         );
         sends!(
             s,
-            api.remove_content_watcher(RAW, Some(RAW)),
+            api.remove_watcher(WatchTarget::Content(RAW), Some(RAW)),
             format!("DELETE /wiki/rest/api/user/watch/content/{ENC}?accountId={ENC}")
+        );
+        sends!(
+            s,
+            api.watch_status(WatchTarget::Space(RAW), Some(RAW)),
+            format!("GET /wiki/rest/api/user/watch/space/{ENC}?accountId={ENC}")
+        );
+        sends!(
+            s,
+            api.add_watcher(WatchTarget::Label(RAW), None),
+            format!("POST /wiki/rest/api/user/watch/label/{ENC}")
+        );
+        sends!(
+            s,
+            api.remove_watcher(WatchTarget::Space(RAW), None),
+            format!("DELETE /wiki/rest/api/user/watch/space/{ENC}")
         );
 
         for bad in BAD {
@@ -926,9 +943,15 @@ mod builder_tests {
                 bad,
                 api.update_attachment("1", bad, file.path(), None, None, false)
             );
-            rejects!(s, bad, api.is_watching_content(bad, None));
-            rejects!(s, bad, api.add_content_watcher(bad, None));
-            rejects!(s, bad, api.remove_content_watcher(bad, None));
+            for target in [
+                WatchTarget::Content(bad),
+                WatchTarget::Space(bad),
+                WatchTarget::Label(bad),
+            ] {
+                rejects!(s, bad, api.watch_status(target, None));
+                rejects!(s, bad, api.add_watcher(target, None));
+                rejects!(s, bad, api.remove_watcher(target, None));
+            }
         }
         // An empty label names nothing.
         let empty = "";

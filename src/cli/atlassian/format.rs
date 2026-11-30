@@ -18,8 +18,8 @@ pub use crate::cli::format::{
 
 use crate::atlassian::confluence_task::{ConfluenceTask, TaskPage};
 use crate::atlassian::confluence_types::{
-    BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpacePage,
-    PageSummaryPage,
+    BlogPostSummaryPage, ConfluenceAttachmentPage, ConfluenceFolder, ConfluenceSpaceDetails,
+    ConfluenceSpacePage, PageSummaryPage,
 };
 use crate::atlassian::confluence_types::{
     ConfluenceGroupSearchResults, ConfluenceSearchResults, ConfluenceUserGetResults,
@@ -206,6 +206,12 @@ impl JsonlSerialize for ConfluenceAttachmentPage {
 impl JsonlSerialize for ConfluenceSpacePage {
     fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
         write_items_jsonl(self.results.iter(), out)
+    }
+}
+
+impl JsonlSerialize for ConfluenceSpaceDetails {
+    fn write_jsonl(&self, out: &mut dyn Write) -> Result<()> {
+        write_scalar_jsonl(self, out)
     }
 }
 

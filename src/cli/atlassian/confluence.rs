@@ -755,7 +755,9 @@ mod tests {
         let cmd = ConfluenceCommand {
             command: ConfluenceSubcommands::Watcher(watcher::WatcherCommand {
                 command: watcher::WatcherSubcommands::Status(watcher::WatchArgs {
-                    id: "12345".to_string(),
+                    id: Some("12345".to_string()),
+                    space: None,
+                    label: None,
                     account_id: None,
                 }),
             }),

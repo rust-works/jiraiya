@@ -599,6 +599,101 @@ pub struct ConfluenceSpacePage {
     pub next_cursor: Option<String>,
 }
 
+/// The v2 response for one space, read with its description, labels and
+/// permitted operations included.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSpaceDetailsEntry {
+    #[serde(flatten)]
+    pub(crate) space: ConfluenceSpaceEntry,
+    #[serde(default)]
+    pub(crate) description: Option<ConfluenceSpaceDescription>,
+    #[serde(rename = "createdAt", default)]
+    pub(crate) created_at: Option<String>,
+    #[serde(rename = "authorId", default)]
+    pub(crate) author_id: Option<String>,
+    #[serde(default)]
+    pub(crate) labels: Option<ConfluenceIncluded<ConfluenceLabelEntry>>,
+    #[serde(default)]
+    pub(crate) operations: Option<ConfluenceIncluded<ConfluenceSpaceOperation>>,
+}
+
+/// A space's description, in the representation that was asked for.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSpaceDescription {
+    #[serde(default)]
+    pub(crate) plain: Option<ConfluenceSpaceDescriptionValue>,
+}
+
+/// One representation of a space description.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSpaceDescriptionValue {
+    #[serde(default)]
+    pub(crate) value: String,
+}
+
+/// A list embedded in a v2 response by an `include-*` parameter; `hasMore`
+/// says it was cut short.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceIncluded<T> {
+    #[serde(default = "Vec::new")]
+    pub(crate) results: Vec<T>,
+    #[serde(default)]
+    pub(crate) meta: Option<ConfluenceIncludedMeta>,
+}
+
+impl<T> ConfluenceIncluded<T> {
+    /// Whether Confluence left entries out of the embedded list.
+    pub(crate) fn has_more(&self) -> bool {
+        self.meta.as_ref().is_some_and(|m| m.has_more)
+    }
+}
+
+/// The `meta` of an embedded list.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceIncludedMeta {
+    #[serde(rename = "hasMore", default)]
+    pub(crate) has_more: bool,
+}
+
+/// The response of `GET /wiki/api/v2/spaces/{id}/operations`.
+#[derive(Deserialize)]
+pub(crate) struct ConfluenceSpaceOperationsResponse {
+    #[serde(default)]
+    pub(crate) operations: Vec<ConfluenceSpaceOperation>,
+}
+
+/// An operation the current user may perform in a space: an action and the
+/// kind of thing it acts on, such as `create` on `page`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfluenceSpaceOperation {
+    /// The action, such as `read`, `create` or `administer`.
+    pub operation: String,
+    /// What the action applies to, such as `space`, `page` or `attachment`.
+    #[serde(rename = "targetType")]
+    pub target_type: String,
+}
+
+/// One Confluence space in detail, as `confluence space get` shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfluenceSpaceDetails {
+    /// The fields `space list` shows.
+    #[serde(flatten)]
+    pub space: ConfluenceSpace,
+    /// The description as plain text, when the space has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// When the space was created.
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// Account ID of the user who created the space.
+    #[serde(rename = "authorId", skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
+    /// The space's labels.
+    pub labels: Vec<ConfluenceLabel>,
+    /// What the current user may do in the space.
+    pub operations: Vec<ConfluenceSpaceOperation>,
+}
+
 /// A summary record for a Confluence page in a space.
 #[derive(Debug, Clone, Serialize)]
 pub struct PageSummary {
@@ -1114,8 +1209,56 @@ pub(crate) struct ConfluenceCommentDetail {
     pub(crate) body: Option<ConfluenceCommentBody>,
 }
 
-/// Response of `GET /wiki/rest/api/user/watch/content/{id}` — whether the
-/// (current or specified) user is watching the content.
+/// What a Confluence watch is on: a page or blog post, a space, or a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchTarget<'a> {
+    /// A page or blog post, by content ID.
+    Content(&'a str),
+    /// A space, by key.
+    Space(&'a str),
+    /// A label, by name.
+    Label(&'a str),
+}
+
+impl<'a> WatchTarget<'a> {
+    /// The target named by whichever one of a content ID, a space key and a
+    /// label name is given; giving none, or more than one, is an error.
+    pub fn from_parts(
+        content_id: Option<&'a str>,
+        space_key: Option<&'a str>,
+        label: Option<&'a str>,
+    ) -> Result<Self> {
+        match (content_id, space_key, label) {
+            (Some(id), None, None) => Ok(Self::Content(id)),
+            (None, Some(key), None) => Ok(Self::Space(key)),
+            (None, None, Some(name)) => Ok(Self::Label(name)),
+            _ => anyhow::bail!("Give exactly one of a page ID, a space key or a label name"),
+        }
+    }
+
+    /// The segment of `/wiki/rest/api/user/watch/{segment}/...` for this kind
+    /// of target, and what its value is called in an error.
+    pub(crate) fn endpoint(self) -> (&'static str, &'static str, &'a str) {
+        match self {
+            Self::Content(id) => ("content", "content ID", id),
+            Self::Space(key) => ("space", "space key", key),
+            Self::Label(name) => ("label", "label name", name),
+        }
+    }
+}
+
+impl std::fmt::Display for WatchTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Content(id) => write!(f, "page {id}"),
+            Self::Space(key) => write!(f, "space {key}"),
+            Self::Label(name) => write!(f, "label {name}"),
+        }
+    }
+}
+
+/// Response of `GET /wiki/rest/api/user/watch/{content|space|label}/{...}`:
+/// whether the (current or specified) user is watching the target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfluenceWatchStatus {
     /// Whether the user is watching the content.
