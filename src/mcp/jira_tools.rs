@@ -602,7 +602,8 @@ pub(crate) async fn issue_rank_yaml(
 pub struct SprintListParams {
     /// Board ID.
     pub board_id: u64,
-    /// Filter by state (`active`, `future`, `closed`).
+    /// Filter by state: `active`, `future`, `closed`, or a comma-separated
+    /// list (e.g. `active,future`).
     #[serde(default)]
     pub state: Option<String>,
     /// Maximum number of sprints to return. `0` means unlimited (default 50).
@@ -2446,7 +2447,7 @@ impl JiraiyaServer {
     /// Tool: list sprints on a board.
     #[tool(
         description = "List sprints on an agile board, optionally filtered by state \
-                       (`active`/`future`/`closed`). Returns YAML: `sprints`, `total` (how \
+                       (`active`, `future`, `closed`, or a comma-separated list). Returns YAML: `sprints`, `total` (how \
                        many sprints match: Jira's count, or the number returned if Jira \
                        gives none) and `has_more` (the limit cut the list). Mirrors `jiraiya jira sprint list`."
     )]

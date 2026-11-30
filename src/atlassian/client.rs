@@ -54,7 +54,9 @@ use crate::atlassian::jira_types::{
 };
 use crate::atlassian::jira_types::{WorklogWrite, WorklogWriteOptions};
 use crate::atlassian::query_literal::cql_literal;
-use crate::atlassian::request_url::{confluence_next_url, path_segment, query_list, query_value};
+use crate::atlassian::request_url::{
+    confluence_next_url, list_items, path_segment, query_list, query_value,
+};
 use crate::atlassian::warnings;
 use crate::request_log;
 use crate::utils::http::{
@@ -5780,6 +5782,70 @@ mod tests {
         let result = client.get_sprints(1, Some("active"), 50).await.unwrap();
         assert_eq!(result.sprints.len(), 1);
         assert_eq!(result.sprints[0].state, "active");
+    }
+
+    #[tokio::test]
+    async fn get_boards_and_sprints_trim_their_comma_separated_filters() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("type", "scrum,kanban"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/1/sprint"))
+            .and(wiremock::matchers::query_param("state", "active,future"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client
+            .get_boards(None, Some(" scrum, kanban,"), 50)
+            .await
+            .unwrap();
+        client
+            .get_sprints(1, Some("active, ,future "), 50)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_boards_and_sprints_send_no_filter_for_a_blank_list() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param_is_missing("type"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/1/sprint"))
+            .and(wiremock::matchers::query_param_is_missing("state"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.get_boards(None, Some(" , "), 50).await.unwrap();
+        client.get_sprints(1, Some(""), 50).await.unwrap();
     }
 
     #[tokio::test]
@@ -13166,6 +13232,10 @@ impl AtlassianClient {
     }
 
     /// Lists agile boards with auto-pagination.
+    ///
+    /// `board_type` is one type or a comma-separated list (`scrum, kanban`);
+    /// each item is trimmed and empty ones dropped, and a list that names no
+    /// type filters nothing.
     pub async fn get_boards(
         &self,
         project: Option<&str>,
@@ -13193,8 +13263,9 @@ impl AtlassianClient {
             if let Some(proj) = project {
                 url.push_str(&format!("&projectKeyOrId={}", query_value(proj)));
             }
-            if let Some(bt) = board_type {
-                url.push_str(&format!("&type={}", query_list(bt.split(','))));
+            let types = list_items(board_type.into_iter().flat_map(|t| t.split(',')));
+            if !types.is_empty() {
+                url.push_str(&format!("&type={}", query_list(types)));
             }
 
             let response = self.get_json(&url).await?;
@@ -13340,6 +13411,10 @@ impl AtlassianClient {
     }
 
     /// Lists sprints for an agile board with auto-pagination.
+    ///
+    /// `state` is one state or a comma-separated list (`active, future`);
+    /// each item is trimmed and empty ones dropped, and a list that names no
+    /// state filters nothing.
     pub async fn get_sprints(
         &self,
         board_id: u64,
@@ -13364,8 +13439,9 @@ impl AtlassianClient {
                 "{}/rest/agile/1.0/board/{}/sprint?maxResults={}&startAt={}",
                 self.instance_url, board_id, page_size, start_at
             );
-            if let Some(s) = state {
-                url.push_str(&format!("&state={}", query_list(s.split(','))));
+            let states = list_items(state.into_iter().flat_map(|s| s.split(',')));
+            if !states.is_empty() {
+                url.push_str(&format!("&state={}", query_list(states)));
             }
 
             let response = self.get_json(&url).await?;

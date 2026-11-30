@@ -58,7 +58,8 @@ pub struct ListCommand {
     #[arg(long)]
     pub project: Option<String>,
 
-    /// Filter by board type (scrum or kanban).
+    /// Filter by board type: `scrum`, `kanban` or `simple`, or a
+    /// comma-separated list (e.g. `scrum,kanban`).
     #[arg(long, value_name = "TYPE")]
     pub r#type: Option<String>,
 
@@ -671,6 +672,32 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_list_boards_sends_a_trimmed_type_list() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board"))
+            .and(wiremock::matchers::query_param("type", "scrum,kanban"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "total": 0, "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        run_list_boards(
+            &client,
+            None,
+            Some("scrum, kanban"),
+            50,
+            &OutputFormat::Json,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

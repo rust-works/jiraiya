@@ -65,7 +65,8 @@ pub struct ListCommand {
     #[arg(long)]
     pub board_id: u64,
 
-    /// Filter by sprint state (active, future, closed).
+    /// Filter by sprint state: `active`, `future` or `closed`, or a
+    /// comma-separated list (e.g. `active,future`).
     #[arg(long)]
     pub state: Option<String>,
 
@@ -961,6 +962,26 @@ mod tests {
         assert!(run_list_sprints(&client, 1, None, 50, &OutputFormat::Table)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_list_sprints_sends_a_trimmed_state_list() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/board/1/sprint"))
+            .and(wiremock::matchers::query_param("state", "active,future"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"values": [], "isLast": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        run_list_sprints(&client, 1, Some("active, future"), 50, &OutputFormat::Json)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
