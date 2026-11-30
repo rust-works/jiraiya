@@ -9138,6 +9138,8 @@ mod tests {
             .unwrap();
         let yaml = result.content[0].as_text().unwrap().text.clone();
         assert!(yaml.contains("777"), "{yaml}");
+        // The page path is separated by `/` on every platform.
+        assert!(yaml.contains("path: 777-release-notes/index.md"), "{yaml}");
         let jfm = std::fs::read_to_string(tmp.path().join("777-release-notes/index.md")).unwrap();
         assert!(jfm.contains("content_type: blogpost"), "{jfm}");
         let paths = request_paths(&srv).await;

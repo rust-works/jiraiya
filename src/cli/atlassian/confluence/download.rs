@@ -3084,13 +3084,8 @@ mod tests {
         );
         let meta = std::fs::read_to_string(at("777-release-notes/meta.json")).unwrap();
         assert!(meta.contains("\"id\": \"777\""), "{meta}");
-        // The manifest records the path with the platform's separator.
-        assert_eq!(
-            manifest["777"].path,
-            Path::new("777-release-notes")
-                .join("index.md")
-                .to_string_lossy()
-        );
+        // Separated by `/` on every platform.
+        assert_eq!(manifest["777"].path, BLOG_FILE);
         assert_eq!(manifest["777"].parent_id, None);
         let requests = requested(&server).await;
         // The blog post is read to seed the run and again for its body.
