@@ -66,8 +66,8 @@ pub struct CreateFolderCommand {
     #[arg(long)]
     pub space: String,
 
-    /// Folder title. Must not be blank; no other folder of the space may
-    /// have it.
+    /// Folder title. Must not be blank. Confluence refuses a title another
+    /// folder of the space has, which `--dry-run` does not check.
     #[arg(long)]
     pub title: String,
 
@@ -416,6 +416,7 @@ mod tests {
         assert!(table.contains("PARENT     -\n"), "{table}");
         assert!(table.contains("ANCESTORS  -\n"), "{table}");
         assert!(table.contains("URL        -\n"), "{table}");
+        assert_eq!(folder.children_destination(), "the top level of the space");
 
         let nested = ConfluenceFolder {
             parent_id: Some("200".to_string()),

@@ -811,7 +811,7 @@ Usage: create [OPTIONS] --space <SPACE> --title <TITLE>
 
 Options:
       --space <SPACE>    Space key (e.g., "ENG")
-      --title <TITLE>    Folder title. Must not be blank; no other folder of the space may have it
+      --title <TITLE>    Folder title. Must not be blank. Confluence refuses a title another folder of the space has, which `--dry-run` does not check
       --parent <PARENT>  ID of the page or folder to create the folder under (e.g., 12345678)
       --dry-run          Shows what would be sent without creating. Makes the create's checks: reads the space and the parent
   -h, --help             Print help (see more with '--help')
