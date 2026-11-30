@@ -698,16 +698,6 @@ impl JfmFrontmatter {
     }
 }
 
-/// Validates that a string looks like a JIRA issue key (e.g., "PROJ-123").
-pub fn validate_issue_key(key: &str) -> Result<()> {
-    let re =
-        regex::Regex::new(r"^[A-Z][A-Z0-9]+-\d+$").context("Failed to compile issue key regex")?;
-    if !re.is_match(key) {
-        anyhow::bail!("Invalid JIRA issue key: '{key}'. Expected format: PROJ-123");
-    }
-    Ok(())
-}
-
 /// Converts a [`JiraIssue`] into a [`JfmDocument`] with YAML frontmatter.
 ///
 /// Custom fields present on the issue are partitioned: rich-text (ADF)
@@ -1490,24 +1480,6 @@ mod tests {
         }
         assert!(restored.body.contains("# Heading"));
         assert!(restored.body.contains("Some text."));
-    }
-
-    // ── validate_issue_key tests ────────��────────────────────────────
-
-    #[test]
-    fn valid_issue_keys() {
-        assert!(validate_issue_key("PROJ-123").is_ok());
-        assert!(validate_issue_key("AB-1").is_ok());
-        assert!(validate_issue_key("A1B-999").is_ok());
-    }
-
-    #[test]
-    fn invalid_issue_keys() {
-        assert!(validate_issue_key("proj-123").is_err());
-        assert!(validate_issue_key("PROJ").is_err());
-        assert!(validate_issue_key("PROJ-").is_err());
-        assert!(validate_issue_key("-123").is_err());
-        assert!(validate_issue_key("").is_err());
     }
 
     // ── issue_to_jfm_document tests ─────────��─────────────────────────

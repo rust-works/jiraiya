@@ -442,13 +442,13 @@ emitted — on **stderr** for the CLI, and **prepended in-band** to the tool res
 for the MCP tools (whose callers cannot see stderr) — so the agent knows its
 frontmatter value was ignored.
 
-### Issue Key Validation
+### Issue Keys
 
-Issue keys must match the pattern `^[A-Z][A-Z0-9]+-\d+$`:
-- Starts with an uppercase letter
-- Followed by uppercase letters or digits
-- A hyphen
-- One or more digits
+An issue key is a project key, a hyphen and a number (`PROJ-123`). jiraiya
+does not check the shape of a key itself: it passes the key to Jira as written,
+so whatever Jira accepts works, including a key in any letter case
+(`proj-123`) and the issue's numeric ID (`123456`). The `key` that `jira read`
+writes into the frontmatter is the issue's key as Jira reports it.
 
 ### Parsing Rules
 
