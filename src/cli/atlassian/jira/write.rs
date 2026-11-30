@@ -1344,4 +1344,25 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn set_field_description_dry_run_reads_the_edit_screen_only() {
+        // Issue #201: the dry run resolves the name to the description field,
+        // which its output then reports as overwritten.
+        let server = wiremock::MockServer::start().await;
+        mount_description_editmeta(&server).await;
+
+        let mut c = cmd("PROJ-1");
+        c.set_fields = vec!["Description=from set-field".to_string()];
+        c.dry_run = true;
+        c.execute_with_client(mock_client(&server.uri()))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let calls: Vec<_> = requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.url.path()))
+            .collect();
+        assert_eq!(calls, [("GET", "/rest/api/3/issue/PROJ-1/editmeta")]);
+    }
 }
