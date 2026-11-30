@@ -1473,6 +1473,15 @@ impl ConfluenceContentType {
         }
     }
 
+    /// How a draft of this type is named in messages: a page's is just a
+    /// "draft", as it always has been.
+    pub fn draft_noun(self) -> &'static str {
+        match self {
+            Self::Page => "draft",
+            Self::BlogPost => "draft blog post",
+        }
+    }
+
     /// Whether this is a page, the type a document is taken to describe when
     /// it does not say.
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference

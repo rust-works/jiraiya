@@ -19,7 +19,7 @@ use crate::cli::atlassian::helpers::create_client;
 use crate::data::yaml::to_yaml;
 
 use super::confluence_tools::{
-    create_content, delete_content, parse_format, read_content, write_content,
+    create_content, delete_or_discard, parse_format, read_content, write_content,
     ConfluenceCreateParams, WriteOptions,
 };
 use super::content_input::require_content_input;
@@ -169,6 +169,11 @@ pub struct ConfluenceBlogDeleteParams {
     /// Requires space admin permission.
     #[serde(default)]
     pub purge: Option<bool>,
+    /// Discards a draft blog post that has never been published. Confluence
+    /// deletes it permanently: it does not go to the trash. Cannot be combined
+    /// with `purge`.
+    #[serde(default)]
+    pub draft: Option<bool>,
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -344,25 +349,26 @@ impl JiraiyaServer {
     #[tool(
         description = "Delete a Confluence blog post. By default it is moved to the space's trash, \
                        from which it can be restored; set `purge: true` to delete it permanently \
-                       instead (requires space admin). Requires `confirm: true` to prevent \
-                       accidental deletions. Mirrors `jiraiya confluence blog delete --force`."
+                       instead (requires space admin). A draft blog post that has never been \
+                       published is not deleted but discarded, with `draft: true`: it is deleted \
+                       permanently and does not go to the trash. Requires `confirm: true` to \
+                       prevent accidental deletions. Mirrors `jiraiya confluence blog delete \
+                       --force` (and `--draft`)."
     )]
     pub async fn confluence_blog_delete(
         &self,
         Parameters(params): Parameters<ConfluenceBlogDeleteParams>,
     ) -> Result<CallToolResult, McpError> {
-        delete_content(
+        let text = delete_or_discard(
             ConfluenceContentType::BlogPost,
             &params.id,
             params.confirm,
             params.purge.unwrap_or(false),
+            params.draft.unwrap_or(false),
         )
         .await
         .map_err(tool_error)?;
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Deleted blog post {}",
-            params.id
-        ))]))
+        Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 }
 
@@ -671,6 +677,7 @@ mod tests {
                 id: "777".to_string(),
                 confirm: false,
                 purge: None,
+                draft: None,
             }))
             .await
             .unwrap_err();
@@ -686,6 +693,7 @@ mod tests {
                 id: "777".to_string(),
                 confirm: true,
                 purge: Some(true),
+                draft: None,
             }))
             .await
             .unwrap();
@@ -704,5 +712,72 @@ mod tests {
                 "DELETE /wiki/api/v2/blogposts/777?purge=true"
             ]
         );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn delete_discards_a_draft_blog_post_only_with_draft() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "777", "title": "Launch", "status": "draft"}),
+            ))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("draft", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let guard = EnvGuard::take();
+        let _home = guard.set_credentials(&server.uri());
+        let tools = JiraiyaServer::new();
+        let params = |confirm, purge, draft| ConfluenceBlogDeleteParams {
+            id: "777".to_string(),
+            confirm,
+            purge,
+            draft,
+        };
+
+        // Nothing is sent without `confirm`, with `purge`, or without `draft`.
+        let err = tools
+            .confluence_blog_delete(Parameters(params(false, None, Some(true))))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("pass `confirm: true`"), "{err:?}");
+        let err = tools
+            .confluence_blog_delete(Parameters(params(true, Some(true), Some(true))))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("cannot be combined"), "{err:?}");
+        let err = tools
+            .confluence_blog_delete(Parameters(params(true, None, None)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains(
+                "Blog post 777 is a draft that has never been published, so it was not deleted: \
+                 discard it with `--draft` (`draft: true` over MCP)"
+            ),
+            "{err:?}"
+        );
+        assert!(!received(&server)
+            .await
+            .iter()
+            .any(|(r, _)| r.starts_with("DELETE")));
+
+        let result = tools
+            .confluence_blog_delete(Parameters(params(true, None, Some(true))))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "Discarded draft blog post 777");
+        let sent: Vec<String> = received(&server)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .filter(|s| !s.starts_with("GET "))
+            .collect();
+        assert_eq!(sent, ["DELETE /wiki/api/v2/blogposts/777?draft=true"]);
     }
 }

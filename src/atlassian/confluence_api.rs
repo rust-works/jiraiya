@@ -280,19 +280,24 @@ pub fn version_restore_path(id: &str) -> Result<String> {
     ))
 }
 
-/// Refuses to discard page `id`, whose status is `status`, unless it is a
-/// draft that has never been published. Confluence cannot discard a published
-/// page's unpublished changes.
-pub fn ensure_discardable(id: &str, status: &str) -> Result<()> {
+/// Refuses to discard page or blog post `id`, whose status is `status`,
+/// unless it is a draft that has never been published. Confluence cannot
+/// discard the unpublished changes of published content.
+pub fn ensure_discardable(
+    content_type: ConfluenceContentType,
+    id: &str,
+    status: &str,
+) -> Result<()> {
+    let what = content_type.capitalized();
     match status {
         "draft" => Ok(()),
         "current" => anyhow::bail!(
-            "Page {id} is published, so it is not discarded: only a draft that has never been \
-             published can be, and Confluence cannot discard a published page's unpublished \
-             changes. Delete the page to move it to the trash"
+            "{what} {id} is published, so it is not discarded: only a draft that has never been \
+             published can be, and Confluence cannot discard a published {content_type}'s \
+             unpublished changes. Delete the {content_type} to move it to the trash"
         ),
         other => anyhow::bail!(
-            "Page {id} is {other}, not a draft: only a draft that has never been published can be \
+            "{what} {id} is {other}, not a draft: only a draft that has never been published can be \
              discarded"
         ),
     }
@@ -1597,31 +1602,12 @@ impl ConfluenceApi {
             ConfluenceContentType::Page => "Page",
             ConfluenceContentType::BlogPost => "Blog post",
         };
-        let response = self
-            .client
-            .get_json(&self.content_v2_url(content_type, id)?)
-            .await?;
-        if response.status().as_u16() == 404 {
-            anyhow::bail!(
-                "{what} {id} not found or insufficient permissions. \
-                 Confluence returns 404 when the API user cannot see the {content_type}."
-            );
-        }
-        let page: ConfluencePageStatus = AtlassianClient::parse_json(
-            AtlassianClient::ensure_success(response).await?,
-            "Failed to parse Confluence content response",
-        )
-        .await?;
-        let status = page.status.as_deref().unwrap_or("current");
-        match (status, purge) {
-            ("draft", _) if content_type == ConfluenceContentType::Page => anyhow::bail!(
-                "Page {id} is a draft that has never been published, so it was not deleted: \
-                 discard it with `--draft` (`draft: true` over MCP), which deletes it \
-                 permanently rather than moving it to the trash"
-            ),
+        let status = self.content_status(content_type, id).await?;
+        match (status.as_str(), purge) {
             ("draft", _) => anyhow::bail!(
                 "{what} {id} is a draft that has never been published, so it was not deleted: \
-                 Confluence deletes a draft permanently rather than moving it to the trash"
+                 discard it with `--draft` (`draft: true` over MCP), which deletes it \
+                 permanently rather than moving it to the trash"
             ),
             ("trashed", false) => anyhow::bail!(
                 "{what} {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
@@ -1639,6 +1625,32 @@ impl ConfluenceApi {
                     .with_context(|| format!("{what} {id} was moved to the trash but not purged"))
             }
         }
+    }
+
+    /// The status of page or blog post `id` (`current` when Confluence does
+    /// not say), read before it is deleted or discarded.
+    async fn content_status(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<String> {
+        let response = self
+            .client
+            .get_json(&self.content_v2_url(content_type, id)?)
+            .await?;
+        if response.status().as_u16() == 404 {
+            anyhow::bail!(
+                "{} {id} not found or insufficient permissions. \
+                 Confluence returns 404 when the API user cannot see the {content_type}.",
+                content_type.capitalized()
+            );
+        }
+        let item: ConfluencePageStatus = AtlassianClient::parse_json(
+            AtlassianClient::ensure_success(response).await?,
+            "Failed to parse Confluence content response",
+        )
+        .await?;
+        Ok(item.status.unwrap_or_else(|| "current".to_string()))
     }
 
     /// `DELETE /wiki/api/v2/{pages,blogposts}/{id}`, with `query` when given.
@@ -1679,10 +1691,25 @@ impl ConfluenceApi {
     /// Any other page is refused before anything is sent (see
     /// [`ensure_discardable`]).
     pub async fn discard_draft(&self, id: &str) -> Result<()> {
-        let page = self.fetch_page(id, "").await?;
-        ensure_discardable(id, &page.status)?;
+        self.discard_content(ConfluenceContentType::Page, id).await
+    }
 
-        let url = format!("{}?draft=true", self.page_url(id)?);
+    /// Discards draft `id`, a page or blog post that has never been
+    /// published, with `DELETE /wiki/api/v2/{pages,blogposts}/{id}?draft=true`.
+    /// Confluence deletes it permanently: a discarded draft does not go to the
+    /// trash.
+    ///
+    /// The item is read first, and anything that is not a draft is refused
+    /// before anything is sent (see [`ensure_discardable`]).
+    pub async fn discard_content(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<()> {
+        let status = self.content_status(content_type, id).await?;
+        ensure_discardable(content_type, id, &status)?;
+
+        let url = format!("{}?draft=true", self.content_v2_url(content_type, id)?);
         let response = self.client.delete(&url).await?;
         AtlassianClient::ensure_success(response).await?;
         Ok(())
@@ -11841,11 +11868,34 @@ mod tests {
 
         #[test]
         fn a_published_page_is_not_discardable() {
-            ensure_discardable("1", "draft").unwrap();
-            let published = ensure_discardable("1", "current").unwrap_err().to_string();
+            let page = ConfluenceContentType::Page;
+            ensure_discardable(page, "1", "draft").unwrap();
+            let published = ensure_discardable(page, "1", "current")
+                .unwrap_err()
+                .to_string();
             assert!(published.contains("unpublished changes"), "{published}");
-            let trashed = ensure_discardable("1", "trashed").unwrap_err().to_string();
-            assert!(trashed.contains("is trashed, not a draft"), "{trashed}");
+            assert!(published.contains("Delete the page"), "{published}");
+            let trashed = ensure_discardable(page, "1", "trashed")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                trashed.starts_with("Page 1 is trashed, not a draft"),
+                "{trashed}"
+            );
+
+            let blog = ConfluenceContentType::BlogPost;
+            ensure_discardable(blog, "2", "draft").unwrap();
+            let published = ensure_discardable(blog, "2", "current")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                published.starts_with("Blog post 2 is published"),
+                "{published}"
+            );
+            assert!(
+                published.contains("a published blog post's unpublished changes"),
+                "{published}"
+            );
         }
 
         #[tokio::test]
@@ -12593,6 +12643,10 @@ mod tests {
                 .starts_with("Blog post 1 is a draft that has never been published"),
             "{err}"
         );
+        assert!(
+            err.to_string().contains("discard it with `--draft`"),
+            "{err}"
+        );
         let err = api.delete_blog_post("2", false).await.unwrap_err();
         assert!(err.to_string().contains("already in the trash"), "{err}");
         api.delete_blog_post("2", true).await.unwrap();
@@ -12603,6 +12657,72 @@ mod tests {
             .map(|s| s.0)
             .collect();
         assert_eq!(sent, ["DELETE /wiki/api/v2/blogposts/2?purge=true"]);
+    }
+
+    /// A server holding blog post 777 in `status`.
+    async fn blog_post_in(status: &str) -> (wiremock::MockServer, ConfluenceApi) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "777", "status": status})),
+            )
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        (server, ConfluenceApi::new(client))
+    }
+
+    #[tokio::test]
+    async fn a_draft_blog_post_is_discarded_with_the_draft_flag() {
+        let (server, api) = blog_post_in("draft").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .and(wiremock::matchers::query_param("draft", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        api.discard_content(ConfluenceContentType::BlogPost, "777")
+            .await
+            .unwrap();
+        let sent: Vec<String> = sent_writes(&server)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(sent, ["DELETE /wiki/api/v2/blogposts/777?draft=true"]);
+    }
+
+    #[tokio::test]
+    async fn only_a_draft_blog_post_is_discarded() {
+        for (status, expected) in [
+            ("current", "Blog post 777 is published"),
+            ("trashed", "Blog post 777 is trashed, not a draft"),
+        ] {
+            let (server, api) = blog_post_in(status).await;
+            let err = api
+                .discard_content(ConfluenceContentType::BlogPost, "777")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().starts_with(expected), "{err}");
+            assert!(sent_writes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn discarding_a_missing_blog_post_names_it() {
+        let (server, api) = setup_blog_mock().await;
+        let err = api
+            .discard_content(ConfluenceContentType::BlogPost, "999")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("Blog post 999 not found"),
+            "{err}"
+        );
+        assert!(sent_writes(&server).await.is_empty());
     }
 
     #[tokio::test]

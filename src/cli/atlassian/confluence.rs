@@ -692,6 +692,7 @@ mod tests {
                     force: true,
                     dry_run: false,
                     purge: false,
+                    draft: false,
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

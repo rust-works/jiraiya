@@ -302,6 +302,7 @@ Options:
       --force    Skips the confirmation prompt
       --dry-run  Prints what would be deleted without deleting it. Reads the blog post to name it
       --purge    Permanently purges the blog post instead of moving it to the trash (requires space admin)
+      --draft    Discards a draft blog post that has never been published. Confluence deletes it permanently: it does not go to the trash
   -h, --help     Print help
 
 
