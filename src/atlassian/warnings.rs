@@ -147,13 +147,10 @@ mod tests {
             report("printed");
             report("printed");
             report("again");
-            SINK.with(|sink| match &*sink.borrow() {
-                Sink::Print(printed) => printed.clone(),
-                Sink::Collect(_) => Vec::new(),
-            })
+            SINK.with(|sink| format!("{:?}", sink.borrow()))
         })
         .await;
-        assert_eq!(printed, ["printed", "again"]);
+        assert_eq!(printed, r#"Print(["printed", "again"])"#);
         let (taken, warnings) =
             collect_sync(|| SINK.sync_scope(RefCell::new(Sink::Print(Vec::new())), take_collected));
         assert!(taken.is_empty());
