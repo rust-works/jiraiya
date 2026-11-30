@@ -490,9 +490,10 @@ not checked; the title's length is checked either way.
 **Precedence:** an explicit flag (`--project`, `--space`, …) or MCP parameter
 (`project`, `space_key`, …) **overrides** the matching frontmatter field. When an
 override shadows a value that was present in the frontmatter, a `warning:` is
-emitted — on **stderr** for the CLI, and **prepended in-band** to the tool result
-for the MCP tools (whose callers cannot see stderr) — so the agent knows its
-frontmatter value was ignored.
+emitted — on **stderr** for the CLI, and **in-band** in the tool result for the
+MCP tools (whose callers cannot see stderr; see
+[Warnings](../mcp.md#warnings)) — so the agent knows its frontmatter value was
+ignored.
 
 ### Issue Keys
 
@@ -1314,8 +1315,9 @@ them with their result (see [Warnings](../mcp.md#warnings)), so that a caller
 that cannot see the server's stderr still learns what was lost. This includes
 dry runs and `atlassian_convert`. A Confluence create's or comment's warnings
 about link titles and `href`s (see [Links](#links)) are given the same way; a
-page write gives them with its other warnings, which an MCP write tool puts at
-the start of its result as `warning:` lines.
+page write gives them with its other warnings, which an MCP write tool lists
+under `warnings` in a dry run's YAML and puts at the start of a write's result
+as `warning:` lines.
 
 An image, or a linked image, is a block when its line holds nothing but it and
 its `{attrs}`. A line with other text beside the image is a paragraph, in which the

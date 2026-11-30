@@ -694,10 +694,29 @@ Each warning is a double-quoted string. A result without warnings has no such
 block. When the call fails, the same block follows the error text in its
 `isError` result. Dry runs report them too.
 
-Some tools also start their text with `warning:` lines of their own: a create
-whose frontmatter an argument overrides, a dry run that could not read the
-site, and a page or blog post write that leaves part of a document out or
-whose links Confluence will change.
+Some tools also give warnings of their own: a create whose frontmatter an
+argument overrides or that leaves part of a document out, a dry run that could
+not read the site, and a page or blog post write or version restore that leaves
+part of a document out, detaches inline comments or whose links Confluence will
+change. A result that is a YAML document (every dry-run preview, and the issue
+`jira_create` returns) lists them under a first `warnings` key of that
+document, quoted the same way, so it still parses as one document:
+
+```yaml
+warnings:
+- "frontmatter `title` (\"Plan: draft\") was overridden by an explicit `title` argument (\"Plan\")"
+- "the site was not read (...); only the input was checked"
+dry_run: true
+method: POST
+path: /wiki/api/v2/pages
+# body: the request body
+```
+
+A result that is plain text instead starts with one `warning: …` line per
+warning: the ID `confluence_create` and `confluence_blog_create` return, the
+`Updated …` of `confluence_write` and `confluence_blog_write`, and the
+`Restored version …` of `confluence_restore`. The conversion warnings above
+still come in their own block after either.
 
 ### Response size cap
 
