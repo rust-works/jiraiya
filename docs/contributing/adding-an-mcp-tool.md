@@ -72,7 +72,14 @@ Add the method to the module's `#[tool_router]` block:
 /// Tool: list watchers on an issue.
 #[tool(
     description = "List watchers on a JIRA issue. Returns YAML with watch_count and an \
-                   array of watcher accounts. Mirrors `jiraiya jira watcher list`."
+                   array of watcher accounts. Mirrors `jiraiya jira watcher list`.",
+    annotations(
+        title = "List Jira watchers",
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    )
 )]
 pub async fn jira_watcher_list(
     &self,
@@ -90,6 +97,10 @@ pub async fn jira_watcher_list(
 
 - Name the tool for its domain and action. Names start with `jira_`,
   `confluence_`, `atlassian_` or `log_`; a test rejects others.
+- Set all five `annotations`, by the rules in
+  [Annotations](../mcp.md#annotations). `every_tool_is_annotated` fails a tool
+  without them, and a delete, `confirm` or local-file tool that is not
+  `destructive_hint = true`.
 - Return errors through [`tool_error`](../../src/mcp/error.rs), which keeps the
   whole error chain. `JiraiyaServer::call_tool` sends every error a tool
   returns to the client as a tool error result (`isError: true`), as the MCP

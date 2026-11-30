@@ -203,19 +203,24 @@ A blog post's `confluence_history` keeps its header under `page`, with
 Every tool carries MCP [tool
 annotations](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#tool),
 so a client can run reads without asking and ask before anything destructive.
-Each has a `title` (such as "Read Jira issue") and sets all four hints:
+Each has a `title` (such as "Search Jira issues") and sets all four hints:
 
 - `readOnlyHint` is `true` for reads, searches, listings, comparisons and
   audits, `atlassian_convert`, `atlassian_auth_status` and `log_search`. A
-  read that is passed [`output_file`](#output_file-on-read-tools) writes its
-  result locally but is still read-only. The download tools are not read-only.
+  tool that can write a local file is not read-only: the downloads, and
+  `jira_read`, `confluence_read` and `confluence_blog_read`, which take
+  [`output_file`](#output_file-on-read-tools).
 - `destructiveHint` is `true` for a call that can delete, remove or revoke
   something, overwrite existing content or field values, or run a workflow
-  transition. That includes every [`confirm: true`](#confirm-true) tool,
+  transition. `confluence_restore` (whose `version` form replaces the body)
+  and `confluence_attachment_update` count as overwrites. That
+  includes every [`confirm: true`](#confirm-true) tool,
   `confluence_restriction_grant` (a restriction locks others out of the
-  page), and the downloads, which can replace local files. Creates, adds,
-  uploads, rank, sprint and board moves, page moves, parent links,
-  publishing, restoring, and completing or resolving are not destructive.
+  page), and every tool that can write a local file, since `overwrite`
+  replaces one. Creates, adds, uploads, and changes of where something sits
+  or what state it is in (rank, sprint and board moves, page moves, parent
+  links, publishing a draft, releasing or archiving a version, completing a
+  task, resolving a comment) are not destructive.
 - `idempotentHint` is `true` when repeating the call with the same arguments
   changes nothing more: deletes, removes, adds of a label or watcher, and
   sets of a value. Creates, comments, uploads, transitions and downloads are

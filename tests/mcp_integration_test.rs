@@ -228,13 +228,13 @@ async fn all_tools_advertise_annotations() -> Result<()> {
         unannotated.is_empty(),
         "tools without a full set of annotations: {unannotated:?}"
     );
-    let read = tools
+    let search = tools
         .tools
         .iter()
-        .find(|tool| tool.name == "jira_read")
+        .find(|tool| tool.name == "jira_search")
         .unwrap();
     assert_eq!(
-        read.annotations.as_ref().unwrap().read_only_hint,
+        search.annotations.as_ref().unwrap().read_only_hint,
         Some(true)
     );
 

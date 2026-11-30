@@ -1356,8 +1356,8 @@ impl JiraiyaServer {
                        Mirrors `jiraiya jira read`.",
         annotations(
             title = "Read Jira issue",
-            read_only_hint = true,
-            destructive_hint = false,
+            read_only_hint = false,
+            destructive_hint = true,
             idempotent_hint = true,
             open_world_hint = true
         )
