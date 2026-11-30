@@ -289,6 +289,10 @@ pub async fn plan_document_fields(
         ));
     }
     plan_standard_fields(client, document, current, explicit, &mut plan).await?;
+    plan_reporter(
+        client, key, document, current, explicit, editmeta, &mut plan,
+    )
+    .await?;
     if document.has("parent") {
         let wanted = document.frontmatter.parent.as_deref();
         plan_parent(client, key, wanted, current, explicit, editmeta, &mut plan).await?;
@@ -401,8 +405,6 @@ async fn plan_standard_fields(
             ));
         }
     }
-
-    plan_reporter(document, current, explicit, plan)?;
 
     if let Some(project) = wanted.project.as_deref().filter(|p| !p.trim().is_empty()) {
         let existing = current.key.rsplit_once('-').map_or("", |(p, _)| p);
@@ -656,10 +658,18 @@ async fn plan_assignee(
 /// `reporter` name is never looked up: the reporter need not be a user who can
 /// be assigned the issue, so there is no search to scope it to, and the change
 /// is reported instead.
-fn plan_reporter(
+///
+/// Jira lets only a user with the Modify Reporter permission change the
+/// reporter, and its edit screen lists the field only then, so a change it
+/// does not list is refused before anything is sent: the dry run fails where
+/// the write would.
+async fn plan_reporter(
+    client: &AtlassianClient,
+    key: &str,
     document: &JiraDocument,
     current: &JiraIssue,
     explicit: &BTreeMap<String, serde_json::Value>,
+    editmeta: &mut Option<EditMeta>,
     plan: &mut FieldPlan,
 ) -> Result<()> {
     let wanted = &document.frontmatter;
@@ -684,6 +694,18 @@ fn plan_reporter(
     }
     if id_changed {
         check_account_id("reporter_account_id", id)?;
+        let meta = match editmeta {
+            Some(meta) => meta,
+            None => editmeta.insert(client.get_editmeta(key).await?),
+        };
+        if !meta.fields.contains_key("reporter") {
+            bail!(
+                "`reporter_account_id` cannot be applied: the Reporter field is not on {key}'s \
+                 edit screen for you. Changing the reporter needs the Modify Reporter project \
+                 permission and the field on the screen; ask a Jira administrator for them, or \
+                 leave `reporter_account_id` as it is"
+            );
+        }
         if name_changed {
             plan.warnings.push(
                 "the document's `reporter` was not looked up: its `reporter_account_id` changed \
@@ -1262,6 +1284,29 @@ mod tests {
             .await;
     }
 
+    /// Mounts an edit screen of `PROJ-1` that has the Reporter field, as a
+    /// user with the Modify Reporter permission sees it.
+    async fn mount_reporter_editmeta(server: &MockServer) {
+        let mut body = editmeta_body();
+        body["fields"]["reporter"] = serde_json::json!({"name": "Reporter", "schema": {"type": "user", "system": "reporter"}});
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Paths of the requests `server` received.
+    async fn request_paths(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
     /// The `instance` of the test documents, which [`plan`] takes to mean the
     /// mock server.
     const SITE: &str = "https://example.atlassian.net";
@@ -1783,6 +1828,7 @@ mod tests {
     #[tokio::test]
     async fn a_changed_reporter_account_id_sets_the_reporter_without_a_lookup() {
         let server = MockServer::start().await;
+        mount_reporter_editmeta(&server).await;
         // A read document with only the account ID edited.
         let doc = document(
             &format!(
@@ -1800,12 +1846,17 @@ mod tests {
             format!(r#"reporter_account_id: "{RITA_ID}" -> "{BOB_ID}""#)
         );
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
-        assert!(server.received_requests().await.unwrap().is_empty());
+        // Only the edit screen is read.
+        assert_eq!(
+            request_paths(&server).await,
+            ["/rest/api/3/issue/PROJ-1/editmeta"]
+        );
     }
 
     #[tokio::test]
     async fn a_changed_reporter_account_id_wins_over_a_changed_name_with_a_warning() {
         let server = MockServer::start().await;
+        mount_reporter_editmeta(&server).await;
         let doc = document(
             &format!("summary: Old summary\nreporter: Carol\nreporter_account_id: {BOB_ID}\n"),
             "Body\n",
@@ -1822,12 +1873,72 @@ mod tests {
               too, and the reporter is set to that account ID"
             ]
         );
+        assert_eq!(
+            request_paths(&server).await,
+            ["/rest/api/3/issue/PROJ-1/editmeta"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reporter_change_the_edit_screen_lacks_is_refused_before_it_is_sent() {
+        // Jira lists the Reporter field only to a user who may change it.
+        let server = MockServer::start().await;
+        mount_editmeta(&server).await;
+        let doc = document(
+            &format!("summary: New summary\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let err = plan(&server, &doc).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`reporter_account_id` cannot be applied: the Reporter field is not on PROJ-1's edit \
+             screen for you. Changing the reporter needs the Modify Reporter project permission \
+             and the field on the screen; ask a Jira administrator for them, or leave \
+             `reporter_account_id` as it is"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_screen_already_read_is_not_read_again_for_the_reporter() {
+        use crate::atlassian::jira_types::{EditMetaField, EditMetaSchema};
+        let server = MockServer::start().await;
+        let doc = document(
+            &format!("summary: Old summary\nreporter_account_id: {BOB_ID}\n"),
+            "Body\n",
+        );
+        let reporter = EditMetaField {
+            name: "Reporter".to_string(),
+            schema: EditMetaSchema {
+                kind: "user".to_string(),
+                ..EditMetaSchema::default()
+            },
+            allowed_values: Vec::new(),
+            required: false,
+        };
+        let mut editmeta = Some(EditMeta {
+            fields: BTreeMap::from([("reporter".to_string(), reporter)]),
+        });
+        let plan = plan_document_fields(
+            &client(&server.uri()),
+            "PROJ-1",
+            &on_site(&doc, &server),
+            &issue(),
+            &BTreeMap::new(),
+            &mut editmeta,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            plan.fields["reporter"],
+            serde_json::json!({"accountId": BOB_ID})
+        );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn an_issue_without_a_reporter_gets_one_by_account_id() {
         let server = MockServer::start().await;
+        mount_reporter_editmeta(&server).await;
         let mut no_reporter = issue();
         no_reporter.reporter = None;
         no_reporter.reporter_account_id = None;

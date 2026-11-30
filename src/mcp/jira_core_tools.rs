@@ -4045,10 +4045,24 @@ mod tests {
         reporter: Bob\nreporter_account_id: 123456:00000000-0000-0000-0000-00000000000b\n---\n\n\
         Body\n";
 
+    /// Gives PROJ-1's edit screen the Reporter field, as a user with the
+    /// Modify Reporter permission sees it.
+    async fn mount_reporter_on_edit_screen(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/editmeta"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fields": {"reporter": {"name": "Reporter", "schema": {"type": "user"}}}
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn run_jira_write_sets_the_reporter_from_reporter_account_id() {
         let server = MockServer::start().await;
         mount_write_target(&server).await;
+        mount_reporter_on_edit_screen(&server).await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
@@ -4081,6 +4095,21 @@ mod tests {
     async fn run_jira_write_names_the_permission_when_the_reporter_is_refused() {
         let server = MockServer::start().await;
         mount_write_target(&server).await;
+
+        // The edit screen does not offer the field: refused before the PUT,
+        // in a dry run too.
+        for dry_run in [true, false] {
+            let err = write_content(&server, REPORTER_DOCUMENT, dry_run)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("needs the Modify Reporter project permission"),
+                "{err:#}"
+            );
+        }
+
+        // It does, and Jira still refuses.
+        mount_reporter_on_edit_screen(&server).await;
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({

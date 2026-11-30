@@ -1005,6 +1005,17 @@ mod tests {
             );
             let server = wiremock::MockServer::start().await;
             mount_issue(&server, "T").await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/rest/api/3/issue/PROJ-1/editmeta",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "fields": {"reporter": {"name": "Reporter", "schema": {"type": "user"}}}
+                    }),
+                ))
+                .mount(&server)
+                .await;
             wiremock::Mock::given(wiremock::matchers::method("PUT"))
                 .and(wiremock::matchers::body_partial_json(serde_json::json!({
                     "fields": {"reporter": {"accountId": sent}}
