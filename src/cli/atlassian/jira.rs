@@ -251,6 +251,7 @@ mod tests {
                     set_fields: vec![],
                     resolution: None,
                     comment: None,
+                    visibility: crate::cli::atlassian::jira::visibility::VisibilityArgs::default(),
                 }),
             }),
             instance: crate::cli::atlassian::InstanceArg::default(),

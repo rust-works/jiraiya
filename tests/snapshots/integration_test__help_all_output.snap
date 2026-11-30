@@ -3047,10 +3047,20 @@ Arguments:
   <TRANSITION>  Transition name or ID to execute
 
 Options:
-      --set-field <NAME=VALUE>  Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`). Names resolve against the transition's screen fields
-      --resolution <NAME>       Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
-      --comment <JFM>           Add a comment (JFM markdown) with the transition. Delivered in the transition itself when the screen accepts a comment (atomic, satisfies a mandatory-comment screen); otherwise posted as a separate comment
-  -h, --help                    Print help
+      --set-field <NAME=VALUE>
+          Set a transition-screen field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type (a number field takes a number). Array fields accept comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`). Names resolve against the transition's screen fields
+      --resolution <NAME>
+          Set the resolution on the transition, e.g. `--resolution Fixed`. Sent as `{"name": "..."}`; the transition screen must accept a resolution
+      --comment <JFM>
+          Add a comment (JFM markdown) with the transition. Delivered in the transition itself when the screen accepts a comment (atomic, satisfies a mandatory-comment screen); otherwise posted as a separate comment
+      --visibility-type <VISIBILITY_TYPE>
+          Restricts the comment to a group or project role. Pair with `--visibility-value` or `--visibility-id` [possible values: group, role]
+      --visibility-value <VISIBILITY_VALUE>
+          Group or project role name. Pair with `--visibility-type`
+      --visibility-id <VISIBILITY_ID>
+          Group ID, instead of a name (Atlassian prefers IDs for groups). Pair with `--visibility-type group`
+  -h, --help
+          Print help (see more with '--help')
 
 
 ================================================================================
