@@ -637,6 +637,7 @@ impl AtlassianEnvGuard {
     /// Variant that clears every Atlassian env var so `create_client()`
     /// will fail with a credentials-not-found error.
     fn empty() -> Result<Self> {
+        refuse_real_settings_on_windows();
         let guard = ATLASSIAN_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -670,6 +671,25 @@ impl Drop for AtlassianEnvGuard {
         restore_env("ATLASSIAN_INSTANCE_URL", self.prev_url.as_deref());
         restore_env("ATLASSIAN_EMAIL", self.prev_email.as_deref());
         restore_env("ATLASSIAN_API_TOKEN", self.prev_token.as_deref());
+    }
+}
+
+/// Fails the test on a Windows machine that has a real
+/// `~\.jiraiya\settings.json`.
+///
+/// On Windows the library finds the home directory without reading `HOME`, so
+/// pointing `HOME` at a temporary directory cannot hide that file. A test that
+/// expects no credentials would load the real ones and could send requests to
+/// a real site (rust-works/jiraiya#331). On Unix the temporary `HOME` hides it.
+fn refuse_real_settings_on_windows() {
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        let settings = home.join(".jiraiya").join("settings.json");
+        assert!(
+            !settings.exists(),
+            "{} exists, and a test cannot hide it on Windows; move it aside to run these tests",
+            settings.display()
+        );
     }
 }
 

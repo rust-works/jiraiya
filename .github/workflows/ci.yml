@@ -160,8 +160,9 @@ jobs:
       run: cargo clippy --all-features --all-targets -- -D warnings
 
   # The full test suite on Windows (rust-works/jiraiya#331). It is a separate
-  # job, not a step of `Windows Build`, so the required job stays as fast as
-  # it was; this one runs alongside it and is not a required check.
+  # job, not a step of `Windows Build`, so the required job does not wait for
+  # a debug build and the whole suite (its clippy only type-checks the test
+  # code); this one runs alongside it and is not a required check.
   windows-test:
     name: Windows Test
     needs: gate
