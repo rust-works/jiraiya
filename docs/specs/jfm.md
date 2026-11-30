@@ -327,9 +327,9 @@ before it can be written a second time.
 The update is also conditional on the version the write was planned against, so
 a change made between the check and the update (while a confirmation prompt or
 the `edit` editor is open, for instance) is rejected too. `confluence comment
-reanchor` applies the same condition to the page it read. Without a `version`
-line, and for markdown or ADF input, only this last condition applies: the
-write replaces whatever version is current.
+reanchor` applies the same condition to the page or blog post it read. Without
+a `version` line, and for markdown or ADF input, only this last condition
+applies: the write replaces whatever version is current.
 
 Markdown without frontmatter (MCP only) and ADF input carry no metadata: only
 the body is written. A dry run reads the page, and the space's titles when the

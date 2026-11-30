@@ -532,7 +532,7 @@ where that call would fail before writing. These read from the site:
 | `confluence_blog_delete`      | the blog post's status                                                                                                                              |
 | `confluence_blog_publish`     | the blog post; the site's time zone and the blog posts that may hold the title                                                                      |
 | `confluence_blog_restore`     | the blog post; the blog posts of its date that may hold the title; with `version`, as `confluence_restore`                                          |
-| `confluence_comment_reanchor` | the page and its inline comments                                                                                                                    |
+| `confluence_comment_reanchor` | the page (or, with `blog: true`, the blog post) and its inline comments                                                                             |
 | `confluence_folder_create`    | the space; the folders that may hold the title; the parent                                                                                          |
 | `confluence_folder_delete`    | the folder's status                                                                                                                                 |
 | `confluence_folder_restore`   | the folder; the folders of its space that may hold its title                                                                                        |
