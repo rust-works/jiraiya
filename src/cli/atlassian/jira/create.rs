@@ -1634,20 +1634,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_numeric_summary_is_created_as_written() {
-        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`".
+    async fn numeric_text_fields_are_created_as_written() {
+        // Issue #291: `summary: 0x10` failed with "invalid type: integer `16`",
+        // and issue #299: so did the labels and the issue type.
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("issue.md");
         fs::write(
             &file_path,
-            "---\ntype: jira\nproject: PROJ\nsummary: 0x10\n---\n\nBody\n",
+            "---\ntype: jira\nproject: PROJ\nsummary: 0x10\nissue_type: 10001\n\
+             labels: [2024, 0x10]\n---\n\nBody\n",
         )
         .unwrap();
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "fields": {"summary": "0x10"}
+                "fields": {
+                    "summary": "0x10",
+                    "issuetype": {"name": "10001"},
+                    "labels": ["2024", "0x10"]
+                }
             })))
             .respond_with(
                 wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
