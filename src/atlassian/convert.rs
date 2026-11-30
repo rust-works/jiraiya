@@ -2162,16 +2162,27 @@ fn escape_bare_urls(text: &str) -> String {
 }
 
 /// Escapes the `<` of what could be read as an autolink, `<scheme:`, so that
-/// it stays text.  The `>` need not be in `text`: what follows may hold it.
+/// it stays text.  What follows `text` may close it, or finish its scheme.
 fn escape_autolinks(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     for (i, ch) in text.char_indices() {
-        if ch == '<' && autolink_scheme_len(&text[i + 1..]).is_some() {
+        if ch == '<' && may_open_autolink(&text[i + 1..]) {
             result.push('\\');
         }
         result.push(ch);
     }
     result
+}
+
+/// Whether `rest`, what follows a `<`, starts with an autolink's scheme and
+/// `:`, or may once the node after it is written: it is all, or ends in, what
+/// could start a scheme.
+fn may_open_autolink(rest: &str) -> bool {
+    let run = rest.bytes().take_while(|&b| is_scheme_byte(b)).count();
+    if run == rest.len() {
+        return run <= 32 && rest.bytes().next().is_none_or(|b| b.is_ascii_alphabetic());
+    }
+    autolink_scheme_len(rest).is_some()
 }
 
 /// Escapes emoji shortcode patterns (`:name:`) in plain text so they are not
@@ -3176,11 +3187,14 @@ fn try_parse_autolink(text: &str, i: usize) -> Option<(usize, &str)> {
 /// The length of the scheme that starts `text`, if it is one an autolink can
 /// have and a `:` follows it.
 fn autolink_scheme_len(text: &str) -> Option<usize> {
-    let len = text
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')))?;
+    let len = text.bytes().position(|b| !is_scheme_byte(b))?;
     let starts_with_letter = text.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
     (starts_with_letter && (2..=32).contains(&len) && text.as_bytes()[len] == b':').then_some(len)
+}
+
+/// Whether `b` may be part of an autolink's scheme.
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
 }
 
 /// Tries to parse a bare URL (`http://` or `https://`) starting at position `i`.
@@ -25750,6 +25764,9 @@ C
             ("[t]((title))", "(title)"),
             // An empty title is none.
             ("[t](https://example.com ())", "https://example.com"),
+            // A link has one title at most.
+            ("[t](a \"b\" (c))", "a \"b\" (c)"),
+            ("[t](a (b) \"c\")", "a (b) \"c\""),
         ] {
             let (doc, _) = jfm_round_trip(md);
             let node = &doc.content[0].content.as_ref().unwrap()[0];
@@ -25897,12 +25914,16 @@ C
         for (text, md) in [
             ("<foo:bar>", r"\<foo:bar>"),
             ("a <mailto:x> b", r"a \<mailto:x> b"),
-            // Whether or not it is closed, as what follows may close it.
+            // Whether or not it is closed, as what follows may close it, or
+            // finish its scheme.
             ("<ab:", r"\<ab:"),
+            ("<ab", r"\<ab"),
+            ("a <", r"a \<"),
+            ("<ab cd", "<ab cd"),
             // The bare URL's escape already keeps it text.
             ("<https://example.com>", r"<\https://example.com>"),
             // No scheme: left as it is.
-            ("<a:b> and <1a:b> and a<b", "<a:b> and <1a:b> and a<b"),
+            ("<a:b> and <1a:b> and a<b c", "<a:b> and <1a:b> and a<b c"),
         ] {
             assert_eq!(
                 paragraph_jfm(vec![AdfNode::text(text)]),
@@ -25920,6 +25941,29 @@ C
             "<foo:bar>",
             vec![AdfMark::link("https://example.com")],
         )]);
+        // Split before the scheme, or with its `:` in the next node.
+        for content in [
+            vec![
+                AdfNode::text("see <"),
+                AdfNode::text("mailto:a@example.com> now"),
+            ],
+            vec![
+                AdfNode::text("x <ab"),
+                AdfNode::emoji(":smile:"),
+                AdfNode::text("> y"),
+            ],
+        ] {
+            let mut doc = AdfDocument::new();
+            doc.content = vec![AdfNode::paragraph(content)];
+            let md = adf_to_markdown(&doc).unwrap();
+            let back = markdown_to_adf(&md).unwrap();
+            assert_eq!(adf_to_plain_text(&back), adf_to_plain_text(&doc), "{md}");
+            let nodes = back.content[0].content.as_ref().unwrap();
+            assert!(
+                nodes.iter().all(|n| link_href_and_title(n).is_none()),
+                "{md}: {nodes:?}"
+            );
+        }
     }
 
     /// Reads `adf` to JFM, converts that back, and validates the result: an
