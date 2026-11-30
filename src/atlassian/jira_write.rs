@@ -1154,15 +1154,18 @@ fn same_user(wanted: &serde_norway::Value, account_id: &str, name: Option<&str>)
     match wanted {
         Y::String(written) => named(Some(written)),
         Y::Mapping(user) => {
+            // Jira's own user object (pasted from `--format adf`) is read the
+            // same way, by its `accountId` or else its `displayName`.
+            let field = |key: &str, jira_key: &str| user.get(key).or_else(|| user.get(jira_key));
             // An all-digit ID written without quotes reads as a number.
-            let written_id = match user.get("account_id") {
+            let written_id = match field("account_id", "accountId") {
                 Some(Y::String(id)) => Some(id.trim().to_string()),
                 Some(Y::Number(id)) => Some(id.to_string()),
                 _ => None,
             };
             match written_id.filter(|id| !id.is_empty()) {
                 Some(id) => id == account_id,
-                None => named(user.get("name").and_then(Y::as_str)),
+                None => named(field("name", "displayName").and_then(Y::as_str)),
             }
         }
         _ => false,
@@ -1459,7 +1462,12 @@ mod tests {
     const ERIN_ID: &str = "123456789012345678901234";
 
     fn user(account_id: &str, name: &str) -> serde_json::Value {
-        serde_json::json!({"accountId": account_id, "displayName": name, "active": true})
+        serde_json::json!({
+            "accountId": account_id,
+            "displayName": name,
+            "active": true,
+            "accountType": "atlassian"
+        })
     }
 
     /// The test issue with a user picker (`Reviewer`), a multi-user picker
@@ -1538,6 +1546,10 @@ mod tests {
             // As a read wrote them before account IDs were given.
             "  Reviewer: Carol Example\n  Approvers:\n  - Dan Example\n  - Erin Example\n",
             renamed.as_str(),
+            // Jira's own user objects, as `--format adf` gives them.
+            "  Reviewer:\n    accountId: 123456:00000000-0000-0000-0000-00000000000d\n    \
+             displayName: Carol Old Name\n  Approvers:\n  - displayName: Dan Example\n  \
+             - accountId: '123456789012345678901234'\n",
             // A mapping without an ID, or with an emptied one, goes by name.
             "  Reviewer:\n    name: Carol Example\n    account_id: ''\n  \
              Approvers:\n  - name: Dan Example\n  - name: Erin Example\n",
