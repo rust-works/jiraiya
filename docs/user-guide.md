@@ -1011,11 +1011,12 @@ A document's `assignee:` (a display name or email) is resolved the same way:
 among the users who can be assigned the issue on `jira write`, and among those
 who can be assigned issues in the project on `jira create`. Since that list
 leaves out app accounts, a name that matches no one in it is looked up as
-`user search` does, and a single active account found there is used if Jira,
-asked by its account ID, confirms it can be assigned. So an app account Jira
-accepts as the assignee is found by name, and one it would refuse is not. When
-no single one matches, the error says so and names the `user assignable`
-command that lists them.
+`user search` does (among its first thousand users), each active account it
+names is checked by account ID, and the one Jira confirms can be assigned is
+used. So an app account Jira accepts as the assignee is found by name, and one
+it would refuse is not. When no single one matches, the error says so, counts
+the accounts of that name Jira refused, and names the `user assignable` command
+that lists the users.
 
 ### History and development information
 
