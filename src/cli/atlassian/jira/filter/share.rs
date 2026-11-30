@@ -1,8 +1,6 @@
 //! `jira filter share`: who a saved JIRA filter is shared with, and your
 //! default share scope for new filters.
 
-use std::io::Write as _;
-
 use anyhow::Result;
 use clap::{ArgGroup, Parser, Subcommand};
 
@@ -157,13 +155,7 @@ impl ShareAddCommand {
         if output_as(&shares, &self.output)? {
             return Ok(());
         }
-        let mut out = std::io::stdout();
-        writeln!(
-            out,
-            "Shared filter {}. Its share permissions are now:",
-            self.filter_id
-        )?;
-        print_shares(&shares, &mut out)
+        print_added(&shares, &mut std::io::stdout())
     }
 
     /// The target the flags name. Clap requires exactly one, and `--role`
@@ -329,6 +321,16 @@ impl JsonlSerialize for DefaultShareScope {
     }
 }
 
+/// Prints a filter's share permissions after one was added.
+fn print_added(shares: &FilterShareList, out: &mut dyn std::io::Write) -> Result<()> {
+    writeln!(
+        out,
+        "Shared filter {}. Its share permissions are now:",
+        shares.filter_id
+    )?;
+    print_shares(shares, out)
+}
+
 /// Prints the default share scope, saying whether it was just set.
 fn print_default_scope(
     scope: &DefaultShareScope,
@@ -492,6 +494,18 @@ mod tests {
              7      project PROJ\n\
              20002  project PROJ, role Developers\n"
         );
+    }
+
+    #[test]
+    fn print_added_heads_the_table() {
+        let mut out = Vec::new();
+        print_added(&sample_shares(), &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().starts_with(
+            "Shared filter 10000. Its share permissions are now:\nID     SHARED WITH\n"
+        ));
+        use crate::test_support::failing_io::assert_every_write_failure_propagates;
+        let shares = sample_shares();
+        assert_every_write_failure_propagates(|out| print_added(&shares, out));
     }
 
     #[test]
