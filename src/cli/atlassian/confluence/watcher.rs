@@ -12,7 +12,6 @@ use clap::{ArgGroup, Parser, Subcommand};
 
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_types::WatchTarget;
-use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::helpers::create_client;
 use crate::cli::confirm::{guard_destructive_with_io, GuardOptions, GuardOutcome};
 
@@ -143,9 +142,10 @@ impl RemoveWatcherCommand {
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
         let target = self.watch.target()?;
-        let (_, what, value) = target.endpoint();
-        path_segment(what, value)?;
         let account_id = self.watch.account_id.as_deref();
+        // Checks the target, and refuses what Server/Data Center cannot do,
+        // before asking.
+        api.watch_url(target, account_id)?;
         let who = account_id.unwrap_or("you");
         let outcome = guard_destructive_with_io(
             &GuardOptions {
@@ -294,6 +294,48 @@ mod tests {
             .contains("Invalid content ID"));
         assert_eq!(out, "");
         assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_with_a_pat_refuses_a_label_or_account_id_before_asking() {
+        use crate::atlassian::confluence_deployment::{
+            ConfluenceServerDcGap, ConfluenceServerDcUnsupported,
+        };
+        let server = wiremock::MockServer::start().await;
+        let client = crate::atlassian::client::AtlassianClient::with_auth(
+            &server.uri(),
+            &crate::atlassian::auth::AtlassianAuth::Bearer {
+                token: "pat".into(),
+            },
+        )
+        .unwrap();
+        let api = ConfluenceApi::new(client);
+        for (watch, gap) in [
+            (
+                other_args(None, Some("release")),
+                ConfluenceServerDcGap::CloudOnly,
+            ),
+            (page_args(Some("acc-1")), ConfluenceServerDcGap::AccountIds),
+        ] {
+            let command = RemoveWatcherCommand {
+                watch,
+                force: false,
+                dry_run: true,
+            };
+            let mut reader = io::Cursor::new(b"y\n".to_vec());
+            let mut out = Vec::new();
+            let err = command
+                .execute_with_io(&api, &mut reader, &mut out)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ConfluenceServerDcUnsupported>()
+                    .map(|r| r.gap),
+                Some(gap)
+            );
+            assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── execute() end-to-end (drives create_client + the API call) ──

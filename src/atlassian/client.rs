@@ -743,6 +743,22 @@ fn user_lookup_error(status: u16, body: &str) -> String {
     }
 }
 
+/// The service a request URL belongs to, for the request log: `confluence`
+/// for a `/wiki/` path (Cloud) and for an unversioned `/rest/api/` path
+/// (Confluence Server and Data Center, such as `/rest/api/content/…` or
+/// `/rest/api/user/current`), else `jira`, whose REST API paths carry a
+/// version (`/rest/api/2/…`, `/rest/api/3/…`).
+fn request_service(url: &str) -> &'static str {
+    let unversioned = url
+        .split_once("/rest/api/")
+        .is_some_and(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()));
+    if url.contains("/wiki/") || unversioned {
+        "confluence"
+    } else {
+        "jira"
+    }
+}
+
 /// Maps one `GET /wiki/rest/api/search` result to a search hit. `web_base` is
 /// the response's `_links.base`, which the result's relative `url` hangs off.
 fn confluence_search_hit(
@@ -4501,6 +4517,40 @@ mod tests {
 
     /// Comments and attachments sit in the page that holds them; spaces and
     /// users have no content.
+    #[test]
+    fn request_service_tells_confluence_from_jira_paths() {
+        for (url, service) in [
+            (
+                "https://example.atlassian.net/wiki/api/v2/pages/1",
+                "confluence",
+            ),
+            (
+                "https://example.atlassian.net/wiki/rest/api/content/1/label",
+                "confluence",
+            ),
+            (
+                "https://confluence.example.com/rest/api/content/1/label",
+                "confluence",
+            ),
+            (
+                "https://confluence.example.com/ctx/rest/api/user/watch/space/SPACE",
+                "confluence",
+            ),
+            (
+                "https://confluence.example.com/rest/api/user/current",
+                "confluence",
+            ),
+            (
+                "https://example.atlassian.net/rest/api/3/issue/PROJ-1",
+                "jira",
+            ),
+            ("https://jira.example.com/rest/api/2/myself", "jira"),
+            ("https://jira.example.com/rest/agile/1.0/board", "jira"),
+        ] {
+            assert_eq!(request_service(url), service, "{url}");
+        }
+    }
+
     #[test]
     fn confluence_search_hit_maps_each_kind_of_result() {
         let entry = |value: serde_json::Value| -> ConfluenceCqlSearchEntry {
@@ -13916,14 +13966,10 @@ impl AtlassianClient {
         }
     }
 
-    /// Appends a best-effort HTTP record for one request attempt. The service
-    /// tag is `confluence` for `/wiki/` paths and Confluence current-user probes, else `jira`.
+    /// Appends a best-effort HTTP record for one request attempt, tagged
+    /// with [`request_service`].
     fn log_request(&self, method: &str, url: &str, attempt: &Attempt<'_>) {
-        let service = if url.contains("/wiki/") || url.ends_with("/rest/api/user/current") {
-            "confluence"
-        } else {
-            "jira"
-        };
+        let service = request_service(url);
         let error = attempt.error.map(|error| error.to_string());
         request_log::record_http_with(
             service,
@@ -16050,6 +16096,10 @@ impl AtlassianClient {
         &self,
         account_ids: &[String],
     ) -> Result<ConfluenceUserGetResults> {
+        self.require_confluence_cloud(
+            "Looking up a Confluence user by account ID",
+            ConfluenceServerDcGap::AccountIds,
+        )?;
         let lookups = account_ids.iter().map(|id| self.get_confluence_user(id));
         let users = futures::future::join_all(lookups)
             .await
