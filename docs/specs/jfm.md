@@ -104,7 +104,7 @@ silently.
 | `page_id`   | Must name the target page, or be removed                                              |
 | `instance`  | Must name the target site when the document has a `page_id`; otherwise a warning      |
 | `type`      | Must be `confluence`                                                                  |
-| `space_key` | Must be the page's space: a write cannot move a page to another space                 |
+| `space_key` | Must be the page's space. Move a page to another space with `confluence move`         |
 | `parent_id` | Must be the page's parent. Move a page with `confluence move`                         |
 | `status`    | Must be the page's status (see [Drafts and Trashed Pages](#drafts-and-trashed-pages)) |
 | `version`   | Must be the page's current version (see below)                                        |
