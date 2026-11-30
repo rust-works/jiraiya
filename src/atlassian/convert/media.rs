@@ -7,7 +7,6 @@
 //! it is lost.
 
 use serde_json::{json, Map, Value};
-use tracing::warn;
 
 use super::escape::{
     escape_directive_text, link_destination, split_destination, unescape_directive_text,
@@ -19,6 +18,7 @@ use super::{
 };
 use crate::atlassian::adf::{AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, parse_attrs, Attrs};
+use crate::atlassian::warnings;
 
 /// The key of a link on the `media`.
 const LINK: &str = "link";
@@ -86,7 +86,9 @@ pub(super) fn parse_media_single_from_line(line: &str) -> Option<AdfNode> {
     }
 
     if let Some(title) = title.filter(|title| !title.is_empty()) {
-        warn!("An image has no title in ADF, so {title:?} is dropped from the image {url}");
+        warnings::report(format!(
+            "An image has no title in ADF, so {title:?} is dropped from the image {url}"
+        ));
     }
 
     // Confluence file attachment, or an external image.

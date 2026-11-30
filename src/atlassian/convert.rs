@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use anyhow::{bail, Context, Result};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted, parse_attrs, Attrs};
@@ -16,6 +16,7 @@ use crate::atlassian::directive::{
     try_parse_leaf_directive,
 };
 use crate::atlassian::fence::{classify_lines, CodeFence, FenceLine, FenceScanner};
+use crate::atlassian::warnings;
 
 mod cards;
 mod escape;
@@ -1301,10 +1302,10 @@ impl<'a> MarkdownParser<'a> {
 
         if cells.is_empty() {
             let context = lines[start.saturating_sub(1)..lines.len().min(start + 3)].to_vec();
-            warn!(
+            warnings::report(format!(
                 "Directive table row at line {start} has no cells — \
                  Confluence requires at least one. Nearby lines: {context:?}"
-            );
+            ));
         }
         debug!("Parsed directive table row: {} cells", cells.len());
 
@@ -1475,12 +1476,6 @@ impl<'a> MarkdownParser<'a> {
                 }
             })
             .collect();
-        if header_adf_cells.is_empty() {
-            warn!(
-                "Pipe table header row at line {} has no cells",
-                self.pos - 1
-            );
-        }
         rows.push(AdfNode::table_row(header_adf_cells));
 
         // Body rows
@@ -1506,9 +1501,6 @@ impl<'a> MarkdownParser<'a> {
                     }
                 })
                 .collect();
-            if adf_cells.is_empty() {
-                warn!("Pipe table body row at line {} has no cells", self.pos);
-            }
             rows.push(AdfNode::table_row(adf_cells));
             self.advance();
         }
@@ -2705,16 +2697,16 @@ fn split_emphasis_code_marks(nodes: &mut [AdfNode]) -> usize {
 /// `:adf-unsupported[]`, are never filtered.
 ///
 /// Leaving off a `link` loses where the author meant the node to point, so
-/// that is logged as a warning; formatting on such a node shows nowhere.
+/// that is reported as a warning; formatting on such a node shows nowhere.
 fn takes_mark(node: &AdfNode, mark: &AdfMark) -> bool {
     let takes = crate::atlassian::adf_mark_schema::allowed_inline_node_marks(&node.node_type)
         .is_none_or(|allowed| allowed.contains(&mark.mark_type.as_str()));
     if !takes && mark.mark_type == "link" {
-        warn!(
+        warnings::report(format!(
             "Left the link off a `{}` (ADF does not allow a link on it); link the text \
              beside it instead",
             node.node_type
-        );
+        ));
     }
     takes
 }
@@ -3375,11 +3367,11 @@ fn images_as_link_text(link_text: &str) -> Cow<'_, str> {
                             out.push(ch);
                         }
                     } else {
-                        warn!(
+                        warnings::report(format!(
                             "An image inside a link keeps only its alt text, so the address \
                              {url} is dropped; put the linked image on a line of its own to \
                              keep it"
-                        );
+                        ));
                         out.push_str(alt);
                     }
                     i = end;
@@ -25722,6 +25714,36 @@ C
     }
 
     #[test]
+    fn dropped_content_is_reported_as_a_warning() {
+        // Issue #162: what the converter drops reaches the caller.
+        for (md, expected) in [
+            (
+                "![a](https://example.com/a.png \"img title\")",
+                "An image has no title in ADF, so \"img title\" is dropped from the image \
+                 https://example.com/a.png",
+            ),
+            (
+                "see [![logo](https://example.com/a.png)](https://example.com) now",
+                "An image inside a link keeps only its alt text, so the address \
+                 https://example.com/a.png is dropped",
+            ),
+            (
+                "::::table\n:::tr\n:::\n::::",
+                "Directive table row at line 1 has no cells",
+            ),
+        ] {
+            let (doc, warnings) = warnings::collect_sync(|| markdown_to_adf(md));
+            doc.unwrap();
+            assert_eq!(warnings.len(), 1, "{md}: {warnings:?}");
+            assert!(warnings[0].starts_with(expected), "{md}: {warnings:?}");
+        }
+        let ((), warnings) = warnings::collect_sync(|| {
+            markdown_to_adf("![a](https://example.com/a.png)\n\n| a |\n|---|\n| b |").unwrap();
+        });
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn formatting_and_links_skip_inline_nodes_that_cannot_carry_them() {
         // Confluence drops these marks and Jira refuses them (issue rust-works/jiraiya#141).
         for md in [
@@ -25741,16 +25763,15 @@ C
             crate::atlassian::adf_validated::validate(&doc).unwrap_or_else(|e| panic!("{md}: {e}"));
         }
         // A link left off a node is a warning; formatting is silent.
-        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+        let ((), warnings) = warnings::collect_sync(|| {
             markdown_to_adf("[:status[DONE]{color=green}](https://example.com)").unwrap();
             markdown_to_adf("**:status[DONE]{color=green}**").unwrap();
         });
-        assert_eq!(
-            logs.matches("Left the link off a `status`").count(),
-            1,
-            "{logs}"
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Left the link off a `status`"),
+            "{warnings:?}"
         );
-        assert_eq!(logs.lines().count(), 1, "{logs}");
         // The text in the same span keeps its marks.
         let doc = markdown_to_adf("**a :mention[X]{id=abc} b**").unwrap();
         assert_eq!(

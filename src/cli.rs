@@ -124,7 +124,8 @@ impl Cli {
             Self::load_settings_or_default,
         )?;
 
-        self.command.dispatch().await
+        // What a conversion drops is printed as a `warning:` line (issue #162).
+        crate::atlassian::warnings::print_to_stderr(self.command.dispatch()).await
     }
 }
 
