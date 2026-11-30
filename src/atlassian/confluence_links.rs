@@ -13,9 +13,12 @@
 //! (through their plan), creates and comments.
 //!
 //! [`rewritten_href`] encodes what Confluence Cloud was observed to do with
-//! some 200 forms of `href` written to a test page and read back. An `href` it
-//! does not recognise is taken to be kept, so a form it misses goes unreported
-//! rather than being reported wrongly.
+//! some 200 forms of `href` written to a test page and read back
+//! (rust-works/jiraiya#204), and with every format character, every
+//! noncharacter and a sample of every other category of character outside
+//! ASCII (rust-works/jiraiya#278). An `href` it does not recognise is taken to
+//! be kept, so a form it misses goes unreported rather than being reported
+//! wrongly.
 //!
 //! A control character that XML 1.0 forbids is different: in an `href`, a
 //! link's `title` or another attribute, Confluence refuses the whole body with
@@ -24,7 +27,12 @@
 //! read from Confluence, which never stores one. In a text node Confluence
 //! drops these characters instead, so text is not checked.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+
 use anyhow::{bail, Result};
+use regex::Regex;
 
 use crate::atlassian::adf::{AdfDocument, AdfMark, AdfNode};
 use crate::atlassian::warnings;
@@ -257,7 +265,47 @@ fn same_link(node: &AdfNode, link: &AdfMark) -> bool {
 ///
 /// A bare `#` is not reported: Confluence replaces it with the page's own
 /// address, which is where it pointed.
-pub fn rewritten_href(href: &str) -> Option<&'static str> {
+pub fn rewritten_href(href: &str) -> Option<Cow<'static, str>> {
+    known_reason(href)
+        .map(Cow::Borrowed)
+        .or_else(|| unkept_character(href))
+}
+
+/// A character outside ASCII that is not a letter, a number or a space.
+#[allow(clippy::unwrap_used)] // Compile-time constant regex pattern
+static UNKEPT_CHARACTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\x00-\x7F\p{L}\p{N}\p{Zs}]").unwrap());
+
+/// Why Confluence replaces `href` with `#` for a character it holds, or `None`
+/// when it holds none Confluence drops the address for.
+///
+/// Outside ASCII, Confluence keeps only letters and numbers in an address
+/// (and spaces in an absolute one), so an invisible format character such as
+/// U+200B, a noncharacter, a combining mark, a dash, a curly quote or an emoji
+/// makes it store the address as `#` (rust-works/jiraiya#278). A bare fragment
+/// keeps every character. Confluence's Unicode tables are older than
+/// [`regex`]'s: a letter or number added in Unicode 15.1 or 16.0 goes
+/// unreported, although Confluence drops the address for it too.
+fn unkept_character(href: &str) -> Option<Cow<'static, str>> {
+    if href.starts_with('#') {
+        return None;
+    }
+    let c = UNKEPT_CHARACTER.find(href)?.as_str().chars().next()?;
+    let mut utf8 = [0; 4];
+    let mut encoded = String::new();
+    for byte in c.encode_utf8(&mut utf8).bytes() {
+        let _ = write!(encoded, "%{byte:02X}");
+    }
+    Some(Cow::Owned(format!(
+        "it holds {}, and outside ASCII Confluence keeps only a letter, a number or a space in \
+         an address; percent-encode it as `{encoded}` or remove it",
+        code_point(c)
+    )))
+}
+
+/// Why Confluence replaces `href` with `#` for its form, or `None` when its
+/// form is one Confluence keeps.
+fn known_reason(href: &str) -> Option<&'static str> {
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return Some("it is empty");
@@ -484,6 +532,34 @@ mod tests {
         "urn:isbn:1",
         "mvn:x",
         "#",
+        "#a\u{ad}b",
+        "#a\u{200b}b",
+        "#a\u{202e}b",
+        "#a\u{feff}b",
+        "#\u{2066}a\u{2069}",
+        "#a\u{fdd0}b",
+        "#a\u{10ffff}b",
+        "#a\u{2014}b",
+        "#a\u{20ac}b",
+        "#a\u{301}b",
+        "#a\u{1f600}b",
+        "https://example.com/a\u{a0}\u{2009}b",
+        "https://example.com/a\u{3000}b",
+        "https://example.com/a\u{1680}b",
+        "https://example.com/caf\u{e9}",
+        "https://th.wikipedia.org/wiki/\u{e1b}\u{e23}\u{e30}\u{e40}\u{e17}\u{e28}\u{e44}\u{e17}\u{e22}",
+        "https://example.com/a\u{b9}b",
+        "https://example.com/\u{216b}",
+        "https://example.com/a\u{aa}b",
+        "https://example.com/a\u{663}b",
+        "https://example.com/a\u{3164}b",
+        "https://example.com/a\u{10570}b",
+        "https://example.com/a\u{11f04}b",
+        "a\u{b2}b",
+        "https://example.com/a%E2%80%94b",
+        "https://example.com/a%E2%80%8Bb",
+        "https://example.com/cafe%CC%81",
+        "a%E2%80%8Bb",
     ];
 
     /// `href`s Confluence Cloud stored as `#`, read back from a test page.
@@ -617,6 +693,60 @@ mod tests {
         "smb://h\\x",
         "mailto:a\\b@x.com",
         "irc://h/a\\b",
+        "https://example.com/a\u{ad}b",
+        "https://example.com/a\u{200b}b",
+        "https://example.com/a\u{200c}b",
+        "https://example.com/a\u{200d}b",
+        "https://example.com/a\u{200e}b",
+        "https://example.com/a\u{202e}b",
+        "https://example.com/a\u{2060}b",
+        "https://example.com/a\u{2066}b",
+        "https://example.com/\u{feff}x",
+        "\u{feff}https://example.com/",
+        "https://example.com/x\u{200b}",
+        "https://ex\u{ad}ample.com/",
+        "https://example.com/?q=a\u{200b}b",
+        "https://example.com/#a\u{200b}b",
+        "https://example.com/a\u{fdd0}b",
+        "https://example.com/a\u{fffe}b",
+        "https://example.com/a\u{ffff}b",
+        "https://example.com/a\u{10fffe}b",
+        "mailto:a\u{200b}b@example.com",
+        "a\u{ad}b",
+        "a\u{200b}b",
+        "a\u{202a}b",
+        "a\u{2069}b",
+        "a\u{e0041}b",
+        "a\u{fdef}b",
+        "?q=a\u{200b}b",
+        "?q=a\u{fffe}b",
+        "/wiki/a\u{2060}b",
+        "https://example.com/cafe\u{301}",
+        "https://hi.wikipedia.org/wiki/\u{92d}\u{93e}\u{930}\u{924}",
+        "https://example.com/a\u{bc1}b",
+        "https://example.com/a\u{20dd}b",
+        "https://example.com/a\u{fe0f}b",
+        "https://example.com/a\u{2013}b",
+        "https://example.com/a\u{2014}b",
+        "https://example.com/it\u{2019}s",
+        "https://example.com/a\u{b7}b",
+        "https://ja.wikipedia.org/wiki/\u{65e5}\u{672c}\u{30fb}\u{6771}\u{4eac}",
+        "https://example.com/\u{300c}a\u{300d}",
+        "https://example.com/a\u{203f}b",
+        "https://example.com/?q=\u{20ac}5",
+        "https://example.com/#a\u{2014}b",
+        "https://example.com/a\u{d7}b",
+        "https://example.com/a\u{2dc}b",
+        "https://example.com/a\u{a9}b",
+        "https://example.com/\u{1f600}",
+        "https://example.com/a\u{fffd}b",
+        "https://example.com/a\u{2800}b",
+        "https://example.com/a\u{e000}b",
+        "https://example.com/a\u{f8ff}b",
+        "https://example.com/a\u{378}b",
+        "https://example.com/a\u{16eaf}b",
+        "mailto:a\u{a9}b@example.com",
+        "/wiki/a\u{20ac}b",
     ];
 
     #[test]
@@ -631,6 +761,94 @@ mod tests {
         for href in REWRITTEN {
             assert!(rewritten_href(href).is_some(), "{href:?}");
         }
+    }
+
+    /// The format characters (Unicode 17's category Cf) and noncharacters
+    /// written to a test page, each of which Confluence Cloud stored as `#` in
+    /// an absolute URL, a relative path and a query, and kept in a bare
+    /// fragment (dropping U+FFFE and U+FFFF from one). A sample of every other
+    /// category outside ASCII was stored as `#` the same way, except letters,
+    /// numbers and, in an absolute URL, spaces; `KEPT` and `REWRITTEN` hold
+    /// examples of each.
+    fn probed_format_and_noncharacters() -> Vec<char> {
+        let format = [
+            (0xad, 0xad),
+            (0x600, 0x605),
+            (0x61c, 0x61c),
+            (0x6dd, 0x6dd),
+            (0x70f, 0x70f),
+            (0x890, 0x891),
+            (0x8e2, 0x8e2),
+            (0x180e, 0x180e),
+            (0x200b, 0x200f),
+            (0x202a, 0x202e),
+            (0x2060, 0x2064),
+            (0x2066, 0x206f),
+            (0xfeff, 0xfeff),
+            (0xfff9, 0xfffb),
+            (0x110bd, 0x110bd),
+            (0x110cd, 0x110cd),
+            (0x13430, 0x1343f),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0001, 0xe0001),
+            (0xe0020, 0xe007f),
+        ];
+        let planes =
+            (0..=0x10).flat_map(|plane| [plane * 0x10000 + 0xfffe, plane * 0x10000 + 0xffff]);
+        format
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .chain(0xfdd0..=0xfdef)
+            .chain(planes)
+            .map(|cp| char::from_u32(cp).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn each_probed_format_character_and_noncharacter_is_reported() {
+        let probed = probed_format_and_noncharacters();
+        assert_eq!(probed.len(), 170 + 66);
+        for c in probed {
+            for href in [
+                format!("https://example.com/a{c}b"),
+                format!("a{c}b"),
+                format!("?q=a{c}b"),
+            ] {
+                let reason = rewritten_href(&href).unwrap_or_default();
+                assert!(reason.contains(&code_point(c)), "{href:?}: {reason}");
+            }
+            assert_eq!(rewritten_href(&format!("#a{c}b")), None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn letters_newer_than_confluence_s_unicode_go_unreported() {
+        // Confluence Cloud stored both as `#`: its Unicode tables are 15.0's,
+        // so a letter from Unicode 15.1 (U+2EBF0) or a digit from 16.0
+        // (U+10D45) is not one there. The `regex` crate's tables are 16.0's,
+        // so jiraiya takes them to be kept; a form the rules miss goes
+        // unreported rather than being reported wrongly.
+        for href in [
+            "https://example.com/a\u{2ebf0}b",
+            "https://example.com/a\u{10d45}b",
+        ] {
+            assert_eq!(rewritten_href(href), None, "{href:?}");
+        }
+    }
+
+    #[test]
+    fn a_format_character_warning_names_the_link_and_escapes_the_character() {
+        let doc = linked("https://example.com/a\u{200b}b");
+        assert_eq!(
+            link_warnings(&doc),
+            [
+                "Confluence will store the address of the link \"docs\" as `#`, so it will \
+                 point nowhere: it holds U+200B, and outside ASCII Confluence keeps only a \
+                 letter, a number or a space in an address; percent-encode it as `%E2%80%8B` or \
+                 remove it (\"https://example.com/a\\u{200b}b\")"
+            ]
+        );
     }
 
     #[test]
@@ -648,6 +866,9 @@ mod tests {
             ("smb://h\\x", "backslash"),
             ("a b", "`%20`"),
             ("a(b)", "`%28`"),
+            ("a\u{200b}b", "U+200B"),
+            ("https://example.com/a\u{2014}b", "`%E2%80%94`"),
+            ("a\u{1f600}b", "`%F0%9F%98%80`"),
         ] {
             let got = rewritten_href(href).unwrap();
             assert!(got.contains(reason), "{href:?}: {got}");

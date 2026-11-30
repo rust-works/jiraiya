@@ -626,6 +626,22 @@ on Confluence Cloud:
   host is an IP address in brackets (`http://[::1]/`) or starts with `-`, `_`
   or `.`;
 - an absolute URL with a backslash;
+- outside a bare fragment, a character outside ASCII other than a letter, a
+  number or a space (rust-works/jiraiya#278). So an invisible format character
+  (the soft hyphen U+00AD, U+200B to U+200F, the bidi controls U+202A to U+202E
+  and U+2066 to U+2069, U+2060, U+FEFF, and the rest of Unicode category Cf),
+  a noncharacter (U+FDD0 to U+FDEF, U+FFFE, U+FFFF and the last two code
+  points of every plane), a combining mark (`cafe` followed by U+0301, or a
+  Devanagari vowel sign), punctuation such as `–`, `—`, `’` or `・`, a symbol
+  such as `€`, `©` or an emoji, a private-use character, or an unassigned
+  code point. The warning names the character and its percent-encoding
+  (`%E2%80%8B` for U+200B), which Confluence keeps. A precomposed letter such
+  as `é`, a letter or digit of any script and, in an absolute URL, a space
+  such as U+00A0 are kept, and so is any of these characters in a bare
+  fragment (`#a—b`), except that Confluence drops U+FFFE and U+FFFF from one.
+  Confluence's Unicode tables are 15.0's, so it also replaces an
+  `href` holding a letter or number added in Unicode 15.1 or 16.0; jiraiya's
+  tables are 16.0's, so it does not warn about one;
 - a relative path, query or fragment with whitespace (`a b`, `#a b`) or a
   parenthesis (`a(b)`). An absolute URL may hold either, and a relative one
   `%20`, `%28` and `%29`.
