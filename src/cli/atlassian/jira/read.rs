@@ -10,8 +10,10 @@ use crate::cli::atlassian::helpers::{create_client, run_read, run_read_jira_with
 
 /// Fetches a JIRA issue and outputs it as JFM markdown or ADF JSON.
 ///
-/// Assignee/reporter and other people fields are Atlassian account IDs —
-/// resolve them to display names with `jiraiya jira user get`.
+/// In JFM output, people fields (`assignee` and user-valued fields) are
+/// display names, not account IDs; `jiraiya jira user search` finds a
+/// person's account ID. With `--format adf`, a user-valued field is Jira's raw
+/// user object, which carries its `accountId`.
 #[derive(Parser)]
 pub struct ReadCommand {
     /// JIRA issue key (e.g., PROJ-123).

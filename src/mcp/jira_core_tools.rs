@@ -517,8 +517,8 @@ pub struct JiraDevParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraUserSearchParams {
     /// Search text. Jira matches it against the start of each word of a display
-    /// name (`al` finds "Alice Smith", `lic` does not) and against email
-    /// addresses; it is not a general substring search.
+    /// name (`al` finds "Alice Smith", `lic` does not); a full email address
+    /// also finds its user. It is not a general substring search.
     pub query: String,
     /// Maximum number of results (`0` = unlimited). Defaults to 25.
     #[serde(default)]
@@ -1397,10 +1397,11 @@ impl JiraiyaServer {
                        (default, AI-friendly GitHub-style markdown — see resource \
                        `jiraiya://specs/jfm`) or the raw ADF description JSON when \
                        `format = \"adf\"`. The whole document is returned inline; for an issue \
-                       too large for that, `jira_read_to_file` writes it to a file instead. \
-                       People fields \
-                       (`assignee` and user-valued `fields`) are display names, not account \
-                       IDs; find a person's account ID with `jira_user_search`. `fields` adds fields by ID or name \
+                       too large for that, `jira_read_to_file` writes it to a file instead. In \
+                       JFM output, people fields (`assignee` and user-valued `fields`) are \
+                       display names, not account IDs; find a person's account ID with \
+                       `jira_user_search`. With `format = \"adf\"`, a user-valued field is \
+                       Jira's raw user object, which carries its `accountId`. `fields` adds fields by ID or name \
                        (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
@@ -1906,9 +1907,10 @@ impl JiraiyaServer {
                        `account_id` as input to `jira_write`'s `assignee` or `reporter` \
                        parameter. `limit` defaults to 25; pass `0` for unlimited. Jira matches \
                        `query` against the start of each word of a display name (`al` finds \
-                       \"Alice Smith\", `lic` does not) and against email addresses — it is not \
-                       a substring search, so give the start of a first or last name, or try \
-                       another spelling, if the first attempt returns nothing.",
+                       \"Alice Smith\", `lic` does not), and a full email address also finds its \
+                       user — it is not a substring search, so give the start of a first or last \
+                       name, a full email address, or another spelling if the first attempt \
+                       returns nothing.",
         annotations(
             title = "Search Jira users",
             read_only_hint = true,

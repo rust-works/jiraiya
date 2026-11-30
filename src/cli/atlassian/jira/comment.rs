@@ -49,8 +49,8 @@ impl CommentCommand {
 
 /// Lists comments on a JIRA issue.
 ///
-/// Comment authors are returned as Atlassian account IDs — resolve them to
-/// display names with `jiraiya jira user get`.
+/// Comment authors are display names, not account IDs; `jiraiya jira user
+/// search` finds a person's account ID.
 #[derive(Parser)]
 pub struct ListCommand {
     /// JIRA issue key (e.g., PROJ-123).
