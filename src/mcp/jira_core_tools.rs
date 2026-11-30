@@ -2732,6 +2732,15 @@ mod tests {
         let doc = "---\ntype: jira\ninstance: https://example.atlassian.net\nkey: PROJ-51\n\
                    summary: A sub-task\nissue_type: Sub-task\nparent: PROJ-48\n---\n\nBody\n";
         let server = MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Sub-task",
+            serde_json::json!({
+                "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}}
+            }),
+        )
+        .await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({

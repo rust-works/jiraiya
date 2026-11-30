@@ -1475,9 +1475,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Issue #182: the parent is a standard field, not a custom one.
+        // Issue #182: the parent is a standard field. It stays among the
+        // custom fields too, under its site's name, for comparisons.
         assert_eq!(issue.parent.as_deref(), Some("ACME-0"));
-        assert_eq!(issue.custom_fields.len(), 2);
+        assert_eq!(issue.custom_fields.len(), 3);
         let names: Vec<&str> = issue
             .custom_fields
             .iter()

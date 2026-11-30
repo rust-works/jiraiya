@@ -103,7 +103,7 @@ pub struct CreateCommand {
     pub set_fields: Vec<String>,
 
     /// Shows what would be sent without creating. Reads the site to check an
-    /// assignee or custom fields; otherwise no API calls are made.
+    /// assignee, a parent or custom fields; otherwise no API calls are made.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -268,7 +268,10 @@ where
         &params.project,
         &params.issue_type,
         &params.summary,
-        &params.adf,
+        match &resolved {
+            Some(fields) => params.description_adf(fields),
+            None => Some(&params.adf),
+        },
         &params.labels,
         fields,
     )
@@ -1154,6 +1157,15 @@ mod tests {
         // Issue #182: the document of a sub-task names its parent, which a
         // sub-task cannot be created without.
         let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Sub-task",
+            serde_json::json!({
+                "parent": {"name": "Parent", "schema": {"type": "issuelink", "system": "parent"}}
+            }),
+        )
+        .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/rest/api/3/issue"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -1187,8 +1199,15 @@ mod tests {
             .dispatch(move || Ok(client))
             .await
             .unwrap();
-        // Nothing but the create: the parent needs no lookup.
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // The create screen is read to check that it has the parent.
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

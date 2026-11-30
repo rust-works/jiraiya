@@ -194,7 +194,7 @@ from it is sent in the same request as the description.
 | `summary`                       | Applied. An empty summary is reported and the current one kept              |
 | `labels`                        | Applied; order is ignored. `labels: []` (or a bare `labels:`) removes all   |
 | `priority`, `issue_type`        | Applied by name. They cannot be cleared; Jira may refuse an issue type      |
-| `parent`                        | Applied by key, moving the issue to that parent. It cannot be cleared       |
+| `parent`                        | Applied by key when on the edit screen (moves the issue); cannot be cleared |
 | `assignee`                      | A display name matching exactly one active user; `''` unassigns             |
 | `custom_fields`, body sections  | Changed values are resolved against the edit screen; `null` clears a field  |
 | `status`, `project`             | Read-only: a changed value produces a warning                               |
@@ -250,7 +250,7 @@ what it can for a new issue:
 | body                           | Becomes the description                                                           |
 | `project`, `summary`           | Applied. Without `project`, the prefix of `key` is used                           |
 | `issue_type`                   | Applied; `Task` when absent                                                       |
-| `parent`                       | Applied: the new issue is created under it (a sub-task must have one)             |
+| `parent`                       | Applied by key when on the create screen (a sub-task must have one)               |
 | `priority`                     | Applied by name                                                                   |
 | `assignee`                     | A display name or email matching exactly one active user                          |
 | `labels`                       | Applied                                                                           |
@@ -263,12 +263,13 @@ An empty value is the same as an absent one. A document read with
 `--all-fields` carries many fields a new issue cannot be given. A
 `custom_fields` entry or body section whose field is not on the create screen, or
 whose type a document cannot express (attachments, comments, users and similar),
-is skipped with a warning. A name that is no field's is an error, as are two
-entries setting one field. `--set-field` values (and the `custom_fields`
-parameter without a document) are explicit: they must apply, and take precedence
-over the document. The description is the exception: the body supplies it, so a
-`--set-field` value for it is rejected unless the body is empty, as is a
-`Description` entry in `custom_fields` alongside the `description` parameter.
+is skipped with a warning, as is a `parent` the create screen does not have. A
+name that is no field's is an error, as are two entries setting one field.
+`--set-field` values (and the `custom_fields` parameter without a document) are
+explicit: they must apply, and take precedence over the document. The
+description is the exception: the body supplies it, so a `--set-field` value for
+it is rejected unless the body is empty, as is a `Description` entry in
+`custom_fields` alongside the `description` parameter.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

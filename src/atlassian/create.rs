@@ -149,9 +149,10 @@ impl ResolvedJiraCreate {
         (self.has_body() || !fields.contains_key("description")).then_some(&self.adf)
     }
 
-    /// Whether any value has to be resolved against the create screen.
+    /// Whether any value has to be checked against the create screen.
     fn has_custom_values(&self) -> bool {
-        !self.custom_scalars.is_empty()
+        self.parent.is_some()
+            || !self.custom_scalars.is_empty()
             || !self.custom_sections.is_empty()
             || !self.set_fields.is_empty()
     }
@@ -369,19 +370,15 @@ pub struct CreateFields {
 
 /// The fields of a create that need nothing read from the site.
 pub fn offline_create_fields(create: &ResolvedJiraCreate) -> BTreeMap<String, serde_json::Value> {
-    let priority = create
+    create
         .priority
         .iter()
-        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })));
-    let parent = create
-        .parent
-        .iter()
-        .map(|key| ("parent".to_string(), serde_json::json!({ "key": key })));
-    priority.chain(parent).collect()
+        .map(|name| ("priority".to_string(), serde_json::json!({ "name": name })))
+        .collect()
 }
 
 /// Resolves everything a create sends that depends on the site: the assignee,
-/// and custom fields against the create screen.
+/// and the parent and custom fields against the create screen.
 ///
 /// This is every check a create makes before its POST, so the create dry runs
 /// use it to reject the same input. Explicit values must apply. A document
@@ -413,9 +410,23 @@ pub async fn plan_create_fields(
     if !create.labels.is_empty() && explicit.contains_key("labels") {
         plan.overridden("labels");
     }
-    for id in ["priority", "parent"] {
-        if explicit.contains_key(id) && plan.fields.remove(id).is_some() {
-            plan.overridden(id);
+    if explicit.contains_key("priority") && plan.fields.remove("priority").is_some() {
+        plan.overridden("priority");
+    }
+    if let Some(parent) = &create.parent {
+        if explicit.contains_key("parent") {
+            plan.overridden("parent");
+        } else if screen
+            .as_ref()
+            .is_some_and(|s| s.fields.contains_key("parent"))
+        {
+            plan.fields
+                .insert("parent".to_string(), serde_json::json!({ "key": parent }));
+        } else {
+            plan.warnings.push(warning(&format!(
+                "`parent` is not set, as the create screen of {} {} does not have it",
+                create.project, create.issue_type
+            )));
         }
     }
     if let Some(assignee) = &create.assignee {
@@ -918,8 +929,7 @@ mod tests {
 
     /// A site whose `PROJ` Task create screen has a due date, a labels field, a
     /// text field, an attachment field, a reporter and the parent, and which
-    /// also has a
-    /// `Created` field that is not on that screen.
+    /// also has a `Created` field that is not on that screen.
     async fn create_site() -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         let field = |name: &str, kind: &str, items: Option<&str>| {
@@ -1116,24 +1126,42 @@ mod tests {
     // ── the parent (issue #182) ───────────────────────────────────────
 
     #[tokio::test]
-    async fn a_parent_is_sent_as_its_key_without_reading_the_site() {
+    async fn a_parent_on_the_create_screen_is_sent_as_its_key() {
         let create = resolve("parent: PROJ-48\n").unwrap();
         assert_eq!(create.parent.as_deref(), Some("PROJ-48"));
-        assert!(!create.needs_lookup());
-        assert_eq!(
-            serde_json::to_value(offline_create_fields(&create)).unwrap(),
-            serde_json::json!({"parent": {"key": "PROJ-48"}})
-        );
-        let server = wiremock::MockServer::start().await;
+        assert!(create.needs_lookup());
+        let server = create_site().await;
         let plan = plan_create_fields(&client(&server), &create).await.unwrap();
         assert_eq!(
             serde_json::to_value(&plan.fields).unwrap(),
             serde_json::json!({"parent": {"key": "PROJ-48"}})
         );
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
 
         // An empty value is no parent.
         assert!(resolve("parent: ''\n").unwrap().parent.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_parent_the_create_screen_lacks_is_skipped_with_a_warning() {
+        let create = resolve("parent: PROJ-48\npriority: Major\n").unwrap();
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_create_screen(
+            &server,
+            "PROJ",
+            "Task",
+            serde_json::json!({"summary": {"name": "Summary", "schema": {"type": "string"}}}),
+        )
+        .await;
+        let plan = plan_create_fields(&client(&server), &create).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.fields).unwrap(),
+            serde_json::json!({"priority": {"name": "Major"}})
+        );
+        assert_eq!(
+            plan.warnings,
+            ["warning: `parent` is not set, as the create screen of PROJ Task does not have it"]
+        );
     }
 
     #[tokio::test]

@@ -1797,7 +1797,7 @@ Options:
       --type <TYPE>             Issue type (e.g., "Task", "Bug", "Story"). Overrides frontmatter
       --summary <SUMMARY>       Issue summary/title. Overrides frontmatter
       --set-field <NAME=VALUE>  Set a custom field inline, e.g. `--set-field "Story Points=5"`. Repeatable
-      --dry-run                 Shows what would be sent without creating. Reads the site to check an assignee or custom fields; otherwise no API calls are made
+      --dry-run                 Shows what would be sent without creating. Reads the site to check an assignee, a parent or custom fields; otherwise no API calls are made
   -h, --help                    Print help (see more with '--help')
 
 JFM FRONTMATTER (--format jfm):

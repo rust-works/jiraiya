@@ -246,7 +246,8 @@ pub fn issue_to_jfm_document(issue: &JiraIssue, instance_url: &str) -> Result<Jf
     };
 
     let mut custom_scalars: BTreeMap<String, serde_norway::Value> = BTreeMap::new();
-    for field in &issue.custom_fields {
+    // The parent has a frontmatter key of its own.
+    for field in issue.custom_fields.iter().filter(|f| f.id != "parent") {
         // Fields that share a name are keyed by ID, or all but one would be
         // lost from the map.
         let shared = issue
@@ -497,17 +498,29 @@ pub(crate) fn extract_custom_field_scalar(
                 Some(serde_norway::Value::String(v.to_string()))
             } else if let Some(name) = map.get("displayName").and_then(|v| v.as_str()) {
                 Some(serde_norway::Value::String(name.to_string()))
-            } else if let Some(key) = map
-                .get("key")
-                .and_then(|v| v.as_str())
-                .filter(|key| looks_like_issue_key(key))
-            {
+            } else if let Some(key) = issue_reference_key(map) {
                 Some(serde_norway::Value::String(key.to_string()))
             } else {
                 json_to_yaml(value)
             }
         }
     }
+}
+
+/// The key of an object that is an issue: one with an issue key and either the
+/// issue's `fields` or a `self` link to an issue. Other objects with a `key`,
+/// such as projects or apps' own values, are not.
+fn issue_reference_key(map: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let key = map
+        .get("key")?
+        .as_str()
+        .filter(|key| looks_like_issue_key(key))?;
+    let has_fields = map.get("fields").is_some_and(serde_json::Value::is_object);
+    let links_an_issue = map
+        .get("self")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|url| url.contains("/issue/"));
+    (has_fields || links_an_issue).then_some(key)
 }
 
 /// Whether `key` has the shape of an issue key (`PROJ-123`), as opposed to,
@@ -1291,9 +1304,27 @@ mod tests {
             extract_custom_field_scalar(&value),
             Some(serde_norway::Value::String("PROJ-37".to_string()))
         );
-        // A project has a key too, but not an issue key.
-        let project = serde_json::json!({"id": "1", "key": "PROJ", "self": "u"});
-        assert!(extract_custom_field_scalar(&project).unwrap().is_mapping());
+        let linked = serde_json::json!({
+            "id": "10043",
+            "key": "PROJ-38",
+            "self": "https://example.atlassian.net/rest/api/3/issue/10043"
+        });
+        assert_eq!(
+            extract_custom_field_scalar(&linked),
+            Some(serde_norway::Value::String("PROJ-38".to_string()))
+        );
+        // A project has a key too, but not an issue key; and an object with an
+        // issue-like key that is not an issue stays whole.
+        for other in [
+            serde_json::json!({"id": "1", "key": "PROJ", "self": "u"}),
+            serde_json::json!({"key": "ABC-12", "name": "An app's own value"}),
+            serde_json::json!({"key": "ABC-12", "self": "https://x/rest/app/1/thing/12"}),
+        ] {
+            assert!(
+                extract_custom_field_scalar(&other).unwrap().is_mapping(),
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -1327,6 +1358,20 @@ mod tests {
             .render()
             .unwrap();
         assert!(!rendered.contains("parent:"), "{rendered}");
+
+        // A read that names the parent field does not list it again.
+        let mut issue = sample_issue();
+        issue.parent = Some("TEST-40".to_string());
+        issue.custom_fields.push(JiraCustomField {
+            id: "parent".to_string(),
+            name: "Parent".to_string(),
+            value: serde_json::json!({"id": "1", "key": "TEST-40", "fields": {}}),
+        });
+        let rendered = issue_to_jfm_document(&issue, "https://org.atlassian.net")
+            .unwrap()
+            .render()
+            .unwrap();
+        assert_eq!(rendered.matches("TEST-40").count(), 1, "{rendered}");
     }
 
     #[test]
