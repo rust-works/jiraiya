@@ -630,40 +630,37 @@ async fn run_create_version(
 /// Writes one version and its issue counts as labelled lines.
 fn write_version_details(details: &JiraVersionDetails, out: &mut dyn Write) -> Result<()> {
     let counts = &details.issue_counts;
-    writeln!(out, "Version {}: {}", details.id, details.name)?;
+    let mut lines = vec![format!("Version {}: {}", details.id, details.name)];
     if let Some(description) = details.description.as_deref().filter(|d| !d.is_empty()) {
-        writeln!(out, "Description: {description}")?;
+        lines.push(format!("Description: {description}"));
     }
-    writeln!(out, "Released:    {}", yes_no(details.released))?;
-    writeln!(out, "Archived:    {}", yes_no(details.archived))?;
+    lines.push(format!("Released:    {}", yes_no(details.released)));
+    lines.push(format!("Archived:    {}", yes_no(details.archived)));
     if let Some(overdue) = details.overdue {
-        writeln!(out, "Overdue:     {}", yes_no(overdue))?;
+        lines.push(format!("Overdue:     {}", yes_no(overdue)));
     }
-    writeln!(
-        out,
+    lines.push(format!(
         "Start:       {}",
         format_date(details.start_date.as_deref())
-    )?;
-    writeln!(
-        out,
+    ));
+    lines.push(format!(
         "Release:     {}",
         format_date(details.release_date.as_deref())
-    )?;
-    writeln!(
-        out,
+    ));
+    lines.push(format!(
         "Issues:      {} ({} unresolved)",
         counts.issues, counts.unresolved
-    )?;
-    writeln!(out, "Fixed in:    {}", counts.fixed)?;
-    writeln!(out, "Affected:    {}", counts.affected)?;
-    writeln!(out, "In custom fields: {}", counts.in_custom_fields)?;
-    for field in &counts.custom_fields {
-        writeln!(
-            out,
+    ));
+    lines.push(format!("Fixed in:    {}", counts.fixed));
+    lines.push(format!("Affected:    {}", counts.affected));
+    lines.push(format!("In custom fields: {}", counts.in_custom_fields));
+    lines.extend(counts.custom_fields.iter().map(|field| {
+        format!(
             "  {} ({}): {}",
             field.field_name, field.field_id, field.issues
-        )?;
-    }
+        )
+    }));
+    writeln!(out, "{}", lines.join("\n"))?;
     Ok(())
 }
 
@@ -1700,8 +1697,7 @@ mod tests {
 
     #[test]
     fn version_cli_parses_the_new_flags() {
-        let cmd = VersionCommand::try_parse_from([
-            "version",
+        let delete = DeleteCommand::try_parse_from([
             "delete",
             "10000",
             "--move-custom-field",
@@ -1710,9 +1706,6 @@ mod tests {
             "10011=10002",
         ])
         .unwrap();
-        let VersionSubcommands::Delete(delete) = cmd.command else {
-            panic!("expected delete");
-        };
         assert_eq!(
             delete.move_custom_fields,
             [
@@ -1885,5 +1878,26 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("numeric version ID"), "{err}");
         assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_show_version_writes_jsonl_and_reports_a_failed_write() {
+        use crate::test_support::failing_io::FailingWriter;
+        let server = wiremock::MockServer::start().await;
+        mount_version_details(&server).await;
+        let client = mock_client(&server.uri());
+        let mut out = Vec::new();
+        run_show_version(&client, "10000", &OutputFormat::Jsonl, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["issue_counts"]["fixed"], 4);
+
+        let err = run_show_version(&client, "10000", &OutputFormat::Table, &mut FailingWriter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"), "{err}");
     }
 }
