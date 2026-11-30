@@ -102,8 +102,8 @@ pub struct FromAdfCommand {
     pub file: Option<String>,
 
     /// Omit localId attributes from output. For reading only — do NOT write
-    /// stripped output back to Confluence, as localIds anchor inline comments
-    /// and dropping them makes Confluence lose those comments.
+    /// stripped output back to Confluence, as localIds identify task items and
+    /// other stateful nodes. Inline-comment annotation-id spans are kept.
     #[arg(long)]
     pub strip_local_ids: bool,
 }
