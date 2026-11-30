@@ -12,8 +12,8 @@
 //!
 //! The probe sends real requests, so nothing runs it in normal CI: the
 //! `live_link_probe` integration test runs it only when asked to, and the
-//! `Confluence link probe` workflow runs that test on demand. The module is
-//! built for tests and with the `live-probe` feature only.
+//! `Confluence Link Probe` workflow runs that test on demand and weekly. The
+//! module is built for tests and with the `live-probe` feature only.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -157,26 +157,45 @@ fn line_feeds(href: &str) -> String {
     href.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// The page, and for a comment the comment, that a body was written to.
+/// Confluence writes the address of one of them in place of some links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written<'a> {
+    /// The page's ID.
+    pub page: &'a str,
+    /// The comment's ID, for a body written as a comment.
+    pub comment: Option<&'a str>,
+}
+
 /// What Confluence stored for a row's link.
+///
+/// The page's and the comment's own addresses are not kept, since they name
+/// the site and the page, and a report may be read in a public workflow log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoredHref {
     /// No link with the row's text was found.
     Missing,
-    /// The address of the page or comment the link was written to, which
-    /// Confluence writes in place of some links. It is not shown, since it
-    /// names the site.
-    OwnAddress,
+    /// The address of the page the link was written to (or that holds the
+    /// comment it was written to).
+    PageAddress,
+    /// The address of the comment the link was written to.
+    CommentAddress,
     /// This `href`.
     Href(String),
 }
 
 impl StoredHref {
-    /// `stored`, the `href` Confluence stored for a link written to the page
-    /// or comment `own_id`, if any.
-    fn of(stored: Option<&String>, own_id: &str) -> Self {
+    /// `stored`, the `href` Confluence stored for `sent`, a link in a body
+    /// written to `written`, if any. An `href` stored as sent is never taken
+    /// for an address, even if it holds the page's or comment's ID.
+    fn of(stored: Option<&String>, sent: &str, written: Written<'_>) -> Self {
         match stored {
             None => Self::Missing,
-            Some(href) if names_id(href, own_id) => Self::OwnAddress,
+            Some(href) if *href == line_feeds(sent) => Self::Href(href.clone()),
+            Some(href) if written.comment.is_some_and(|id| names_id(href, id)) => {
+                Self::CommentAddress
+            }
+            Some(href) if names_id(href, written.page) => Self::PageAddress,
             Some(href) => Self::Href(href.clone()),
         }
     }
@@ -196,9 +215,10 @@ fn names_id(href: &str, id: &str) -> bool {
 /// Whether Confluence storing `stored` for `sent` is what `expected` says.
 fn matches(expected: Stored, sent: &str, stored: &StoredHref) -> bool {
     match (expected, stored) {
-        (Stored::PageAddress | Stored::CommentAddress, StoredHref::OwnAddress) => true,
+        (Stored::PageAddress, StoredHref::PageAddress)
+        | (Stored::CommentAddress, StoredHref::CommentAddress) => true,
         // A fragment left with nothing but whitespace points at the page.
-        (Stored::Dropped(want), StoredHref::OwnAddress) => want
+        (Stored::Dropped(want), StoredHref::PageAddress) => want
             .trim_start_matches('#')
             .chars()
             .all(char::is_whitespace),
@@ -229,26 +249,29 @@ impl fmt::Display for Mismatch {
             "{:?} {:?}: expected {:?}, ",
             self.write, self.href, self.expected
         )?;
-        match (&self.stored, self.write) {
-            (StoredHref::Missing, _) => write!(f, "found no link"),
-            (StoredHref::OwnAddress, LinkWrite::Comment) => {
-                write!(f, "stored the comment's own address")
-            }
-            (StoredHref::OwnAddress, _) => write!(f, "stored the page's own address"),
-            (StoredHref::Href(href), _) => write!(f, "stored {href:?}"),
+        match &self.stored {
+            StoredHref::Missing => write!(f, "found no link"),
+            StoredHref::PageAddress => write!(f, "stored the page's own address"),
+            StoredHref::CommentAddress => write!(f, "stored the comment's own address"),
+            StoredHref::Href(href) => write!(f, "stored {href:?}"),
         }
     }
 }
 
 /// The rows of `rows` that `body`, as Confluence stored it after a request of
-/// kind `write` to page or comment `own_id`, does not hold as the tables say.
-pub fn compare(rows: &[Row], write: LinkWrite, body: &Value, own_id: &str) -> Vec<Mismatch> {
+/// kind `write` to `written`, does not hold as the tables say.
+pub fn compare(
+    rows: &[Row],
+    write: LinkWrite,
+    body: &Value,
+    written: Written<'_>,
+) -> Vec<Mismatch> {
     let hrefs = stored_hrefs(body);
     rows.iter()
         .enumerate()
         .filter_map(|(index, row)| {
             let expected = row.stored(write);
-            let stored = StoredHref::of(hrefs.get(&label(index)), own_id);
+            let stored = StoredHref::of(hrefs.get(&label(index)), row.href, written);
             (!matches(expected, row.href, &stored)).then_some(Mismatch {
                 write,
                 href: row.href,
@@ -289,21 +312,29 @@ pub async fn run_link_probe(
     let replayed = replay(api, &page_id, &rows, &body).await;
     let trashed = api.delete_page(&page_id, false).await;
     // The title, not the ID, names the page: the error may be read in a
-    // public workflow log.
+    // public workflow log, so the ID is taken out of what went wrong too.
+    let scrub = |e: anyhow::Error| scrubbed(&e, &page_id, title);
     match (replayed, trashed) {
         (Ok(mismatches), Ok(())) => Ok(ProbeReport {
             rows: rows.len(),
             checked: rows.len() * WRITES.len(),
             mismatches,
         }),
-        (Err(e), Ok(())) => Err(e),
-        (Ok(_), Err(e)) => Err(e.context(format!(
+        (Err(e), Ok(())) => Err(scrub(e)),
+        (Ok(_), Err(e)) => Err(scrub(e).context(format!(
             "The probe page {title:?} was not moved to the trash"
         ))),
-        (Err(e), Err(trash)) => Err(e.context(format!(
-            "The probe page {title:?} was not moved to the trash either: {trash:#}"
+        (Err(e), Err(trash)) => Err(scrub(e).context(format!(
+            "The probe page {title:?} was not moved to the trash either: {:#}",
+            scrub(trash)
         ))),
     }
+}
+
+/// `e`, with its causes, as one error in which each mention of the page's ID
+/// is replaced with its title.
+fn scrubbed(e: &anyhow::Error, page_id: &str, title: &str) -> anyhow::Error {
+    anyhow::anyhow!(format!("{e:#}").replace(page_id, &format!("{title:?}")))
 }
 
 /// Reads back page `page_id`, just created with `body`, then updates it with
@@ -315,11 +346,15 @@ async fn replay(
     rows: &[Row],
     body: &ValidatedAdfDocument,
 ) -> Result<Vec<Mismatch>> {
+    let page = Written {
+        page: page_id,
+        comment: None,
+    };
     let mut mismatches = compare(
         rows,
         LinkWrite::Create,
         &page_body(api, page_id).await?,
-        page_id,
+        page,
     );
 
     api.update_content(page_id, body, None, None)
@@ -329,7 +364,7 @@ async fn replay(
         rows,
         LinkWrite::Update,
         &page_body(api, page_id).await?,
-        page_id,
+        page,
     ));
 
     let added = api
@@ -349,7 +384,11 @@ async fn replay(
         .body_adf
         .as_ref()
         .context("The probe comment has no body")?;
-    mismatches.extend(compare(rows, LinkWrite::Comment, comment_body, &comment.id));
+    let written = Written {
+        page: page_id,
+        comment: Some(&comment.id),
+    };
+    mismatches.extend(compare(rows, LinkWrite::Comment, comment_body, written));
     Ok(mismatches)
 }
 
@@ -378,6 +417,18 @@ mod tests {
 
     /// The address Confluence writes in place of a link to the probe page.
     const PAGE_ADDRESS: &str = "https://example.atlassian.net/wiki/spaces/ENG/pages/5550001";
+
+    /// The probe page, written to by a create or an update.
+    const PAGE: Written<'static> = Written {
+        page: PAGE_ID,
+        comment: None,
+    };
+
+    /// The probe comment.
+    const COMMENT: Written<'static> = Written {
+        page: PAGE_ID,
+        comment: Some(COMMENT_ID),
+    };
 
     /// The address Confluence writes in place of a link in the probe comment.
     const COMMENT_ADDRESS: &str =
@@ -481,27 +532,64 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_href_is_told_apart_from_the_page_s_and_comment_s_address() {
+        let of =
+            |stored: &str, sent, written| StoredHref::of(Some(&stored.to_string()), sent, written);
+        assert_eq!(StoredHref::of(None, "#", PAGE), StoredHref::Missing);
+        assert_eq!(of(PAGE_ADDRESS, "#", PAGE), StoredHref::PageAddress);
+        assert_eq!(of(PAGE_ADDRESS, "#x", COMMENT), StoredHref::PageAddress);
+        assert_eq!(
+            of(COMMENT_ADDRESS, "#x", COMMENT),
+            StoredHref::CommentAddress
+        );
+        // Without a comment, its ID is just a number.
+        assert_eq!(
+            of(
+                COMMENT_ADDRESS,
+                "#x",
+                Written {
+                    page: "1",
+                    comment: None
+                }
+            ),
+            StoredHref::Href(COMMENT_ADDRESS.to_string())
+        );
+        assert_eq!(of("#", "#x", PAGE), StoredHref::Href("#".to_string()));
+        // An href stored as sent is kept, though it holds an ID.
+        let tel = "tel:5550001";
+        assert_eq!(of(tel, tel, PAGE), StoredHref::Href(tel.to_string()));
+        assert_eq!(
+            of("a\nb5550001", "a\rb5550001", PAGE),
+            StoredHref::Href("a\nb5550001".to_string())
+        );
+    }
+
+    #[test]
     fn each_stored_form_matches_its_row() {
         let href = |s: &str| StoredHref::Href(s.to_string());
-        let own = StoredHref::OwnAddress;
+        let page = StoredHref::PageAddress;
+        let comment = StoredHref::CommentAddress;
         assert!(matches(Stored::Kept, "/a", &href("/a")));
         assert!(matches(Stored::Kept, "a\r\nb\rc", &href("a\nb\nc")));
         assert!(!matches(Stored::Kept, "/a", &href("#")));
-        assert!(!matches(Stored::Kept, "/a", &own));
+        assert!(!matches(Stored::Kept, "/a", &page));
         assert!(matches(Stored::Hash, "a b", &href("#")));
         assert!(!matches(Stored::Hash, "a b", &href("a b")));
-        assert!(matches(Stored::PageAddress, "#", &own));
+        assert!(matches(Stored::PageAddress, "#", &page));
+        assert!(!matches(Stored::PageAddress, "#", &comment));
         assert!(!matches(Stored::PageAddress, "#", &href("#")));
-        assert!(matches(Stored::CommentAddress, "#x", &own));
+        assert!(matches(Stored::CommentAddress, "#x", &comment));
+        assert!(!matches(Stored::CommentAddress, "#x", &page));
         assert!(matches(Stored::Dropped("#ab"), "#a\u{fffe}b", &href("#ab")));
-        assert!(!matches(Stored::Dropped("#ab"), "#a\u{fffe}b", &own));
-        assert!(matches(Stored::Dropped("#"), "#\u{fffe}", &own));
-        assert!(matches(Stored::Dropped("# "), "# \u{fffe}", &own));
+        assert!(!matches(Stored::Dropped("#ab"), "#a\u{fffe}b", &page));
+        assert!(matches(Stored::Dropped("#"), "#\u{fffe}", &page));
+        assert!(matches(Stored::Dropped("# "), "# \u{fffe}", &page));
         assert!(matches(
             Stored::Dropped("#\u{2003}"),
             "#\u{2003}\u{fffe}",
-            &own
+            &page
         ));
+        assert!(!matches(Stored::Dropped("#"), "#\u{fffe}", &comment));
         for expected in [Stored::Kept, Stored::Hash, Stored::PageAddress] {
             assert!(!matches(expected, "/a", &StoredHref::Missing));
         }
@@ -509,9 +597,9 @@ mod tests {
 
     #[test]
     fn a_mismatch_says_what_was_sent_expected_and_stored() {
-        let mismatch = |write, stored| {
+        let mismatch = |stored| {
             Mismatch {
-                write,
+                write: LinkWrite::Update,
                 href: "#a b",
                 expected: Stored::Kept,
                 stored,
@@ -519,33 +607,42 @@ mod tests {
             .to_string()
         };
         assert_eq!(
-            mismatch(LinkWrite::Update, StoredHref::Href("#".into())),
+            mismatch(StoredHref::Href("#".into())),
             r##"Update "#a b": expected Kept, stored "#""##
         );
         assert_eq!(
-            mismatch(LinkWrite::Create, StoredHref::Missing),
-            r##"Create "#a b": expected Kept, found no link"##
+            mismatch(StoredHref::Missing),
+            r##"Update "#a b": expected Kept, found no link"##
         );
         assert_eq!(
-            mismatch(LinkWrite::Create, StoredHref::OwnAddress),
-            r##"Create "#a b": expected Kept, stored the page's own address"##
+            mismatch(StoredHref::PageAddress),
+            r##"Update "#a b": expected Kept, stored the page's own address"##
         );
         assert_eq!(
-            mismatch(LinkWrite::Comment, StoredHref::OwnAddress),
-            r##"Comment "#a b": expected Kept, stored the comment's own address"##
+            mismatch(StoredHref::CommentAddress),
+            r##"Update "#a b": expected Kept, stored the comment's own address"##
+        );
+    }
+
+    #[test]
+    fn a_scrubbed_error_names_the_page_by_its_title() {
+        let e = anyhow::anyhow!("Page 5550001 not found").context("Failed to read the probe page");
+        assert_eq!(
+            scrubbed(&e, PAGE_ID, "probe-links-1").to_string(),
+            r#"Failed to read the probe page: Page "probe-links-1" not found"#
         );
     }
 
     #[test]
     fn a_body_stored_as_the_tables_say_has_no_mismatches() {
         let rows = rows();
-        for (write, own_id, own) in [
-            (LinkWrite::Create, PAGE_ID, PAGE_ADDRESS),
-            (LinkWrite::Update, PAGE_ID, PAGE_ADDRESS),
-            (LinkWrite::Comment, COMMENT_ID, COMMENT_ADDRESS),
+        for (write, written, own) in [
+            (LinkWrite::Create, PAGE, PAGE_ADDRESS),
+            (LinkWrite::Update, PAGE, PAGE_ADDRESS),
+            (LinkWrite::Comment, COMMENT, COMMENT_ADDRESS),
         ] {
             let body = confluence_body(write, own);
-            assert_eq!(compare(&rows, write, &body, own_id), [], "{write:?}");
+            assert_eq!(compare(&rows, write, &body, written), [], "{write:?}");
         }
     }
 
@@ -554,7 +651,7 @@ mod tests {
         let rows = &rows()[..3];
         let body = linked_body(&[rows[0].href, "#"]);
         assert_eq!(
-            compare(rows, LinkWrite::Update, &body, PAGE_ID),
+            compare(rows, LinkWrite::Update, &body, PAGE),
             [
                 Mismatch {
                     write: LinkWrite::Update,
@@ -809,6 +906,20 @@ mod tests {
         .await;
         assert!(
             error.starts_with("The probe page \"probe-links-1\" was not moved to the trash: "),
+            "{error}"
+        );
+        assert!(!error.contains(PAGE_ID), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_page_the_site_cannot_find_to_trash_is_not_named_by_its_id() {
+        let error = probe_error(Site {
+            trash: 404,
+            ..Site::default()
+        })
+        .await;
+        assert!(
+            error.contains(r#"Page "probe-links-1" not found"#),
             "{error}"
         );
         assert!(!error.contains(PAGE_ID), "{error}");
