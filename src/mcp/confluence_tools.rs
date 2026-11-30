@@ -36,7 +36,9 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
-use crate::atlassian::create::{prepend_warnings, resolve_confluence_create, DocumentSite};
+use crate::atlassian::create::{
+    prepend_warnings, resolve_confluence_create, DocumentSite, ShadowedField,
+};
 use crate::atlassian::document::{
     content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
 };
@@ -64,6 +66,7 @@ use super::error::tool_error;
 use super::local_path::resolve_local_path;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
+use super::warnings_yaml::with_warnings;
 
 // ── Parameter structs ───────────────────────────────────────────────
 
@@ -2623,7 +2626,8 @@ impl JiraiyaServer {
                        version whose body lacks the highlight of an open inline comment would \
                        detach the comment (it stays open but highlights nothing), so it is \
                        refused, dry run included, unless `detach_comments: true`; the result \
-                       then starts with `warning:` lines naming them. Find \
+                       then names them, in `warning:` lines (a dry run lists them under its \
+                       YAML's `warnings`). Find \
                        version numbers with `confluence_history`. Prefer this to reading an old \
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
@@ -4335,8 +4339,9 @@ async fn run_confluence_create(params: &ConfluenceCreateParams) -> Result<String
 /// Two modes: from a full JFM `document` (frontmatter resolved like the CLI),
 /// or from explicit `space_key`/`title`/`content` fields. When the document
 /// path shadows a frontmatter value with an explicit parameter, a `warning:`
-/// line is prepended to the returned text (and logged). Validation runs before
-/// any client construction so input errors short-circuit before the wire.
+/// line is prepended to the returned ID, or listed under the `warnings` of a
+/// dry run's YAML (and logged). Validation runs before any client
+/// construction so input errors short-circuit before the wire.
 pub(super) async fn create_content(
     content_type: ConfluenceContentType,
     params: &ConfluenceCreateParams,
@@ -4376,7 +4381,7 @@ pub(super) async fn create_content(
         check_page_title(&resolved.title)?;
 
         if params.dry_run {
-            let preview = confluence_create_dry_run(
+            return confluence_create_dry_run(
                 content_type,
                 &resolved.space_key,
                 &resolved.title,
@@ -4384,9 +4389,13 @@ pub(super) async fn create_content(
                 resolved.status,
                 &resolved.adf,
                 &resolved.site,
+                resolved
+                    .shadowed
+                    .iter()
+                    .map(ShadowedField::message)
+                    .collect(),
             )
-            .await?;
-            return Ok(prepend_warnings(&resolved.shadowed, preview));
+            .await;
         }
 
         let (client, instance_url) = create_client()?;
@@ -4442,6 +4451,7 @@ pub(super) async fn create_content(
             PageStatus::Current,
             &adf,
             &DocumentSite::default(),
+            Vec::new(),
         )
         .await;
     }
@@ -4477,8 +4487,10 @@ fn refuse_frontmatter_in_content(content: &str) -> Result<()> {
 
 /// A create dry run: makes the checks the create makes (the document's site,
 /// the space, the title and the parent), and returns the request that would
-/// be sent. Without credentials the preview still checks the input, with a
+/// be sent, with `warnings` and those of its own under a first `warnings`
+/// key. Without credentials the preview still checks the input, with a
 /// warning.
+#[allow(clippy::too_many_arguments)]
 async fn confluence_create_dry_run(
     content_type: ConfluenceContentType,
     space_key: &str,
@@ -4487,24 +4499,23 @@ async fn confluence_create_dry_run(
     status: PageStatus,
     adf: &ValidatedAdfDocument,
     site: &DocumentSite,
+    mut warnings: Vec<String>,
 ) -> Result<String> {
-    let (space_id, warning) = match create_client() {
+    let space_id = match create_client() {
         Ok((client, instance_url)) => {
             site.check(&instance_url)?;
             let check = ConfluenceApi::new(client)
                 .check_new_content(content_type, space_key, title, parent_id, status)
                 .await?;
-            let warning = check
-                .unchecked
-                .map(|unchecked| format!("warning: {unchecked}\n"));
-            (Some(check.space_id), warning)
+            warnings.extend(check.unchecked);
+            Some(check.space_id)
         }
-        Err(err) => (
-            None,
-            Some(format!(
-                "warning: the site was not read ({err:#}); only the input was checked\n"
-            )),
-        ),
+        Err(err) => {
+            warnings.push(format!(
+                "the site was not read ({err:#}); only the input was checked"
+            ));
+            None
+        }
     };
     let space = match &space_id {
         Some(id) => ("spaceId", id.as_str()),
@@ -4512,7 +4523,7 @@ async fn confluence_create_dry_run(
     };
     let preview =
         confluence_create_dry_run_preview(content_type, space, title, parent_id, status, adf)?;
-    Ok(warning.unwrap_or_default() + &preview)
+    Ok(with_warnings(&warnings, preview))
 }
 
 /// Builds the would-be `POST /wiki/api/v2/pages` (or `blogposts`) request for a
@@ -4616,13 +4627,11 @@ pub(super) async fn write_content(
                 None,
                 &adf,
             )?;
-            let mut report = format!(
-                "warning: the {content_type} was not read ({err:#}); only the input was checked\n"
-            );
-            for warning in link_warnings(&content.adf, LinkWrite::Update) {
-                report.push_str(&format!("warning: {warning}\n"));
-            }
-            return Ok(report + &preview);
+            let mut warnings = vec![format!(
+                "the {content_type} was not read ({err:#}); only the input was checked"
+            )];
+            warnings.extend(link_warnings(&content.adf, LinkWrite::Update));
+            return Ok(with_warnings(&warnings, preview));
         }
         Err(err) => return Err(err),
     };
@@ -4637,24 +4646,20 @@ pub(super) async fn write_content(
     }
     plan.warnings
         .extend(check_write_anchors(&api, id, &current, &adf, on_detach).await?);
-    let mut report = String::new();
-    for warning in &plan.warnings {
-        report.push_str("warning: ");
-        report.push_str(warning);
-        report.push('\n');
-    }
 
     if dry_run {
-        report.push_str(&confluence_write_dry_run_preview(
+        let preview = confluence_write_dry_run_preview(
             content_type,
             id,
             Some(plan.resulting_title()),
             plan.status,
             plan.next_version(),
             &adf,
-        )?);
-        return Ok(report);
+        )?;
+        return Ok(with_warnings(&plan.warnings, preview));
     }
+
+    let mut report = warning_lines(&plan.warnings);
 
     api.update_content(id, &adf, plan.title.as_deref(), plan.base_version)
         .await?;
@@ -4839,17 +4844,6 @@ fn content_path(content_type: ConfluenceContentType, id: &str) -> Result<String>
     ))
 }
 
-/// `warning:` lines for `warnings`, to start a tool's text.
-fn warning_lines<'a>(warnings: impl IntoIterator<Item = &'a String>) -> String {
-    let mut lines = String::new();
-    for warning in warnings {
-        lines.push_str("warning: ");
-        lines.push_str(warning);
-        lines.push('\n');
-    }
-    lines
-}
-
 /// Publishes draft `id`, a page or blog post, or on a dry run returns the
 /// request that would.
 pub(super) async fn publish_text(
@@ -4859,19 +4853,21 @@ pub(super) async fn publish_text(
     dry_run: bool,
 ) -> Result<String> {
     let update = api.plan_publish_of(content_type, id).await?;
-    let warnings = warning_lines(&update.unchecked);
+    let warnings = update.unchecked.as_slice();
     if dry_run {
         return dry_run_request_yaml(
             "PUT",
             content_path(content_type, id)?,
             Some(update.request_json()),
         )
-        .map(|preview| warnings + &preview);
+        .map(|preview| with_warnings(warnings, preview));
     }
     api.send_page_update(&update).await?;
     Ok(format!(
-        "{warnings}Published {content_type} {id} ({}) as version {}.",
-        update.title, update.version
+        "{}Published {content_type} {id} ({}) as version {}.",
+        warning_lines(warnings),
+        update.title,
+        update.version
     ))
 }
 
@@ -4902,18 +4898,19 @@ pub(super) async fn restore_text(
     let id = params.id.as_str();
     let Some(version) = params.version else {
         let update = api.plan_trash_restore_of(content_type, id).await?;
-        let warnings = warning_lines(&update.unchecked);
+        let warnings = update.unchecked.as_slice();
         if params.dry_run {
             return dry_run_request_yaml(
                 "PUT",
                 content_path(content_type, id)?,
                 Some(update.request_json()),
             )
-            .map(|preview| warnings + &preview);
+            .map(|preview| with_warnings(warnings, preview));
         }
         api.send_page_update(&update).await?;
         return Ok(format!(
-            "{warnings}Restored {content_type} {id} ({}) from the trash.",
+            "{}Restored {content_type} {id} ({}) from the trash.",
+            warning_lines(warnings),
             update.title
         ));
     };
@@ -4932,8 +4929,8 @@ pub(super) async fn restore_text(
     } else {
         OnDetach::Refuse(Some("set `detach_comments: true`"))
     };
-    let anchors = check_restore_anchors(api, &restore, on_detach).await?;
-    let warnings = warning_lines(restore.unchecked.iter().chain(&anchors));
+    let mut warnings: Vec<String> = restore.unchecked.iter().cloned().collect();
+    warnings.extend(check_restore_anchors(api, &restore, on_detach).await?);
     if params.dry_run {
         // The request names only the version, not the title it brings back.
         // A JSON string is a YAML double-quoted scalar.
@@ -4947,7 +4944,7 @@ pub(super) async fn restore_text(
             version_restore_path(id)?,
             Some(restore.request_json()),
         )
-        .map(|preview| warnings + &preview + &note);
+        .map(|preview| with_warnings(&warnings, preview + &note));
     }
     let made = api.send_version_restore(&restore).await?;
     let title = restore
@@ -4956,8 +4953,21 @@ pub(super) async fn restore_text(
         .map(|title| format!(" and its title {title:?}"))
         .unwrap_or_default();
     Ok(format!(
-        "{warnings}Restored version {version}{title} of {content_type} {id} as version {made}."
+        "{}Restored version {version}{title} of {content_type} {id} as version {made}.",
+        warning_lines(&warnings)
     ))
+}
+
+/// `warning:` lines for `warnings`, to start a plain-text result. A YAML result
+/// lists them under `warnings` instead (see [`with_warnings`]).
+fn warning_lines(warnings: &[String]) -> String {
+    let mut lines = String::new();
+    for warning in warnings {
+        lines.push_str("warning: ");
+        lines.push_str(warning);
+        lines.push('\n');
+    }
+    lines
 }
 
 /// Parses a `position` param (`"append"`/`"before"`/`"after"`, case-insensitive).
@@ -5024,6 +5034,7 @@ async fn run_confluence_download(params: ConfluenceDownloadParams) -> Result<Str
 )]
 mod tests {
     use super::*;
+    use crate::mcp::warnings_yaml::parse_with_warnings;
 
     /// Writes `content` to page `id`, as `confluence_write` does, without
     /// detaching inline comments.
@@ -8505,19 +8516,54 @@ mod tests {
                 .unwrap();
             assert!(!result.is_error.unwrap_or(false));
             let text = &result.content[0].as_text().unwrap().text;
-            assert!(
-                text.starts_with(
-                    "warning: detaching 1 open inline comment from the text of page 12345 \
-                     (comment 101 on \"rollout plan\")"
-                ),
-                "{text}"
-            );
+            let warning = "detaching 1 open inline comment from the text of page 12345 \
+                           (comment 101 on \"rollout plan\")";
+            if dry_run {
+                // Issue #340: the preview stays one YAML document.
+                let (preview, warnings) = parse_with_warnings(text);
+                assert_eq!(warnings.len(), 1, "{text}");
+                assert!(warnings[0].starts_with(warning), "{text}");
+                assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+            } else {
+                assert!(text.starts_with(&format!("warning: {warning}")), "{text}");
+            }
             let mut expected = vec!["GET /wiki/api/v2/pages/12345/inline-comments"];
             if !dry_run {
                 expected.push("PUT /wiki/api/v2/pages/12345");
             }
             assert_eq!(sent_beyond_reads(&srv).await, expected, "dry run {dry_run}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn confluence_write_dry_run_lists_the_plans_warnings_in_one_yaml_document() {
+        // Issue #340: the write plan's warnings and the detached comment each
+        // made a `warning:` line in front of the preview.
+        let _lock = env_lock();
+        let (_srv, _env) = mock_commented_page().await;
+        let mut params = commented_write(true, true);
+        params.content = Some("The plan: [it's \"#1\"](tel:+1555)".to_string());
+        let result = make_server()
+            .confluence_write(Parameters(params))
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let (preview, warnings) = parse_with_warnings(text);
+        assert_eq!(warnings.len(), 2, "{text}");
+        assert!(
+            warnings[0].contains("the link \"it's \"#1\"\" as `#`"),
+            "{text}"
+        );
+        assert!(
+            warnings[1].starts_with("detaching 1 open inline comment"),
+            "{text}"
+        );
+        assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+        assert_eq!(
+            preview["body"]["version"]["number"].as_u64(),
+            Some(4),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -11218,7 +11264,10 @@ mod tests {
             dry_run: true,
         };
         let yaml = run_confluence_create(&params).await.unwrap();
-        assert!(yaml.starts_with("warning: the site was not read"), "{yaml}");
+        let (preview, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(warnings.len(), 1, "{yaml}");
+        assert!(warnings[0].starts_with("the site was not read"), "{yaml}");
+        assert_eq!(preview["dry_run"].as_bool(), Some(true), "{yaml}");
         assert!(yaml.contains("dry_run: true"));
         assert!(yaml.contains("method: POST"));
         assert!(yaml.contains("path: /wiki/api/v2/pages"));
@@ -11314,6 +11363,70 @@ mod tests {
             "Space with key \"ENG\" not found"
         );
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_dry_run_lists_every_warning_in_one_yaml_document() {
+        // Issue #340: an override and the unread site each made a `warning:`
+        // line, which together were not YAML.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let doc = "---\ntype: confluence\ntitle: 'Plan: #1, \"draft\"'\nspace_key: 'OLD: #2'\n\
+                   ---\n\nBody\n";
+        let mut params = confluence_create_doc_params(doc, Some("ENG"));
+        params.title = Some("It's: #3".to_string());
+        params.dry_run = true;
+        let yaml = run_confluence_create(&params).await.unwrap();
+        let (preview, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(
+            warnings[..2],
+            [
+                "frontmatter `space_key` (\"OLD: #2\") was overridden by an explicit `space_key` \
+                 argument (\"ENG\")",
+                "frontmatter `title` (\"Plan: #1, \"draft\"\") was overridden by an explicit \
+                 `title` argument (\"It's: #3\")",
+            ],
+            "{yaml}"
+        );
+        assert_eq!(warnings.len(), 3, "{yaml}");
+        assert!(warnings[2].starts_with("the site was not read ("), "{yaml}");
+        assert_eq!(preview["method"].as_str(), Some("POST"), "{yaml}");
+        assert_eq!(preview["body"]["spaceKey"].as_str(), Some("ENG"), "{yaml}");
+        assert_eq!(
+            preview["body"]["title"].as_str(),
+            Some("It's: #3"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_write_dry_run_without_credentials_lists_its_warnings_as_yaml() {
+        // Issue #340: the unread page and each changed link made a `warning:`
+        // line; a link text with `: `, `#` or quotes broke the YAML further.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        let content = "See [a: \"b\" # c](tel:+1555) and [it's](tel:+1666).";
+        let yaml = run_confluence_write("12345", content, ContentFormat::Jfm, false, false, true)
+            .await
+            .unwrap();
+        let (preview, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(warnings.len(), 3, "{yaml}");
+        assert!(warnings[0].starts_with("the page was not read ("), "{yaml}");
+        assert!(
+            warnings[0].ends_with("; only the input was checked"),
+            "{yaml}"
+        );
+        assert!(
+            warnings[1].contains("the link \"a: \"b\" # c\" as `#`"),
+            "{yaml}"
+        );
+        assert!(warnings[2].contains("the link \"it's\""), "{yaml}");
+        assert_eq!(preview["method"].as_str(), Some("PUT"), "{yaml}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/api/v2/pages/12345"),
+            "{yaml}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -12799,23 +12912,34 @@ mod tests {
         let api = phase2d_mock_api(&server);
         let mut params = restore_params(Some(2), true);
         params.detach_comments = true;
-        let warning = "warning: detaching 1 open inline comment from the text of page 12345 \
+        let warning = "detaching 1 open inline comment from the text of page 12345 \
                        (comment 101 on \"pending\"); `comment reanchor` attaches one to text \
-                       again\n";
+                       again";
+        params.restore_title = true;
         let preview = restore_text(&api, ConfluenceContentType::Page, &params)
             .await
             .unwrap();
-        assert!(preview.starts_with(warning), "{preview}");
-        assert!(preview.contains("versionNumber: 2"), "{preview}");
+        // Issue #340: the warning joins the preview's YAML document, beside
+        // the title the restore brings back.
+        let (parsed, warnings) = parse_with_warnings(&preview);
+        assert_eq!(warnings, [warning], "{preview}");
+        assert_eq!(parsed["method"].as_str(), Some("POST"), "{preview}");
+        assert_eq!(
+            parsed["body"]["params"]["versionNumber"].as_u64(),
+            Some(2),
+            "{preview}"
+        );
+        assert_eq!(parsed["restored_title"].as_str(), Some("Plan"), "{preview}");
         assert!(received_with(&server, "POST").await.is_empty());
 
+        params.restore_title = false;
         params.dry_run = false;
         let text = restore_text(&api, ConfluenceContentType::Page, &params)
             .await
             .unwrap();
         assert_eq!(
             text,
-            format!("{warning}Restored version 2 of page 12345 as version 4.")
+            format!("warning: {warning}\nRestored version 2 of page 12345 as version 4.")
         );
         let posts = received_with(&server, "POST").await;
         assert_eq!(posts.len(), 1);

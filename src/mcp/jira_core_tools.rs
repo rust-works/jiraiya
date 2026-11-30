@@ -19,7 +19,7 @@ use crate::atlassian::adf_validated::{
 };
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::create::{
-    create_planned_jira_issue, plan_create_fields, prepend_lines, resolve_create_custom_fields,
+    create_planned_jira_issue, plan_create_fields, resolve_create_custom_fields,
     resolve_jira_create, summary_field,
 };
 use crate::atlassian::custom_fields::{
@@ -46,6 +46,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
+use super::warnings_yaml::with_warnings;
 
 // ── parameter types ────────────────────────────────────────────────────────
 
@@ -740,9 +741,9 @@ async fn run_jira_search_query(
 /// Two modes: from a full JFM `document` (frontmatter resolved like the CLI,
 /// with full label/custom-field parity via the shared create path), or from
 /// explicit `project`/`summary` fields plus an optional `custom_fields` map.
-/// When the document path shadows a frontmatter value with an explicit
-/// parameter, a `warning:` line is prepended to the returned text (and logged)
-/// so the assistant has a signal. When `dry_run` is set, the input is fully
+/// What the document path does not apply, such as a frontmatter value an
+/// explicit parameter shadows, is listed under a first `warnings` key of the
+/// returned YAML (and logged) so the assistant has a signal. When `dry_run` is set, the input is fully
 /// resolved (custom fields included — a `createmeta` read) and the would-be
 /// request is returned without creating anything.
 async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) -> Result<String> {
@@ -783,10 +784,10 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         )?;
         resolved.site.check(client.instance_url())?;
         let plan = plan_create_fields(client, &resolved).await?;
-        let mut warnings = resolved.warning_lines();
+        let mut warnings = resolved.warnings();
         warnings.extend(plan.warnings);
-        for line in &warnings {
-            tracing::warn!("{line}");
+        for warning in &warnings {
+            tracing::warn!("{warning}");
         }
 
         let body = if params.dry_run {
@@ -801,7 +802,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         } else {
             yaml_result(&create_planned_jira_issue(client, &resolved, &plan.fields).await?)?
         };
-        return Ok(prepend_lines(&warnings, body));
+        return Ok(with_warnings(&warnings, body));
     }
 
     let project = params.project.as_deref().ok_or_else(|| {
@@ -2070,6 +2071,7 @@ mod tests {
     use super::*;
     use crate::atlassian::auth::{ATLASSIAN_API_TOKEN, ATLASSIAN_EMAIL, ATLASSIAN_INSTANCE_URL};
     use crate::atlassian::jira_types::JiraVisibilityTarget;
+    use crate::mcp::warnings_yaml::parse_with_warnings;
     use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3110,11 +3112,55 @@ mod tests {
         let yaml = run_jira_create(&client, &jira_create_doc_params(doc, None))
             .await
             .unwrap();
-        assert!(yaml.contains("PROJ-100"));
         // No override, so the only warning is that the document's key is not
-        // the new issue's.
-        assert_eq!(yaml.matches("warning:").count(), 1, "{yaml}");
-        assert!(yaml.contains("`key: PROJ-7` is not applied"), "{yaml}");
+        // the new issue's. It is listed in the created issue's YAML (#340).
+        let (created, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(created["key"].as_str(), Some("PROJ-100"), "{yaml}");
+        assert_eq!(warnings.len(), 1, "{yaml}");
+        assert!(
+            warnings[0].starts_with("`key: PROJ-7` is not applied"),
+            "{yaml}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_create_lists_several_warnings_in_one_yaml_document() {
+        // Issue #340: one `warning:` line each made the YAML invalid.
+        let doc = "---\ntype: jira\nproject: 'OLD: #1'\nkey: PROJ-7\nsummary: S\n\
+                   status: 'Done: \"#2\" isn''t it'\n---\n\nB\n";
+        let server = MockServer::start().await;
+        mount_create_ok(&server).await;
+        let client = mock_client(&server.uri());
+        let mut params = jira_create_doc_params(doc, Some("PROJ"));
+        for dry_run in [true, false] {
+            params.dry_run = dry_run;
+            let yaml = run_jira_create(&client, &params).await.unwrap();
+            let (result, warnings) = parse_with_warnings(&yaml);
+            assert_eq!(warnings.len(), 3, "{yaml}");
+            assert_eq!(
+                warnings[0],
+                "frontmatter `project` (\"OLD: #1\") was overridden by an explicit `project` \
+                 argument (\"PROJ\")"
+            );
+            assert!(
+                warnings[1].starts_with("`key: PROJ-7` is not applied"),
+                "{yaml}"
+            );
+            assert!(
+                warnings[2].contains("\"Done: \\\"#2\\\" isn't it\""),
+                "{yaml}"
+            );
+            if dry_run {
+                assert_eq!(result["method"].as_str(), Some("POST"), "{yaml}");
+                assert_eq!(
+                    result["body"]["fields"]["project"]["key"].as_str(),
+                    Some("PROJ"),
+                    "{yaml}"
+                );
+            } else {
+                assert_eq!(result["key"].as_str(), Some("PROJ-100"), "{yaml}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -3129,8 +3175,14 @@ mod tests {
 
         let yaml = run_jira_create(&client, &params).await.unwrap();
 
-        assert!(yaml.starts_with("warning: `status` is read-only"), "{yaml}");
-        assert!(yaml.contains("name: Major"), "{yaml}");
+        let (preview, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(warnings.len(), 1, "{yaml}");
+        assert!(warnings[0].starts_with("`status` is read-only"), "{yaml}");
+        assert_eq!(
+            preview["body"]["fields"]["priority"]["name"].as_str(),
+            Some("Major"),
+            "{yaml}"
+        );
     }
 
     #[tokio::test]
@@ -3218,10 +3270,16 @@ mod tests {
         let yaml = run_jira_create(&client, &jira_create_doc_params(doc, Some("NEW")))
             .await
             .unwrap();
-        assert!(yaml.contains("warning:"));
-        assert!(yaml.contains("OLD"));
-        assert!(yaml.contains("NEW"));
-        assert!(yaml.contains("PROJ-100"));
+        let (created, warnings) = parse_with_warnings(&yaml);
+        assert_eq!(
+            warnings,
+            [
+                "frontmatter `project` (\"OLD\") was overridden by an explicit `project` argument \
+              (\"NEW\")"
+            ],
+            "{yaml}"
+        );
+        assert_eq!(created["key"].as_str(), Some("PROJ-100"), "{yaml}");
     }
 
     #[tokio::test]

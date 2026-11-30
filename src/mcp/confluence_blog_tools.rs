@@ -555,7 +555,8 @@ impl JiraiyaServer {
                        blog post is refused too, and so is a draft whose title another blog post \
                        of the space published on the same date holds: the date is today's in \
                        the site's time zone, and when it cannot be told the title is not \
-                       checked and the result starts with a `warning:` line saying why. Set \
+                       checked and the result says why in a `warning:` line (a dry run lists \
+                       it under its YAML's `warnings`). Set \
                        `dry_run: true` to read the blog post, check its title and return the \
                        request that would be sent (method, path, body) without publishing. \
                        Mirrors `jiraiya confluence blog publish --force` (and `--dry-run`).",
@@ -600,8 +601,9 @@ impl JiraiyaServer {
                        blog post of the same date holds the old title now. A version whose body \
                        lacks the highlight of an open inline comment would detach the comment \
                        (it stays open but highlights nothing), so it is refused, dry run \
-                       included, unless `detach_comments: true`; the result then starts with \
-                       `warning:` lines naming them. Find version numbers with \
+                       included, unless `detach_comments: true`; the result then names them \
+                       in `warning:` lines (a dry run lists them under its YAML's `warnings`), \
+                       as it does a title it could not check. Find version numbers with \
                        `confluence_history` and `blog: true`. Set `dry_run: true` to read the \
                        blog post and return the request that would be sent (method, path, body) \
                        without restoring anything. Mirrors `jiraiya confluence blog restore \
@@ -640,6 +642,7 @@ impl JiraiyaServer {
 mod tests {
     use super::*;
     use crate::atlassian::auth::test_util::EnvGuard;
+    use crate::mcp::warnings_yaml::parse_with_warnings;
 
     const ADF: &str = "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}";
 
@@ -818,17 +821,24 @@ mod tests {
             .await
             .unwrap();
         let text = text(&result);
+        // Issue #340: the warnings are a list in the preview's YAML.
+        let (preview, warnings) = parse_with_warnings(&text);
+        assert_eq!(warnings.len(), 2, "{text}");
         assert!(
-            text.starts_with("warning: the blog post was not read"),
+            warnings[0].starts_with("the blog post was not read"),
             "{text}"
         );
-        assert!(text.contains("only the input was checked"), "{text}");
+        assert!(warnings[0].contains("only the input was checked"), "{text}");
         // Issue #204: the links are checked offline too.
         assert!(
-            text.contains("\nwarning: Confluence will store the address of the link \"the desk\""),
+            warnings[1].starts_with("Confluence will store the address of the link \"the desk\""),
             "{text}"
         );
-        assert!(text.contains("/wiki/api/v2/blogposts/777"), "{text}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/api/v2/blogposts/777"),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1351,14 +1361,21 @@ mod tests {
             .await
             .unwrap();
         let text = text(&result);
+        // Issue #340: the warning is a list in the preview's YAML.
+        let (preview, warnings) = parse_with_warnings(&text);
+        assert_eq!(warnings.len(), 1, "{text}");
         assert!(
-            text.starts_with(
-                "warning: the title was not checked against the blog posts of space ENG: the \
-                 site's time zone could not be read"
+            warnings[0].starts_with(
+                "the title was not checked against the blog posts of space ENG: the site's time \
+                 zone could not be read"
             ),
             "{text}"
         );
-        assert!(text.contains("path: /wiki/api/v2/blogposts"), "{text}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/api/v2/blogposts"),
+            "{text}"
+        );
         assert!(!wrote(&server).await);
     }
 
@@ -1518,14 +1535,28 @@ mod tests {
             .await
             .unwrap();
         let text = text(&result);
+        // Issue #340: the warning is a list in the preview's YAML.
+        let (preview, warnings) = parse_with_warnings(&text);
+        assert_eq!(warnings.len(), 1, "{text}");
         assert!(
-            text.starts_with(
-                "warning: the title was not checked against the blog posts of space ENG: the \
-                 site's time zone could not be read"
+            warnings[0].starts_with(
+                "the title was not checked against the blog posts of space ENG: the site's time \
+                 zone could not be read"
             ),
             "{text}"
         );
-        assert!(text.contains("path: /wiki/api/v2/blogposts/777"), "{text}");
+        assert_eq!(preview["dry_run"].as_bool(), Some(true), "{text}");
+        assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/api/v2/blogposts/777"),
+            "{text}"
+        );
+        assert_eq!(
+            preview["body"]["status"].as_str(),
+            Some("current"),
+            "{text}"
+        );
         assert!(changes(&server).await.is_empty());
     }
 
@@ -1571,15 +1602,65 @@ mod tests {
             .await
             .unwrap();
         let text = text(&result);
+        // Issue #340: the warning is a list in the preview's YAML.
+        let (preview, warnings) = parse_with_warnings(&text);
+        assert_eq!(warnings.len(), 1, "{text}");
         assert!(
-            text.starts_with(
-                "warning: the title was not checked against the blog posts of space ENG: the \
-                 blog post's web link carries no date"
+            warnings[0].starts_with(
+                "the title was not checked against the blog posts of space ENG: the blog post's \
+                 web link carries no date"
             ),
             "{text}"
         );
-        assert!(text.contains("method: PUT"), "{text}");
-        assert!(text.contains("path: /wiki/api/v2/blogposts/777"), "{text}");
+        assert_eq!(preview["method"].as_str(), Some("PUT"), "{text}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/api/v2/blogposts/777"),
+            "{text}"
+        );
+        assert_eq!(
+            preview["body"]["version"]["number"].as_u64(),
+            Some(3),
+            "{text}"
+        );
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_restore_dry_run_lists_a_title_it_could_not_check_in_its_yaml() {
+        let (server, _guard, _home) = lifecycle_site("current", 3, None, true).await;
+        let mut params = restore(Some(1), true);
+        params.restore_title = true;
+        let result = JiraiyaServer::new()
+            .confluence_blog_restore(Parameters(params))
+            .await
+            .unwrap();
+        let text = text(&result);
+        // Issue #340: the warning joins the preview's YAML document, beside
+        // the title the restore brings back.
+        let (preview, warnings) = parse_with_warnings(&text);
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(
+            warnings[0]
+                .starts_with("the title was not checked against the blog posts of space ENG"),
+            "{text}"
+        );
+        assert_eq!(preview["method"].as_str(), Some("POST"), "{text}");
+        assert_eq!(
+            preview["path"].as_str(),
+            Some("/wiki/rest/api/content/777/version"),
+            "{text}"
+        );
+        assert_eq!(
+            preview["body"]["params"]["versionNumber"].as_u64(),
+            Some(1),
+            "{text}"
+        );
+        assert_eq!(
+            preview["restored_title"].as_str(),
+            Some("Kickoff"),
+            "{text}"
+        );
         assert!(changes(&server).await.is_empty());
     }
 
