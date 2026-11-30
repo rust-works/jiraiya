@@ -91,27 +91,35 @@ Blog post body here.
 
 ### Confluence Frontmatter Fields
 
-| Field          | Required | Description                                                               |
-|----------------|----------|---------------------------------------------------------------------------|
-| `type`         | Yes      | Always `"confluence"`                                                     |
-| `content_type` | No       | `"blogpost"` for a blog post's document; omitted (or `"page"`) for a page |
-| `instance`     | Yes      | Atlassian instance URL (informational; see note)                          |
-| `page_id`      | No       | Page or blog post ID. Absent when creating new content.                   |
-| `title`        | Yes      | Page title                                                                |
-| `space_key`    | Yes      | Space key (e.g., `ENG`)                                                   |
-| `status`       | No       | Page status (`"current"` or `"draft"`)                                    |
-| `version`      | No       | Version the page was read at (for optimistic locking)                     |
-| `parent_id`    | No       | Parent page ID. A blog post has none.                                     |
+| Field          | Required | Description                                                                         |
+|----------------|----------|-------------------------------------------------------------------------------------|
+| `type`         | Yes      | Always `"confluence"`                                                               |
+| `content_type` | No       | `"blogpost"` for a blog post's document; omitted (or `"page"`) for a page           |
+| `instance`     | No       | Atlassian instance URL (informational; see note)                                    |
+| `page_id`      | No       | Page or blog post ID, a string or an integer. Absent when creating new content      |
+| `title`        | No       | Page title. A create needs it here or from `--title` (`title`)                      |
+| `space_key`    | No       | Space key (e.g., `ENG`). A create needs it here or from `--space` (`space_key`)     |
+| `status`       | No       | Page status (`"current"` or `"draft"`)                                              |
+| `version`      | No       | Version the page was read at (for optimistic locking), a number or a numeric string |
+| `parent_id`    | No       | Parent page ID, a string or an integer. A blog post has none                        |
+
+`read` writes every key, but a Confluence document needs only `type`. A create
+takes the space and title from `--space` and `--title` (the `space_key` and
+`title` parameters over MCP) when the document leaves them out, and a write does
+not check a key that is omitted (see below). IDs may be written unquoted
+(`page_id: 12345`), and `version` quoted (`version: '14'`).
 
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
-> `jiraiya jira create --instance <URL>` (when given), otherwise from
-> the `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. It is
-> required by the canonical format above (the read → edit → write round-trip,
-> and `read` populates it), and a write refuses a document that names an issue
-> or page on another site. **`jira create` is lenient**: it treats every
-> frontmatter field — `instance` included — as optional, filling any gaps from
-> CLI flags, and even accepts a body with no frontmatter block at all.
+> `--instance <URL>` (when given), otherwise from the
+> `ATLASSIAN_INSTANCE_URL` environment variable / `settings.json`. A write
+> refuses a document that names an issue or page on another site. A JIRA
+> document carries it in the canonical format above (the read → edit → write
+> round-trip, and `read` populates it); a Confluence document may leave it out.
+> **`jira create` is lenient**: it treats every frontmatter field — `instance`
+> included — as optional, filling any gaps from CLI flags, and even accepts a
+> body with no frontmatter block at all. `confluence create` and
+> `confluence blog create` are lenient the same way.
 
 ### Writing a Confluence Document Back
 
@@ -124,7 +132,7 @@ silently.
 | Frontmatter    | On write                                                                              |
 |----------------|---------------------------------------------------------------------------------------|
 | body           | Replaces the page body                                                                |
-| `title`        | Applied. An empty title is reported and the current one kept                          |
+| `title`        | Applied. An empty one is reported and the current title kept; an omitted one keeps it |
 | `page_id`      | Must name the target page, or be removed                                              |
 | `instance`     | Must name the target site when the document has a `page_id`; otherwise a warning      |
 | `type`         | Must be `confluence`                                                                  |
@@ -336,6 +344,14 @@ A `--set-field` value for the summary (a `Summary` entry in `custom_fields`
 without a document) gives the summary on its own and overrides the frontmatter
 `summary:` with a warning, but is rejected together with an explicit summary
 (`--summary`, or the `summary` parameter).
+
+A Confluence create takes `space_key`, `title` and `parent_id` from the
+frontmatter, and `--space`, `--title` and `--parent` (the `space_key`, `title`
+and `parent_id` parameters) override them or supply them when the document
+leaves them out. The space and the title must come from one or the other; a
+create that has neither names the missing value. The document may also be a
+body with no frontmatter at all. A frontmatter block must say
+`type: confluence`. `instance`, `page_id` and `version` are not sent.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

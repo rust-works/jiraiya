@@ -861,6 +861,7 @@ The full rules are in
 ```bash
 jiraiya confluence create page.md                    # space and title from frontmatter
 jiraiya confluence create page.md --space ENG --title "New page"
+jiraiya confluence create body.md --space ENG --title "New page"     # markdown without frontmatter
 jiraiya confluence create page.md --space ENG --title "Child" --parent 12345678
 jiraiya confluence create page.md --dry-run
 
@@ -872,7 +873,9 @@ jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 ```
 
 A document with `status: draft` creates a draft, which `confluence publish`
-publishes.
+publishes. `--space` and `--title` override the document's `space_key` and
+`title`, or supply them when it leaves them out; the input may also be markdown
+with no frontmatter at all.
 
 Before a create, jiraiya checks the title and the parent as Confluence would,
 and `--dry-run` makes the same checks: a title over 255 characters, or one that
