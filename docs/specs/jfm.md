@@ -109,6 +109,12 @@ takes the space and title from `--space` and `--title` (the `space_key` and
 not check a key that is omitted (see below). IDs may be written unquoted
 (`page_id: 12345`), and `version` quoted (`version: '14'`).
 
+A key not in this table is rejected, by a create (dry run included) as by a
+write, before anything is sent, and the error suggests the known key it most
+likely means: `parent: 42` fails with
+``parent (did you mean `parent_id`?)`` rather than creating the page at the
+space root.
+
 > **Note on `instance`:** This field records the Atlassian instance URL but is
 > **not** used to route requests — the target instance is resolved from
 > `--instance <URL>` (when given), otherwise from the
@@ -353,7 +359,9 @@ create that has neither names the missing value. The document may also be a
 body with no frontmatter at all, but not ADF JSON, which takes `--format adf`.
 Input that opens with a `---` line is read as frontmatter, which must say
 `type: confluence`; start a body with `***` for a horizontal rule. `instance`,
-`page_id` and `version` are not sent.
+`page_id` and `version` are not sent, and a key the
+[Confluence frontmatter fields](#confluence-frontmatter-fields) do not list is
+rejected before any request.
 
 A Confluence page is published unless the frontmatter says `status: draft`,
 which creates a draft (`confluence publish` publishes it later). The

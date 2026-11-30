@@ -875,7 +875,9 @@ jiraiya confluence copy 12345678 --parent 87654321 --title "Copy of page"
 A document with `status: draft` creates a draft, which `confluence publish`
 publishes. `--space` and `--title` override the document's `space_key` and
 `title`, or supply them when it leaves them out; the input may also be markdown
-with no frontmatter at all.
+with no frontmatter at all. A frontmatter key the document format does not have
+is refused before anything is sent, `--dry-run` included, with the key it most
+likely means: `parent: 42` names `parent_id`.
 
 Before a create, jiraiya checks the title and the parent as Confluence would,
 and `--dry-run` makes the same checks: a title over 255 characters, or one that
