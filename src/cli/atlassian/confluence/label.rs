@@ -865,4 +865,47 @@ mod tests {
         };
         cmd.execute().await.unwrap();
     }
+
+    /// The public `ListCommand::execute()` and `AddCommand::execute()`
+    /// wrappers, for a blog post.
+    #[tokio::test]
+    async fn list_and_add_execute_address_a_blog_post() {
+        use crate::test_support::atlassian_env::AtlassianEnvGuard;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/wiki/api/v2/blogposts/777/labels",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = AtlassianEnvGuard::new(&server.uri(), "u@t.com", "tok");
+        ListCommand {
+            id: "777".to_string(),
+            blog: true,
+            output: OutputFormat::Json,
+        }
+        .execute()
+        .await
+        .unwrap();
+        AddCommand {
+            id: "777".to_string(),
+            blog: true,
+            labels: vec!["news".to_string()],
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
 }
