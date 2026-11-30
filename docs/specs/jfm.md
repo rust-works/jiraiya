@@ -1472,6 +1472,11 @@ Attributes follow Pandoc-style `{key=value flag}` syntax:
   other backslash is itself, so JSON escapes such as `\"` and `\n` pass
   through.
 - Flags: bare words treated as boolean true
+- Each directive reads only the attributes this specification gives it, and
+  `:::layout` and `:::decisions` read none. An attribute it does not read, a
+  second value of one it reads once, or a value it cannot use, such as
+  `:::column{width=half}`, is dropped with a
+  [warning](#conversion-warnings)
 - ADF to JFM conversion quotes and escapes any string value that needs it, so
   every value survives a round trip
 
@@ -1530,7 +1535,24 @@ conversion:
   (`:span[x]{color=#ff0000 color=#00ff00}`). Each one gets its own warning,
   which names it and quotes the span or cell, with long text shortened (see
   [Inline Attribute Marks](#inline-attribute-marks) and
-  [Pipe Tables](#pipe-tables-gfm)).
+  [Pipe Tables](#pipe-tables-gfm));
+- an attribute that a directive does not read, such as the `foo` of
+  `:::td{foo=1}`, `:::panel{type=info foo=1}` or `:status[x]{color=blue foo=1}`,
+  or a second value of a key it reads once (`:::expand{title=A title=B}`);
+- a value that a directive or a pipe-table cell reads but cannot use: a
+  `colspan`, `rowspan`, `border-size` or `width` that is not a number, a
+  `colwidth` with a width that is not one, or a table's `numbered` with a value
+  other than `false`. `| {colspan=two} x |` is a cell with `{}` attributes, and
+  the conversion warns that it ignored `colspan=two`.
+
+  As for spans, each one gets its own warning, which names the attribute and
+  quotes the directive or cell, with the text between its brackets shortened
+  (see [Attribute Syntax](#attribute-syntax)). A `:mention` or `:extension`
+  with text between its brackets does not read a `text` attribute, which
+  stands in for empty brackets, so the warning for it says to leave them
+  empty. Every attribute ADF to JFM conversion writes is one its directive
+  reads, so converting a document to JFM and back gives none of these
+  warnings.
 
 The CLI prints each on stderr as a `warning: …` line. The MCP tools return
 them with their result, so that a caller that cannot see the server's stderr
@@ -1830,7 +1852,8 @@ the cell, and are the same as a directive cell's (`colspan`, `rowspan`, `bg`,
   cell's attributes, so text that would read so is written `\{` (`| \{x} |`).
   An attribute the cell does not read is ignored with a
   [warning](#conversion-warnings) that names it: `| {foo=1} x |` is a cell
-  with `{}` attributes, and the conversion warns that it ignored `foo=1`.
+  with `{}` attributes, and the conversion warns that it ignored `foo=1`. So
+  is a value the cell cannot use, such as `{colspan=two}`.
 - An empty paragraph is an empty cell (`|  |`).
 
 ### Directive Tables
@@ -1863,7 +1886,12 @@ Table-level attributes are `layout`, `width`, `numbered`/`numbered=false` (the
 `fragment` mark is written `fragmentLocalId=... fragmentName=...`. They go on
 the `::::table` line, or on the line after a pipe table.
 
-Cells take `colspan`, `rowspan`, `bg`, `colwidth`, `valign` and `localId`.
+Cells take `colspan`, `rowspan`, `bg`, `colwidth`, `valign` and `localId`, and
+a directive cell `border-color` and `border-size` too. `colspan`, `rowspan`,
+`border-size` and the table's `width` are numbers, `colwidth` is numbers
+separated by commas, and `numbered` is a flag or `numbered=false`. A value
+that is not, or an attribute a table, row, cell or caption does not take, is
+dropped with a [warning](#conversion-warnings).
 
 A pipe table's first row is its header row, and its separator row gives every
 cell of a column the alignment of its header. A table whose first row is not all
