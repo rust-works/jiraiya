@@ -1408,11 +1408,13 @@ ID, and the error says so:
 Error: 12345678 is a page, not a blog post: drop `--blog` for a page
 ```
 
-`confluence read` and `confluence write` take no `--blog`. Given a blog post's
-ID, their error names the command that reads or writes it: "use `confluence
-blog read` for a blog post" (or `confluence blog write`). `blog read` and `blog
-write` given a page's ID name `confluence read` and `confluence write` in the
-same way.
+`confluence read`, `write`, `edit`, `delete`, `publish` and `restore` take no
+`--blog`. Given a blog post's ID, their error names the command for it: "use
+`confluence blog read` for a blog post" (or `confluence blog write`, `blog
+edit`, `blog delete`, `blog publish` or `blog restore`). The `blog` commands
+given a page's ID name the page commands in the same way. Each asks only after
+its first read of the ID fails, so a dry run or a declined prompt gives the
+same error and changes nothing.
 
 ### Searching
 
