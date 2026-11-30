@@ -3151,8 +3151,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Add one or more labels to a JIRA issue incrementally (leaves the issue's \
                        other labels untouched, unlike `jira_edit` with a full `labels` array). \
-                       JIRA labels cannot contain spaces. Reads the issue's labels first and \
-                       sends only the new ones; returns YAML `{status: ok, key, added, \
+                       JIRA labels cannot contain spaces. Reads the issue's labels first, to \
+                       report what changed; returns YAML `{status: ok, key, added, \
                        already_present}`. Mirrors `jiraiya jira label add`."
     )]
     pub async fn jira_label_add(
@@ -3172,7 +3172,8 @@ impl JiraiyaServer {
     #[tool(
         description = "Remove one or more labels from a JIRA issue incrementally (leaves the \
                        issue's other labels untouched). Requires `confirm: true`. Reads the \
-                       issue's labels first and removes only those it has; returns YAML \
+                       issue's labels first, to report what changed (nothing is sent when it \
+                       has none of them); returns YAML \
                        `{status: ok, key, removed, not_present}`. Mirrors `jiraiya jira label \
                        remove`."
     )]
@@ -5984,7 +5985,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
-                "update": {"labels": [{"add": "backend"}]}
+                "update": {"labels": [{"add": "backend"}, {"add": "old"}]}
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)
@@ -6011,7 +6012,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1"))
             .and(body_json(serde_json::json!({
-                "update": {"labels": [{"remove": "stale"}]}
+                "update": {"labels": [{"remove": "stale"}, {"remove": "not-there"}]}
             })))
             .respond_with(ResponseTemplate::new(204))
             .expect(1)

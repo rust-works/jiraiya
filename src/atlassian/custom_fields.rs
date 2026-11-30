@@ -534,7 +534,8 @@ fn date_text<'a>(
         serde_norway::Value::String(s) if s.trim().is_empty() => Ok(None),
         serde_norway::Value::String(s) => Ok(Some(s.trim())),
         _ => Err(anyhow!(
-            "expected {expected} for date field '{}', got {}",
+            "expected {expected} for {} field '{}', got {}",
+            field.schema.kind,
             field.name,
             yaml_as_string(value).unwrap_or_else(|_| "a structured value".to_string())
         )),
@@ -588,6 +589,10 @@ fn datetime_value(value: &serde_norway::Value, field: &EditMetaField) -> Result<
         Some(PiecesOffset::Numeric(offset)) => offset.offset().seconds(),
         _ => return Err(reject()),
     };
+    // JIRA's form carries hours and minutes only.
+    if seconds % 60 != 0 {
+        return Err(reject());
+    }
     let sign = if seconds < 0 { '-' } else { '+' };
     let minutes = seconds.unsigned_abs() / 60;
     Ok(serde_json::Value::String(format!(
@@ -2087,10 +2092,20 @@ content:
             "Go live=2026-12-24",
             "Go live=tomorrow 10am",
             "Go live=2026-02-30T10:00:00Z",
+            "Go live=2026-12-24T10:00:00+05:30:15",
         ] {
             let err = format!("{:#}", resolve_set_field(arg, &editmeta).unwrap_err());
             assert!(err.contains("with a UTC offset"), "{arg}: {err}");
         }
+        let scalars = BTreeMap::from([(
+            "Go live".to_string(),
+            serde_norway::from_str("20261224").unwrap(),
+        )]);
+        let err = format!(
+            "{:#}",
+            resolve_custom_fields(&scalars, &[], &editmeta).unwrap_err()
+        );
+        assert!(err.contains("for datetime field 'Go live'"), "{err}");
     }
 
     #[test]
