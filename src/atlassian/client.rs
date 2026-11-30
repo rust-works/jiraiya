@@ -11255,7 +11255,7 @@ impl AtlassianClient {
         } else {
             "jira"
         };
-        let error = attempt.error.map(ToString::to_string);
+        let error = attempt.error.map(|error| error.to_string());
         request_log::record_http_with(
             service,
             method,
@@ -15804,6 +15804,44 @@ mod request_log_tests {
         let record: serde_json::Value = serde_json::from_str(&bearer[0]).unwrap();
         assert_eq!(record["auth_principal"], "pat");
         assert!(!bearer[0].contains("private-pat"), "{}", bearer[0]);
+    }
+
+    /// An upload whose file cannot be read is never sent, but still leaves an
+    /// `http` record naming the request and why it failed
+    /// (rust-works/jiraiya#239).
+    #[tokio::test]
+    async fn an_upload_whose_file_cannot_be_read_is_recorded_with_its_error() {
+        let server = MockServer::start().await;
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+
+        let error = CTX
+            .scope(
+                ctx,
+                client.upload_attachments("P-1", std::slice::from_ref(&missing)),
+            )
+            .await
+            .unwrap_err();
+
+        let reason = format!("Failed to read file metadata for {}", missing.display());
+        assert!(format!("{error:#}").starts_with(&reason), "{error:#}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.kind, request_log::RecordKind::Http);
+        assert_eq!(record.method.as_deref(), Some("POST"));
+        assert_eq!(
+            record.url.as_deref(),
+            Some(format!("{}/rest/api/3/issue/P-1/attachments", server.uri()).as_str())
+        );
+        assert_eq!(record.status_code, None);
+        assert_eq!(record.auth_principal.as_deref(), Some("user@test.com"));
+        let logged = record.error.as_deref().unwrap();
+        assert!(logged.starts_with(&format!("{reason}: ")), "{logged}");
     }
 
     #[test]

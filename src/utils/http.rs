@@ -174,6 +174,28 @@ pub(crate) enum SentBody<'a> {
     Streamed,
 }
 
+/// Why an attempt failed, as the log callback sees it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AttemptError<'a> {
+    /// The request could not be built, so it was not sent: a multipart form
+    /// whose file cannot be read, for example.
+    Build(&'a anyhow::Error),
+    /// Sending the request, or reading its response, failed.
+    Send(&'a reqwest::Error),
+}
+
+impl std::fmt::Display for AttemptError<'_> {
+    /// A build error is written with its context chain, so the record keeps
+    /// the cause (`Failed to open <path>: No such file or directory`), not
+    /// only the outermost context.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Build(error) => write!(f, "{error:#}"),
+            Self::Send(error) => error.fmt(f),
+        }
+    }
+}
+
 /// What the log callback is told about one attempt. Each part is present when
 /// the attempt got far enough to have it; bodies only when the [`Capture`]
 /// asked for them.
@@ -183,8 +205,8 @@ pub(crate) struct Attempt<'a> {
     pub(crate) started: Instant,
     /// The response status, if a response arrived.
     pub(crate) status: Option<u16>,
-    /// Why the request, or reading its response, failed.
-    pub(crate) error: Option<&'a reqwest::Error>,
+    /// Why building the request, sending it or reading its response failed.
+    pub(crate) error: Option<AttemptError<'a>>,
     /// The request headers as built, credentials included: redact them.
     pub(crate) request_headers: Option<&'a HeaderMap>,
     /// The request body, when it had one.
@@ -209,7 +231,7 @@ where
     L: Fn(&Attempt<'_>) + Send + Sync,
 {
     retry_loop(
-        || std::future::ready(Ok::<_, RetryError>(build())),
+        || std::future::ready(Ok(build())),
         capture,
         log,
         is_transient,
@@ -230,10 +252,6 @@ where
     F: Future<Output = anyhow::Result<RequestBuilder>> + Send,
     L: Fn(&Attempt<'_>) + Send + Sync,
 {
-    let build = || {
-        let request = build();
-        async { request.await.map_err(RetryError::Build) }
-    };
     retry_loop(build, capture, log, is_transient).await
 }
 
@@ -312,7 +330,8 @@ impl SentParts {
 /// so bodies are always replayable; `log` is told about every attempt for
 /// the request log, with its headers, as soon as they arrive; when `capture`
 /// asks for bodies, only once the response body has been read, with both
-/// bodies.
+/// bodies. A request that cannot be built is logged with its error and
+/// returned as [`RetryError::Build`], unsent.
 /// Transport errors are returned to the caller without retry. A successful
 /// response is returned untouched, without ever reading its body, unless
 /// `capture` asks for bodies. Otherwise the body is buffered once (every
@@ -332,14 +351,25 @@ async fn retry_loop<B, F, L, P>(
 ) -> Result<Response, RetryError>
 where
     B: Fn() -> F + Send + Sync,
-    F: Future<Output = Result<RequestBuilder, RetryError>> + Send,
+    F: Future<Output = anyhow::Result<RequestBuilder>> + Send,
     L: Fn(&Attempt<'_>) + Send + Sync,
     P: Fn(&Method, u16, &HeaderMap, &[u8]) -> bool + Send + Sync,
 {
     let mut attempt = 0;
     loop {
+        let building = Instant::now();
+        let builder = match build().await {
+            Ok(builder) => builder,
+            Err(error) => {
+                log(&Attempt {
+                    error: Some(AttemptError::Build(&error)),
+                    ..SentParts::default().attempt(building)
+                });
+                return Err(RetryError::Build(error));
+            }
+        };
         // Split the request to learn its method, then send it as built.
-        let (client, request) = build().await?.build_split();
+        let (client, request) = builder.build_split();
         let method = request
             .as_ref()
             .map_or(Method::GET, |request| request.method().clone());
@@ -356,7 +386,7 @@ where
             Ok(response) => response,
             Err(error) => {
                 log(&Attempt {
-                    error: Some(&error),
+                    error: Some(AttemptError::Send(&error)),
                     ..sent.attempt(started)
                 });
                 return Err(error.into());
@@ -389,7 +419,7 @@ where
             Err(error) => {
                 if capture.bodies {
                     log(&Attempt {
-                        error: Some(&error),
+                        error: Some(AttemptError::Send(&error)),
                         ..answered
                     });
                 }
@@ -1297,5 +1327,89 @@ mod tests {
             assert_eq!(seen[0].error, capture);
             assert_eq!(seen[0].response_body, None);
         }
+    }
+
+    // ── a form that cannot be built (rust-works/jiraiya#239) ────────────────────
+
+    /// What one attempt showed the log: its status and its error's text.
+    fn status_and_error(attempt: &Attempt<'_>) -> (Option<u16>, Option<String>) {
+        (attempt.status, attempt.error.map(|error| error.to_string()))
+    }
+
+    /// How [`unreadable_file`] reads in the log: its context, then its cause.
+    const UNREADABLE: &str = "Failed to open /no/such/file: entity not found";
+
+    /// A build error, with the context a form builder adds over the OS error.
+    fn unreadable_file() -> anyhow::Error {
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context("Failed to open /no/such/file")
+    }
+
+    #[tokio::test]
+    async fn a_form_that_cannot_be_built_is_logged_with_its_error_and_not_sent() {
+        let server = answering(201).await;
+        let seen = std::sync::Mutex::new(Vec::new());
+        let result = send_with_retry_rebuilt(
+            || async { Err::<RequestBuilder, _>(unreadable_file()) },
+            Capture { bodies: true },
+            |attempt| {
+                assert!(attempt.request_headers.is_none());
+                assert!(attempt.request_body.is_none());
+                assert!(attempt.response_headers.is_none());
+                assert!(attempt.response_body.is_none());
+                seen.lock().unwrap().push(status_and_error(attempt));
+            },
+        )
+        .await;
+        let Err(RetryError::Build(error)) = result else {
+            panic!("expected a build error, got {result:?}");
+        };
+        assert_eq!(format!("{error:#}"), UNREADABLE);
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [(None, Some(UNREADABLE.to_string()))]
+        );
+        assert_eq!(requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_retry_whose_form_cannot_be_built_is_logged_after_the_attempt_before_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/x"))
+            .respond_with(ResponseTemplate::new(429).append_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let builds = AtomicUsize::new(0);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let result = send_with_retry_rebuilt(
+            || {
+                let first = builds.fetch_add(1, Ordering::SeqCst) == 0;
+                let request = client.post(&url);
+                async move {
+                    if first {
+                        Ok(request)
+                    } else {
+                        Err(unreadable_file())
+                    }
+                }
+            },
+            Capture::default(),
+            |attempt| seen.lock().unwrap().push(status_and_error(attempt)),
+        )
+        .await;
+        assert!(matches!(result, Err(RetryError::Build(_))), "{result:?}");
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [(Some(429), None), (None, Some(UNREADABLE.to_string())),]
+        );
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    #[test]
+    fn a_send_error_reads_as_reqwest_wrote_it() {
+        let error = reqwest::Client::new().get("not a url").build().unwrap_err();
+        assert_eq!(AttemptError::Send(&error).to_string(), error.to_string());
     }
 }
