@@ -374,6 +374,85 @@ pub(crate) async fn mount_page_status(server: &wiremock::MockServer, id: &str, s
         .await;
 }
 
+/// The hint a command gives for blog post `id` read as a page, after the
+/// error's other lines, when `flag` is how its caller names a blog post.
+pub(crate) fn blog_post_hint(id: &str, flag: &str) -> String {
+    format!("{id} is a blog post, not a page: pass {flag} for a blog post")
+}
+
+/// Mocks Confluence's answers when blog post `id` is asked for as a page, as
+/// a test site gave them: the comment listings answer 400 "Invalid input", a
+/// new comment 404, any other page request 404, and the blog post itself 200.
+pub(crate) async fn mount_blog_post_read_as_page(server: &wiremock::MockServer, id: &str) {
+    let error = |status: u16, title: &str| {
+        wiremock::ResponseTemplate::new(status).set_body_json(serde_json::json!({
+            "errors": [{"status": status, "code": "NOT_FOUND", "title": title, "detail": null}]
+        }))
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            r"^/wiki/api/v2/pages/{id}/(footer|inline)-comments$"
+        )))
+        .respond_with(error(400, "Invalid input"))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            r"^/wiki/api/v2/pages/{id}(/.*)?$"
+        )))
+        .respond_with(error(404, &format!("Cannot find a page with id [{id}]")))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(
+            r"^/wiki/api/v2/(footer|inline)-comments$",
+        ))
+        .respond_with(error(
+            404,
+            &format!("Could not find container with id [{id}], type [page], and status [current]"),
+        ))
+        .mount(server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/wiki/api/v2/blogposts/{id}"
+        )))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id,
+                "status": "current",
+                "title": "A blog post"
+            })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Asserts that `server` was asked once for blog post `id`, after the
+/// requests for it as a page, and for nothing else.
+pub(crate) async fn assert_blog_post_probed(server: &wiremock::MockServer, id: &str) {
+    let requests: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    let probe = format!("GET /wiki/api/v2/blogposts/{id}");
+    assert_eq!(requests.last(), Some(&probe), "{requests:?}");
+    assert_eq!(
+        requests.iter().filter(|r| **r == probe).count(),
+        1,
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| *r == probe || r.contains("/pages/") || r.contains("-comments")),
+        "{requests:?}"
+    );
+}
+
 /// The issue type ID that [`mount_create_screen`] gives its issue type.
 pub(crate) const CREATE_SCREEN_ISSUE_TYPE_ID: &str = "10001";
 

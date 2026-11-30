@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Serialize;
 
-use crate::atlassian::confluence_api::ConfluenceApi;
+use crate::atlassian::confluence_api::{ConfluenceApi, BLOG_FLAG_CLI};
 use crate::atlassian::confluence_types::{
     ConfluenceContentType, PageMetadata, PageVersion, SinceFilter,
 };
@@ -121,7 +121,14 @@ pub async fn run_history(
     limit: u32,
     output: &OutputFormat,
 ) -> Result<()> {
-    let history = fetch_history(api, content_type, id, since, limit).await?;
+    let history = api
+        .hint_blog_post(
+            fetch_history(api, content_type, id, since, limit).await,
+            content_type,
+            id,
+            BLOG_FLAG_CLI,
+        )
+        .await?;
 
     if output_as(&history, output)? {
         return Ok(());
@@ -673,5 +680,26 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("\"number\":2"));
         assert!(lines[1].contains("\"number\":1"));
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_id_without_the_flag_says_to_pass_it() {
+        let (server, api) = setup_api().await;
+        crate::test_support::mount_blog_post_read_as_page(&server, "777").await;
+        let err = run_history(
+            &api,
+            ConfluenceContentType::Page,
+            "777",
+            None,
+            0,
+            &OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            crate::test_support::blog_post_hint("777", "`--blog`")
+        );
+        crate::test_support::assert_blog_post_probed(&server, "777").await;
     }
 }

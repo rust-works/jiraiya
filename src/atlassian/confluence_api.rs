@@ -118,7 +118,7 @@ use crate::atlassian::confluence_types::{
     WatchTarget,
     PAGE_CONTENT_TYPE,
 };
-use crate::atlassian::error::{summarize_body, AtlassianError};
+use crate::atlassian::error::{is_no_api_page, summarize_body, AtlassianError};
 use crate::atlassian::inline_comment::{code_block_contains, count_occurrences, selectable_text};
 use crate::atlassian::query_literal::cql_literal;
 use crate::atlassian::request_url::{
@@ -348,6 +348,23 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     )
 }
 
+/// How a CLI command is told that an ID is a blog post's.
+pub const BLOG_FLAG_CLI: &str = "`--blog`";
+
+/// How an MCP tool is told that an ID is a blog post's.
+pub const BLOG_FLAG_MCP: &str = "`blog: true`";
+
+/// Whether a failed page request may have failed because its ID is another
+/// content type's. Confluence answers a page request for a blog post's ID with
+/// a 404, or with a 400 ("Invalid input") for the comment listings. An answer
+/// that no Atlassian API serves the address is not one.
+fn may_be_another_content_type(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<AtlassianError>(),
+        Some(AtlassianError::ApiRequestFailed { status: 400 | 404, body }) if !is_no_api_page(body)
+    )
+}
+
 /// Whether listed content is current. Listings that report no status list only
 /// current content.
 fn is_current(status: Option<&str>) -> bool {
@@ -523,6 +540,61 @@ impl ConfluenceApi {
         ConfluenceContent {
             api: self,
             content_type,
+        }
+    }
+}
+
+impl ConfluenceApi {
+    /// `result`, with a hint to pass `flag` when it is a failed request of
+    /// `content_type` content `id` and `id` is a blog post's.
+    ///
+    /// Commands read a page unless told the ID is a blog post's, and Confluence
+    /// answers a page request for a blog post's ID as it would a missing page.
+    /// So when a page request fails with a 404 or 400, one more request asks
+    /// for a blog post with the ID. If there is one, the error says to pass
+    /// `flag` (the caller's spelling: [`BLOG_FLAG_CLI`] or [`BLOG_FLAG_MCP`]).
+    /// If there is none, the error is returned as it was. If the answer does
+    /// not say, the hint is given as a possibility. A success, any other
+    /// failure, and a blog post's failure are returned unchanged with no
+    /// request.
+    pub async fn hint_blog_post<T>(
+        &self,
+        result: Result<T>,
+        content_type: ConfluenceContentType,
+        id: &str,
+        flag: &str,
+    ) -> Result<T> {
+        let error = match result {
+            Err(error)
+                if content_type == ConfluenceContentType::Page
+                    && may_be_another_content_type(&error) =>
+            {
+                error
+            }
+            result => return result,
+        };
+        Err(match self.is_blog_post(id).await {
+            Some(true) => error.context(format!(
+                "{id} is a blog post, not a page: pass {flag} for a blog post"
+            )),
+            Some(false) => error,
+            None => error.context(format!(
+                "If {id} is a blog post, pass {flag} for a blog post"
+            )),
+        })
+    }
+
+    /// Whether a blog post has ID `id`, or `None` when Confluence's answer does
+    /// not say.
+    async fn is_blog_post(&self, id: &str) -> Option<bool> {
+        let url = self
+            .content_v2_url(ConfluenceContentType::BlogPost, id)
+            .ok()?;
+        let response = self.client.get_json(&url).await.ok()?;
+        match response.status().as_u16() {
+            200..=299 => Some(true),
+            404 => Some(false),
+            _ => None,
         }
     }
 }
@@ -18644,5 +18716,166 @@ mod tests {
             error.to_string(),
             "Confluence task 777 has not finished after 0 s (40%)"
         );
+    }
+
+    // ── hint_blog_post ──────────────────────────────────────────────
+
+    /// A failed page request answered `status` with `body`.
+    fn page_failure(status: u16, body: &str) -> Result<()> {
+        Err(AtlassianError::ApiRequestFailed {
+            status,
+            body: body.to_string(),
+        })
+        .context("Failed to fetch Confluence page")
+    }
+
+    const PAGE_404: &str = r#"{"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find a page with id [777]","detail":null}]}"#;
+
+    /// Mounts the answer to the probe for blog post 777.
+    async fn mount_blog_probe(server: &wiremock::MockServer, status: u16) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/wiki/api/v2/blogposts/777"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(
+                serde_json::json!({"id": "777", "status": "current", "title": "Post"}),
+            ))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_blog_post_read_as_a_page_names_the_flag() {
+        for (status, body) in [
+            (404, PAGE_404),
+            (
+                400,
+                r#"{"errors":[{"status":400,"title":"Invalid input"}]}"#,
+            ),
+        ] {
+            for flag in [BLOG_FLAG_CLI, BLOG_FLAG_MCP] {
+                let (server, api) = mock_api().await;
+                mount_blog_probe(&server, 200).await;
+                let error = api
+                    .hint_blog_post(
+                        page_failure(status, body),
+                        ConfluenceContentType::Page,
+                        "777",
+                        flag,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("777 is a blog post, not a page: pass {flag} for a blog post")
+                );
+                // The page's own failure is kept beneath the hint.
+                let full = format!("{error:#}");
+                assert!(full.contains(&format!("HTTP {status}")), "{full}");
+                assert!(error.downcast_ref::<AtlassianError>().is_some());
+                assert_eq!(requested(&server).await, ["GET /wiki/api/v2/blogposts/777"]);
+            }
+        }
+        assert_eq!(BLOG_FLAG_CLI, "`--blog`");
+        assert_eq!(BLOG_FLAG_MCP, "`blog: true`");
+    }
+
+    #[tokio::test]
+    async fn an_id_no_blog_post_has_keeps_the_page_error() {
+        let (server, api) = mock_api().await;
+        mount_blog_probe(&server, 404).await;
+        let error = api
+            .hint_blog_post(
+                page_failure(404, PAGE_404),
+                ConfluenceContentType::Page,
+                "777",
+                BLOG_FLAG_CLI,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{:#}", page_failure(404, PAGE_404).unwrap_err())
+        );
+        assert_eq!(requested(&server).await, ["GET /wiki/api/v2/blogposts/777"]);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_probe_offers_the_flag_as_a_possibility() {
+        let (server, api) = mock_api().await;
+        mount_blog_probe(&server, 403).await;
+        let error = api
+            .hint_blog_post(
+                page_failure(404, PAGE_404),
+                ConfluenceContentType::Page,
+                "777",
+                BLOG_FLAG_MCP,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "If 777 is a blog post, pass `blog: true` for a blog post"
+        );
+
+        // A probe that gets no answer at all says no more.
+        let api = ConfluenceApi::new(
+            AtlassianClient::new("http://127.0.0.1:1", "user@test.com", "token").unwrap(),
+        );
+        let error = api
+            .hint_blog_post(
+                page_failure(404, PAGE_404),
+                ConfluenceContentType::Page,
+                "777",
+                BLOG_FLAG_CLI,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "If 777 is a blog post, pass `--blog` for a blog post"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_results_are_returned_without_a_probe() {
+        let (server, api) = mock_api().await;
+        mount_blog_probe(&server, 200).await;
+        let page = ConfluenceContentType::Page;
+        // A success.
+        assert_eq!(
+            api.hint_blog_post(Ok(5), page, "777", BLOG_FLAG_CLI)
+                .await
+                .unwrap(),
+            5
+        );
+        // A blog post's own failure.
+        let error = api
+            .hint_blog_post(
+                page_failure(404, PAGE_404),
+                ConfluenceContentType::BlogPost,
+                "777",
+                BLOG_FLAG_CLI,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to fetch Confluence page");
+        // Failures that do not say the page is missing.
+        for result in [
+            page_failure(403, "forbidden"),
+            page_failure(500, "oops"),
+            page_failure(404, "<html><title>Not found</title></html>"),
+            page_failure(
+                404,
+                r#"{"message":"null for uri: https://x","status-code":404}"#,
+            ),
+            Err(anyhow::anyhow!("not a request")),
+        ] {
+            let expected = format!("{:#}", result.as_ref().unwrap_err());
+            let error = api
+                .hint_blog_post(result, page, "777", BLOG_FLAG_CLI)
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), expected);
+        }
+        assert!(requested(&server).await.is_empty());
     }
 }

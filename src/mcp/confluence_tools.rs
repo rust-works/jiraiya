@@ -22,7 +22,7 @@ use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocumen
 use crate::atlassian::api::{AtlassianApi, ContentItem};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::{
-    version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject,
+    version_restore_path, ConfluenceApi, ContentRemoval, RestrictionSubject, BLOG_FLAG_MCP,
     LONG_TASK_WAIT_INTERVAL,
 };
 use crate::atlassian::confluence_links::{check_links, link_warnings, LinkWrite};
@@ -1388,7 +1388,10 @@ pub async fn fetch_history_yaml(
         since,
         limit,
     )
-    .await?;
+    .await;
+    let history = api
+        .hint_blog_post(history, content_type, id, BLOG_FLAG_MCP)
+        .await?;
     to_yaml(&history)
 }
 
@@ -1586,7 +1589,14 @@ pub async fn list_comments_yaml(
         CommentKindSelector::Inline => CommentKindFilter::Inline,
         CommentKindSelector::All => CommentKindFilter::All,
     };
-    let comments = fetch_comments(api, content_type, id, kind).await?;
+    let comments = api
+        .hint_blog_post(
+            fetch_comments(api, content_type, id, kind).await,
+            content_type,
+            id,
+            BLOG_FLAG_MCP,
+        )
+        .await?;
     limited_comments_yaml(comments, limit)
 }
 
@@ -1642,7 +1652,10 @@ pub async fn add_comment_result(
     content: &str,
 ) -> Result<String> {
     let adf = comment_body(content)?;
-    let comment_id = api.add_comment_to(content_type, id, &adf).await?;
+    let added = api.add_comment_to(content_type, id, &adf).await;
+    let comment_id = api
+        .hint_blog_post(added, content_type, id, BLOG_FLAG_MCP)
+        .await?;
 
     let result = CommentAddResult {
         ok: true,
@@ -1667,11 +1680,18 @@ pub async fn add_inline_comment_result(
     match_index_1based: Option<usize>,
 ) -> Result<String> {
     let adf = comment_body(content)?;
-    let anchor = api
-        .resolve_anchor_in(content_type, id, anchor_text, match_index_1based)
-        .await?;
-    let comment_id = api
-        .add_inline_comment_to(content_type, id, &adf, &anchor)
+    let added = async {
+        let anchor = api
+            .resolve_anchor_in(content_type, id, anchor_text, match_index_1based)
+            .await?;
+        let comment_id = api
+            .add_inline_comment_to(content_type, id, &adf, &anchor)
+            .await?;
+        anyhow::Ok((anchor, comment_id))
+    }
+    .await;
+    let (anchor, comment_id) = api
+        .hint_blog_post(added, content_type, id, BLOG_FLAG_MCP)
         .await?;
 
     let result = CommentAddResult {
@@ -1818,7 +1838,14 @@ pub async fn list_labels_yaml(
     id: &str,
     limit: usize,
 ) -> Result<String> {
-    let mut labels = api.get_labels_of(content_type, id).await?;
+    let mut labels = api
+        .hint_blog_post(
+            api.get_labels_of(content_type, id).await,
+            content_type,
+            id,
+            BLOG_FLAG_MCP,
+        )
+        .await?;
     if limit > 0 {
         labels.truncate(limit);
     }
@@ -14271,5 +14298,48 @@ mod tests {
         );
         assert!(message.contains("not in the trash"), "{message}");
         assert!(requests_of(&server, "PUT").await.is_empty());
+    }
+
+    // ── A blog post's ID without `blog: true` ───────────────────────
+
+    #[tokio::test]
+    async fn tools_given_a_blog_post_id_without_the_flag_say_to_pass_it() {
+        use crate::test_support::{
+            assert_blog_post_probed, blog_post_hint, mount_blog_post_read_as_page,
+        };
+        let page = ConfluenceContentType::Page;
+        let hint = blog_post_hint("777", "`blog: true`");
+        for tool in [
+            "history",
+            "comment_list_all",
+            "comment_list_footer",
+            "comment_list_inline",
+            "comment_add",
+            "comment_add_inline",
+            "label_list",
+        ] {
+            let server = wiremock::MockServer::start().await;
+            mount_blog_post_read_as_page(&server, "777").await;
+            let api = phase2d_mock_api(&server);
+            let result = match tool {
+                "history" => fetch_history_yaml(&api, page, "777", None, 20).await,
+                "comment_list_all" => {
+                    list_comments_yaml(&api, page, "777", CommentKindSelector::All, 25).await
+                }
+                "comment_list_footer" => {
+                    list_comments_yaml(&api, page, "777", CommentKindSelector::Footer, 25).await
+                }
+                "comment_list_inline" => {
+                    list_comments_yaml(&api, page, "777", CommentKindSelector::Inline, 25).await
+                }
+                "comment_add" => add_comment_result(&api, page, "777", "A comment").await,
+                "comment_add_inline" => {
+                    add_inline_comment_result(&api, page, "777", "A comment", "text", None).await
+                }
+                _ => list_labels_yaml(&api, page, "777", 0).await,
+            };
+            assert_eq!(result.unwrap_err().to_string(), hint, "{tool}");
+            assert_blog_post_probed(&server, "777").await;
+        }
     }
 }
