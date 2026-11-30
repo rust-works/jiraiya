@@ -366,6 +366,7 @@ pub struct JiraCommentParams {
 /// Visibility restriction payload for the `jira_comment` (add) and
 /// `jira_comment_edit` tools. Give exactly one of `value` and `identifier`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JiraVisibilityParam {
     /// Restriction kind — `"group"` or `"role"`.
     #[serde(rename = "type")]

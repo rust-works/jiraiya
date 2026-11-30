@@ -1509,6 +1509,7 @@ pub enum WorklogVisibilityKind {
 /// group ID. Exactly one of `value` and `identifier`; a role is given by name
 /// only.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorklogVisibilityParam {
     /// Restriction kind: `group` or `role`.
     #[serde(rename = "type")]

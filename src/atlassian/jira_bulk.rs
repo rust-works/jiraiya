@@ -1013,6 +1013,7 @@ impl AtlassianClient {
 
 /// One issue to create in a bulk create.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BulkIssueSpec {
     /// Optional local alias used to reference this issue from `links` before
     /// its real key exists (e.g. `story-a`). Resolved alias-first, then as a
@@ -1037,6 +1038,7 @@ pub struct BulkIssueSpec {
 /// One dependency link in a bulk create. `inward` and `outward` may each be a
 /// local alias minted earlier in the batch or an existing JIRA key.
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BulkLinkSpec {
     /// Link type name (e.g., `Blocks`; list options with `jira_link_types`).
     pub link_type: String,
