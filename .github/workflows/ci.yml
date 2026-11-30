@@ -68,17 +68,22 @@ jobs:
           fi
         fi
 
-  # How the merge queue's required contexts report on the fast path (the
-  # merge queue itself always takes the full path):
+  # The ruleset's required contexts must pass on a pull request before it can
+  # join the merge queue, and again on the queue entry (which always takes the
+  # full path). On a fast-path pull request they report as follows:
   # - `Test (stable, all)` and `Test (nightly, all)`: the matrix job always
   #   runs and skips its steps, so each leg reports its own context as
   #   `success`. A matrix job skipped by a job-level `if` would not report the
-  #   per-leg names. Clippy, Rustfmt and Docs follow the same pattern.
+  #   per-leg names.
   # - `Coverage` and `Windows Build`: skipped by their job-level `if`. A job
   #   skipped by a conditional reports `skipped`, which GitHub counts as
   #   passing for a required check (only a workflow skipped by `on:` filters
   #   leaves a required check pending, and this workflow has none).
   # - `Changelog`: its own workflow, with no path filter; always runs.
+  # Clippy, Rustfmt and Docs are not required but skip per step like Test, so
+  # they can be made required without changing the job. MCP Release Build,
+  # Security Audit and Dependency Policy skip as a whole. Secret Scanning
+  # always runs: Markdown is where a pasted token would land.
   test:
     name: Test
     needs: gate
@@ -250,8 +255,6 @@ jobs:
 
   secrets:
     name: Secret Scanning
-    needs: gate
-    if: needs.gate.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
