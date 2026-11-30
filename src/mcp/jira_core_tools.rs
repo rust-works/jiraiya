@@ -46,7 +46,7 @@ use super::dry_run::dry_run_request_yaml;
 use super::error::tool_error;
 use super::output_file::{prepare_output_file, OutputFile};
 use super::server::JiraiyaServer;
-use super::warnings_yaml::with_warnings;
+use super::warnings_yaml::prepend_warnings_key;
 
 // ── parameter types ────────────────────────────────────────────────────────
 
@@ -802,7 +802,7 @@ async fn run_jira_create(client: &AtlassianClient, params: &JiraCreateParams) ->
         } else {
             yaml_result(&create_planned_jira_issue(client, &resolved, &plan.fields).await?)?
         };
-        return Ok(with_warnings(&warnings, body));
+        return Ok(prepend_warnings_key(&warnings, body));
     }
 
     let project = params.project.as_deref().ok_or_else(|| {
