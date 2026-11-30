@@ -12084,6 +12084,7 @@ mod transport_tests {
             client.post_json(&url, &1).await.unwrap_err(),
             client.put_json(&url, &1).await.unwrap_err(),
             client.delete(&url).await.unwrap_err(),
+            client.get_bytes(&url).await.unwrap_err(),
             client
                 .post_multipart(&url, || async { Ok(reqwest::multipart::Form::new()) }, &[])
                 .await
@@ -12098,7 +12099,7 @@ mod transport_tests {
                 )
             );
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
     }
 
     #[tokio::test]
