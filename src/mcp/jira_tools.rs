@@ -869,8 +869,23 @@ pub(crate) async fn watcher_add_yaml(
     key: &str,
     account_id: &str,
 ) -> Result<String> {
-    client.add_watcher(key, account_id).await?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    let changed = client.add_watcher_if_absent(key, account_id).await?;
+    watcher_change_yaml(changed)
+}
+
+/// The YAML answer of a watcher add or remove: `changed: false` when the
+/// account already was (add) or was not (remove) watching, so nothing was sent.
+fn watcher_change_yaml(changed: bool) -> Result<String> {
+    #[derive(Serialize)]
+    struct WatcherStatus {
+        status: &'static str,
+        changed: bool,
+    }
+    serde_norway::to_string(&WatcherStatus {
+        status: "ok",
+        changed,
+    })
+    .context("Failed to serialize status as YAML")
 }
 
 pub(crate) async fn watcher_remove_yaml(
@@ -884,8 +899,8 @@ pub(crate) async fn watcher_remove_yaml(
             "Refusing to remove watcher {account_id} from {key}: pass `confirm: true` to authorise this destructive operation."
         ));
     }
-    client.remove_watcher(key, account_id).await?;
-    serde_norway::to_string(&STATUS_OK).context("Failed to serialize status as YAML")
+    let changed = client.remove_watcher_if_present(key, account_id).await?;
+    watcher_change_yaml(changed)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -989,7 +1004,8 @@ pub struct LinkRemoteCreateParams {
     #[serde(default)]
     pub relationship: Option<String>,
     /// Optional global id — reusing an existing one updates that link rather
-    /// than creating a duplicate.
+    /// than creating a duplicate, replacing every field (a `summary` or
+    /// `relationship` left out is removed).
     #[serde(default)]
     pub global_id: Option<String>,
     /// When true, validate and return the would-be request without creating
@@ -1045,11 +1061,22 @@ pub(crate) async fn link_remote_create_yaml(
             Some(body),
         );
     }
-    let id = client
+    let link = client
         .create_remote_issue_link(key, url, title, summary, relationship, global_id)
         .await?;
-    serde_norway::to_string(&serde_json::json!({ "status": "ok", "id": id }))
-        .context("Failed to serialize status as YAML")
+    /// `updated: true` when Jira replaced an existing link with this global ID.
+    #[derive(Serialize)]
+    struct RemoteLinkStatus {
+        status: &'static str,
+        id: String,
+        updated: bool,
+    }
+    serde_norway::to_string(&RemoteLinkStatus {
+        status: "ok",
+        id: link.id,
+        updated: link.updated,
+    })
+    .context("Failed to serialize status as YAML")
 }
 
 pub(crate) async fn link_remote_delete_yaml(
@@ -1833,7 +1860,9 @@ impl JiraiyaServer {
     /// Tool: update sprint metadata or state.
     #[tool(
         description = "Update sprint name, state (`future`/`active`/`closed`), dates, or goal. \
-                       Only the supplied fields change; at least one is required. Returns YAML \
+                       Only the supplied fields change; at least one is required. Jira changes \
+                       only the name and goal of a closed sprint, so a state or date change to a \
+                       closed sprint is refused without sending anything. Returns YAML \
                        `{status: ok}`. Mirrors `jiraiya jira sprint update`."
     )]
     pub async fn jira_sprint_update(
@@ -2141,7 +2170,9 @@ impl JiraiyaServer {
     #[tool(
         description = "Add a user (by Atlassian `accountId`, not a name or email — resolve one \
                        with `jira_user_search`) as a watcher on a JIRA issue. \
-                       Returns YAML `{status: ok}`. Mirrors `jiraiya jira watcher add`."
+                       Returns YAML `{status: ok, changed}`; `changed: false` means the user \
+                       already watched the issue. An account ID Jira does not know is an \
+                       error. Mirrors `jiraiya jira watcher add`."
     )]
     pub async fn jira_watcher_add(
         &self,
@@ -2162,8 +2193,9 @@ impl JiraiyaServer {
                        one with `jira_user_search`) from the watchers of a JIRA \
                        issue. Destructive operation: callers must explicitly pass \
                        `confirm: true` for the removal to proceed; otherwise the tool \
-                       refuses with an error. Returns YAML `{status: ok}`. Mirrors \
-                       `jiraiya jira watcher remove`."
+                       refuses with an error. Returns YAML `{status: ok, changed}`; \
+                       `changed: false` means the user was not watching the issue. An account \
+                       ID Jira does not know is an error. Mirrors `jiraiya jira watcher remove`."
     )]
     pub async fn jira_watcher_remove(
         &self,
@@ -2269,9 +2301,11 @@ impl JiraiyaServer {
         description = "Add a remote (external URL) link to a JIRA issue — pointing out to a \
                        non-JIRA resource. `url` and `title` are required; `summary`, \
                        `relationship`, and `global_id` are optional (reusing an existing \
-                       `global_id` updates that link instead of duplicating it). Returns YAML \
-                       `{status: ok, id}`. Set `dry_run: true` to preview the request without \
-                       creating it. Mirrors `jiraiya jira link remote create`."
+                       `global_id` updates that link instead of duplicating it, and the update \
+                       replaces every field: a `summary` or `relationship` left out is removed). \
+                       Returns YAML `{status: ok, id, updated}`; `updated: true` means an \
+                       existing link was replaced. Set `dry_run: true` to preview the request \
+                       without creating it. Mirrors `jiraiya jira link remote create`."
     )]
     pub async fn jira_link_remote_create(
         &self,
@@ -2761,7 +2795,7 @@ impl JiraiyaServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn mock_client(base_url: &str) -> AtlassianClient {
@@ -3488,6 +3522,14 @@ mod tests {
     #[tokio::test]
     async fn sprint_update_yaml_returns_status_ok() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/99"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 99, "name": "S", "state": "active"})),
+            )
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/rest/agile/1.0/sprint/99"))
             .and(body_json(serde_json::json!({"state": "closed"})))
@@ -3499,6 +3541,38 @@ mod tests {
             .await
             .unwrap();
         assert!(yaml.contains("status: ok"));
+    }
+
+    /// Jira ignores date changes to a closed sprint, so none is sent.
+    #[tokio::test]
+    async fn sprint_update_yaml_refuses_dates_for_a_closed_sprint() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/agile/1.0/sprint/9"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": 9, "name": "S", "state": "closed"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = sprint_update_yaml(
+            &client,
+            9,
+            None,
+            None,
+            Some("2026-10-01"),
+            Some("2026-10-10"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().starts_with("Sprint 9 is closed"), "{err}");
     }
 
     #[tokio::test]
@@ -3857,23 +3931,79 @@ mod tests {
         assert!(err.to_string().contains("404"));
     }
 
+    /// Answers `GET .../PROJ-1/watchers` with these account IDs.
+    async fn mount_watchers(server: &MockServer, ids: &[&str]) {
+        let watchers: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"accountId": id, "displayName": id}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/PROJ-1/watchers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "watchCount": ids.len(),
+                "watchers": watchers
+            })))
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn watcher_add_yaml_returns_status_ok() {
         let server = MockServer::start().await;
+        mount_watchers(&server, &[]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
             .and(body_json(serde_json::json!("abc")))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
         let yaml = watcher_add_yaml(&client, "PROJ-1", "abc").await.unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(yaml, "status: ok\nchanged: true\n");
+    }
+
+    #[tokio::test]
+    async fn watcher_add_yaml_already_watching_reports_no_change() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["abc"]).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = watcher_add_yaml(&client, "PROJ-1", "abc").await.unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: false\n");
+    }
+
+    #[tokio::test]
+    async fn watcher_add_yaml_names_an_unknown_account() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &[]).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/watchers"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .and(query_param("accountId", "nobody"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let err = watcher_add_yaml(&client, "PROJ-1", "nobody")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("jira_user_search"), "{err}");
     }
 
     #[tokio::test]
     async fn watcher_add_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
+        mount_watchers(&server, &[]).await;
         Mock::given(method("POST"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
             .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
@@ -3900,22 +4030,49 @@ mod tests {
     #[tokio::test]
     async fn watcher_remove_yaml_with_confirm_calls_api() {
         let server = MockServer::start().await;
+        mount_watchers(&server, &["abc"]).await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
             .and(query_param("accountId", "abc"))
             .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
         let yaml = watcher_remove_yaml(&client, "PROJ-1", "abc", true)
             .await
             .unwrap();
-        assert!(yaml.contains("ok"));
+        assert_eq!(yaml, "status: ok\nchanged: true\n");
+    }
+
+    #[tokio::test]
+    async fn watcher_remove_yaml_not_watching_reports_no_change() {
+        let server = MockServer::start().await;
+        mount_watchers(&server, &["other"]).await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accountId": "abc", "displayName": "A", "active": true}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = watcher_remove_yaml(&client, "PROJ-1", "abc", true)
+            .await
+            .unwrap();
+        assert_eq!(yaml, "status: ok\nchanged: false\n");
     }
 
     #[tokio::test]
     async fn watcher_remove_yaml_propagates_api_errors() {
         let server = MockServer::start().await;
+        mount_watchers(&server, &["abc"]).await;
         Mock::given(method("DELETE"))
             .and(path("/rest/api/3/issue/PROJ-1/watchers"))
             .respond_with(ResponseTemplate::new(403).set_body_string("denied"))
@@ -4039,8 +4196,36 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(yaml.contains("ok"));
-        assert!(yaml.contains("10010"));
+        assert_eq!(yaml, "status: ok\nid: '10010'\nupdated: false\n");
+    }
+
+    /// Jira answers `200 OK` when the global ID named an existing link.
+    #[tokio::test]
+    async fn link_remote_create_yaml_reports_an_update() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/remotelink"))
+            .and(body_partial_json(serde_json::json!({"globalId": "g"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 10010})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = link_remote_create_yaml(
+            &client,
+            "PROJ-1",
+            "https://x/doc",
+            "Doc",
+            None,
+            None,
+            Some("g"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(yaml, "status: ok\nid: '10010'\nupdated: true\n");
     }
 
     #[tokio::test]

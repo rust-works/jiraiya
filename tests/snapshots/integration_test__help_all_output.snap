@@ -1917,7 +1917,7 @@ Options:
       --title <TITLE>                Link title (display text)
       --summary <SUMMARY>            Optional summary shown under the title
       --relationship <RELATIONSHIP>  Optional relationship label (e.g., "relates to", "causes")
-      --global-id <GLOBAL_ID>        Optional global ID. Reusing an existing global ID updates that link instead of creating a duplicate
+      --global-id <GLOBAL_ID>        Optional global ID. Reusing an existing global ID updates that link instead of creating a duplicate, and the update replaces every field: a summary or relationship not given again is removed
   -h, --help                         Print help
 
 
@@ -2554,7 +2554,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123")
 
 Options:
-      --user <USER>  Account ID of the user to add
+      --user <USER>  Account ID of the user to add (not a name or email: `jira user search` finds one)
   -h, --help         Print help
 
 
@@ -2586,7 +2586,7 @@ Arguments:
   <KEY>  Issue key (e.g., "PROJ-123")
 
 Options:
-      --user <USER>  Account ID of the user to remove
+      --user <USER>  Account ID of the user to remove (not a name or email: `jira user search` finds one)
       --force        Skips the confirmation prompt
       --dry-run      Prints what would be removed without making any API calls
   -h, --help         Print help
