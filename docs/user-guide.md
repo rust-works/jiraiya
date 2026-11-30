@@ -363,7 +363,8 @@ it, which `--delete-subtasks` asks for. The question and the dry run name the
 sub-tasks that would go with the issue. Without the flag, an issue with
 sub-tasks stops the command (and its dry run) with an error that names them,
 before anything is deleted. `--force` on its own does not read the issue first,
-so there Jira's refusal is reported with a hint to pass `--delete-subtasks`.
+so there Jira's refusal is reported with a hint to pass `--delete-subtasks`, and
+`--force --delete-subtasks` reports `Deleted PROJ-123 and any sub-tasks.`
 
 ### Moving issues and bulk changes
 
