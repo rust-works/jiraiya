@@ -416,6 +416,38 @@ pub struct JiraComment {
     /// ISO 8601 last-update timestamp, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
+    /// The group or project role the comment is restricted to. Absent when
+    /// the comment is visible to everyone who can see the issue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<JiraCommentVisibility>,
+}
+
+/// A comment's visibility restriction as Jira reports it, in the `visibility`
+/// object of a comment read or write response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JiraCommentVisibility {
+    /// `"group"` or `"role"`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Group name or project role name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Group ID, or for a role its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+}
+
+impl std::fmt::Display for JiraCommentVisibility {
+    /// Renders as `<type> <name>`, falling back to the identifier when Jira
+    /// gives no name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = self
+            .value
+            .as_deref()
+            .or(self.identifier.as_deref())
+            .unwrap_or("?");
+        write!(f, "{} {target}", self.ty)
+    }
 }
 
 /// Visibility restriction kind sent in the body of
@@ -432,6 +464,28 @@ pub enum JiraVisibilityType {
     Role,
 }
 
+impl std::fmt::Display for JiraVisibilityType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Group => "group",
+            Self::Role => "role",
+        })
+    }
+}
+
+/// How a visibility restriction names its group or role.
+///
+/// Jira takes a name as `value` and an ID as `identifier`, and refuses a body
+/// that has both. For a group, `identifier` is the group ID (a group name sent
+/// there is reported as an unknown group ID); for a role it is the role name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JiraVisibilityTarget {
+    /// Group name or project role name, sent as `value`.
+    Name(String),
+    /// Group ID, sent as `identifier`.
+    Id(String),
+}
+
 /// Visibility restriction applied when posting or editing a JIRA comment.
 ///
 /// Serialised as the `visibility` object on the request body of
@@ -440,8 +494,18 @@ pub enum JiraVisibilityType {
 pub struct JiraVisibility {
     /// Whether the restriction targets a group or a project role.
     pub ty: JiraVisibilityType,
-    /// Group name or project role name (sent as `identifier`).
-    pub value: String,
+    /// The group or role, by name or by ID.
+    pub target: JiraVisibilityTarget,
+}
+
+impl std::fmt::Display for JiraVisibility {
+    /// Renders as `<type> <name>` or `<type> ID <id>`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.target {
+            JiraVisibilityTarget::Name(name) => write!(f, "{} {name}", self.ty),
+            JiraVisibilityTarget::Id(id) => write!(f, "{} ID {id}", self.ty),
+        }
+    }
 }
 
 impl Serialize for JiraVisibility {
@@ -449,7 +513,10 @@ impl Serialize for JiraVisibility {
         use serde::ser::SerializeStruct;
         let mut s = serializer.serialize_struct("JiraVisibility", 2)?;
         s.serialize_field("type", &self.ty)?;
-        s.serialize_field("identifier", &self.value)?;
+        match &self.target {
+            JiraVisibilityTarget::Name(name) => s.serialize_field("value", name)?,
+            JiraVisibilityTarget::Id(id) => s.serialize_field("identifier", id)?,
+        }
         s.end()
     }
 }
@@ -1533,6 +1600,8 @@ pub(crate) struct JiraCommentEntry {
     pub(crate) created: Option<String>,
     #[serde(default)]
     pub(crate) updated: Option<String>,
+    #[serde(default)]
+    pub(crate) visibility: Option<JiraCommentVisibility>,
 }
 
 #[derive(Deserialize)]

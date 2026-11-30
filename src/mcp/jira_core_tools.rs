@@ -30,7 +30,7 @@ use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
 use crate::atlassian::jira_types::{
-    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityType,
+    FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
 };
 use crate::atlassian::jira_write::{plan_document_fields, FieldPlan, JiraDocument};
 use crate::atlassian::request_url::path_segment;
@@ -342,16 +342,25 @@ pub struct JiraCommentParams {
     /// Maximum number of comments to return. `0` means unlimited.
     #[serde(default)]
     pub limit: Option<u32>,
+    /// Restricts the new comment to a group or project role (`action = "add"`
+    /// only). Unrestricted when omitted.
+    #[serde(default)]
+    pub visibility: Option<JiraVisibilityParam>,
 }
 
-/// Visibility restriction payload for the `jira_comment_edit` tool.
+/// Visibility restriction payload for the `jira_comment` (add) and
+/// `jira_comment_edit` tools. Give exactly one of `value` and `identifier`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct JiraVisibilityParam {
     /// Restriction kind — `"group"` or `"role"`.
     #[serde(rename = "type")]
     pub ty: String,
     /// Group name or project role name.
-    pub value: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Group ID, instead of a name (Atlassian prefers IDs for groups).
+    #[serde(default)]
+    pub identifier: Option<String>,
 }
 
 /// Parameters for the `jira_comment_edit` tool.
@@ -996,7 +1005,7 @@ async fn run_jira_transition(
 
     if !resolved.comment_on_screen {
         if let Some(adf) = comment_adf.as_ref() {
-            client.add_comment(key, adf).await?;
+            client.add_comment(key, adf, None).await?;
         }
     }
 
@@ -1058,16 +1067,21 @@ fn resolve_transition<'a>(
     }
 }
 
-/// List or add a comment on an issue.
+/// List or add a comment on an issue; an added comment is restricted when
+/// `visibility` is given.
 async fn run_jira_comment(
     client: &AtlassianClient,
     key: &str,
     action: &str,
     body: Option<&str>,
     limit: u32,
+    visibility: Option<&JiraVisibilityParam>,
 ) -> Result<String> {
     match action {
         "list" => {
+            if visibility.is_some() {
+                anyhow::bail!("`visibility` applies only when action is \"add\"");
+            }
             let comments = client.get_comments(key, limit).await?;
             yaml_result(&comments)
         }
@@ -1075,8 +1089,12 @@ async fn run_jira_comment(
             let text =
                 body.ok_or_else(|| anyhow::anyhow!("`body` is required when action is \"add\""))?;
             let adf = body_to_validated_adf(text)?;
-            client.add_comment(key, &adf).await?;
-            Ok(format!("Comment added to {key}.\n"))
+            let visibility = visibility.map(parse_visibility).transpose()?;
+            client.add_comment(key, &adf, visibility.as_ref()).await?;
+            Ok(match visibility {
+                Some(v) => format!("Comment added to {key} (restricted to {v}).\n"),
+                None => format!("Comment added to {key}.\n"),
+            })
         }
         other => {
             anyhow::bail!("unknown comment action {other:?} (expected \"list\" or \"add\")")
@@ -1124,10 +1142,21 @@ fn parse_visibility(param: &JiraVisibilityParam) -> Result<JiraVisibility> {
             anyhow::bail!("unknown visibility type {other:?} (expected \"group\" or \"role\")")
         }
     };
-    Ok(JiraVisibility {
-        ty,
-        value: param.value.clone(),
-    })
+    let target = match (&param.value, &param.identifier) {
+        (Some(name), None) => JiraVisibilityTarget::Name(name.clone()),
+        (None, Some(id)) => JiraVisibilityTarget::Id(id.clone()),
+        (Some(_), Some(_)) => {
+            anyhow::bail!(
+                "give `visibility.value` (a name) or `visibility.identifier` (an ID), not both"
+            )
+        }
+        (None, None) => {
+            anyhow::bail!(
+                "`visibility` needs a `value` (group or role name) or an `identifier` (group ID)"
+            )
+        }
+    };
+    Ok(JiraVisibility { ty, target })
 }
 
 /// Returns development status (PRs, branches, repositories) for an issue.
@@ -1466,7 +1495,11 @@ impl JiraiyaServer {
                        `action = \"list\"` returns comments as YAML; `action = \"add\"` posts the \
                        given `body` (JFM markdown — GitHub-style, see resource \
                        `jiraiya://specs/jfm`). Supply the body as `body` (inline) OR `body_path` \
-                       (a filesystem path the server reads) — not both. Listed comment authors \
+                       (a filesystem path the server reads) — not both. With `add`, optional \
+                       `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
+                       `identifier: <group id>` instead of `value`) restricts the new comment to \
+                       that group or project role; listed comments carry their `visibility`. \
+                       Listed comment authors \
                        are Atlassian account IDs — resolve them to display names with \
                        `jira_user_get`. To change the text of an existing comment use \
                        `jira_comment_edit` (it needs the comment id from the `list` output)."
@@ -1480,9 +1513,16 @@ impl JiraiyaServer {
             resolve_content_input(params.body.as_deref(), params.body_path.as_deref(), "body")
                 .map_err(tool_error)?;
         let (client, _instance_url) = create_client().map_err(tool_error)?;
-        let text = run_jira_comment(&client, &params.key, &params.action, body.as_deref(), limit)
-            .await
-            .map_err(tool_error)?;
+        let text = run_jira_comment(
+            &client,
+            &params.key,
+            &params.action,
+            body.as_deref(),
+            limit,
+            params.visibility.as_ref(),
+        )
+        .await
+        .map_err(tool_error)?;
         ok_text(text)
     }
 
@@ -1495,8 +1535,8 @@ impl JiraiyaServer {
                        supply it as `body` (inline) OR `body_path` (a filesystem path the server \
                        reads) — not both. \
                        Optional \
-                       `visibility = {type: \"group\"|\"role\", value: <name>}` updates the \
-                       restriction. JIRA enforces stricter permissions on edit than on add (often \
+                       `visibility = {type: \"group\"|\"role\", value: <name>}` (or \
+                       `identifier: <group id>` instead of `value`) updates the restriction. JIRA enforces stricter permissions on edit than on add (often \
                        only the original author can edit) — when JIRA refuses, its error message \
                        is surfaced verbatim. Returns the updated comment metadata as YAML."
     )]
@@ -3115,7 +3155,7 @@ mod tests {
 
         let document = "---\ntype: jira\nkey: PROJ-1\n---\n\nBody\n";
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "add", Some(document), 0)
+        run_jira_comment(&client, "PROJ-1", "add", Some(document), 0, None)
             .await
             .unwrap();
         run_jira_comment_edit(&client, "PROJ-1", "1", document, None)
@@ -4838,7 +4878,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        let yaml = run_jira_comment(&client, "PROJ-1", "list", None, 0)
+        let yaml = run_jira_comment(&client, "PROJ-1", "list", None, 0, None)
             .await
             .unwrap();
         assert!(yaml.contains("Alice"));
@@ -4858,7 +4898,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "list", None, 2)
+        run_jira_comment(&client, "PROJ-1", "list", None, 2, None)
             .await
             .unwrap();
     }
@@ -4874,7 +4914,7 @@ mod tests {
             .await;
 
         let client = mock_client(&server.uri());
-        run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0)
+        run_jira_comment(&client, "PROJ-1", "add", Some("hello"), 0, None)
             .await
             .unwrap();
     }
@@ -4882,7 +4922,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_add_without_body_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "add", None, 0)
+        let err = run_jira_comment(&client, "PROJ-1", "add", None, 0, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("`body` is required"));
@@ -4892,7 +4932,7 @@ mod tests {
     async fn run_jira_comment_add_rejects_invalid_adf_nesting() {
         // Issue #714: invalid body short-circuits before the network call.
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some(BAD_ADF_JFM), 0)
+        let err = run_jira_comment(&client, "PROJ-1", "add", Some(BAD_ADF_JFM), 0, None)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -4903,7 +4943,7 @@ mod tests {
     #[tokio::test]
     async fn run_jira_comment_unknown_action_errors() {
         let client = mock_client("http://127.0.0.1:1");
-        let err = run_jira_comment(&client, "PROJ-1", "delete", None, 0)
+        let err = run_jira_comment(&client, "PROJ-1", "delete", None, 0, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown comment action"));
@@ -4918,7 +4958,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_comment(&client, "NOPE-1", "list", None, 0)
+        let err = run_jira_comment(&client, "NOPE-1", "list", None, 0, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("404"));
@@ -4933,7 +4973,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = mock_client(&server.uri());
-        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0)
+        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"));
@@ -5110,7 +5150,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/rest/api/3/issue/PROJ-1/comment/100"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "visibility": {"type": "group", "identifier": "jira-administrators"}
+                "visibility": {"type": "group", "value": "jira-administrators"}
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "100",
@@ -5126,11 +5166,106 @@ mod tests {
         let client = mock_client(&server.uri());
         let visibility = JiraVisibilityParam {
             ty: "group".to_string(),
-            value: "jira-administrators".to_string(),
+            value: Some("jira-administrators".to_string()),
+            identifier: None,
         };
         run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_add_with_visibility_sends_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "group", "identifier": "0000-group-id"}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let visibility = JiraVisibilityParam {
+            ty: "group".to_string(),
+            value: None,
+            identifier: Some("0000-group-id".to_string()),
+        };
+        let text = run_jira_comment(
+            &client,
+            "PROJ-1",
+            "add",
+            Some("hello"),
+            0,
+            Some(&visibility),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text,
+            "Comment added to PROJ-1 (restricted to group ID 0000-group-id).\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_list_refuses_visibility() {
+        let client = mock_client("http://127.0.0.1:1");
+        let visibility = JiraVisibilityParam {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: None,
+        };
+        let err = run_jira_comment(&client, "PROJ-1", "list", None, 0, Some(&visibility))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("only when action is \"add\""));
+    }
+
+    #[tokio::test]
+    async fn run_jira_comment_add_with_bad_visibility_makes_no_call() {
+        let client = mock_client("http://127.0.0.1:1");
+        let visibility = JiraVisibilityParam {
+            ty: "role".to_string(),
+            value: None,
+            identifier: None,
+        };
+        let err = run_jira_comment(&client, "PROJ-1", "add", Some("hi"), 0, Some(&visibility))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("needs a `value`"));
+    }
+
+    /// Drives the `jira_comment` handler end-to-end, so the `visibility`
+    /// parameter is seen to reach the request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jira_comment_handler_adds_restricted_comment() {
+        let _lock = env_lock();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let params: JiraCommentParams = serde_json::from_value(serde_json::json!({
+            "key": "PROJ-1",
+            "action": "add",
+            "body": "internal note",
+            "visibility": {"type": "role", "value": "Administrators"}
+        }))
+        .unwrap();
+        let result = JiraiyaServer::new()
+            .jira_comment(Parameters(params))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
     }
 
     #[tokio::test]
@@ -5178,7 +5313,8 @@ mod tests {
         let client = mock_client("http://127.0.0.1:1");
         let visibility = JiraVisibilityParam {
             ty: "user".to_string(),
-            value: "alice".to_string(),
+            value: Some("alice".to_string()),
+            identifier: None,
         };
         let err = run_jira_comment_edit(&client, "PROJ-1", "100", "hello", Some(&visibility))
             .await
@@ -5186,36 +5322,60 @@ mod tests {
         assert!(err.to_string().contains("unknown visibility type"));
     }
 
+    fn visibility_param(
+        ty: &str,
+        value: Option<&str>,
+        identifier: Option<&str>,
+    ) -> JiraVisibilityParam {
+        JiraVisibilityParam {
+            ty: ty.to_string(),
+            value: value.map(str::to_string),
+            identifier: identifier.map(str::to_string),
+        }
+    }
+
     #[test]
     fn parse_visibility_group() {
-        let v = parse_visibility(&JiraVisibilityParam {
-            ty: "group".to_string(),
-            value: "jira-users".to_string(),
-        })
-        .unwrap();
+        let v = parse_visibility(&visibility_param("group", Some("jira-users"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Group));
-        assert_eq!(v.value, "jira-users");
+        assert_eq!(
+            v.target,
+            JiraVisibilityTarget::Name("jira-users".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_visibility_group_id() {
+        let v = parse_visibility(&visibility_param("group", None, Some("0000-group-id"))).unwrap();
+        assert!(matches!(v.ty, JiraVisibilityType::Group));
+        assert_eq!(
+            v.target,
+            JiraVisibilityTarget::Id("0000-group-id".to_string())
+        );
     }
 
     #[test]
     fn parse_visibility_role() {
-        let v = parse_visibility(&JiraVisibilityParam {
-            ty: "role".to_string(),
-            value: "Administrators".to_string(),
-        })
-        .unwrap();
+        let v = parse_visibility(&visibility_param("role", Some("Administrators"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Role));
-        assert_eq!(v.value, "Administrators");
+        assert_eq!(
+            v.target,
+            JiraVisibilityTarget::Name("Administrators".to_string())
+        );
     }
 
     #[test]
     fn parse_visibility_case_insensitive() {
-        let v = parse_visibility(&JiraVisibilityParam {
-            ty: "ROLE".to_string(),
-            value: "Administrators".to_string(),
-        })
-        .unwrap();
+        let v = parse_visibility(&visibility_param("ROLE", Some("Administrators"), None)).unwrap();
         assert!(matches!(v.ty, JiraVisibilityType::Role));
+    }
+
+    #[test]
+    fn parse_visibility_needs_exactly_one_target() {
+        let both = parse_visibility(&visibility_param("group", Some("a"), Some("b"))).unwrap_err();
+        assert!(both.to_string().contains("not both"));
+        let neither = parse_visibility(&visibility_param("group", None, None)).unwrap_err();
+        assert!(neither.to_string().contains("needs a `value`"));
     }
 
     // ── run_jira_bulk_create ───────────────────────────────────────────────

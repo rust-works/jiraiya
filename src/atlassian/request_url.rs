@@ -284,7 +284,11 @@ mod builder_tests {
             c.get_comments(RAW, 1),
             format!("GET {issue}/comment?orderBy=created&maxResults=1&startAt=0")
         );
-        sends!(s, c.add_comment(RAW, &adf), format!("POST {issue}/comment"));
+        sends!(
+            s,
+            c.add_comment(RAW, &adf, None),
+            format!("POST {issue}/comment")
+        );
         sends!(
             s,
             c.update_comment(RAW, RAW, &adf, None),
@@ -405,7 +409,7 @@ mod builder_tests {
             );
             rejects!(s, bad, c.get_editmeta(bad));
             rejects!(s, bad, c.get_comments(bad, 1));
-            rejects!(s, bad, c.add_comment(bad, &adf));
+            rejects!(s, bad, c.add_comment(bad, &adf, None));
             rejects!(s, bad, c.update_comment(bad, "1", &adf, None));
             rejects!(s, bad, c.update_comment("PROJ-1", bad, &adf, None));
             rejects!(s, bad, c.delete_comment(bad, "1"));

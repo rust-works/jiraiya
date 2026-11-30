@@ -514,6 +514,20 @@ fn unknown_watcher_account(key: &str, account_id: &str) -> anyhow::Error {
     )
 }
 
+/// The request body for adding or editing a comment: the ADF `body`, and a
+/// `visibility` object when the comment is restricted.
+fn comment_body(
+    body_adf: &ValidatedAdfDocument,
+    visibility: Option<&JiraVisibility>,
+) -> Result<serde_json::Value> {
+    let mut body = serde_json::json!({ "body": body_adf });
+    if let Some(v) = visibility {
+        body["visibility"] =
+            serde_json::to_value(v).context("Failed to serialize comment visibility")?;
+    }
+    Ok(body)
+}
+
 /// Builds the `error` string stored on a stub user record when a single
 /// account-ID lookup fails. Includes a short body snippet when the API
 /// returned one so callers can distinguish "not found" from "no permission".
@@ -536,7 +550,9 @@ fn user_lookup_error(status: u16, body: &str) -> String {
 )]
 mod tests {
     use super::*;
-    use crate::atlassian::jira_types::{DevStatusAuthor, JiraVisibilityType};
+    use crate::atlassian::jira_types::{
+        DevStatusAuthor, JiraCommentVisibility, JiraVisibilityTarget, JiraVisibilityType,
+    };
 
     #[test]
     fn new_client_strips_trailing_slash() {
@@ -2921,7 +2937,12 @@ mod tests {
                             "id": "100",
                             "author": {"displayName": "Alice"},
                             "body": {"version": 1, "type": "doc", "content": []},
-                            "created": "2026-04-01T10:00:00.000+0000"
+                            "created": "2026-04-01T10:00:00.000+0000",
+                            "visibility": {
+                                "type": "role",
+                                "value": "Administrators",
+                                "identifier": "Administrators"
+                            }
                         },
                         {
                             "id": "101",
@@ -2947,6 +2968,11 @@ mod tests {
         assert_eq!(comments[1].id, "101");
         assert_eq!(comments[1].author, "Bob");
         assert!(comments[1].body_adf.is_none());
+        assert_eq!(
+            comments[0].visibility.as_ref().map(ToString::to_string),
+            Some("role Administrators".to_string())
+        );
+        assert!(comments[1].visibility.is_none());
     }
 
     #[tokio::test]
@@ -3078,8 +3104,96 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let adf = ValidatedAdfDocument::empty();
-        let result = client.add_comment("PROJ-1", &adf).await;
+        let result = client.add_comment("PROJ-1", &adf, None).await;
         assert!(result.is_ok());
+    }
+
+    /// An unrestricted comment's body has no `visibility` key at all.
+    #[tokio::test]
+    async fn add_comment_without_visibility_sends_only_body() {
+        let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({ "body": serde_json::to_value(&adf).unwrap() }),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({"id": "200", "author": {"displayName": "Me"}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        client.add_comment("PROJ-1", &adf, None).await.unwrap();
+    }
+
+    /// A role named by its name goes out as `value`.
+    #[tokio::test]
+    async fn add_comment_sends_role_name_as_value() {
+        let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": serde_json::to_value(&adf).unwrap(),
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({"id": "200", "author": {"displayName": "Me"}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let visibility = JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Administrators".to_string()),
+        };
+        client
+            .add_comment("PROJ-1", &adf, Some(&visibility))
+            .await
+            .unwrap();
+    }
+
+    /// A group named by its ID goes out as `identifier`, and not as `value`.
+    #[tokio::test]
+    async fn add_comment_sends_group_id_as_identifier() {
+        let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": serde_json::to_value(&adf).unwrap(),
+                "visibility": {"type": "group", "identifier": "0000-group-id"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({"id": "200", "author": {"displayName": "Me"}}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let visibility = JiraVisibility {
+            ty: JiraVisibilityType::Group,
+            target: JiraVisibilityTarget::Id("0000-group-id".to_string()),
+        };
+        client
+            .add_comment("PROJ-1", &adf, Some(&visibility))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3095,7 +3209,7 @@ mod tests {
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
         let adf = ValidatedAdfDocument::empty();
-        let err = client.add_comment("PROJ-1", &adf).await.unwrap_err();
+        let err = client.add_comment("PROJ-1", &adf, None).await.unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -3134,16 +3248,20 @@ mod tests {
         );
     }
 
+    /// A group named by its name goes out as `value`: Jira reads an
+    /// `identifier` as a group ID, so a name sent there is an unknown group.
     #[tokio::test]
-    async fn update_comment_sends_visibility() {
+    async fn update_comment_sends_group_name_as_value() {
         let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
 
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
             .and(wiremock::matchers::path(
                 "/rest/api/3/issue/PROJ-1/comment/100",
             ))
-            .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "visibility": {"type": "role", "identifier": "Administrators"}
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": serde_json::to_value(&adf).unwrap(),
+                "visibility": {"type": "group", "value": "jira-developers"}
             })))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -3151,7 +3269,12 @@ mod tests {
                     "author": {"displayName": "Me"},
                     "created": "2026-04-01T10:00:00.000+0000",
                     "updated": "2026-05-10T12:00:00.000+0000",
-                    "body": null
+                    "body": null,
+                    "visibility": {
+                        "type": "group",
+                        "value": "jira-developers",
+                        "identifier": "0000-group-id"
+                    }
                 })),
             )
             .expect(1)
@@ -3159,15 +3282,22 @@ mod tests {
             .await;
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let adf = ValidatedAdfDocument::empty();
         let visibility = JiraVisibility {
-            ty: JiraVisibilityType::Role,
-            value: "Administrators".to_string(),
+            ty: JiraVisibilityType::Group,
+            target: JiraVisibilityTarget::Name("jira-developers".to_string()),
         };
-        client
+        let updated = client
             .update_comment("PROJ-1", "100", &adf, Some(&visibility))
             .await
             .unwrap();
+        assert_eq!(
+            updated.visibility,
+            Some(JiraCommentVisibility {
+                ty: "group".to_string(),
+                value: Some("jira-developers".to_string()),
+                identifier: Some("0000-group-id".to_string()),
+            })
+        );
     }
 
     #[tokio::test]
@@ -10510,6 +10640,7 @@ impl AtlassianClient {
                     body_adf: c.body,
                     created: c.created.unwrap_or_default(),
                     updated: c.updated,
+                    visibility: c.visibility,
                 });
             }
 
@@ -10528,13 +10659,17 @@ impl AtlassianClient {
         Ok(all_comments)
     }
 
-    /// Adds a comment to a JIRA issue.
-    pub async fn add_comment(&self, key: &str, body_adf: &ValidatedAdfDocument) -> Result<()> {
+    /// Adds a comment to a JIRA issue, optionally restricted to a group or
+    /// project role so that it is never visible to anyone else.
+    pub async fn add_comment(
+        &self,
+        key: &str,
+        body_adf: &ValidatedAdfDocument,
+        visibility: Option<&JiraVisibility>,
+    ) -> Result<()> {
         let url = format!("{}/comment", self.issue_url(key)?);
 
-        let body = serde_json::json!({
-            "body": body_adf
-        });
+        let body = comment_body(body_adf, visibility)?;
 
         let response = self.post_json(&url, &body).await?;
 
@@ -10567,11 +10702,7 @@ impl AtlassianClient {
     ) -> Result<JiraComment> {
         let url = self.issue_comment_url(key, comment_id)?;
 
-        let mut body = serde_json::json!({ "body": body_adf });
-        if let Some(v) = visibility {
-            body["visibility"] =
-                serde_json::to_value(v).context("Failed to serialize comment visibility")?;
-        }
+        let body = comment_body(body_adf, visibility)?;
 
         let response = self.put_json(&url, &body).await?;
 
@@ -10590,6 +10721,7 @@ impl AtlassianClient {
             body_adf: entry.body,
             created: entry.created.unwrap_or_default(),
             updated: entry.updated,
+            visibility: entry.visibility,
         })
     }
 

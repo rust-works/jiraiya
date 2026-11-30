@@ -1,13 +1,15 @@
 //! CLI commands for JIRA issue comments.
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlassian::adf::AdfDocument;
 use crate::atlassian::adf_validated::{body_to_validated_adf, ValidatedAdfDocument};
 use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::convert::adf_to_markdown;
-use crate::atlassian::jira_types::{JiraComment, JiraVisibility, JiraVisibilityType};
+use crate::atlassian::jira_types::{
+    JiraComment, JiraVisibility, JiraVisibilityTarget, JiraVisibilityType,
+};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::format::{output_as, ContentFormat, OutputFormat};
 use crate::cli::atlassian::helpers::{create_client, read_input};
@@ -84,15 +86,20 @@ pub struct AddCommand {
     /// Input format.
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
+
+    /// Who may see the comment; unrestricted when omitted.
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
 }
 
 impl AddCommand {
     /// Reads input, converts to ADF, and posts the comment.
     pub async fn execute(self) -> Result<()> {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
+        let visibility = self.visibility.into_visibility();
 
         let (client, _instance_url) = create_client()?;
-        run_add_comment(&client, &self.key, &adf).await
+        run_add_comment(&client, &self.key, &adf, visibility.as_ref()).await
     }
 }
 
@@ -112,13 +119,44 @@ pub struct EditCommand {
     #[arg(long, value_enum, default_value_t = ContentFormat::Jfm)]
     pub format: ContentFormat,
 
-    /// Visibility restriction kind. Pair with `--visibility-value`.
-    #[arg(long, value_enum, requires = "visibility_value")]
+    /// The restriction to set; the comment's current one is kept when omitted.
+    #[command(flatten)]
+    pub visibility: VisibilityArgs,
+}
+
+/// Restricts a comment to a group or project role.
+#[derive(Args, Debug, Default)]
+pub struct VisibilityArgs {
+    /// Restricts the comment to a group or project role. Pair with
+    /// `--visibility-value` or `--visibility-id`.
+    #[arg(long, value_enum, requires = "visibility_target")]
     pub visibility_type: Option<CliVisibilityType>,
 
-    /// Visibility group or role name. Pair with `--visibility-type`.
-    #[arg(long, requires = "visibility_type")]
+    /// Group or project role name. Pair with `--visibility-type`.
+    #[arg(long, group = "visibility_target", requires = "visibility_type")]
     pub visibility_value: Option<String>,
+
+    /// Group ID, instead of a name (Atlassian prefers IDs for groups). Pair
+    /// with `--visibility-type group`.
+    #[arg(long, group = "visibility_target", requires = "visibility_type")]
+    pub visibility_id: Option<String>,
+}
+
+impl VisibilityArgs {
+    /// The restriction the flags ask for, or `None` when they ask for none.
+    /// Clap guarantees a type comes with exactly one of a name or an ID.
+    fn into_visibility(self) -> Option<JiraVisibility> {
+        let ty = self.visibility_type?;
+        let target = match (self.visibility_value, self.visibility_id) {
+            (Some(name), _) => JiraVisibilityTarget::Name(name),
+            (None, Some(id)) => JiraVisibilityTarget::Id(id),
+            (None, None) => return None,
+        };
+        Some(JiraVisibility {
+            ty: ty.into(),
+            target,
+        })
+    }
 }
 
 /// Visibility restriction kind for the CLI.
@@ -143,13 +181,7 @@ impl EditCommand {
     /// Reads input, converts to ADF, and updates the comment.
     pub async fn execute(self) -> Result<()> {
         let adf = parse_comment_input(self.file.as_deref(), self.format)?;
-        let visibility = match (self.visibility_type, self.visibility_value) {
-            (Some(ty), Some(value)) => Some(JiraVisibility {
-                ty: ty.into(),
-                value,
-            }),
-            _ => None,
-        };
+        let visibility = self.visibility.into_visibility();
 
         let (client, _instance_url) = create_client()?;
         run_edit_comment(
@@ -263,15 +295,24 @@ async fn run_list_comments(
     Ok(())
 }
 
-/// Posts a comment to an issue.
+/// Posts a comment to an issue, restricted when `visibility` is given.
 async fn run_add_comment(
     client: &AtlassianClient,
     key: &str,
     adf: &ValidatedAdfDocument,
+    visibility: Option<&JiraVisibility>,
 ) -> Result<()> {
-    client.add_comment(key, adf).await?;
-    println!("Comment added to {key}.");
+    client.add_comment(key, adf, visibility).await?;
+    println!("{}", added_message(key, visibility));
     Ok(())
+}
+
+/// The line `comment add` prints, naming the restriction when there is one.
+fn added_message(key: &str, visibility: Option<&JiraVisibility>) -> String {
+    match visibility {
+        Some(v) => format!("Comment added to {key} (restricted to {v})."),
+        None => format!("Comment added to {key}."),
+    }
 }
 
 /// Updates an existing comment on an issue.
@@ -307,8 +348,13 @@ fn render_comments(comments: &[JiraComment]) -> String {
     let blocks: Vec<String> = comments
         .iter()
         .map(|comment| {
+            let restriction = comment
+                .visibility
+                .as_ref()
+                .map(|v| format!(" | restricted to {v}"))
+                .unwrap_or_default();
             format!(
-                "--- ID {} | {} | {} ---\n{}\n",
+                "--- ID {} | {} | {}{restriction} ---\n{}\n",
                 comment.id,
                 comment.author,
                 format_timestamp(&comment.created),
@@ -352,6 +398,7 @@ fn format_timestamp(ts: &str) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::atlassian::jira_types::JiraCommentVisibility;
     use std::fs;
 
     fn sample_comment(id: &str, author: &str, body_adf: Option<serde_json::Value>) -> JiraComment {
@@ -361,6 +408,7 @@ mod tests {
             body_adf,
             created: "2026-04-01T10:30:00.000+0000".to_string(),
             updated: None,
+            visibility: None,
         }
     }
 
@@ -421,6 +469,54 @@ mod tests {
              --- ID 10002 | Bob | 2026-04-01T10:30:00 ---\n[empty]\n"
         );
         assert_eq!(render_comments(&[]), "No comments.\n");
+    }
+
+    #[test]
+    fn rendered_comments_show_their_restriction() {
+        let mut by_name = sample_comment("10001", "Alice", None);
+        by_name.visibility = Some(JiraCommentVisibility {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: Some("Administrators".to_string()),
+        });
+        let mut by_id = sample_comment("10002", "Bob", None);
+        by_id.visibility = Some(JiraCommentVisibility {
+            ty: "group".to_string(),
+            value: None,
+            identifier: Some("0000-group-id".to_string()),
+        });
+        let mut unnamed = sample_comment("10003", "Carol", None);
+        unnamed.visibility = Some(JiraCommentVisibility {
+            ty: "group".to_string(),
+            value: None,
+            identifier: None,
+        });
+        assert_eq!(
+            render_comments(&[by_name, by_id, unnamed]),
+            "--- ID 10001 | Alice | 2026-04-01T10:30:00 | restricted to role Administrators ---\n\
+             [empty]\n\n\
+             --- ID 10002 | Bob | 2026-04-01T10:30:00 | restricted to group 0000-group-id ---\n\
+             [empty]\n\n\
+             --- ID 10003 | Carol | 2026-04-01T10:30:00 | restricted to group ? ---\n[empty]\n"
+        );
+    }
+
+    #[test]
+    fn listed_comment_json_carries_visibility() {
+        let mut comment = sample_comment("10001", "Alice", None);
+        assert!(serde_json::to_value(&comment)
+            .unwrap()
+            .get("visibility")
+            .is_none());
+        comment.visibility = Some(JiraCommentVisibility {
+            ty: "role".to_string(),
+            value: Some("Administrators".to_string()),
+            identifier: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&comment).unwrap()["visibility"],
+            serde_json::json!({"type": "role", "value": "Administrators"})
+        );
     }
 
     // ── format_comment_body ─────────────────────────────────────────
@@ -591,6 +687,7 @@ mod tests {
                 key: "PROJ-1".to_string(),
                 file: None,
                 format: ContentFormat::Jfm,
+                visibility: VisibilityArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Add(_)));
@@ -604,8 +701,7 @@ mod tests {
                 comment_id: "100".to_string(),
                 file: None,
                 format: ContentFormat::Jfm,
-                visibility_type: None,
-                visibility_value: None,
+                visibility: VisibilityArgs::default(),
             }),
         };
         assert!(matches!(cmd.command, CommentSubcommands::Edit(_)));
@@ -634,6 +730,120 @@ mod tests {
     fn cli_visibility_type_into_role() {
         let mapped: JiraVisibilityType = CliVisibilityType::Role.into();
         assert!(matches!(mapped, JiraVisibilityType::Role));
+    }
+
+    // ── visibility flags ───────────────────────────────────────────
+
+    /// Parses `comment <args>` and returns the visibility it asks for.
+    fn parsed_visibility(args: &[&str]) -> Result<Option<JiraVisibility>, clap::Error> {
+        let cmd =
+            CommentCommand::try_parse_from(std::iter::once("comment").chain(args.iter().copied()))?;
+        Ok(match cmd.command {
+            CommentSubcommands::Add(add) => add.visibility.into_visibility(),
+            CommentSubcommands::Edit(edit) => edit.visibility.into_visibility(),
+            _ => panic!("expected add or edit"),
+        })
+    }
+
+    #[test]
+    fn add_takes_a_role_name() {
+        let v = parsed_visibility(&[
+            "add",
+            "PROJ-1",
+            "--visibility-type",
+            "role",
+            "--visibility-value",
+            "Administrators",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(v.ty, JiraVisibilityType::Role));
+        assert_eq!(
+            v.target,
+            JiraVisibilityTarget::Name("Administrators".to_string())
+        );
+    }
+
+    #[test]
+    fn add_and_edit_take_a_group_id() {
+        for args in [&["add", "PROJ-1"][..], &["edit", "PROJ-1", "100"][..]] {
+            let mut full = args.to_vec();
+            full.extend([
+                "--visibility-type",
+                "group",
+                "--visibility-id",
+                "0000-group-id",
+            ]);
+            let v = parsed_visibility(&full).unwrap().unwrap();
+            assert!(matches!(v.ty, JiraVisibilityType::Group));
+            assert_eq!(
+                v.target,
+                JiraVisibilityTarget::Id("0000-group-id".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn no_visibility_flags_mean_unrestricted() {
+        assert!(parsed_visibility(&["add", "PROJ-1"]).unwrap().is_none());
+        assert!(parsed_visibility(&["edit", "PROJ-1", "100"])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn visibility_flags_come_in_pairs() {
+        for flags in [
+            &["--visibility-type", "role"][..],
+            &["--visibility-value", "Administrators"][..],
+            &["--visibility-id", "0000-group-id"][..],
+            &[
+                "--visibility-type",
+                "group",
+                "--visibility-value",
+                "a-group",
+                "--visibility-id",
+                "0000-group-id",
+            ][..],
+        ] {
+            let mut args = vec!["add", "PROJ-1"];
+            args.extend(flags);
+            assert!(
+                parsed_visibility(&args).is_err(),
+                "{flags:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn into_visibility_without_a_target_is_none() {
+        // Clap never produces this; the guard keeps the conversion total.
+        let args = VisibilityArgs {
+            visibility_type: Some(CliVisibilityType::Role),
+            ..VisibilityArgs::default()
+        };
+        assert!(args.into_visibility().is_none());
+    }
+
+    #[test]
+    fn added_message_names_the_restriction() {
+        assert_eq!(added_message("PROJ-1", None), "Comment added to PROJ-1.");
+        let role = JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Administrators".to_string()),
+        };
+        assert_eq!(
+            added_message("PROJ-1", Some(&role)),
+            "Comment added to PROJ-1 (restricted to role Administrators)."
+        );
+        let group = JiraVisibility {
+            ty: JiraVisibilityType::Group,
+            target: JiraVisibilityTarget::Id("0000-group-id".to_string()),
+        };
+        assert_eq!(
+            added_message("PROJ-1", Some(&group)),
+            "Comment added to PROJ-1 (restricted to group ID 0000-group-id)."
+        );
     }
 
     // ── run_list_comments / run_add_comment ────────────────────────
@@ -747,7 +957,35 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let adf = ValidatedAdfDocument::empty();
-        assert!(run_add_comment(&client, "PROJ-1", &adf).await.is_ok());
+        assert!(run_add_comment(&client, "PROJ-1", &adf, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_add_comment_with_visibility_sends_payload() {
+        let server = wiremock::MockServer::start().await;
+        let adf = ValidatedAdfDocument::empty();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/api/3/issue/PROJ-1/comment"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "body": serde_json::to_value(&adf).unwrap(),
+                "visibility": {"type": "role", "value": "Administrators"}
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"id": "100"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = mock_client(&server.uri());
+        let visibility = JiraVisibility {
+            ty: JiraVisibilityType::Role,
+            target: JiraVisibilityTarget::Name("Administrators".to_string()),
+        };
+        run_add_comment(&client, "PROJ-1", &adf, Some(&visibility))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -761,7 +999,9 @@ mod tests {
 
         let client = mock_client(&server.uri());
         let adf = ValidatedAdfDocument::empty();
-        let err = run_add_comment(&client, "PROJ-1", &adf).await.unwrap_err();
+        let err = run_add_comment(&client, "PROJ-1", &adf, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("403"));
     }
 
@@ -801,7 +1041,7 @@ mod tests {
                 "/rest/api/3/issue/PROJ-1/comment/100",
             ))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "visibility": {"type": "role", "identifier": "Administrators"}
+                "visibility": {"type": "role", "value": "Administrators"}
             })))
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -820,7 +1060,7 @@ mod tests {
         let adf = ValidatedAdfDocument::empty();
         let visibility = JiraVisibility {
             ty: JiraVisibilityType::Role,
-            value: "Administrators".to_string(),
+            target: JiraVisibilityTarget::Name("Administrators".to_string()),
         };
         run_edit_comment(&client, "PROJ-1", "100", &adf, Some(&visibility))
             .await
