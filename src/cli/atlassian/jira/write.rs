@@ -198,49 +198,55 @@ impl WriteCommand {
     where
         F: FnOnce() -> Result<AtlassianClient>,
     {
-        let resolved = if scalars.is_empty() {
-            Some(std::collections::BTreeMap::new())
+        let fields = self.dry_run_fields(scalars, make_client).await?;
+        print_jira_fields_dry_run(
+            &self.key,
+            body_adf,
+            self.assignee.as_deref(),
+            self.reporter.as_deref(),
+            match &fields {
+                Some(fields) => FieldPreview::Resolved(fields),
+                None => FieldPreview::Unchecked {
+                    scalars,
+                    sections: &[],
+                },
+            },
+        )
+    }
+
+    /// The fields a dry run without a document shows as being sent, keyed by
+    /// field ID, less the user fields, which have lines of their own. `None`
+    /// when the issue could not be read to resolve the `--set-field` values.
+    async fn dry_run_fields<F>(
+        &self,
+        scalars: &Scalars,
+        make_client: F,
+    ) -> Result<Option<std::collections::BTreeMap<String, serde_json::Value>>>
+    where
+        F: FnOnce() -> Result<AtlassianClient>,
+    {
+        let mut fields = if scalars.is_empty() {
+            std::collections::BTreeMap::new()
         } else {
             match make_client() {
-                Ok(client) => Some(self.explicit_fields(&client, scalars, &mut None).await?),
+                Ok(client) => self.explicit_fields(&client, scalars, &mut None).await?,
                 // The rest of the input can still be checked offline.
                 Err(err) => {
                     eprintln!(
                         "warning: the issue was not read ({err:#}); --set-field values were not \
                          validated"
                     );
-                    None
+                    return Ok(None);
                 }
             }
         };
-        let fields = match &resolved {
-            Some(fields) => {
-                // The user fields have lines of their own.
-                let mut fields = fields.clone();
-                if self.assignee.is_some() {
-                    fields.remove("assignee");
-                }
-                if self.reporter.is_some() {
-                    fields.remove("reporter");
-                }
-                fields
-            }
-            None => std::collections::BTreeMap::new(),
-        };
-        print_jira_fields_dry_run(
-            &self.key,
-            body_adf,
-            self.assignee.as_deref(),
-            self.reporter.as_deref(),
-            if resolved.is_some() {
-                FieldPreview::Resolved(&fields)
-            } else {
-                FieldPreview::Unchecked {
-                    scalars,
-                    sections: &[],
-                }
-            },
-        )
+        if self.assignee.is_some() {
+            fields.remove("assignee");
+        }
+        if self.reporter.is_some() {
+            fields.remove("reporter");
+        }
+        Ok(Some(fields))
     }
 
     /// Writes a JFM document: its body as the description, plus every writable
@@ -1355,6 +1361,20 @@ mod tests {
         let mut c = cmd("PROJ-1");
         c.set_fields = vec!["Description=from set-field".to_string()];
         c.dry_run = true;
+        let scalars = merge_set_field_overrides(
+            std::collections::BTreeMap::new(),
+            vec![parse_set_field(&c.set_fields[0]).unwrap()],
+        );
+        let fields = c
+            .dry_run_fields(&scalars, || Ok(mock_client(&server.uri())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fields.keys().collect::<Vec<_>>(),
+            ["description"],
+            "the preview's description line depends on this key"
+        );
         c.execute_with_client(mock_client(&server.uri()))
             .await
             .unwrap();
@@ -1363,6 +1383,12 @@ mod tests {
             .iter()
             .map(|r| (r.method.as_str(), r.url.path()))
             .collect();
-        assert_eq!(calls, [("GET", "/rest/api/3/issue/PROJ-1/editmeta")]);
+        assert!(
+            calls
+                .iter()
+                .all(|call| *call == ("GET", "/rest/api/3/issue/PROJ-1/editmeta")),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
     }
 }
