@@ -488,10 +488,8 @@ async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form>
             .await
             .with_context(|| format!("Failed to read file metadata for {}", file.display()))?;
         let size = metadata.len();
-        let handle = tokio::fs::File::open(file)
-            .await
-            .with_context(|| format!("Failed to open {}", file.display()))?;
-
+        // Both checks come before the open: Windows refuses to open a
+        // directory, which would hide the reason behind "Failed to open".
         let filename = file
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -501,6 +499,9 @@ async fn attachments_form(files: &[PathBuf]) -> Result<reqwest::multipart::Form>
         if metadata.is_dir() {
             anyhow::bail!("Cannot upload {}: it is a directory", file.display());
         }
+        let handle = tokio::fs::File::open(file)
+            .await
+            .with_context(|| format!("Failed to open {}", file.display()))?;
 
         let mime = mime_guess::from_path(file).first_or_octet_stream();
         let body = reqwest::Body::wrap_stream(ReaderStream::new(handle));
@@ -10439,8 +10440,8 @@ mod tests {
     #[tokio::test]
     async fn upload_attachments_rejects_path_without_filename() {
         // A path terminating in `..` has no `file_name()` component, yet its
-        // metadata resolves and it opens as a directory — so it reaches the
-        // filename guard rather than failing earlier.
+        // metadata resolves — so it reaches the filename guard rather than
+        // failing earlier.
         let dir = tempfile::tempdir().unwrap();
         let no_name = dir.path().join("..");
         let client =
