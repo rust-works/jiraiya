@@ -205,8 +205,10 @@ jiraiya --profile self-hosted auth status
   (ADF on Cloud, wiki markup there), use Cloud-only endpoints or name users by
   account ID are refused before anything is sent. The user guide lists
   [what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
-  Confluence commands still call Cloud endpoints. Cloud OAuth 2.0 (3LO) is not
-  supported.
+  Confluence commands call the v1 REST API (`/rest/api`) where it matches
+  Cloud's, and refuse the rest the same way: see
+  [what works on Confluence Server and Data Center](user-guide.md#confluence-server-and-data-center).
+  Cloud OAuth 2.0 (3LO) is not supported.
 - The `atlassian_auth_status` MCP tool reports `has_pat`, `has_token` (an API
   token is configured), `auth_mode` and `configuration_state` (`missing`,
   `incomplete`, `configured` or `conflict`) without reading secret files,

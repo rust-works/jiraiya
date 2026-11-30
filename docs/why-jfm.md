@@ -102,8 +102,10 @@ Other MCP servers also work with Jira and Confluence.
 What jiraiya adds is the layer described above: a deterministic JFM ↔ ADF
 converter that keeps comment anchors, validation before a write, and offline
 conversion. Many jiraiya commands need Cloud, so a Server or Data Center user
-should look at
-[what works on Jira Server and Data Center](user-guide.md#jira-server-and-data-center).
+should look at what works on
+[Jira](user-guide.md#jira-server-and-data-center) and
+[Confluence](user-guide.md#confluence-server-and-data-center) Server and Data
+Center.
 
 The other two columns summarise what each project's README said on 2026-11-30.
 They were not tested here, and may have changed since: check the projects
