@@ -316,8 +316,8 @@ where that call would fail before writing. These read from the site:
 | `jira_move`                   | the issues `jql` matches; the destination project's issue types                                      |
 | `jira_bulk_transition`        | the issues `jql` matches; the transitions available to the issues                                    |
 | `jira_bulk_edit`              | the issues `jql` matches                                                                             |
-| `confluence_create`           | the space                                                                                            |
-| `confluence_write`            | the page (see [Writing a Confluence Document Back](specs/jfm.md#writing-a-confluence-document-back)) |
+| `confluence_create`           | the space; the pages that may hold the title; the parent                                             |
+| `confluence_write`            | the page; for a new title, the space's titles (see [Page Titles](specs/jfm.md#page-titles))          |
 | `confluence_publish`          | the page                                                                                             |
 | `confluence_restore`          | the page                                                                                             |
 | `confluence_blog_create`      | the space                                                                                            |
