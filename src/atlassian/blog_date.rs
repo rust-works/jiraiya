@@ -3,10 +3,12 @@
 //!
 //! A space holds one blog post per title a day: a blog post may take the title
 //! of one published on another date, but not of one published the same date.
-//! Confluence dates a post in the site's time zone, and shows the date in the
-//! post's web link (`/spaces/ENG/blog/2026/11/30/123/Title`). A post keeps its
-//! date when renamed, so a rename is compared with the posts of its own date;
-//! a new post takes the date of the day it is published.
+//! Confluence dates a post in the site's time zone, whatever the creating
+//! user's own zone (confirmed live with a user whose zone gave another date,
+//! jiraiya #305), and shows the date in the post's web link
+//! (`/spaces/ENG/blog/2026/11/30/123/Title`). A post keeps its date when
+//! renamed, so a rename is compared with the posts of its own date; a new post
+//! takes the date of the day it is published.
 
 use std::sync::LazyLock;
 
@@ -39,45 +41,33 @@ pub(crate) fn link_date(webui: &str) -> Option<Date> {
     .ok()
 }
 
-/// The date a blog post published at `now` would carry, in every zone of
-/// `zones` (the site's, and the user's when known, each with the words that
-/// name it when it has no IANA name), or why it cannot be told:
-/// the zones give different dates, or `now` is within [`MIDNIGHT_MARGIN`] of
-/// midnight in one of them. Refusing a title on a date that may be wrong
-/// would refuse a post Confluence accepts, so an unknown date is not checked.
-pub(crate) fn publication_date(now: Timestamp, zones: &[(&str, TimeZone)]) -> Result<Date, String> {
-    let mut found: Option<(Date, &str)> = None;
-    for (unnamed, zone) in zones {
+/// The date a blog post published at `now` would carry in `zone`, the site's
+/// time zone (`unnamed` names it when it has no IANA name), or why it cannot
+/// be told: `now` is within [`MIDNIGHT_MARGIN`] of midnight there. Refusing a
+/// title on a date that may be wrong would refuse a post Confluence accepts,
+/// so an unknown date is not checked.
+pub(crate) fn publication_date(
+    now: Timestamp,
+    unnamed: &str,
+    zone: &TimeZone,
+) -> Result<Date, String> {
+    let date = zone.to_datetime(now).date();
+    let near_midnight = [
+        now.checked_sub(MIDNIGHT_MARGIN),
+        now.checked_add(MIDNIGHT_MARGIN),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|edge| zone.to_datetime(edge).date() != date);
+    if near_midnight {
         let name = zone.iana_name().unwrap_or(unnamed);
-        let date = zone.to_datetime(now).date();
-        let near_midnight = [
-            now.checked_sub(MIDNIGHT_MARGIN),
-            now.checked_add(MIDNIGHT_MARGIN),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|edge| zone.to_datetime(edge).date() != date);
-        if near_midnight {
-            return Err(format!(
-                "it is within {} minutes of midnight in {name}, so the date Confluence gives \
-                 the post is not known",
-                MIDNIGHT_MARGIN.as_mins()
-            ));
-        }
-        match found {
-            Some((first, first_name)) if first != date => {
-                return Err(format!(
-                    "it is {first} in {first_name} but {date} in {name}, and either could date \
-                     the post"
-                ));
-            }
-            Some(_) => {}
-            None => found = Some((date, name)),
-        }
+        return Err(format!(
+            "it is within {} minutes of midnight in {name}, so the date Confluence gives the \
+             post is not known",
+            MIDNIGHT_MARGIN.as_mins()
+        ));
     }
-    found
-        .map(|(date, _)| date)
-        .ok_or_else(|| "no time zone is known".to_string())
+    Ok(date)
 }
 
 /// The time now. Tests fix it with `fix_now`.
@@ -118,7 +108,6 @@ mod tests {
     use super::*;
 
     const SITE: &str = "the site's time zone";
-    const USER: &str = "your time zone";
 
     fn zone(name: &str) -> TimeZone {
         TimeZone::get(name).unwrap()
@@ -158,33 +147,12 @@ mod tests {
         // 20:00 UTC is the next morning in Sydney (UTC+11 in November).
         let now = at("2026-11-24T20:00:00Z");
         assert_eq!(
-            publication_date(now, &[(SITE, zone("Australia/Sydney"))]),
+            publication_date(now, SITE, &zone("Australia/Sydney")),
             Ok(jiff::civil::date(2026, 11, 25))
         );
         assert_eq!(
-            publication_date(now, &[(SITE, TimeZone::UTC)]),
+            publication_date(now, SITE, &TimeZone::UTC),
             Ok(jiff::civil::date(2026, 11, 24))
-        );
-    }
-
-    #[test]
-    fn publication_date_needs_every_zone_to_agree() {
-        let now = at("2026-11-25T03:00:00Z");
-        assert_eq!(
-            publication_date(
-                now,
-                &[(SITE, zone("Australia/Sydney")), (USER, TimeZone::UTC)]
-            ),
-            Ok(jiff::civil::date(2026, 11, 25))
-        );
-        let error = publication_date(
-            at("2026-11-24T20:00:00Z"),
-            &[(SITE, zone("Australia/Sydney")), (USER, TimeZone::UTC)],
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("2026-11-25 in Australia/Sydney but 2026-11-24 in UTC"),
-            "{error}"
         );
     }
 
@@ -195,27 +163,25 @@ mod tests {
             "2026-11-25T00:00:00Z",
             "2026-11-25T00:04:59Z",
         ] {
-            let error = publication_date(at(instant), &[(SITE, TimeZone::UTC)]).unwrap_err();
-            assert!(
-                error.contains("within 5 minutes of midnight in UTC"),
-                "{error}"
+            let error = publication_date(at(instant), SITE, &TimeZone::UTC).unwrap_err();
+            assert_eq!(
+                error,
+                "it is within 5 minutes of midnight in UTC, so the date Confluence gives the \
+                 post is not known"
             );
         }
-        assert!(publication_date(at("2026-11-24T23:54:59Z"), &[(SITE, TimeZone::UTC)]).is_ok());
-        assert!(publication_date(at("2026-11-25T00:05:00Z"), &[(SITE, TimeZone::UTC)]).is_ok());
+        assert!(publication_date(at("2026-11-24T23:54:59Z"), SITE, &TimeZone::UTC).is_ok());
+        assert!(publication_date(at("2026-11-25T00:05:00Z"), SITE, &TimeZone::UTC).is_ok());
     }
 
     #[test]
     fn publication_date_names_an_unnamed_zone_by_its_words() {
         let fixed = TimeZone::fixed(jiff::tz::offset(1));
-        let error = publication_date(at("2026-11-24T23:00:00Z"), &[(USER, fixed)]).unwrap_err();
-        assert!(error.contains("midnight in your time zone"), "{error}");
-    }
-
-    #[test]
-    fn publication_date_without_a_zone_is_unknown() {
-        let error = publication_date(at("2026-11-25T12:00:00Z"), &[]).unwrap_err();
-        assert_eq!(error, "no time zone is known");
+        let error = publication_date(at("2026-11-24T23:00:00Z"), SITE, &fixed).unwrap_err();
+        assert!(
+            error.contains("midnight in the site's time zone"),
+            "{error}"
+        );
     }
 
     #[test]

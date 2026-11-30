@@ -210,25 +210,19 @@ mention the title, so jiraiya checks both first:
   each publication date, among its current blog posts, compared without letter
   case or surrounding space. A blog post may take the title of one published
   on another date. Drafts and trashed blog posts hold none. The date is the
-  day the post was first published in the site's time zone, which its web link
-  shows (`/spaces/ENG/blog/2026/11/30/...`), and a rename keeps it. A write
-  that renames a published blog post looks the title up among the blog posts of
-  the post's own date. A create of a published blog post dates it today in the
-  site's time zone (`defaultTimeZone` of `/wiki/rest/api/settings/systemInfo`)
-  and looks the title up among the blog posts of that date. As a date that
-  might be wrong would refuse a post Confluence accepts, the create does not
-  check the title when the date is uncertain: the site's time zone cannot be
-  read or is not known, the user's own zone (from their profile, when it names
-  one) gives another date or is not known to jiraiya, or it is within 5 minutes
-  of midnight. Its dry run then says the title was not checked, and why. A
-  profile that names no zone, or that cannot be read, leaves the site's zone
-  alone to date the post.
-  **Unverified:** the date rule was confirmed on a site whose time zone and
-  user's time zone were the same, so whether Confluence dates a post in the
-  site's zone or the user's is not settled. Settling it needs a user whose
-  zone differs from the site's. Checking both zones, and not checking when the
-  user's zone is unknown, keeps that from causing a false refusal, except when
-  the profile cannot be read.
+  day the post was first published in the site's time zone, which its web
+  link shows (`/spaces/ENG/blog/2026/11/30/...`), and a rename keeps it. The
+  creating user's own time zone plays no part: a user whose profile zone gave
+  another date than the site's, before and after the site's midnight, got the
+  site's date each time. A write that renames a published blog post looks
+  the title up among the blog posts of the post's own date. A create of a
+  published blog post dates it today in the site's time zone (`defaultTimeZone`
+  of `/wiki/rest/api/settings/systemInfo`) and looks the title up among the
+  blog posts of that date. As a date that might be wrong would refuse a post
+  Confluence accepts, the create does not check the title when the date is
+  uncertain: the site's time zone cannot be read or is not known, or it is
+  within 5 minutes of midnight there. Its dry run then says the title was not
+  checked, and why.
 
 #### Drafts and Trashed Pages
 

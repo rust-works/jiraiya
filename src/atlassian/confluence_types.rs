@@ -703,13 +703,6 @@ pub(crate) struct ConfluenceSystemInfo {
     pub(crate) default_time_zone: Option<String>,
 }
 
-/// `GET /rest/api/3/myself`, for the user's time zone.
-#[derive(Deserialize)]
-pub(crate) struct AtlassianUserTimeZone {
-    #[serde(rename = "timeZone", default)]
-    pub(crate) time_zone: Option<String>,
-}
-
 /// An entry of a v2 blog post listing.
 #[derive(Deserialize)]
 pub(crate) struct ConfluenceBlogPostEntry {
