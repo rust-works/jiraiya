@@ -7,7 +7,7 @@
 use serde_json::{Map, Value};
 
 use super::escape::{brackets_need_escape, escape_directive_text, unescape_directive_text};
-use super::{maybe_push_local_id, RenderOptions};
+use super::{maybe_push_local_id, AttrsRead, RenderOptions};
 use crate::atlassian::adf::AdfNode;
 use crate::atlassian::attrs::{format_kv, format_quoted, format_single_quoted};
 use crate::atlassian::directive::ParsedDirective;
@@ -19,6 +19,34 @@ const STRING_ATTRS: [(&str, &str); 2] = [("type", "extensionType"), ("key", "ext
 /// the text itself, which validation then rejects.
 fn parse_params(params: &str) -> Value {
     serde_json::from_str(params).unwrap_or_else(|_| params.into())
+}
+
+/// What a `:extension` with empty brackets reads ([`parse_inline_extension`]);
+/// its `text` stands in for them.
+const READS: AttrsRead = AttrsRead::keys(
+    "inline extension",
+    &["type", "key", "text", "params", "localId"],
+);
+
+/// What a `:extension` with content reads: not `text`, which the content is.
+const WITH_CONTENT_READS: AttrsRead = AttrsRead {
+    elsewhere: |name, flag| {
+        (name == "text" && !flag)
+            .then_some("leave the brackets empty, as in `:extension[]{type=… key=… text=…}`")
+    },
+    ..AttrsRead::keys("inline extension", &["type", "key", "params", "localId"])
+};
+
+/// What the `:extension` directive `d` reads.
+pub(super) fn reads(d: &ParsedDirective) -> &'static AttrsRead {
+    if d.content
+        .as_deref()
+        .is_some_and(|content| !content.is_empty())
+    {
+        &WITH_CONTENT_READS
+    } else {
+        &READS
+    }
 }
 
 /// Reads the inline macro that a `:extension` directive describes.

@@ -1126,6 +1126,51 @@ async fn atlassian_convert_returns_ignored_attribute_warnings() -> Result<()> {
 }
 
 #[tokio::test]
+async fn atlassian_convert_returns_directive_attribute_warnings() -> Result<()> {
+    // Issue #402: an attribute a directive ignores, and a cell's value that
+    // cannot be read, are warnings the client receives with the document.
+    let (client, server_handle) = spawn_server().await;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("atlassian_convert").with_arguments(
+                serde_json::json!({
+                    "content": ":::expand{title=T foo}\nx\n:::\n\n| {colspan=two} H |\n|---|\n| a |",
+                    "direction": "to-adf",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await?;
+    assert!(!result.is_error.unwrap_or(false), "tool returned error");
+    let texts = block_texts(&result);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let doc: serde_json::Value = serde_json::from_str(&texts[0])?;
+    assert_eq!(doc["content"][0]["attrs"]["title"], "T");
+    let warnings: serde_norway::Value = serde_norway::from_str(&texts[1])?;
+    let warnings: Vec<&str> = warnings["warnings"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "Ignored `foo` on the expand `:::expand{title=T foo}`, which reads only `title`, \
+             `localId` and `params`",
+            "Ignored `colspan=two` on the pipe-table cell `| {colspan=two} H |`, which reads \
+             `colspan` only as a number",
+        ]
+    );
+
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn confluence_comment_add_returns_link_and_conversion_warnings() -> Result<()> {
     // Issues #162, #124 and #204: a comment body's warnings reach the client.
     use wiremock::matchers::{body_partial_json, method, path};
