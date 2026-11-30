@@ -1069,6 +1069,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_rejects_a_section_for_a_field_no_one_has() {
+        let create = resolve_jira_create(
+            "---\nproject: PROJ\nsummary: S\n---\n\nB\n\n---\n<!-- field: Nowhere \
+             (customfield_404) -->\n\ntext\n",
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let server = create_site().await;
+
+        let error = plan_create_fields(&client(&server), &create)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("Unknown custom field 'Nowhere'. Fields on the create screen:"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_explicit_value_must_apply() {
         // Unlike a document's, these are not skipped.
         for name in ["Reporter", "Created", "Nothing"] {
