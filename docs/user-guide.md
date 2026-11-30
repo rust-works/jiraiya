@@ -627,9 +627,15 @@ jiraiya confluence search --space ENG --title auth
 jiraiya confluence search --cql 'type = page AND text ~ "rollout"' --limit 100
 ```
 
-`--space` and `--title` find pages and send their values literally. `--cql` is
-sent as written and replaces those filters; without `type = page` it can also
-return other content, such as attachments.
+`--space` and `--title` find pages and send their values literally. `--title`
+is Confluence's word search (`title ~`): it matches whole words, not parts of
+words, so `--title auth` finds "Auth service" but not "Authentication". For a
+prefix, write the CQL yourself with a wildcard:
+`--cql 'type = page AND title ~ "auth*"'`.
+
+`--cql` is sent as written and cannot be combined with `--space` or `--title`;
+put those conditions in the query. Without `type = page` it can also return
+other content, such as attachments.
 
 ### Children and spaces
 
