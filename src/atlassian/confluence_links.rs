@@ -290,17 +290,67 @@ fn unkept_character(href: &str) -> Option<Cow<'static, str>> {
     if href.starts_with('#') {
         return None;
     }
-    let c = UNKEPT_CHARACTER.find(href)?.as_str().chars().next()?;
+    let mut found: Vec<char> = Vec::new();
+    let mut in_host = false;
+    let host = host_range(href);
+    for m in UNKEPT_CHARACTER.find_iter(href) {
+        in_host |= host.as_ref().is_some_and(|host| host.contains(&m.start()));
+        let c = m.as_str().chars().next()?;
+        if !found.contains(&c) {
+            found.push(c);
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = found.iter().map(|&c| code_point(c)).collect();
+    let pronoun = if found.len() == 1 { "it" } else { "them" };
+    let advice = if in_host {
+        format!("remove {pronoun}, since a host cannot be percent-encoded")
+    } else {
+        let encoded: Vec<String> = found.iter().map(|&c| percent_encoded(c)).collect();
+        format!(
+            "percent-encode {pronoun} as {} or remove {pronoun}",
+            and_list(&encoded)
+        )
+    };
+    Some(Cow::Owned(format!(
+        "it holds {}, and outside ASCII Confluence keeps only a letter, a number or a space in \
+         an address; {advice}",
+        and_list(&names)
+    )))
+}
+
+/// The byte range of an absolute `href`'s host (with any user and port), or
+/// `None` when it has no `//` after its scheme.
+fn host_range(href: &str) -> Option<std::ops::Range<usize>> {
+    let (scheme, rest) = split_scheme(href)?;
+    rest.strip_prefix("//")?;
+    let start = scheme.len() + "://".len();
+    let end = href[start..]
+        .find(['/', '?', '#'])
+        .map_or(href.len(), |at| start + at);
+    Some(start..end)
+}
+
+/// `c` percent-encoded as UTF-8, in backticks: `` `%E2%80%8B` `` for U+200B.
+fn percent_encoded(c: char) -> String {
     let mut utf8 = [0; 4];
-    let mut encoded = String::new();
+    let mut encoded = String::from("`");
     for byte in c.encode_utf8(&mut utf8).bytes() {
         let _ = write!(encoded, "%{byte:02X}");
     }
-    Some(Cow::Owned(format!(
-        "it holds {}, and outside ASCII Confluence keeps only a letter, a number or a space in \
-         an address; percent-encode it as `{encoded}` or remove it",
-        code_point(c)
-    )))
+    encoded.push('`');
+    encoded
+}
+
+/// `items` joined as prose: `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
 }
 
 /// Why Confluence replaces `href` with `#` for its form, or `None` when its
@@ -744,6 +794,9 @@ mod tests {
         "https://example.com/a\u{e000}b",
         "https://example.com/a\u{f8ff}b",
         "https://example.com/a\u{378}b",
+        // A Unicode 17.0 letter, unassigned in the `regex` crate's 16.0
+        // tables. Should those move to 17.0, this row fails: update the
+        // Unicode versions in `unkept_character`'s docs and the JFM spec.
         "https://example.com/a\u{16eaf}b",
         "mailto:a\u{a9}b@example.com",
         "/wiki/a\u{20ac}b",
@@ -838,6 +891,20 @@ mod tests {
     }
 
     #[test]
+    fn and_list_joins_items_as_prose() {
+        let items = |n: usize| -> Vec<String> {
+            ["a", "b", "c"][..n]
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(and_list(&items(0)), "");
+        assert_eq!(and_list(&items(1)), "a");
+        assert_eq!(and_list(&items(2)), "a and b");
+        assert_eq!(and_list(&items(3)), "a, b and c");
+    }
+
+    #[test]
     fn a_format_character_warning_names_the_link_and_escapes_the_character() {
         let doc = linked("https://example.com/a\u{200b}b");
         assert_eq!(
@@ -869,6 +936,29 @@ mod tests {
             ("a\u{200b}b", "U+200B"),
             ("https://example.com/a\u{2014}b", "`%E2%80%94`"),
             ("a\u{1f600}b", "`%F0%9F%98%80`"),
+            (
+                "https://example.com/it\u{2019}s\u{2014}x\u{2019}",
+                "it holds U+2019 and U+2014, and outside ASCII Confluence keeps only a letter, a \
+                 number or a space in an address; percent-encode them as `%E2%80%99` and \
+                 `%E2%80%94` or remove them",
+            ),
+            ("a\u{ad}\u{200b}\u{fffe}b", "U+00AD, U+200B and U+FFFE,"),
+            (
+                "https://user@ex\u{ad}ample.com:8080/a\u{2014}b",
+                "it holds U+00AD and U+2014, and outside ASCII Confluence keeps only a letter, a \
+                 number or a space in an address; remove them, since a host cannot be \
+                 percent-encoded",
+            ),
+            ("https://ex\u{ad}ample.com", "remove it, since a host"),
+            ("https://ex\u{ad}ample.com?q", "remove it, since a host"),
+            (
+                "https://example.com?q=\u{ad}",
+                "percent-encode it as `%C2%AD`",
+            ),
+            (
+                "mailto:a\u{ad}b@example.com",
+                "percent-encode it as `%C2%AD`",
+            ),
         ] {
             let got = rewritten_href(href).unwrap();
             assert!(got.contains(reason), "{href:?}: {got}");

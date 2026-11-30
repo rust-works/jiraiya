@@ -638,8 +638,9 @@ on Confluence Cloud:
   points of every plane), a combining mark (`cafe` followed by U+0301, or a
   Devanagari vowel sign), punctuation such as `–`, `—`, `’` or `・`, a symbol
   such as `€`, `©` or an emoji, a private-use character, or an unassigned
-  code point. The warning names the character and its percent-encoding
-  (`%E2%80%8B` for U+200B), which Confluence keeps. A precomposed letter such
+  code point. The warning names each such character and its percent-encoding
+  (`%E2%80%8B` for U+200B), which Confluence keeps, or, when one is in the
+  host, says to remove it. A precomposed letter such
   as `é`, a letter or digit of any script and, in an absolute URL, a space
   such as U+00A0 are kept, and so is any of these characters in a bare
   fragment (`#a—b`), except that Confluence drops U+FFFE and U+FFFF from one.
