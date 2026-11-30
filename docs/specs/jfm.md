@@ -685,11 +685,13 @@ observed on Confluence Cloud (for a bare fragment, see below):
   character such as U+0085, the separator U+2028 or U+2029, or `<`, `>`, `|`
   or a backtick. Confluence first trims spaces, tabs and line breaks from both
   ends of an absolute URL and keeps it as written, so `\thttps://example.com/`
-  and `tel:1\n` are kept (a carriage return is stored as a line feed, which
-  is not reported). It trims nothing else, and nothing from a relative
-  reference: `\t/wiki/x`, `a\t`, a U+007F at either end and a space outside
-  ASCII before the scheme (U+00A0 or U+3000 in `\u{a0}https://example.com/`)
-  make it `#` (rust-works/jiraiya#314);
+  and `tel:1\n` are kept (a carriage return, alone or before a line feed, is
+  stored as a line feed, which is not reported). It trims nothing else, and
+  nothing from a relative reference: `\t/wiki/x`, `a\t` and a U+007F at
+  either end make it `#`, and so does a character before the scheme that no
+  address keeps, such as U+00A0 or U+3000 (in `\u{a0}https://example.com/`)
+  or U+200B. The warning names that character and says to remove it
+  (rust-works/jiraiya#314);
 - a scheme other than `http`, `https`, `mailto`, `tel`, `callto`, `ftp`,
   `ftps`, `file`, `news`, `nntp`, `irc`, `irc6`, `smb`, `ssh`, `git`, `svn`,
   `cvs`, `feed`, `itms`, `skype`, `notes`, `facetime`, `urn` and `mvn` (so
@@ -726,7 +728,8 @@ observed on Confluence Cloud (for a bare fragment, see below):
 - a relative path or query with whitespace (`a b`, `/wiki/x#a b`), a
   parenthesis (`a(b)`) or a colon (`/wiki/a:b`, `?q=a:b`,
   `//example.com:80/x`). An absolute URL may hold any of these, and a relative
-  one `%20`, `%28`, `%29` and `%3A`.
+  one `%20` (or another space percent-encoded, such as `%C2%A0` for U+00A0),
+  `%28`, `%29` and `%3A`.
 
 A link to a bare fragment (an `href` that starts with `#` and holds no other
 `#`) is changed according to the request that sends it
