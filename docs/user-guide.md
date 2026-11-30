@@ -674,16 +674,20 @@ reduces it by the time logged, editing a worklog by the change, and deleting
 one increases it by the time removed. `--adjust-estimate` changes that on
 `add`, `edit` and `delete`: `leave` keeps the estimate, `new` sets it to
 `--new-estimate`, and `manual` reduces it by `--reduce-by` (`add`) or increases
-it by `--increase-by` (`delete`); `edit` has no `manual`. A duration flag
-without its mode, or a mode without its duration, is refused before anything
-is sent. `--no-notify` keeps Jira from emailing the issue's watchers.
+it by `--increase-by` (`delete`); `edit` has no `manual`, and
+`edit --adjust-estimate new --new-estimate 1d` with no other change sets just
+the estimate. A duration flag without its mode, or a mode without its
+duration, is refused before anything is sent. `--no-notify` keeps Jira from
+emailing the issue's watchers, and `delete` names the estimate change and
+`--no-notify` in its prompt and dry run.
 
 `--visibility-type role|group` restricts a worklog on `add` and `edit`, with
 `--visibility-value NAME` for a role or group name, or `--visibility-id ID`
 for a group ID. A role is given by name only.
 `worklog list` adds a `VISIBLE TO` column when a listed worklog is restricted,
 and its JSON and YAML output carry Jira's `visibility` object. Jira refuses a
-group restriction when group-level visibility is turned off for the site.
+group restriction when group-level visibility is turned off for the site. A
+restriction cannot yet be removed with `edit`.
 
 ### Attachments
 
