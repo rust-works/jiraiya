@@ -156,8 +156,8 @@ corresponding CLI subcommand's `--help` names its tool, following
 | Versions    | `jira_version_list`, `jira_version_get` (issue counts), `jira_version_create`, `jira_version_edit`, `jira_version_release`, `jira_version_unrelease`, `jira_version_archive`, `jira_version_unarchive`, `jira_version_rename`, `jira_version_delete`  |
 | Components  | `jira_component_list`, `jira_component_create`, `jira_component_update`, `jira_component_delete`                                                                                                                                                      |
 | Bulk        | `jira_move`, `jira_bulk_transition`, `jira_bulk_transition_list`, `jira_bulk_edit`, `jira_bulk_fields`, `jira_bulk_delete`, `jira_bulk_watch`, `jira_bulk_unwatch`, `jira_bulk_status`. See [Bulk changes](#bulk-changes-jira_move-jira_bulk_).       |
-| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create`, `jira_filter_update`, `jira_filter_delete`, `jira_filter_favourite` (saved filters; `favourite: false` removes)                                                                          |
-| Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`                                        |
+| Filters     | `jira_filter_list`, `jira_filter_get`, `jira_filter_create` and `jira_filter_update` (both take `share` and `editors`), `jira_filter_delete`, `jira_filter_favourite` (`favourite: false` removes)                                                    |
+| Sharing     | `jira_filter_share_list`, `jira_filter_share_add` (`project` with an optional `role`, `group`, `group_id`, `account_id`, `authenticated` or `global`), `jira_filter_share_remove`, `jira_filter_share_default`; `edit: true` for editors              |
 
 `jira_board_list` filters as `jiraiya jira board list` does. `project` (a key or
 an ID) lists the boards relevant to the project, which Jira decides: those whose
