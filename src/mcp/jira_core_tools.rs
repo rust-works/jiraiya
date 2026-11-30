@@ -23,13 +23,13 @@ use crate::atlassian::create::{
     resolve_jira_create, summary_field,
 };
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, convert_textarea_string_values, on_edit_screen,
+    apply_user_field_overrides, convert_textarea_string_values, names_user_field, on_edit_screen,
     resolve_custom_fields,
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
 pub use crate::atlassian::jira_bulk::{BulkIssueSpec, BulkLinkSpec};
-use crate::atlassian::jira_deployment::ServerDcGap;
+use crate::atlassian::jira_deployment::{ServerDcGap, TRANSITION_USER_FIELD};
 use crate::atlassian::jira_types::{
     AssignableScope, FieldSelection, JiraTransition, JiraVisibility, JiraVisibilityChange,
     JiraVisibilityType,
@@ -197,7 +197,10 @@ pub struct JiraCreateParams {
     /// string or number for scalar/number/date fields, a string for
     /// select/option fields (sent as `{"value": ...}`), an array of strings
     /// for multi-selects and labels, an issue key string for issue-link
-    /// fields such as `Parent` (sent as `{"key": ...}`). Use this for fields
+    /// fields such as `Parent` (sent as `{"key": ...}`), and an account ID
+    /// (or `{name, account_id}` as `jira_read` gives it; a list of them for a
+    /// multi-user field) for user-valued custom fields (sent as
+    /// `{"accountId": ...}`; a display name is refused, never looked up). Use this for fields
     /// a project requires at create time — without them JIRA rejects the
     /// create with HTTP 400. To change fields after creation use `jira_edit`.
     /// The description belongs in `description`: a `Description` entry here
@@ -1210,6 +1213,10 @@ async fn run_jira_transition(
     let scalars = custom_fields
         .map(json_fields_to_yaml_scalars)
         .unwrap_or_default();
+    // Server and Data Center name users by user name, not account ID.
+    if names_user_field(&scalars, metas.get(&matched.id)) {
+        client.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
+    }
     let resolved = resolve_transition_fields(
         &scalars,
         resolution,

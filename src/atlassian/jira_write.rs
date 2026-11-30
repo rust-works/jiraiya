@@ -20,8 +20,8 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_write::same_site;
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::custom_fields::{
-    accepts_document_value, on_edit_screen, resolve_custom_fields, user_without_account_id_warning,
-    UserWithoutAccountId,
+    accepts_document_value, flow_collection, on_edit_screen, resolve_custom_fields,
+    user_list_elements, user_without_account_id_warning, UserWithoutAccountId,
 };
 use crate::atlassian::document::{
     extract_custom_field_scalar, is_adf_document, split_frontmatter, user_account,
@@ -1150,14 +1150,16 @@ fn same_user_value(wanted: &serde_norway::Value, raw: &serde_json::Value) -> Opt
         .iter()
         .map(user_account)
         .collect::<Option<Vec<_>>>()?;
-    let wanted = wanted.as_sequence();
-    Some(wanted.is_some_and(|wanted| {
+    // Listed as a write takes it: a sequence, `[a, b]` or `a, b` as text, or
+    // one user.
+    let wanted = user_list_elements(wanted);
+    Some(
         wanted.len() == users.len()
             && wanted
                 .iter()
                 .zip(users)
-                .all(|(wanted, (account_id, name))| same_user(wanted, account_id, name))
-    }))
+                .all(|(wanted, (account_id, name))| same_user(wanted, account_id, name)),
+    )
 }
 
 /// Whether one document value names the user with `account_id` and display
@@ -1166,7 +1168,12 @@ fn same_user(wanted: &serde_norway::Value, account_id: &str, name: Option<&str>)
     use serde_norway::Value as Y;
     let named = |written: Option<&str>| written.is_some() && written == name;
     match wanted {
-        Y::String(written) => named(Some(written)),
+        // The account ID alone, as a write takes it, or a display name.
+        Y::String(written) => match flow_collection(written) {
+            Some(user @ Y::Mapping(_)) => same_user(&user, account_id, name),
+            _ => written.trim() == account_id || named(Some(written)),
+        },
+        Y::Number(written) => written.to_string() == account_id,
         Y::Mapping(user) => {
             // Jira's own user object (pasted from `--format adf`) is read the
             // same way, by its `accountId` or else its `displayName`.
@@ -1550,6 +1557,11 @@ mod tests {
     async fn user_fields_written_by_name_or_with_a_stale_name_are_unchanged() {
         let server = MockServer::start().await;
         let current = issue_with_users();
+        let bare_ids =
+            format!("  Reviewer: {CAROL_ID}\n  Approvers:\n  - {DAN_ID}\n  - '{ERIN_ID}'\n");
+        let ids_as_text = format!(
+            "  Reviewer: '{{account_id: \"{CAROL_ID}\"}}'\n  Approvers: '{DAN_ID}, {ERIN_ID}'\n"
+        );
         // A display name changed since the read: the ID decides.
         let renamed = format!(
             "  Reviewer:\n    name: Carol Old Name\n    account_id: {CAROL_ID}\n  \
@@ -1567,6 +1579,9 @@ mod tests {
             // A mapping without an ID, or with an emptied one, goes by name.
             "  Reviewer:\n    name: Carol Example\n    account_id: ''\n  \
              Approvers:\n  - name: Dan Example\n  - name: Erin Example\n",
+            // The IDs alone, as a write takes them (issue #374).
+            &bare_ids,
+            &ids_as_text,
         ] {
             let doc = document(
                 &format!("{UNCHANGED}custom_fields:\n{custom_fields}"),
@@ -1590,6 +1605,12 @@ mod tests {
         let wanted: serde_norway::Value = serde_norway::from_str("account_id: 5570581234").unwrap();
         assert!(wanted["account_id"].is_number());
         assert!(same_value(&wanted, &raw));
+        // The ID alone, written the same way (issue #374).
+        assert!(same_value(&wanted["account_id"], &raw));
+        assert!(!same_value(
+            &serde_norway::Value::Number(5_570_581_235_u64.into()),
+            &raw
+        ));
     }
 
     #[test]

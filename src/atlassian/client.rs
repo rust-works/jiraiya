@@ -26,7 +26,9 @@ use crate::atlassian::confluence_types::{
 };
 use crate::atlassian::convert::adf_to_markdown;
 use crate::atlassian::error::{is_site_unavailable_page, summarize_body, AtlassianError};
-use crate::atlassian::jira_deployment::{contains_adf, names_account_id, ServerDcGap};
+use crate::atlassian::jira_deployment::{
+    contains_adf, names_account_id, ServerDcGap, TRANSITION_USER_FIELD,
+};
 use crate::atlassian::jira_types::{
     AgileBoard, AgileBoardColumn, AgileBoardColumnStatus, AgileBoardConfig,
     AgileBoardConfigResponse, AgileBoardEstimation, AgileBoardList, AgileBoardListResponse,
@@ -15490,10 +15492,7 @@ impl AtlassianClient {
             )?;
         }
         if fields.values().any(names_account_id) {
-            self.require_jira_cloud(
-                "A transition that sets a user field",
-                ServerDcGap::AccountIds,
-            )?;
+            self.require_jira_cloud(TRANSITION_USER_FIELD, ServerDcGap::AccountIds)?;
         }
         let url = format!("{}/transitions", self.issue_url(key)?);
 

@@ -407,8 +407,9 @@ fn scalar_to_api_value(
         ("string", _) => yaml_to_json(value),
         ("user", _) => Err(anyhow!(
             "Unsupported field type 'user' for '{}'; only user-valued custom fields can be set \
-             this way. Set the assignee or reporter with `--assignee` or `--reporter` (in a \
-             document, `assignee_account_id`)",
+             this way. Set the assignee or reporter with `--assignee` or `--reporter` (MCP: \
+             `jira_write`'s `assignee` or `reporter`), or in a document with \
+             `assignee_account_id` or `reporter_account_id`",
             field.name
         )),
         (other, _) => Err(anyhow!(
@@ -498,8 +499,18 @@ fn user_list_value(
     value: &serde_norway::Value,
     field: &EditMetaField,
 ) -> Result<serde_json::Value> {
+    user_list_elements(value)
+        .iter()
+        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, field)? })))
+        .collect::<Result<Vec<_>>>()
+        .map(serde_json::Value::Array)
+}
+
+/// The users a multi-user field's value lists: a YAML sequence, text written
+/// as one (`[a, b]`) or comma-separated, or a single user. Null lists none.
+pub(crate) fn user_list_elements(value: &serde_norway::Value) -> Vec<serde_norway::Value> {
     use serde_norway::Value as Y;
-    let users = match value {
+    match value {
         Y::Null => Vec::new(),
         Y::Sequence(users) => users.clone(),
         Y::String(s) => match flow_collection(s) {
@@ -513,12 +524,20 @@ fn user_list_value(
                 .collect(),
         },
         other => vec![other.clone()],
-    };
-    users
-        .iter()
-        .map(|user| Ok(serde_json::json!({ "accountId": account_id_of(user, field)? })))
-        .collect::<Result<Vec<_>>>()
-        .map(serde_json::Value::Array)
+    }
+}
+
+/// Whether `scalars` set a user-valued custom field of `editmeta`, so that a
+/// caller can refuse them where users have no account IDs before resolving.
+pub(crate) fn names_user_field(
+    scalars: &BTreeMap<String, serde_norway::Value>,
+    editmeta: Option<&EditMeta>,
+) -> bool {
+    editmeta.is_some_and(|editmeta| {
+        scalars.keys().any(|key| {
+            lookup_field(editmeta, key).is_ok_and(|(_, field)| user_field(field).is_some())
+        })
+    })
 }
 
 /// The account ID one user value names: a mapping's `account_id` (as a read
@@ -539,21 +558,37 @@ fn account_id_of(value: &serde_norway::Value, field: &EditMetaField) -> Result<S
         }
         .into()
     };
+    let not_a_user = || {
+        anyhow!(
+            "expected an account ID, or a mapping with `account_id`, for user field '{}'",
+            field.name
+        )
+    };
+    // An all-digit ID written without quotes: only a whole number keeps its
+    // digits.
+    let digits = |n: &serde_norway::Number| {
+        if n.is_u64() {
+            Ok(n.to_string())
+        } else {
+            Err(anyhow!(
+                "the account ID {n} for user field '{}' must be written in quotes",
+                field.name
+            ))
+        }
+    };
     let text = match value {
         Y::String(s) => match flow_collection(s) {
             Some(user @ Y::Mapping(_)) => return account_id_of(&user, field),
-            _ => s.trim().to_string(),
+            Some(_) => return Err(not_a_user()),
+            None => s.trim().to_string(),
         },
-        Y::Number(n) => n.to_string(),
+        Y::Number(n) => digits(n)?,
         Y::Mapping(user) => match user.get("account_id").or_else(|| user.get("accountId")) {
             Some(Y::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            Some(Y::Number(n)) => n.to_string(),
+            Some(Y::Number(n)) => digits(n)?,
             _ => return Err(without(None)),
         },
-        _ => bail!(
-            "expected an account ID, or a mapping with `account_id`, for user field '{}'",
-            field.name
-        ),
+        _ => return Err(not_a_user()),
     };
     if is_account_id(&text) {
         Ok(text)
@@ -835,7 +870,7 @@ pub fn parse_set_field(input: &str) -> Result<(String, serde_norway::Value)> {
 /// collection, so a text value can still carry a list or a mapping where the
 /// field takes one. `None` when the text is not delimited that way or does not
 /// parse to the collection it looks like.
-fn flow_collection(text: &str) -> Option<serde_norway::Value> {
+pub(crate) fn flow_collection(text: &str) -> Option<serde_norway::Value> {
     let trimmed = text.trim();
     let (open, close) = (trimmed.chars().next()?, trimmed.chars().next_back()?);
     if !matches!((open, close), ('[', ']') | ('{', '}')) {
@@ -1907,6 +1942,11 @@ content:
         assert!(msg.contains("Unsupported field type 'user'"));
         assert!(msg.contains("Reporter"));
         assert!(msg.contains("`--reporter`"), "{msg}");
+        assert!(
+            msg.contains("`jira_write`'s `assignee` or `reporter`"),
+            "{msg}"
+        );
+        assert!(msg.contains("`reporter_account_id`"), "{msg}");
     }
 
     #[test]
@@ -2801,6 +2841,8 @@ content:
         for (name, yaml) in [
             ("Reviewer", "true"),
             ("Reviewer", "[a, b]"),
+            // A list written as text, which one user cannot hold.
+            ("Reviewer", "'[123456:abc1]'"),
             ("Approvers", "[[a]]"),
         ] {
             let err = user_payload(name, yaml).unwrap_err();
@@ -2816,6 +2858,47 @@ content:
                 "{yaml}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn an_account_id_written_as_a_number_other_than_a_whole_one_needs_quotes() {
+        for yaml in ["-5", "1.5", "{account_id: -5}", "[1.5]"] {
+            let name = if yaml.starts_with('[') {
+                "Approvers"
+            } else {
+                "Reviewer"
+            };
+            let err = user_payload(name, yaml).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "for user field '{name}' must be written in quotes"
+                )),
+                "{yaml}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_user_field_finds_a_user_field_by_name_or_id() {
+        let editmeta = user_meta();
+        let scalars = |key: &str| BTreeMap::from([(key.to_string(), serde_norway::Value::Null)]);
+        assert!(names_user_field(&scalars("Reviewer"), Some(&editmeta)));
+        assert!(names_user_field(
+            &scalars("customfield_21"),
+            Some(&editmeta)
+        ));
+        assert!(!names_user_field(&scalars("Nobody"), Some(&editmeta)));
+        assert!(!names_user_field(&scalars("Reviewer"), None));
+        let labels = meta_with_schema(
+            "labels",
+            "Labels",
+            EditMetaSchema {
+                kind: "array".to_string(),
+                items: Some("string".to_string()),
+                ..EditMetaSchema::default()
+            },
+        );
+        assert!(!names_user_field(&scalars("Labels"), Some(&labels)));
     }
 
     #[test]
