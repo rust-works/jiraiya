@@ -851,6 +851,8 @@ mod tests {
             "confluence_blog_create",
             "confluence_blog_write",
             "confluence_blog_delete",
+            "confluence_blog_publish",
+            "confluence_blog_restore",
             "atlassian_convert",
         ] {
             assert!(server.tool_router.has_route(name), "missing: {name}");
