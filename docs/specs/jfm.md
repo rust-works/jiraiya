@@ -952,11 +952,13 @@ See :media-inline[]{type=file id=UUID collection=NAME} for details.
   `:emoji:{shortName="..."}`
 - A `:name:` shortcode (the name being letters, digits, `_`, `+` and `-`) is
   an emoji when nothing glues it to the text around it: the character before
-  its opening `:` and the one after its closing `:` are not a letter, digit,
-  `_` or `:`. So `Nice :smile:!` and `(:smile:)` hold an emoji, while
-  `std::string::String`, `a::b::c`, `a:smile:b` and `Hello:smile:` are text.
-  Shortcodes written back to back, `:fire::smile:`, form one run, which is
-  bounded as a whole and gives an emoji for each
+  its opening `:` and the one after its closing `:` are not an ASCII letter or
+  digit, or a `:`. So `Nice :smile:!`, `(:smile:)` and `谢谢:pray:` hold an
+  emoji, while `std::string::String`, `a::b::c`, `a:smile:b` and
+  `Hello:smile:` are text. Syntax after it does not glue, though it starts
+  with a letter or a colon: `:fire:https://example.com`,
+  `:fire::status[Done]`. Shortcodes written back to back, `:fire::smile:`,
+  form one run, which is bounded as a whole and gives an emoji for each
 - A shortcode, or a run of them, followed by attributes with a `shortName` is
   an emoji wherever it stands. That is how emoji are written, so one written
   right after a word reads back: `Hello:smile:{shortName=":smile:"}`

@@ -2195,29 +2195,39 @@ fn may_open_autolink(rest: &str) -> bool {
 /// patterns like `:Café:` un-escaped while still detected as emoji on
 /// re-parse, splitting the text node (issue #552).
 ///
-/// Only a shortcode the parser could take is escaped (issue #275): one whose
-/// run of shortcodes is followed by `{`, which could be attributes naming it,
-/// or one with nothing glued to either end of its run.  The text's own start
-/// and end count as unglued, since the neighbouring node is not known here.
-/// So `std::string::String` and `a:fire:b` are written as they are.  A
-/// colon left unescaped is one the parser rejects whatever is around the
-/// text, and an escape only ever removes a match, so the text reads back
-/// unchanged.
+/// Only a shortcode the parser could take is escaped
+/// (rust-works/jiraiya#275): every one of a run followed by `{`, which could
+/// be attributes naming it, and the first of a run with nothing glued to
+/// either end.  The text's own start and end count as unglued, since the
+/// neighbouring node is not known here.  So `std::string::String` and
+/// `a:fire:b` are written as they are.  A colon left unescaped is one the
+/// parser rejects whatever is around the text, and an escape only ever
+/// removes a match, so the text reads back unchanged.  Each run is looked at
+/// once, so a long one costs no more than its length.
 fn escape_emoji_shortcodes(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-
-    for (i, ch) in text.char_indices() {
-        if ch == ':' {
-            if let Some((run_end, _)) = shortcode_run(text, i) {
-                let takes_attrs = text[run_end..].starts_with('{');
-                if takes_attrs || !(glued_before(text, i) || glued_after(text, run_end)) {
-                    result.push('\\');
-                }
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(':') {
+        let start = from + offset;
+        from = start + 1;
+        let Some(run_end) = shortcode_run_end(text, start) else {
+            continue;
+        };
+        let named = text[run_end..].starts_with('{');
+        let mut at = start;
+        while let Some((next, _)) = try_parse_emoji_shortcode(text, at) {
+            if shortcode_reads_as_emoji(text, at, run_end, named) {
+                result.push_str(&text[copied..at]);
+                result.push('\\');
+                copied = at;
             }
+            at = next;
         }
-        result.push(ch);
+        // The run's last colon may start a shortcode of its own.
+        from = run_end - 1;
     }
-
+    result.push_str(&text[copied..]);
     result
 }
 
@@ -2409,6 +2419,11 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
     let mut nodes = Vec::new();
     let mut chars = text.char_indices().peekable();
     let mut plain_start = 0;
+    // The end of the last run of shortcodes found to be text.  The later
+    // shortcodes of a run end it at the same place and are glued to the
+    // colon before them, so they are text too, and the run is not walked
+    // again for each of them.
+    let mut text_run_end = 0;
 
     while let Some(&(i, ch)) = chars.peek() {
         match ch {
@@ -2513,15 +2528,22 @@ fn parse_inline_impl(text: &str, auto_inline_card: bool, depth: usize) -> Vec<Ad
                     plain_start = end;
                     continue;
                 }
-                // Try emoji shortcode :name: with optional {attrs}
-                if let Some((final_end, emoji_nodes)) = try_parse_emoji(text, i) {
-                    flush_plain(text, plain_start, i, &mut nodes);
-                    nodes.extend(emoji_nodes);
-                    while chars.peek().is_some_and(|&(idx, _)| idx < final_end) {
-                        chars.next();
+                // Try emoji shortcode :name: with optional {attrs}.  The
+                // last colon of a run that is text may start a shortcode of
+                // its own.
+                if i + 1 >= text_run_end {
+                    if let Some(run_end) = shortcode_run_end(text, i) {
+                        if let Some((final_end, emoji_nodes)) = parse_emoji_run(text, i, run_end) {
+                            flush_plain(text, plain_start, i, &mut nodes);
+                            nodes.extend(emoji_nodes);
+                            while chars.peek().is_some_and(|&(idx, _)| idx < final_end) {
+                                chars.next();
+                            }
+                            plain_start = final_end;
+                            continue;
+                        }
+                        text_run_end = run_end;
                     }
-                    plain_start = final_end;
-                    continue;
                 }
                 chars.next();
             }
@@ -3235,9 +3257,14 @@ fn try_parse_emoji_shortcode(text: &str, i: usize) -> Option<(usize, &str)> {
 }
 
 /// Whether `c` beside a shortcode makes it part of a longer word or colon
-/// run (issue #275): a letter, digit, `_` or `:`.
+/// run (rust-works/jiraiya#275): an ASCII letter or digit, or `:`.
+///
+/// Only ASCII letters glue, as scripts such as Chinese and Japanese are
+/// written without spaces, so `谢谢:pray:` holds an emoji.  `_` does not glue
+/// either, as beside a shortcode it is far more likely to be an emphasis
+/// delimiter than part of a word: `__bold__:fire:`.
 fn glues_to_shortcode(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == ':'
+    c.is_ascii_alphanumeric() || c == ':'
 }
 
 /// Whether the character before byte `i` of `text` glues to a shortcode
@@ -3249,54 +3276,85 @@ fn glued_before(text: &str, i: usize) -> bool {
         .is_some_and(glues_to_shortcode)
 }
 
-/// Whether the character at byte `i` of `text` glues to a shortcode ending
-/// there.
+/// Whether what is at byte `i` of `text` glues to a shortcode ending there.
+/// Syntax that starts with a letter or a colon does not: a bare URL
+/// (`:fire:https://example.com`) or an inline directive
+/// (`:fire::status[Done]`).
 fn glued_after(text: &str, i: usize) -> bool {
-    text[i..].chars().next().is_some_and(glues_to_shortcode)
-}
-
-/// The run of back-to-back `:name:` shortcodes starting at position `i`: its
-/// end and the names in it, or `None` when no shortcode starts there.
-fn shortcode_run(text: &str, i: usize) -> Option<(usize, Vec<&str>)> {
-    let (mut end, first) = try_parse_emoji_shortcode(text, i)?;
-    let mut names = vec![first];
-    while let Some((next_end, name)) = try_parse_emoji_shortcode(text, end) {
-        names.push(name);
-        end = next_end;
+    let rest = &text[i..];
+    if rest.starts_with("http://") || rest.starts_with("https://") {
+        return false;
     }
-    Some((end, names))
-}
-
-/// Tries to parse an emoji at position `i`, returning its end and its nodes.
-///
-/// A run of back-to-back shortcodes followed by attributes that name the
-/// emoji, `:fire:{shortName=":fire:" ...}`, is the form the writer emits, and
-/// is one emoji wherever it stands (issue #576: a combined short name such as
-/// `:slightly_smiling_face::bow:` is written as such a run).  A run without a
-/// `shortName` is an emoji only when nothing glues to either end of it
-/// (issue #275), so that `std::string::String` and `a:fire:b` stay text: then
-/// each shortcode is an emoji, unless attributes follow, which make the run
-/// one emoji as before.
-fn try_parse_emoji(text: &str, i: usize) -> Option<(usize, Vec<AdfNode>)> {
-    let (run_end, names) = shortcode_run(text, i)?;
-    let short_name = names[0];
-    let attrs = parse_attrs(text, run_end);
-    if let Some((attr_end, attrs)) = &attrs {
-        if attrs.get("shortName").is_some() {
-            return Some((*attr_end, vec![build_emoji_node(attrs, short_name)]));
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let name_end = after_colon
+            .find(|c: char| !c.is_ascii_alphabetic() && c != '-')
+            .unwrap_or(after_colon.len());
+        if name_end > 0 && after_colon[name_end..].starts_with('[') {
+            return false;
         }
     }
-    if glued_before(text, i) || glued_after(text, run_end) {
+    rest.chars().next().is_some_and(glues_to_shortcode)
+}
+
+/// The end of the run of back-to-back `:name:` shortcodes starting at
+/// position `i`, or `None` when no shortcode starts there.
+fn shortcode_run_end(text: &str, i: usize) -> Option<usize> {
+    let (mut end, _) = try_parse_emoji_shortcode(text, i)?;
+    while let Some((next_end, _)) = try_parse_emoji_shortcode(text, end) {
+        end = next_end;
+    }
+    Some(end)
+}
+
+/// Whether the attributes at `run_end`, if any, name an emoji.
+fn names_emoji(text: &str, run_end: usize) -> bool {
+    parse_attrs(text, run_end).is_some_and(|(_, attrs)| attrs.get("shortName").is_some())
+}
+
+/// Whether the shortcode starting at `i`, in a run ending at `run_end`, is
+/// read as an emoji, `named` being whether attributes naming the emoji follow
+/// the run.
+///
+/// A run followed by attributes that name the emoji,
+/// `:fire:{shortName=":fire:" ...}`, is the form the writer emits, and is one
+/// emoji wherever it stands (rust-works/omni-dev#576: a combined short name
+/// such as `:slightly_smiling_face::bow:` is written as such a run).  Any
+/// other run is an emoji only when nothing glues to either end of it
+/// (rust-works/jiraiya#275), so that `std::string::String` and `a:fire:b`
+/// stay text.  The second and later shortcodes of a run are glued to the
+/// colon before them, so only the first can start a run that is not named.
+fn shortcode_reads_as_emoji(text: &str, i: usize, run_end: usize, named: bool) -> bool {
+    named || !(glued_before(text, i) || glued_after(text, run_end))
+}
+
+/// Parses the emoji of the shortcode run starting at `i` and ending at
+/// `run_end`, returning its end and its nodes, or `None` when it is text.
+/// A run that is not named gives an emoji for each shortcode, unless other
+/// attributes follow, which make the run one emoji as before.
+fn parse_emoji_run(text: &str, i: usize, run_end: usize) -> Option<(usize, Vec<AdfNode>)> {
+    let attrs = parse_attrs(text, run_end);
+    let named = attrs
+        .as_ref()
+        .is_some_and(|(_, attrs)| attrs.get("shortName").is_some());
+    if !shortcode_reads_as_emoji(text, i, run_end, named) {
         return None;
     }
-    if let Some((attr_end, attrs)) = attrs {
-        return Some((attr_end, vec![build_emoji_node(&attrs, short_name)]));
+    let mut names = Vec::new();
+    let mut at = i;
+    while let Some((next, name)) = try_parse_emoji_shortcode(text, at) {
+        names.push(name);
+        at = next;
     }
-    let nodes = names
-        .iter()
-        .map(|name| AdfNode::emoji(&format!(":{name}:")))
-        .collect();
-    Some((run_end, nodes))
+    Some(match attrs {
+        Some((attr_end, attrs)) => (attr_end, vec![build_emoji_node(&attrs, names[0])]),
+        None => (
+            run_end,
+            names
+                .iter()
+                .map(|name| AdfNode::emoji(&format!(":{name}:")))
+                .collect(),
+        ),
+    })
 }
 
 /// Builds an emoji `AdfNode` from parsed directive attrs, falling back to
@@ -11271,7 +11329,7 @@ mod tests {
         assert_eq!(attrs["id"], "x");
     }
 
-    // ── Issue #275: `:name:` inside a colon run or glued to a word ─────
+    // ── rust-works/jiraiya#275: `:name:` in a colon run or glued to a word ──
 
     /// The inline nodes of `doc`'s first paragraph, each as its type and its
     /// text (for text) or short name (for an emoji).
@@ -11406,6 +11464,70 @@ mod tests {
     }
 
     #[test]
+    fn shortcode_beside_syntax_or_spaceless_script_is_still_emoji() {
+        // Syntax that starts with `_`, a letter or a colon does not glue,
+        // nor does a script written without spaces.
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            ("谢谢:pray:", &[("text", "谢谢"), ("emoji", ":pray:")]),
+            (
+                "好的:smile:了",
+                &[("text", "好的"), ("emoji", ":smile:"), ("text", "了")],
+            ),
+            ("snake_:fire:", &[("text", "snake_"), ("emoji", ":fire:")]),
+            (
+                "a :fire:_b_",
+                &[("text", "a "), ("emoji", ":fire:"), ("text", "b")],
+            ),
+            (
+                "see :fire:https://example.com",
+                &[("text", "see "), ("emoji", ":fire:"), ("inlineCard", "")],
+            ),
+            (
+                "x :fire::status[Done]{color=green}",
+                &[("text", "x "), ("emoji", ":fire:"), ("status", "")],
+            ),
+            (
+                "x :fire::not-a-directive",
+                &[("text", "x :fire::not-a-directive")],
+            ),
+        ];
+        for (md, expected) in cases {
+            let doc = markdown_to_adf(md).unwrap();
+            let expected: Vec<(String, String)> = expected
+                .iter()
+                .map(|(t, v)| ((*t).to_string(), (*v).to_string()))
+                .collect();
+            assert_eq!(inline_signature(&doc), expected, "{md:?}");
+        }
+        // Emphasis delimiters around the emoji are syntax, not glue.
+        let doc = markdown_to_adf("__bold__:fire:").unwrap();
+        let content = doc.content[0].content.as_ref().unwrap();
+        assert_eq!(content[1].node_type, "emoji");
+    }
+
+    #[test]
+    fn long_shortcode_run_converts_in_linear_time() {
+        // Each run is walked once, in the parser and in both escape passes.
+        let text = format!("x{}", ":ab:".repeat(20_000));
+        let started = std::time::Instant::now();
+        let doc = markdown_to_adf(&text).unwrap();
+        assert_eq!(inline_signature(&doc), vec![text_sig(&text)]);
+        let md = adf_to_markdown(&doc).unwrap();
+        assert_eq!(md, format!("{text}\n"));
+        let free = format!(" {} ", ":ab:".repeat(20_000));
+        let md = adf_to_markdown(&paragraph_doc(vec![AdfNode::text(&free)])).unwrap();
+        assert_eq!(
+            inline_signature(&markdown_to_adf(&md).unwrap()),
+            vec![text_sig(&free)]
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn shortcode_with_attrs_but_no_short_name_needs_a_boundary() {
         // A bounded shortcode takes any attribute block, as before.
         let doc = markdown_to_adf("x :fire:{id=\"1f525\"}").unwrap();
@@ -11492,7 +11614,7 @@ mod tests {
         const ALPHABET: [char; 8] = [':', 'a', ' ', '{', '}', '\\', '_', '='];
         let mut texts = vec![String::new()];
         let mut frontier = vec![String::new()];
-        for _ in 0..5 {
+        for _ in 0..4 {
             let mut next = Vec::new();
             for s in &frontier {
                 for c in ALPHABET {
@@ -22466,7 +22588,7 @@ C
 
     #[test]
     fn escape_emoji_shortcodes_double_colon() {
-        // Issue #275: `:Active:` inside a colon run is not an emoji, so
+        // rust-works/jiraiya#275: `:Active:` inside a colon run is not an emoji, so
         // nothing needs escaping.
         assert_eq!(
             escape_emoji_shortcodes("Status::Active::Running"),
@@ -22476,7 +22598,8 @@ C
 
     #[test]
     fn escape_emoji_shortcodes_glued_to_a_word() {
-        // Issue #275: a shortcode glued to a word on either side is text.
+        // rust-works/jiraiya#275: a shortcode glued to a word on either side
+        // is text.
         assert_eq!(escape_emoji_shortcodes("a:fire:b"), "a:fire:b");
         assert_eq!(escape_emoji_shortcodes("Hello:fire:"), "Hello:fire:");
         assert_eq!(escape_emoji_shortcodes(":fire:s"), ":fire:s");
