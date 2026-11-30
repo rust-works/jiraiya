@@ -43,7 +43,7 @@ pub struct ConfluenceCommand {
 /// Confluence subcommands.
 #[derive(Subcommand)]
 pub enum ConfluenceSubcommands {
-    /// Manages comments on a Confluence page.
+    /// Manages comments on a Confluence page or blog post.
     Comment(comment::CommentCommand),
     /// Fetches a Confluence page and outputs it as JFM markdown or ADF JSON (mirrors the `confluence_read` MCP tool).
     ///
@@ -78,7 +78,7 @@ pub enum ConfluenceSubcommands {
     Move(move_page::MoveCommand),
     /// Copies a Confluence page under a destination parent (mirrors the `confluence_copy` MCP tool).
     Copy(copy::CopyCommand),
-    /// Manages labels on Confluence pages.
+    /// Manages labels on Confluence pages and blog posts.
     Label(label::LabelCommand),
     /// Manages attachments on Confluence pages.
     Attachment(attachment::AttachmentCommand),
@@ -150,6 +150,7 @@ mod tests {
             command: ConfluenceSubcommands::Comment(comment::CommentCommand {
                 command: comment::CommentSubcommands::List(comment::ListCommand {
                     id: "12345".to_string(),
+                    blog: false,
                     kind: comment::CommentKindFilter::All,
                     limit: 25,
                     output: OutputFormat::Table,
@@ -243,6 +244,7 @@ mod tests {
             command: ConfluenceSubcommands::Label(label::LabelCommand {
                 command: label::LabelSubcommands::List(label::ListCommand {
                     id: "12345".to_string(),
+                    blog: false,
                     output: OutputFormat::Table,
                 }),
             }),

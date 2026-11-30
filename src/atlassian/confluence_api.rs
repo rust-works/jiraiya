@@ -29,6 +29,7 @@ use crate::atlassian::confluence_types::{
     BlogPostSummary,
     BlogPostSummaryPage,
     ChildPage,
+    CommentContainer,
     CommentKind,
     CommentReply,
     ConfluenceAddCommentReplyRequest,
@@ -2315,22 +2316,30 @@ impl ConfluenceApi {
 
     /// Lists footer comments on a Confluence page, handling pagination.
     pub async fn get_page_comments(&self, page_id: &str) -> Result<Vec<ConfluenceComment>> {
-        let url = format!(
-            "{}/footer-comments?body-format=atlas_doc_format",
-            self.page_url(page_id)?
-        );
-        self.fetch_comments_paginated(url, CommentKind::Footer)
+        self.get_comments_of(ConfluenceContentType::Page, page_id, CommentKind::Footer)
             .await
     }
 
     /// Lists inline comments on a Confluence page, handling pagination.
     pub async fn get_page_inline_comments(&self, page_id: &str) -> Result<Vec<ConfluenceComment>> {
-        let url = format!(
-            "{}/inline-comments?body-format=atlas_doc_format",
-            self.page_url(page_id)?
-        );
-        self.fetch_comments_paginated(url, CommentKind::Inline)
+        self.get_comments_of(ConfluenceContentType::Page, page_id, CommentKind::Inline)
             .await
+    }
+
+    /// Lists the footer or inline comments on a page or blog post, handling
+    /// pagination.
+    pub async fn get_comments_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        kind: CommentKind,
+    ) -> Result<Vec<ConfluenceComment>> {
+        let url = format!(
+            "{}/{}?body-format=atlas_doc_format",
+            self.content_v2_url(content_type, id)?,
+            kind.endpoint_segment()
+        );
+        self.fetch_comments_paginated(url, kind).await
     }
 
     /// Lists the direct replies (child comments) of a comment.
@@ -2484,11 +2493,23 @@ impl ConfluenceApi {
         page_id: &str,
         body_adf: &ValidatedAdfDocument,
     ) -> Result<Option<String>> {
+        self.add_comment_to(ConfluenceContentType::Page, page_id, body_adf)
+            .await
+    }
+
+    /// [`Self::add_page_comment`] for a page or blog post: the request names
+    /// it as `pageId` or `blogPostId`.
+    pub async fn add_comment_to(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        body_adf: &ValidatedAdfDocument,
+    ) -> Result<Option<String>> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
         let request = ConfluenceAddCommentRequest {
-            page_id: page_id.to_string(),
+            container: CommentContainer::new(content_type, id),
             body: ConfluenceUpdateBody {
                 representation: "atlas_doc_format".to_string(),
                 value: adf_json,
@@ -2501,7 +2522,7 @@ impl ConfluenceApi {
             .client
             .post_json(&url, &request)
             .await
-            .context("Failed to add Confluence page comment")?;
+            .with_context(|| format!("Failed to add Confluence {content_type} comment"))?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -2526,11 +2547,24 @@ impl ConfluenceApi {
         body_adf: &ValidatedAdfDocument,
         anchor: &InlineAnchor,
     ) -> Result<Option<String>> {
+        self.add_inline_comment_to(ConfluenceContentType::Page, page_id, body_adf, anchor)
+            .await
+    }
+
+    /// [`Self::add_inline_page_comment`] for a page or blog post: the request
+    /// names it as `pageId` or `blogPostId`.
+    pub async fn add_inline_comment_to(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        body_adf: &ValidatedAdfDocument,
+        anchor: &InlineAnchor,
+    ) -> Result<Option<String>> {
         let adf_json =
             serde_json::to_string(body_adf).context("Failed to serialize ADF document")?;
 
         let request = ConfluenceAddInlineCommentRequest {
-            page_id: page_id.to_string(),
+            container: CommentContainer::new(content_type, id),
             body: ConfluenceUpdateBody {
                 representation: "atlas_doc_format".to_string(),
                 value: adf_json,
@@ -2868,22 +2902,46 @@ impl ConfluenceApi {
         anchor_text: &str,
         match_index_1based: Option<usize>,
     ) -> Result<InlineAnchor> {
-        let page = self.get_content(page_id).await?;
+        self.resolve_anchor_in(
+            ConfluenceContentType::Page,
+            page_id,
+            anchor_text,
+            match_index_1based,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_anchor`] on a page or blog post.
+    pub async fn resolve_anchor_in(
+        &self,
+        content_type: ConfluenceContentType,
+        page_id: &str,
+        anchor_text: &str,
+        match_index_1based: Option<usize>,
+    ) -> Result<InlineAnchor> {
+        let page = self.get_content_of(content_type, page_id).await?;
 
         let adf: AdfDocument = match page.body_adf {
-            Some(value) => serde_json::from_value(value)
-                .context("Failed to parse page ADF for anchor resolution")?,
+            Some(value) => serde_json::from_value(value).with_context(|| {
+                format!("Failed to parse {content_type} ADF for anchor resolution")
+            })?,
             None => AdfDocument::new(),
         };
 
         let match_count = count_occurrences(&selectable_text(&adf), anchor_text);
         if match_count == 0 && code_block_contains(&adf, anchor_text) {
             anyhow::bail!(
-                "anchor text {anchor_text:?} appears only in a code block on page {page_id}; \
-                 Confluence cannot attach an inline comment to code"
+                "anchor text {anchor_text:?} appears only in a code block on {content_type} \
+                 {page_id}; Confluence cannot attach an inline comment to code"
             );
         }
-        resolve_anchor_indices(anchor_text, match_count, match_index_1based, page_id)
+        resolve_anchor_indices(
+            anchor_text,
+            match_count,
+            match_index_1based,
+            content_type,
+            page_id,
+        )
     }
 
     /// Resolves a space ID to a space key via the Confluence API.
@@ -2915,8 +2973,23 @@ impl ConfluenceApi {
 
     /// Fetches all labels on a Confluence page, handling pagination.
     pub async fn get_labels(&self, page_id: &str) -> Result<Vec<ConfluenceLabel>> {
-        let url = format!("{}/labels", self.page_url(page_id)?);
-        let labels: Vec<ConfluenceLabelEntry> = self.drain_listing(url, "page labels").await?;
+        self.get_labels_of(ConfluenceContentType::Page, page_id)
+            .await
+    }
+
+    /// Fetches all labels on a page or blog post, handling pagination.
+    ///
+    /// Adding and removing labels need no such form: [`Self::add_labels`] and
+    /// [`Self::remove_labels`] use the v1 content resource, which takes the
+    /// ID of any content.
+    pub async fn get_labels_of(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+    ) -> Result<Vec<ConfluenceLabel>> {
+        let url = format!("{}/labels", self.content_v2_url(content_type, id)?);
+        let what = format!("{content_type} labels");
+        let labels: Vec<ConfluenceLabelEntry> = self.drain_listing(url, &what).await?;
 
         Ok(labels
             .into_iter()
@@ -3007,6 +3080,18 @@ impl ConfluenceApi {
     /// Every name is checked before the first request, and every one is tried.
     /// If any fail, the error says which were removed and which were not.
     pub async fn remove_labels(&self, page_id: &str, labels: &[String]) -> Result<Vec<String>> {
+        self.remove_labels_from(ConfluenceContentType::Page, page_id, labels)
+            .await
+    }
+
+    /// [`Self::remove_labels`] for a page or blog post. The requests are the
+    /// same for either; only the error names the content as one or the other.
+    pub async fn remove_labels_from(
+        &self,
+        content_type: ConfluenceContentType,
+        page_id: &str,
+        labels: &[String],
+    ) -> Result<Vec<String>> {
         let names = label_names(labels)?;
         let mut removed = Vec::new();
         let mut failed = Vec::new();
@@ -3035,8 +3120,8 @@ impl ConfluenceApi {
             .map(|(name, error)| format!("{name}: {error:#}"))
             .collect();
         anyhow::bail!(
-            "Removed {} of {} label(s) from page {page_id}. Removed: {removed_list}. Not \
-             removed: {}",
+            "Removed {} of {} label(s) from {content_type} {page_id}. Removed: {removed_list}. \
+             Not removed: {}",
             removed.len(),
             names.len(),
             failures.join("; ")
@@ -4208,11 +4293,12 @@ fn resolve_anchor_indices(
     anchor_text: &str,
     match_count: usize,
     match_index_1based: Option<usize>,
+    content_type: ConfluenceContentType,
     page_id: &str,
 ) -> Result<InlineAnchor> {
     if match_count == 0 {
         anyhow::bail!(
-            "anchor text {anchor_text:?} not found on page {page_id}; \
+            "anchor text {anchor_text:?} not found on {content_type} {page_id}; \
              cannot create inline comment. Text in code blocks does not count, and text from \
              neighbouring blocks is joined with nothing between"
         );
@@ -4221,14 +4307,14 @@ fn resolve_anchor_indices(
         if i == 0 || i > match_count {
             anyhow::bail!(
                 "--match-index {i} out of range; anchor text {anchor_text:?} appears \
-                 {match_count} time(s) on page {page_id} (valid range: 1..={match_count})"
+                 {match_count} time(s) on {content_type} {page_id} (valid range: 1..={match_count})"
             );
         }
         i - 1
     } else {
         if match_count > 1 {
             anyhow::bail!(
-                "anchor text {anchor_text:?} appears {match_count} times on page {page_id}; \
+                "anchor text {anchor_text:?} appears {match_count} times on {content_type} {page_id}; \
                  specify --match-index <1..={match_count}> to choose which occurrence"
             );
         }
@@ -4371,7 +4457,8 @@ mod tests {
 
     #[test]
     fn resolve_anchor_indices_not_found_errors() {
-        let err = resolve_anchor_indices("missing", 0, None, "PAGE").unwrap_err();
+        let err = resolve_anchor_indices("missing", 0, None, ConfluenceContentType::Page, "PAGE")
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not found"), "got: {msg}");
         assert!(msg.contains("PAGE"), "got: {msg}");
@@ -4379,7 +4466,8 @@ mod tests {
 
     #[test]
     fn resolve_anchor_indices_unique_match_uses_zero() {
-        let a = resolve_anchor_indices("phrase", 1, None, "PAGE").unwrap();
+        let a =
+            resolve_anchor_indices("phrase", 1, None, ConfluenceContentType::Page, "PAGE").unwrap();
         assert_eq!(a.match_index, 0);
         assert_eq!(a.match_count, 1);
         assert_eq!(a.text, "phrase");
@@ -4387,7 +4475,8 @@ mod tests {
 
     #[test]
     fn resolve_anchor_indices_ambiguous_without_match_index_errors() {
-        let err = resolve_anchor_indices("phrase", 3, None, "PAGE").unwrap_err();
+        let err = resolve_anchor_indices("phrase", 3, None, ConfluenceContentType::Page, "PAGE")
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("appears 3 times"), "got: {msg}");
         assert!(msg.contains("--match-index"), "got: {msg}");
@@ -4395,20 +4484,23 @@ mod tests {
 
     #[test]
     fn resolve_anchor_indices_ambiguous_with_valid_match_index() {
-        let a = resolve_anchor_indices("phrase", 3, Some(2), "PAGE").unwrap();
+        let a = resolve_anchor_indices("phrase", 3, Some(2), ConfluenceContentType::Page, "PAGE")
+            .unwrap();
         assert_eq!(a.match_index, 1); // 2-based -> 1-based zero-indexed
         assert_eq!(a.match_count, 3);
     }
 
     #[test]
     fn resolve_anchor_indices_match_index_zero_rejected() {
-        let err = resolve_anchor_indices("phrase", 3, Some(0), "PAGE").unwrap_err();
+        let err = resolve_anchor_indices("phrase", 3, Some(0), ConfluenceContentType::Page, "PAGE")
+            .unwrap_err();
         assert!(err.to_string().contains("out of range"));
     }
 
     #[test]
     fn resolve_anchor_indices_match_index_too_large_rejected() {
-        let err = resolve_anchor_indices("phrase", 3, Some(4), "PAGE").unwrap_err();
+        let err = resolve_anchor_indices("phrase", 3, Some(4), ConfluenceContentType::Page, "PAGE")
+            .unwrap_err();
         assert!(err.to_string().contains("out of range"));
     }
 
@@ -13661,5 +13753,227 @@ mod tests {
             "{err}"
         );
         assert!(sent_writes(&server).await.is_empty());
+    }
+
+    // ── Blog post history, comments and labels (#128) ──────────────
+
+    /// The paths of the `GET`s `server` received.
+    async fn got_paths(server: &wiremock::MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::GET)
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_blog_posts_history_and_versions_come_from_the_blogposts_collection() {
+        let (server, api) = setup_blog_mock().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/blogposts/777",
+            serde_json::json!({"id": "777", "title": "Release notes", "status": "current",
+                               "spaceId": "98765", "version": {"number": 2}}),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/blogposts/777/versions",
+            serde_json::json!({"results": [{"number": 2}, {"number": 1}]}),
+        )
+        .await;
+        let metadata = api
+            .get_metadata_of(ConfluenceContentType::BlogPost, "777")
+            .await
+            .unwrap();
+        assert_eq!(metadata.current_version, Some(2));
+        let (versions, truncated) = api
+            .list_versions_of(ConfluenceContentType::BlogPost, "777", None, 0)
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(!truncated);
+        let item = api
+            .get_content_at_version(ConfluenceContentType::BlogPost, "777", 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            item.metadata,
+            ContentMetadata::Confluence {
+                content_type: ConfluenceContentType::BlogPost,
+                ..
+            }
+        ));
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path() == "/wiki/api/v2/blogposts/777"
+                    && r.url.query().is_some_and(|q| q.contains("version=1"))),
+            "{requests:?}"
+        );
+        assert!(!got_paths(&server)
+            .await
+            .iter()
+            .any(|p| p.contains("/pages/")));
+    }
+
+    #[tokio::test]
+    async fn a_blog_posts_comments_and_labels_are_listed_from_the_blogposts_collection() {
+        let (server, api) = setup_blog_mock().await;
+        for kind in ["footer-comments", "inline-comments"] {
+            mount_get(
+                &server,
+                &format!("/wiki/api/v2/blogposts/777/{kind}"),
+                serde_json::json!({"results": [{"id": kind, "version": {"number": 1}}]}),
+            )
+            .await;
+        }
+        mount_get(
+            &server,
+            "/wiki/api/v2/blogposts/777/labels",
+            serde_json::json!({"results": [{"id": "1", "name": "news", "prefix": "global"}]}),
+        )
+        .await;
+        let blog = ConfluenceContentType::BlogPost;
+        let footer = api
+            .get_comments_of(blog, "777", CommentKind::Footer)
+            .await
+            .unwrap();
+        assert_eq!(footer[0].id, "footer-comments");
+        assert_eq!(footer[0].kind, CommentKind::Footer);
+        let inline = api
+            .get_comments_of(blog, "777", CommentKind::Inline)
+            .await
+            .unwrap();
+        assert_eq!(inline[0].id, "inline-comments");
+        assert_eq!(inline[0].kind, CommentKind::Inline);
+        let labels = api.get_labels_of(blog, "777").await.unwrap();
+        assert_eq!(labels[0].name, "news");
+        assert!(!got_paths(&server)
+            .await
+            .iter()
+            .any(|p| p.contains("/pages/")));
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_a_blog_post_names_it_as_blog_post_id() {
+        let server = wiremock::MockServer::start().await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/blogposts/777",
+            serde_json::json!({
+                "id": "777", "title": "Release notes", "status": "current",
+                "spaceId": "98765", "version": {"number": 2},
+                "body": {"atlas_doc_format": {"value": "{\"version\":1,\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ship it, ship it\"}]}]}"}}
+            }),
+        )
+        .await;
+        mount_get(
+            &server,
+            "/wiki/api/v2/spaces/98765",
+            serde_json::json!({"key": "ENG"}),
+        )
+        .await;
+        for kind in ["footer-comments", "inline-comments"] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(format!("/wiki/api/v2/{kind}")))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"id": kind})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let api = mock_confluence_api(&server);
+        let blog = ConfluenceContentType::BlogPost;
+        let body = ValidatedAdfDocument::empty();
+        let footer = api.add_comment_to(blog, "777", &body).await.unwrap();
+        assert_eq!(footer.as_deref(), Some("footer-comments"));
+
+        let err = api
+            .resolve_anchor_in(blog, "777", "ship it", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("2 times on blog post 777"),
+            "{err}"
+        );
+        let anchor = api
+            .resolve_anchor_in(blog, "777", "ship it", Some(2))
+            .await
+            .unwrap();
+        assert_eq!((anchor.match_index, anchor.match_count), (1, 2));
+        let inline = api
+            .add_inline_comment_to(blog, "777", &body, &anchor)
+            .await
+            .unwrap();
+        assert_eq!(inline.as_deref(), Some("inline-comments"));
+
+        let posts = sent_writes(&server).await;
+        assert_eq!(posts.len(), 2);
+        for (request, body) in &posts {
+            let body = body.as_ref().unwrap();
+            assert_eq!(body["blogPostId"], "777", "{request}");
+            assert!(body.get("pageId").is_none(), "{request}: {body}");
+        }
+        assert_eq!(
+            posts[1].1.as_ref().unwrap()["inlineCommentProperties"]["textSelectionMatchIndex"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_a_page_still_names_it_as_page_id() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/wiki/api/v2/footer-comments"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c1"})),
+            )
+            .mount(&server)
+            .await;
+        let api = mock_confluence_api(&server);
+        api.add_page_comment("12345", &ValidatedAdfDocument::empty())
+            .await
+            .unwrap();
+        let posts = sent_writes(&server).await;
+        let body = posts[0].1.as_ref().unwrap();
+        assert_eq!(body["pageId"], "12345");
+        assert!(body.get("blogPostId").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_label_removal_from_a_blog_post_names_the_blog_post() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .and(wiremock::matchers::query_param("name", "old"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/rest/api/content/777/label"))
+            .and(wiremock::matchers::query_param("name", "gone"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let api = mock_confluence_api(&server);
+        let err = api
+            .remove_labels_from(
+                ConfluenceContentType::BlogPost,
+                "777",
+                &["old".to_string(), "gone".to_string()],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("Removed 1 of 2 label(s) from blog post 777"),
+            "{err}"
+        );
     }
 }
