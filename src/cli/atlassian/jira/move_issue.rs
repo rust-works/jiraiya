@@ -7,10 +7,12 @@ use clap::Parser;
 
 use super::bulk::{submit_with_io, BulkWriteArgs, IssueSelectionArgs, Submission, WaitPolicy};
 use crate::atlassian::client::AtlassianClient;
+use crate::atlassian::custom_fields::parse_set_field;
 use crate::atlassian::jira_bulk::{
     check_move_parent, describe_keys, issue_count, move_request_body, resolve_issue_type,
     BulkOperation,
 };
+use crate::atlassian::jira_bulk_move::{parse_status_map_args, resolve_move_mappings};
 use crate::cli::atlassian::helpers::create_client;
 
 /// Moves issues to another project, issue type or parent (mirrors the
@@ -19,7 +21,8 @@ use crate::cli::atlassian::helpers::create_client;
 /// Runs as a Jira bulk move, which changes what a field edit cannot: the
 /// project, or an issue type the edit screen rejects. Field values are kept,
 /// statuses the destination workflow lacks go to its initial status, and
-/// subtasks follow their parent.
+/// subtasks follow their parent, unless `--status-map` or `--field` say
+/// otherwise.
 #[derive(Parser)]
 pub struct MoveCommand {
     /// The issues to move.
@@ -39,6 +42,25 @@ pub struct MoveCommand {
     /// subtask type; makes the issues children of an epic otherwise.
     #[arg(long, value_name = "KEY")]
     pub parent: Option<String>,
+
+    /// Moves the issues in status FROM to the destination's status TO, each a
+    /// name (any case) or ID: `--status-map "In Review=In Progress"`. Can be
+    /// used multiple times. FROM is a status the issues are in, TO one of the
+    /// destination workflow's. With it Jira stops sending statuses the
+    /// destination lacks to its initial status, so each such status must be
+    /// mapped.
+    #[arg(long = "status-map", value_name = "FROM=TO")]
+    pub status_map: Vec<String>,
+
+    /// Gives a value for a field the destination requires, by name (any
+    /// case) or ID on its create screen: `--field "Fix versions=10009"`. Can
+    /// be used multiple times. Issues that have a value keep it. VALUE is
+    /// text: JFM for a rich-text field; for a list field, comma-separated
+    /// values or `[a, b]`; otherwise sent as written (Jira takes IDs for
+    /// versions and components). With it Jira stops inferring required
+    /// field values, so give one for each field the destination requires.
+    #[arg(long = "field", value_name = "NAME=VALUE")]
+    pub fields: Vec<String>,
 
     /// Notification, wait, confirmation and dry-run flags.
     #[command(flatten)]
@@ -66,15 +88,31 @@ impl MoveCommand {
         reader: &mut (dyn BufRead + Send),
         writer: &mut (dyn Write + Send),
     ) -> Result<()> {
+        let status_map = parse_status_map_args(&self.status_map)?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|f| parse_set_field(f))
+            .collect::<Result<Vec<_>>>()?;
         let keys = self.selection.resolve(client).await?;
         let types = client.get_project_all_issue_types(&self.project).await?;
         let issue_type = resolve_issue_type(&self.project, &self.issue_type, &types)?;
         check_move_parent(issue_type, self.parent.as_deref())?;
+        let mappings = resolve_move_mappings(
+            client,
+            &keys,
+            &self.project,
+            issue_type,
+            &status_map,
+            &fields,
+        )
+        .await?;
         let body = move_request_body(
             &keys,
             &self.project,
             &issue_type.id,
             self.parent.as_deref(),
+            &mappings,
             !self.write.no_notify,
         )?;
         let under = self
@@ -99,7 +137,7 @@ impl MoveCommand {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cli::atlassian::jira::bulk::tests::{
         forced, mock_client, mount_task, run_out, selection, FAST,
@@ -127,6 +165,8 @@ mod tests {
             project: "DEST".to_string(),
             issue_type: "story".to_string(),
             parent: None,
+            status_map: vec![],
+            fields: vec![],
             write,
         }
     }
@@ -158,6 +198,108 @@ mod tests {
         let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
         result.unwrap();
         assert!(out.contains("Submitted bulk move task 77."), "{out}");
+    }
+
+    /// The destination workflow, the issues' statuses and the create screen,
+    /// for a move with mappings.
+    pub(crate) async fn mount_mapping_reads(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/project/DEST/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": "10113", "name": "Subtask", "subtask": true, "statuses": []},
+                {"id": "10115", "name": "Story", "subtask": false, "statuses": [
+                    {"id": "3", "name": "In Progress"},
+                    {"id": "4", "name": "Done"},
+                ]},
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_json(serde_json::json!({
+                "jql": "key in (\"P-1\", \"P-2\")",
+                "maxResults": 100,
+                "fields": ["status"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [
+                    {"key": "P-1", "fields": {"status": {"id": "1", "name": "Review"}}},
+                    {"key": "P-2", "fields": {"status": {"id": "4", "name": "Done"}}},
+                ],
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/DEST/issuetypes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 100, "total": 1,
+                "issueTypes": [{"id": "10115", "name": "Story", "subtask": false}],
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/createmeta/DEST/issuetypes/10115"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "startAt": 0, "maxResults": 100, "total": 2,
+                "fields": [
+                    {"fieldId": "fixVersions", "name": "Fix versions", "required": true,
+                     "schema": {"type": "array", "items": "version", "system": "fixVersions"}},
+                    {"fieldId": "description", "name": "Description", "required": false,
+                     "schema": {"type": "string", "system": "description"}},
+                ],
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn move_with_mappings_sends_target_status_and_fields() {
+        let server = MockServer::start().await;
+        mount_project(&server).await;
+        mount_mapping_reads(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/bulk/issues/move"))
+            .and(body_json(serde_json::json!({
+                "sendBulkNotification": true,
+                "targetToSourcesMapping": {"DEST,10115": {
+                    "inferClassificationDefaults": true,
+                    "inferFieldDefaults": false,
+                    "inferStatusDefaults": false,
+                    "inferSubtaskTypeDefault": true,
+                    "issueIdsOrKeys": ["P-1", "P-2"],
+                    "targetStatus": [{"statuses": {"3": ["1"]}}],
+                    "targetMandatoryFields": [{"fields": {
+                        "fixVersions": {"retain": true, "type": "raw",
+                                        "value": ["10009", "10010"]},
+                    }}],
+                }},
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"taskId": "77"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = move_cmd(forced());
+        cmd.status_map = vec!["review=In Progress".to_string()];
+        cmd.fields = vec!["fix versions=10009, 10010".to_string()];
+        let (result, out) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        result.unwrap();
+        assert!(out.contains("Submitted bulk move task 77."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn move_mapping_arguments_are_checked_before_any_request() {
+        let client = mock_client("http://127.0.0.1:1");
+        let mut cmd = move_cmd(forced());
+        cmd.status_map = vec!["Review".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("FROM=TO"));
+        let mut cmd = move_cmd(forced());
+        cmd.fields = vec!["Fix versions".to_string()];
+        let (result, _) = run_out(async |r, w| cmd.run_with_io(&client, FAST, r, w).await).await;
+        assert!(result.unwrap_err().to_string().contains("NAME=VALUE"));
     }
 
     #[tokio::test]
