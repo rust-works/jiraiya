@@ -1,13 +1,16 @@
-//! Jira bulk operations: moving issues, bulk transitions and edits, the
-//! asynchronous task they return, and the sequential bulk create.
+//! Jira bulk operations: moving issues, bulk transitions, edits, deletes,
+//! watches and unwatches, the asynchronous task they return, and the
+//! sequential bulk create.
 //!
-//! The move, transition and edit endpoints under `/rest/api/3/bulk/issues/`
-//! each take up to [`MAX_BULK_ISSUES`] issues and answer `201 {"taskId": …}`;
+//! The move, transition, edit, delete, watch and unwatch endpoints under
+//! `/rest/api/3/bulk/issues/` each take up to [`MAX_BULK_ISSUES`] issues and
+//! answer `201 {"taskId": …}`;
 //! the work then runs in the background and `GET /rest/api/3/bulk/queue/{id}`
 //! reports its progress ([`BulkTaskProgress`]).
 //!
 //! The request bodies are built by pure functions ([`move_request_body`],
-//! [`transition_request_body`], [`edit_request_body`]) so that a dry run can
+//! [`transition_request_body`], [`edit_request_body`], [`delete_request_body`],
+//! [`watch_request_body`]) so that a dry run can
 //! show exactly what would be sent, and tests can assert it.
 //!
 //! Observed on a Cloud site, where it differs from the published schema:
@@ -145,6 +148,12 @@ pub enum BulkOperation {
     Transition,
     /// `POST /rest/api/3/bulk/issues/fields`.
     Edit,
+    /// `POST /rest/api/3/bulk/issues/delete`. Permanent.
+    Delete,
+    /// `POST /rest/api/3/bulk/issues/watch`: the caller watches the issues.
+    Watch,
+    /// `POST /rest/api/3/bulk/issues/unwatch`: the caller stops watching them.
+    Unwatch,
 }
 
 impl BulkOperation {
@@ -155,16 +164,23 @@ impl BulkOperation {
             Self::Move => "/rest/api/3/bulk/issues/move",
             Self::Transition => "/rest/api/3/bulk/issues/transition",
             Self::Edit => "/rest/api/3/bulk/issues/fields",
+            Self::Delete => "/rest/api/3/bulk/issues/delete",
+            Self::Watch => "/rest/api/3/bulk/issues/watch",
+            Self::Unwatch => "/rest/api/3/bulk/issues/unwatch",
         }
     }
 
-    /// The operation's name in messages (`move`, `transition`, `edit`).
+    /// The operation's name in messages (`move`, `transition`, `edit`,
+    /// `delete`, `watch`, `unwatch`).
     #[must_use]
     pub const fn noun(self) -> &'static str {
         match self {
             Self::Move => "move",
             Self::Transition => "transition",
             Self::Edit => "edit",
+            Self::Delete => "delete",
+            Self::Watch => "watch",
+            Self::Unwatch => "unwatch",
         }
     }
 }
@@ -846,6 +862,26 @@ pub fn edit_request_body(
     })
 }
 
+// ── delete, watch and unwatch ──────────────────────────────────────────────
+
+/// The body of `POST /rest/api/3/bulk/issues/delete`, which deletes every
+/// issue in `keys` permanently.
+#[must_use]
+pub fn delete_request_body(keys: &[String], notify: bool) -> serde_json::Value {
+    serde_json::json!({
+        "selectedIssueIdsOrKeys": keys,
+        "sendBulkNotification": notify,
+    })
+}
+
+/// The body of `POST /rest/api/3/bulk/issues/watch` and `…/unwatch`, which
+/// add or remove the caller's watch on every issue in `keys`. They send no
+/// notification, so there is no flag for one.
+#[must_use]
+pub fn watch_request_body(keys: &[String]) -> serde_json::Value {
+    serde_json::json!({ "selectedIssueIdsOrKeys": keys })
+}
+
 // ── client methods ─────────────────────────────────────────────────────────
 
 impl AtlassianClient {
@@ -1453,6 +1489,14 @@ mod tests {
         assert_eq!(BulkOperation::Move.noun(), "move");
         assert_eq!(BulkOperation::Transition.noun(), "transition");
         assert_eq!(BulkOperation::Edit.noun(), "edit");
+        for (op, name) in [
+            (BulkOperation::Delete, "delete"),
+            (BulkOperation::Watch, "watch"),
+            (BulkOperation::Unwatch, "unwatch"),
+        ] {
+            assert_eq!(op.path(), format!("/rest/api/3/bulk/issues/{name}"));
+            assert_eq!(op.noun(), name);
+        }
     }
 
     #[tokio::test]
@@ -2019,6 +2063,21 @@ mod tests {
                 "selectedIssueIdsOrKeys": ["P-1"],
                 "sendBulkNotification": true,
             })
+        );
+    }
+
+    #[test]
+    fn delete_and_watch_bodies_name_the_issues() {
+        assert_eq!(
+            delete_request_body(&keys(&["P-1", "Q-2"]), false),
+            serde_json::json!({
+                "selectedIssueIdsOrKeys": ["P-1", "Q-2"],
+                "sendBulkNotification": false,
+            })
+        );
+        assert_eq!(
+            watch_request_body(&keys(&["P-1"])),
+            serde_json::json!({"selectedIssueIdsOrKeys": ["P-1"]})
         );
     }
 
