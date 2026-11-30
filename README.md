@@ -36,7 +36,10 @@ form. Building from source needs Rust 1.92 or newer.
 Release archives (`jiraiya-linux.tar.gz`, `jiraiya-linux-arm64.tar.gz`,
 `jiraiya-macos-arm64.tar.gz`, `jiraiya-windows.zip`) are attached to each
 [release](https://github.com/rust-works/jiraiya/releases) and contain both
-`jiraiya` and `jiraiya-mcp`.
+`jiraiya` and `jiraiya-mcp`. `SHA256SUMS` beside them lists their checksums:
+`sha256sum --ignore-missing -c SHA256SUMS` (on macOS,
+`shasum -a 256 --ignore-missing -c SHA256SUMS`) in the download directory
+checks an archive.
 
 The Linux binaries are linked dynamically against glibc and are supported on
 **glibc 2.35 or newer** (Ubuntu 22.04 and Debian 12 qualify). The release build
