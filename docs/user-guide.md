@@ -164,7 +164,9 @@ ID (`assignee_account_id`, `reporter_account_id`), the form `jira write
 --assignee`, the watcher commands and `jira user get` take. Changing
 `assignee_account_id` and writing the document back reassigns the issue, and
 changing `reporter_account_id` sets its reporter, which needs Jira's Modify
-Reporter permission. A changed `reporter` name alone is not looked up. See
+Reporter permission. A changed `reporter` name alone is not looked up. A
+user-valued custom field (a user picker) reads as the person's `name` and
+`account_id`, or a list of them for a multi-user picker. See
 [writing a JIRA document back](specs/jfm.md#writing-a-jira-document-back).
 
 ### Writing issues
@@ -917,6 +919,9 @@ time zone, and one your time zone skips or repeats at a daylight-saving change:
 give the offset instead. It also refuses an offset beyond the 18 hours Jira
 takes. Fractions of a second beyond milliseconds are dropped.
 `jira_worklog_add` and `jira_worklog_update` take `started` the same way.
+
+`worklog list` names each worklog's author. With `-o json` or `-o yaml`, each
+worklog also has its author's account ID (`author_account_id`).
 
 `worklog edit` changes only the values you give. `--comment` takes JFM
 Markdown, as `comment add` does, and `worklog list` shows each comment in the

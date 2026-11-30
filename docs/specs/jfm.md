@@ -104,8 +104,9 @@ written, unquoted too, even where YAML would read a number or a boolean:
 which is what `jira write --assignee`, the watcher commands and `jira user get`
 take (`jira_write`'s `assignee`, the watcher tools and `jira_user_get` over
 MCP). A key is left out when there is no such person, as for an unassigned
-issue. A user-valued custom field under `custom_fields:` is shown by display
-name only; `--format adf` gives Jira's raw user object, with its `accountId`.
+issue. A user-valued custom field under `custom_fields:` (a user picker) gives
+the person's `name` and `account_id` the same way, as a mapping; see
+[Reading Custom Fields](#reading-custom-fields).
 
 ### Confluence Frontmatter Fields
 
@@ -384,15 +385,36 @@ body is read only when the current body has an `annotation` mark.
 document, and `--all-fields` adds every field that has a value. Rich-text values
 become sections after the description; the rest go in `custom_fields:`, keyed by
 field name, or by ID when several fields share a name. An option reads as its
-value, a user as their display name, and an issue (an issue-link field) as its
-key. The parent is always read, as the `parent` frontmatter key, and never
-appears in `custom_fields:`.
+value, a user as their display name and account ID (below), and an issue (an
+issue-link field) as its key. The parent is always read, as the `parent`
+frontmatter key, and never appears in `custom_fields:`.
+
+A user picker reads as a mapping of the person's display name (`name`) and
+account ID (`account_id`), and a multi-user picker as a list of them:
+
+```yaml
+custom_fields:
+  Reviewer:
+    name: Alice Example
+    account_id: 123456:00000000-0000-0000-0000-00000000000a
+  Approvers:
+  - name: Bob Example
+    account_id: 123456:00000000-0000-0000-0000-00000000000b
+```
+
+A user Jira gives no account ID for (a Server or Data Center user) reads as the
+display name alone. A document read before account IDs were given has display
+names only, and still writes back unchanged.
 
 A name is matched against the site's field names, exactly before ignoring case.
 A name that matches several fields, or none, is an error; pass the ID instead.
 
 The document can be written back as it is: values that have not changed are not
-sent, including those of read-only fields such as comments.
+sent, including those of read-only fields such as comments. A user value with an
+`account_id` is compared by that ID alone, so a display name that changed in
+Jira since the read is not a change; one written by name only is compared by
+display name. A user value that does change is skipped with a warning, as below:
+a document cannot set a user-valued field.
 
 ### Writing a JIRA Document Back
 
