@@ -572,7 +572,9 @@ pub struct ConfluenceLabelListParams {
 pub struct ConfluenceLabelAddParams {
     /// Confluence page ID.
     pub id: String,
-    /// Labels to add to the page.
+    /// Labels to add to the page. A label cannot contain a space or a comma
+    /// (Confluence would split it), any of `! # & ( ) * . : ; < > ? @ [ ] ^`,
+    /// or other whitespace; such labels are refused before anything is sent.
     pub labels: Vec<String>,
 }
 
