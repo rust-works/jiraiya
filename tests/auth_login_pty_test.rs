@@ -5,7 +5,7 @@
 
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::pty::openpty;
@@ -21,6 +21,16 @@ fn echoes(fd: &OwnedFd) -> bool {
         .unwrap()
         .local_flags
         .contains(LocalFlags::ECHO)
+}
+
+/// Kills the command if the test fails before it exits.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Polls `condition` until it holds, failing with `what` at the deadline.
@@ -51,7 +61,7 @@ fn ctrl_c_at_the_token_prompt_restores_echo_and_exits_130() {
             command.env_remove(&key);
         }
     }
-    let mut child = command.spawn().unwrap();
+    let mut child = Reaped(command.spawn().unwrap());
 
     let mut master = std::fs::File::from(pty.master);
     master
@@ -60,12 +70,12 @@ fn ctrl_c_at_the_token_prompt_restores_echo_and_exits_130() {
 
     // Echo goes off when the token prompt opens.
     wait_for("the token prompt", || !echoes(&observer));
-    let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
+    let pid = Pid::from_raw(i32::try_from(child.0.id()).unwrap());
     kill(pid, Signal::SIGINT).unwrap();
 
     let mut status = None;
     wait_for("the command to exit", || {
-        status = child.try_wait().unwrap();
+        status = child.0.try_wait().unwrap();
         status.is_some()
     });
     assert_eq!(status.unwrap().code(), Some(130));

@@ -1,7 +1,7 @@
 //! Hides what is typed at a secret prompt on a Unix terminal, and puts the
 //! terminal back on every way out of the prompt, Ctrl-C included.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -62,14 +62,21 @@ impl HiddenInput {
             original: Mutex::new(Some(original)),
         });
         watch(Arc::clone(&terminal));
-        if tcsetattr(&terminal.fd, SetArg::TCSANOW, &hidden).is_err() {
-            // Nothing to put back on an interrupt either.
-            terminal
+        {
+            // Held while echo goes off, so an interrupt either finds it off
+            // and turns it back on, or has already ended the prompt.
+            let mut original = terminal
                 .original
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            return None;
+                .unwrap_or_else(PoisonError::into_inner);
+            if original.is_none() {
+                return None;
+            }
+            if tcsetattr(&terminal.fd, SetArg::TCSANOW, &hidden).is_err() {
+                // Nothing to put back on an interrupt either.
+                original.take();
+                return None;
+            }
         }
         Some(Self { terminal })
     }
@@ -79,7 +86,7 @@ impl Drop for HiddenInput {
     fn drop(&mut self) {
         if self.terminal.restore() {
             // The Enter that ended the secret was not echoed either.
-            println!();
+            new_line();
         }
     }
 }
@@ -114,9 +121,15 @@ fn watch_interrupt(terminal: Arc<HiddenTerminal>) {
 fn interrupted(terminal: &HiddenTerminal) -> i32 {
     if terminal.restore() {
         // Move off the prompt line, as the hidden Enter would have.
-        println!();
+        new_line();
     }
     INTERRUPTED_EXIT_CODE
+}
+
+/// Ends the prompt line. A closed stdout is ignored: on an interrupt a panic
+/// here would stop the command from exiting, and the signal would be lost.
+fn new_line() {
+    let _ = writeln!(io::stdout());
 }
 
 #[cfg(test)]
@@ -198,6 +211,16 @@ mod tests {
         tcsetattr(&observer, SetArg::TCSANOW, &later).unwrap();
         assert_eq!(interrupted(&watched.unwrap()), 130);
         assert!(!echoes(&observer));
+    }
+
+    #[test]
+    fn an_interrupt_before_echo_goes_off_leaves_it_on() {
+        let (_master, slave, observer) = terminal();
+        let hidden = HiddenInput::hide(slave, |terminal| {
+            assert_eq!(interrupted(&terminal), 130);
+        });
+        assert!(hidden.is_none());
+        assert!(echoes(&observer));
     }
 
     #[test]
