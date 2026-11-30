@@ -12,8 +12,8 @@
 //! 2. **Per-mark attribute schema.** Re-uses the
 //!    [`crate::atlassian::adf_attr_schema::AttrSchema`] /
 //!    [`crate::atlassian::adf_attr_schema::AttrType`] machinery from the
-//!    second sub-PR. `link.href` must parse as a URL, `subsup.type` must
-//!    be `sub` or `sup`, etc.
+//!    second sub-PR. `link.href` must be a string, `subsup.type` must be
+//!    `sub` or `sup`, etc.
 //!
 //! # Source of truth
 //!
@@ -290,13 +290,20 @@ const MARK_ATTR_ENTRIES: &[MarkAttrEntry] = &[
         },
     ),
     // link — marks/link.ts
-    // upstream: { href: string (URI), title?: string, id?: string,
+    // upstream: { href: string, title?: string, id?: string,
     //             collection?: string, occurrenceKey?: string }
+    //
+    // `href` is a plain string in `full.json` (`link_mark`), with no URI
+    // format, and is checked as one. Confluence stores fragments
+    // (`#Top-heading`), relative references (`/wiki/spaces/ENG/overview`)
+    // and even hrefs with spaces (`https://example.com/a b`) as sent, and
+    // Jira stores any string, so an absolute-URL check rejects pages they
+    // return (issue #118). Card URLs keep `AttrType::Url`.
     (
         "link",
         AttrSchema {
             fields: &[
-                ("href", AttrType::Url, AttrPresence::Required),
+                ("href", AttrType::String, AttrPresence::Required),
                 ("title", AttrType::String, AttrPresence::Optional),
                 ("id", AttrType::String, AttrPresence::Optional),
                 ("collection", AttrType::String, AttrPresence::Optional),
@@ -785,17 +792,48 @@ mod tests {
     }
 
     #[test]
-    fn link_mark_with_invalid_href_flagged() {
+    fn link_mark_accepts_any_href_string_the_products_store() {
+        // Confluence stores fragments, relative references and hrefs with
+        // spaces as sent, and Jira stores any string (issue #118).
+        for href in [
+            "#Top-heading",
+            "#",
+            "/wiki/spaces/ENG/overview",
+            "relative/path",
+            "?q=1",
+            "//example.com/x",
+            "https://example.com/a b",
+            "%zz",
+            "",
+            "mailto:someone@example.com",
+        ] {
+            let node = text_with_marks(
+                "hi",
+                vec![mark("link", Some(serde_json::json!({ "href": href })))],
+            );
+            let v = run_inline("paragraph", node);
+            assert!(v.is_empty(), "href={href:?}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn link_mark_with_non_string_href_flagged() {
         let node = text_with_marks(
             "hi",
-            vec![mark("link", Some(serde_json::json!({"href": "not a url"})))],
+            vec![mark("link", Some(serde_json::json!({"href": 42})))],
         );
         let v = run_inline("paragraph", node);
-        let invalid: Vec<_> = v
-            .iter()
-            .filter(|v| matches!(v, AdfSchemaViolation::InvalidMarkAttr { .. }))
-            .collect();
-        assert_eq!(invalid.len(), 1, "got: {v:?}");
+        assert!(
+            matches!(v.as_slice(), [AdfSchemaViolation::InvalidMarkAttr {
+                mark_type,
+                attr_name,
+                problem: crate::atlassian::adf_attr_schema::AttrProblem::WrongType {
+                    expected: "string"
+                },
+                ..
+            }] if mark_type == "link" && attr_name == "href"),
+            "got: {v:?}"
+        );
     }
 
     #[test]
@@ -1096,7 +1134,7 @@ mod tests {
         // still runs (link.href validation here).
         let node = text_with_marks(
             "x",
-            vec![mark("link", Some(serde_json::json!({"href": "not a url"})))],
+            vec![mark("link", Some(serde_json::json!({"href": 42})))],
         );
         let v = run_inline("madeUpParent", node);
         // No DisallowedMark (no allow-list to violate).

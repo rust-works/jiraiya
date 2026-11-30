@@ -254,7 +254,30 @@ fn code_mark_on_heading_text_flagged_via_public_api() {
 }
 
 #[test]
-fn link_mark_with_invalid_href_flagged_via_public_api() {
+fn link_mark_with_relative_and_fragment_hrefs_validates_via_public_api() {
+    // `link.href` is a plain string in the ADF schema; Confluence stores
+    // fragments and relative references as written (issue #118).
+    let json = r##"{
+        "version": 1,
+        "type": "doc",
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "top",
+                     "marks": [{"type": "link", "attrs": {"href": "#Top-heading"}}]},
+                    {"type": "text", "text": "page",
+                     "marks": [{"type": "link", "attrs": {"href": "/wiki/spaces/ENG/overview"}}]}
+                ]
+            }
+        ]
+    }"##;
+    let doc = AdfDocument::from_json_str(json).unwrap();
+    assert_eq!(validate_document(&doc), vec![]);
+}
+
+#[test]
+fn link_mark_with_non_string_href_flagged_via_public_api() {
     let json = r#"{
         "version": 1,
         "type": "doc",
@@ -263,7 +286,7 @@ fn link_mark_with_invalid_href_flagged_via_public_api() {
                 "type": "paragraph",
                 "content": [
                     {"type": "text", "text": "click",
-                     "marks": [{"type": "link", "attrs": {"href": "not a url"}}]}
+                     "marks": [{"type": "link", "attrs": {"href": 42}}]}
                 ]
             }
         ]
