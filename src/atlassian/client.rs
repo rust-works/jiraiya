@@ -7797,35 +7797,50 @@ mod tests {
         assert_eq!(config.rank_field_id, Some(10020));
     }
 
-    #[tokio::test]
-    async fn get_board_configuration_keeps_status_ids_when_the_status_list_fails() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path(
-                "/rest/agile/1.0/board/7/configuration",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": 7, "name": "Board",
-                    "columnConfig": {"columns": [
-                        {"name": "Done", "statuses": [{"id": "10005"}]}
-                    ]}
-                })),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/rest/api/3/status"))
-            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
-            .expect(1)
-            .mount(&server)
-            .await;
+    /// A failed status lookup keeps the IDs and says why in a warning. The
+    /// test is synchronous so the warning can be captured on this thread.
+    #[test]
+    fn get_board_configuration_keeps_status_ids_when_the_status_list_fails() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(async {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/rest/agile/1.0/board/7/configuration",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": 7, "name": "Board",
+                        "columnConfig": {"columns": [
+                            {"name": "Done", "statuses": [{"id": "10005"}]}
+                        ]}
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/rest/api/3/status"))
+                .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("Forbidden"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
 
         let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
-        let config = client.get_board_configuration(7).await.unwrap();
+        let mut config = None;
+        let logs = crate::test_support::capture_at(tracing::Level::WARN, || {
+            config = Some(runtime.block_on(client.get_board_configuration(7)).unwrap());
+        });
+        let config = config.unwrap();
         let status = &config.columns[0].statuses[0];
         assert_eq!(status.id, "10005");
         assert_eq!((&status.name, &status.category), (&None, &None));
+        assert!(logs.contains("Could not read Jira's status list"), "{logs}");
+        assert!(logs.contains("403"), "{logs}");
     }
 
     #[tokio::test]
