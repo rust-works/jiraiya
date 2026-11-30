@@ -15932,6 +15932,41 @@ mod request_log_tests {
         assert!(logged.starts_with(&format!("{reason}: ")), "{logged}");
     }
 
+    /// A request that cannot be sent leaves an `http` record whose error,
+    /// reqwest's own text naming the request URL, has the URL's secret query
+    /// value redacted, as its `url` does (rust-works/jiraiya#272).
+    #[tokio::test]
+    async fn a_send_error_is_recorded_with_its_url_redacted() {
+        // A loopback port nothing listens on refuses the connection.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let instance = format!("http://127.0.0.1:{port}");
+        let client = AtlassianClient::new(&instance, "user@test.com", "secret").unwrap();
+        let url = format!("{instance}/rest/api/3/myself?access_token=s3cret");
+        let ctx = RequestLogContext::cli();
+        let id = ctx.invocation_id.clone();
+
+        let error = CTX.scope(ctx, client.get_json(&url)).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("s3cret"), "{error:#}");
+        let records = test_sink::records_for(&id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.status_code, None);
+        let redacted = format!("{instance}/rest/api/3/myself?access_token=REDACTED");
+        assert_eq!(record.url.as_deref(), Some(redacted.as_str()));
+        let logged = record.error.as_deref().unwrap();
+        assert!(
+            logged.starts_with(&format!("error sending request for url ({redacted})")),
+            "{logged}"
+        );
+        let line = serde_json::to_string(record).unwrap();
+        assert!(!line.contains("s3cret"), "{line}");
+    }
+
     #[test]
     fn the_extras_hide_the_credentials_and_read_bodies_by_their_type() {
         let client = AtlassianClient::new("https://h.example", "user@test.com", "secret").unwrap();
