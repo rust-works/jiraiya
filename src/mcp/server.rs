@@ -45,6 +45,7 @@ impl JiraiyaServer {
             + Self::jira_core_tool_router()
             + Self::jira_bulk_tool_router()
             + Self::jira_filter_tool_router()
+            + Self::jira_filter_share_tool_router()
             + Self::confluence_tool_router()
             + Self::confluence_blog_tool_router()
             + Self::atlassian_tool_router()
@@ -524,6 +525,10 @@ mod tests {
             "jira_filter_update",
             "jira_filter_delete",
             "jira_filter_favourite",
+            "jira_filter_share_list",
+            "jira_filter_share_add",
+            "jira_filter_share_remove",
+            "jira_filter_share_default",
         ];
         for name in expected {
             assert!(server.tool_router.has_route(name), "missing route: {name}");
