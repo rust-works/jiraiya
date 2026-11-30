@@ -169,20 +169,54 @@ fn print_fields(fields: &[&JiraField]) {
 
 /// Prints field options as a formatted table.
 fn print_options(options: &[JiraFieldOption]) {
+    print!("{}", format_options(options));
+}
+
+/// Formats field options as a table. A disabled option's value ends with
+/// `(disabled)`, and a `PARENT` column, holding a cascading-select child's
+/// parent value, appears when any option has a parent.
+fn format_options(options: &[JiraFieldOption]) -> String {
     if options.is_empty() {
-        println!("No options found.");
-        return;
+        return "No options found.\n".to_string();
     }
+
+    let parent_of = |o: &JiraFieldOption| -> String {
+        o.parent_value
+            .clone()
+            .or_else(|| o.parent_id.clone())
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let with_parents = options.iter().any(|o| o.parent_id.is_some());
 
     let id_width = options.iter().map(|o| o.id.len()).max().unwrap_or(2).max(2);
+    let parent_width = options
+        .iter()
+        .map(|o| parent_of(o).chars().count())
+        .max()
+        .unwrap_or(6)
+        .max(6);
 
-    println!("{:<id_width$}  VALUE", "ID");
-    let val_sep = "-".repeat(5);
-    println!("{:<id_width$}  {val_sep}", "-".repeat(id_width));
-
+    let mut table = String::new();
+    let mut row = |id: &str, parent: &str, value: &str| {
+        let line = if with_parents {
+            format!("{id:<id_width$}  {parent:<parent_width$}  {value}")
+        } else {
+            format!("{id:<id_width$}  {value}")
+        };
+        table.push_str(&line);
+        table.push('\n');
+    };
+    row("ID", "PARENT", "VALUE");
+    row(&"-".repeat(id_width), &"-".repeat(parent_width), "-----");
     for option in options {
-        println!("{:<id_width$}  {}", option.id, option.value);
+        let value = if option.disabled {
+            format!("{} (disabled)", option.value)
+        } else {
+            option.value.clone()
+        };
+        row(&option.id, &parent_of(option), &value);
     }
+    table
 }
 
 #[cfg(test)]
@@ -214,6 +248,9 @@ mod tests {
         JiraFieldOption {
             id: id.to_string(),
             value: value.to_string(),
+            disabled: false,
+            parent_id: None,
+            parent_value: None,
         }
     }
 
@@ -300,6 +337,57 @@ mod tests {
             sample_option("3", "Low"),
         ];
         print_options(&options);
+    }
+
+    #[test]
+    fn format_options_empty() {
+        assert_eq!(format_options(&[]), "No options found.\n");
+    }
+
+    #[test]
+    fn format_options_plain_select_has_no_parent_column() {
+        let options = vec![sample_option("1", "High"), sample_option("22", "Low")];
+        assert_eq!(
+            format_options(&options),
+            "ID  VALUE\n\
+             --  -----\n\
+             1   High\n\
+             22  Low\n"
+        );
+    }
+
+    #[test]
+    fn format_options_marks_disabled_options() {
+        let mut retired = sample_option("2", "Retired");
+        retired.disabled = true;
+        let options = vec![sample_option("1", "Current"), retired];
+        assert_eq!(
+            format_options(&options),
+            "ID  VALUE\n\
+             --  -----\n\
+             1   Current\n\
+             2   Retired (disabled)\n"
+        );
+    }
+
+    #[test]
+    fn format_options_shows_each_child_options_parent() {
+        let mut child = sample_option("11", "Sydney");
+        child.parent_id = Some("1".to_string());
+        child.parent_value = Some("Australia".to_string());
+        // A parent missing from the listing still shows its ID.
+        let mut orphan = sample_option("12", "Lyon");
+        orphan.parent_id = Some("9".to_string());
+        orphan.disabled = true;
+        let options = vec![sample_option("1", "Australia"), child, orphan];
+        assert_eq!(
+            format_options(&options),
+            "ID  PARENT     VALUE\n\
+             --  ---------  -----\n\
+             1   -          Australia\n\
+             11  Australia  Sydney\n\
+             12  9          Lyon (disabled)\n"
+        );
     }
 
     // ── dispatch ───────────────────────────────────────────────────

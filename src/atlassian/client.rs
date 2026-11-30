@@ -247,6 +247,25 @@ fn listing_count(returned: usize, reached_limit: bool, reported: Option<u32>) ->
     (total, has_more)
 }
 
+/// Converts the options of a custom field context, giving each
+/// cascading-select child option the value of its parent.
+fn field_options(entries: Vec<JiraFieldOptionEntry>) -> Vec<JiraFieldOption> {
+    let values: std::collections::HashMap<String, String> = entries
+        .iter()
+        .map(|o| (o.id.clone(), o.value.clone()))
+        .collect();
+    entries
+        .into_iter()
+        .map(|o| JiraFieldOption {
+            parent_value: o.option_id.as_ref().and_then(|p| values.get(p).cloned()),
+            parent_id: o.option_id,
+            id: o.id,
+            value: o.value,
+            disabled: o.disabled,
+        })
+        .collect()
+}
+
 /// Most issues one agile move or rank request may carry.
 const AGILE_ISSUE_BATCH: usize = 50;
 
@@ -8882,6 +8901,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_field_options_marks_disabled_and_names_each_childs_parent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/field/customfield_10001/context/12345/option",
+            ))
+            .and(wiremock::matchers::query_param("startAt", "0"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "isLast": true,
+                    "values": [
+                        {"id": "1", "value": "Australia", "disabled": false},
+                        {"id": "2", "value": "France", "disabled": true},
+                        {"id": "11", "value": "Sydney", "optionId": "1", "disabled": false},
+                        {"id": "21", "value": "Lyon", "optionId": "2", "disabled": true},
+                        {"id": "31", "value": "Orphan", "optionId": "99"},
+                        {"id": "4", "value": "No flag"}
+                    ]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let options = client
+            .get_field_options("customfield_10001", Some("12345"))
+            .await
+            .unwrap();
+
+        let shown: Vec<_> = options
+            .iter()
+            .map(|o| {
+                (
+                    o.id.as_str(),
+                    o.disabled,
+                    o.parent_id.as_deref(),
+                    o.parent_value.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("1", false, None, None),
+                ("2", true, None, None),
+                ("11", false, Some("1"), Some("Australia")),
+                ("21", true, Some("2"), Some("France")),
+                // A parent missing from the listing keeps its ID only.
+                ("31", false, Some("99"), None),
+                ("4", false, None, None),
+            ]
+        );
+
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            json[0],
+            serde_json::json!({"id": "1", "value": "Australia", "disabled": false})
+        );
+        assert_eq!(
+            json[2],
+            serde_json::json!({
+                "id": "11", "value": "Sydney", "disabled": false,
+                "parent_id": "1", "parent_value": "Australia"
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn get_field_options_no_context_errors() {
         let server = wiremock::MockServer::start().await;
 
@@ -14702,13 +14790,7 @@ impl AtlassianClient {
             path_segment("context ID", &ctx)?
         );
         let options: Vec<JiraFieldOptionEntry> = self.offset_pages(&url, "field options").await?;
-        Ok(options
-            .into_iter()
-            .map(|o| JiraFieldOption {
-                id: o.id,
-                value: o.value,
-            })
-            .collect())
+        Ok(field_options(options))
     }
 
     /// Lists JIRA projects.

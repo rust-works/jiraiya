@@ -3234,8 +3234,10 @@ impl JiraiyaServer {
     #[tool(
         description = "List allowed option values for a JIRA custom field. If `context_id` is \
                        omitted, the field's only context is used; a field with several \
-                       contexts is an error that lists them. Returns YAML. Mirrors \
-                       `jiraiya jira field options`."
+                       contexts is an error that lists them. Returns YAML: each option's \
+                       `id`, `value` and `disabled` (kept on issues, not offered for new \
+                       values), and for a cascading-select child option its parent's \
+                       `parent_id` and `parent_value`. Mirrors `jiraiya jira field options`."
     )]
     pub async fn jira_field_options(
         &self,
@@ -6246,6 +6248,30 @@ mod tests {
             .unwrap();
         assert!(yaml.contains("Low"));
         assert!(yaml.contains("High"));
+    }
+
+    #[tokio::test]
+    async fn field_options_yaml_marks_disabled_and_child_options() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/field/customfield_1/context/ctx-1/option"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "values": [
+                    {"id": "1", "value": "Australia", "disabled": false},
+                    {"id": "11", "value": "Sydney", "optionId": "1", "disabled": true}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let yaml = field_options_yaml(&client, "customfield_1", Some("ctx-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            yaml,
+            "- id: '1'\n  value: Australia\n  disabled: false\n\
+             - id: '11'\n  value: Sydney\n  disabled: true\n  parent_id: '1'\n  parent_value: Australia\n"
+        );
     }
 
     #[tokio::test]
