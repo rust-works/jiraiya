@@ -321,6 +321,85 @@ pub fn ensure_discardable(
     }
 }
 
+/// What deleting a page or blog post does, decided by its status before
+/// anything is sent.
+///
+/// The v2 API deletes each kind of content its own way: a purge applies only
+/// to trashed content, so current content is trashed first and then purged;
+/// content already in the trash can only be purged; and a draft that has
+/// never been published is deleted permanently (`draft=true`) rather than
+/// moved to the trash. The delete itself, its dry run and its confirmation
+/// question all work from the same plan, so they cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentRemoval {
+    /// `DELETE` moves the content to the trash.
+    Trash,
+    /// `DELETE` moves the content to the trash, then `DELETE ?purge=true`
+    /// deletes it permanently.
+    TrashThenPurge,
+    /// `DELETE ?purge=true` deletes trashed content permanently.
+    Purge,
+    /// `DELETE ?draft=true` discards a draft that has never been published:
+    /// it is deleted permanently, not moved to the trash.
+    Discard,
+}
+
+impl ContentRemoval {
+    /// Plans deleting page or blog post `id`, whose status is `status`: with
+    /// `draft`, discarding it, and with `purge`, deleting it permanently.
+    ///
+    /// Refuses a draft without `draft`, a trashed item without `purge`, and
+    /// with `draft` anything that is not a draft (see [`ensure_discardable`]).
+    /// `draft` wins over `purge`; callers refuse the two together first.
+    pub fn plan(
+        content_type: ConfluenceContentType,
+        id: &str,
+        status: &str,
+        purge: bool,
+        draft: bool,
+    ) -> Result<Self> {
+        if draft {
+            ensure_discardable(content_type, id, status)?;
+            return Ok(Self::Discard);
+        }
+        let what = content_type.capitalized();
+        match (status, purge) {
+            ("draft", _) => anyhow::bail!(
+                "{what} {id} is a draft that has never been published, so it was not deleted: \
+                 discard it with `--draft` (`draft: true` over MCP), which deletes it \
+                 permanently rather than moving it to the trash"
+            ),
+            ("trashed", false) => anyhow::bail!(
+                "{what} {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
+                 permanently"
+            ),
+            ("trashed", true) => Ok(Self::Purge),
+            (_, false) => Ok(Self::Trash),
+            (_, true) => Ok(Self::TrashThenPurge),
+        }
+    }
+
+    /// The query string of each `DELETE` the plan sends, in order.
+    pub fn queries(self) -> &'static [Option<&'static str>] {
+        match self {
+            Self::Trash => &[None],
+            Self::TrashThenPurge => &[None, Some("purge=true")],
+            Self::Purge => &[Some("purge=true")],
+            Self::Discard => &[Some("draft=true")],
+        }
+    }
+
+    /// What happens to the content, completing "it would be ...".
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Trash => "moved to the trash",
+            Self::TrashThenPurge => "moved to the trash, then purged (deleted permanently)",
+            Self::Purge => "purged from the trash (deleted permanently)",
+            Self::Discard => "discarded (deleted permanently, not moved to the trash)",
+        }
+    }
+}
+
 /// Confluence Cloud REST API v2 backend.
 ///
 /// Its [`AtlassianApi`] implementation reads and writes pages;
@@ -1781,50 +1860,60 @@ impl ConfluenceApi {
     /// Moves a page or blog post to the trash, or with `purge` deletes it
     /// permanently.
     ///
-    /// The v2 API deletes each kind of content its own way, so it is read
-    /// first: a purge applies only to trashed content, so current content is
-    /// trashed first and then purged; content already in the trash can only
-    /// be purged; and a draft that has never been published is refused, since
-    /// Confluence would delete it permanently (`draft=true`) rather than move
-    /// it to the trash.
+    /// It is read first, and deleted as [`ContentRemoval::plan`] decides from
+    /// its status: a draft, and without `purge` a trashed item, are refused
+    /// before anything is sent.
     pub async fn delete_content(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
         purge: bool,
     ) -> Result<()> {
-        let what = match content_type {
-            ConfluenceContentType::Page => "Page",
-            ConfluenceContentType::BlogPost => "Blog post",
-        };
+        let removal = self.plan_removal(content_type, id, purge, false).await?;
+        self.send_removal(content_type, id, removal).await
+    }
+
+    /// Reads the status of page or blog post `id` and plans deleting it (with
+    /// `draft`, discarding it).
+    async fn plan_removal(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        purge: bool,
+        draft: bool,
+    ) -> Result<ContentRemoval> {
         let status = self.content_status(content_type, id).await?;
-        match (status.as_str(), purge) {
-            ("draft", _) => anyhow::bail!(
-                "{what} {id} is a draft that has never been published, so it was not deleted: \
-                 discard it with `--draft` (`draft: true` over MCP), which deletes it \
-                 permanently rather than moving it to the trash"
-            ),
-            ("trashed", false) => anyhow::bail!(
-                "{what} {id} is already in the trash; pass --purge (MCP: `purge`) to delete it \
-                 permanently"
-            ),
-            ("trashed", true) => {
-                self.send_content_delete(content_type, id, Some("purge=true"))
-                    .await
-            }
-            (_, false) => self.send_content_delete(content_type, id, None).await,
-            (_, true) => {
-                self.send_content_delete(content_type, id, None).await?;
-                self.send_content_delete(content_type, id, Some("purge=true"))
-                    .await
-                    .with_context(|| format!("{what} {id} was moved to the trash but not purged"))
+        ContentRemoval::plan(content_type, id, &status, purge, draft)
+    }
+
+    /// Sends the `DELETE` requests of `removal`, in order. Only a purge
+    /// follows another request, the move to the trash, so its failure says
+    /// the item was left in the trash.
+    async fn send_removal(
+        &self,
+        content_type: ConfluenceContentType,
+        id: &str,
+        removal: ContentRemoval,
+    ) -> Result<()> {
+        for (i, query) in removal.queries().iter().enumerate() {
+            let sent = self.send_content_delete(content_type, id, *query).await;
+            if i == 0 {
+                sent?;
+            } else {
+                sent.with_context(|| {
+                    format!(
+                        "{} {id} was moved to the trash but not purged",
+                        content_type.capitalized()
+                    )
+                })?;
             }
         }
+        Ok(())
     }
 
     /// The status of page or blog post `id` (`current` when Confluence does
     /// not say), read before it is deleted or discarded.
-    async fn content_status(
+    pub async fn content_status(
         &self,
         content_type: ConfluenceContentType,
         id: &str,
@@ -1901,10 +1990,8 @@ impl ConfluenceApi {
         content_type: ConfluenceContentType,
         id: &str,
     ) -> Result<()> {
-        let status = self.content_status(content_type, id).await?;
-        ensure_discardable(content_type, id, &status)?;
-        self.send_content_delete(content_type, id, Some("draft=true"))
-            .await
+        let removal = self.plan_removal(content_type, id, false, true).await?;
+        self.send_removal(content_type, id, removal).await
     }
 
     /// Fetches page `id` as the v2 API reports it, with `query` (such as
@@ -6709,6 +6796,94 @@ mod tests {
             assert!(err.to_string().contains("never been published"), "{err}");
             assert!(deletes(&server).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn delete_page_trashes_an_archived_page() {
+        let (server, api) = delete_site("12345", "archived").await;
+        api.delete_page("12345", false).await.unwrap();
+        assert_eq!(deletes(&server).await, [""]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_purge_after_the_trash_says_the_page_is_in_the_trash() {
+        let server = wiremock::MockServer::start().await;
+        crate::test_support::mount_page_status(&server, "12345", "current").await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param_is_missing("purge"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+            .and(wiremock::matchers::query_param("purge", "true"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("no"))
+            .mount(&server)
+            .await;
+        let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+        let err = ConfluenceApi::new(client)
+            .delete_page("12345", true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Page 12345 was moved to the trash but not purged"
+        );
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    #[test]
+    fn a_removal_is_planned_from_the_status() {
+        use ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
+        for content_type in [ConfluenceContentType::Page, ConfluenceContentType::BlogPost] {
+            let plan = |status, purge, draft| {
+                ContentRemoval::plan(content_type, "1", status, purge, draft)
+                    .map_err(|e| e.to_string())
+            };
+            let what = content_type.capitalized();
+            for status in ["current", "archived"] {
+                assert_eq!(plan(status, false, false), Ok(Trash));
+                assert_eq!(plan(status, true, false), Ok(TrashThenPurge));
+            }
+            assert_eq!(plan("trashed", true, false), Ok(Purge));
+            assert_eq!(
+                plan("trashed", false, false),
+                Err(format!(
+                    "{what} 1 is already in the trash; pass --purge (MCP: `purge`) to delete it \
+                     permanently"
+                ))
+            );
+            for purge in [false, true] {
+                let err = plan("draft", purge, false).unwrap_err();
+                assert!(
+                    err.starts_with(&format!(
+                        "{what} 1 is a draft that has never been published, so it was not \
+                         deleted: discard it with `--draft`"
+                    )),
+                    "{err}"
+                );
+            }
+            assert_eq!(plan("draft", false, true), Ok(Discard));
+            for status in ["current", "archived", "trashed"] {
+                let err = plan(status, false, true).unwrap_err();
+                assert!(err.starts_with(&format!("{what} 1 is ")), "{err}");
+                assert!(err.contains("discarded"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_names_its_requests_and_outcome() {
+        use ContentRemoval::{Discard, Purge, Trash, TrashThenPurge};
+        assert_eq!(Trash.queries(), [None]);
+        assert_eq!(TrashThenPurge.queries(), [None, Some("purge=true")]);
+        assert_eq!(Purge.queries(), [Some("purge=true")]);
+        assert_eq!(Discard.queries(), [Some("draft=true")]);
+        assert_eq!(Trash.outcome(), "moved to the trash");
+        assert!(TrashThenPurge.outcome().contains("then purged"));
+        assert!(Purge.outcome().starts_with("purged from the trash"));
+        assert!(Discard.outcome().starts_with("discarded"));
     }
 
     #[tokio::test]
