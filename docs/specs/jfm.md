@@ -107,10 +107,9 @@ Blog post body here.
 takes the space and title from `--space` and `--title` (the `space_key` and
 `title` parameters over MCP) when the document leaves them out, and a write does
 not check a key that is omitted (see below). IDs may be written unquoted
-(`page_id: 12345`), and `version` quoted (`version: '14'`). A whole-number
-`title` or `space_key` reads as its digits (`title: 2024`); a decimal or a
-boolean is refused, since YAML reads it otherwise than it is written
-(`title: 1.10` reads as `1.1`), so quote it.
+(`page_id: 12345`), and `version` quoted (`version: '14'`). A `title` or
+`space_key` reads as it is written, unquoted too, even where YAML would read a
+number or a boolean: `title: 2024` is `2024`, and `title: 1.10` is `1.10`.
 
 A key not in this table is rejected, by a create (dry run included) as by a
 write, before anything is sent, and the error suggests the known key it most
