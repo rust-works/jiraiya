@@ -783,16 +783,19 @@ pub fn resolve_confluence_create(
                 // An empty block says nothing, like no block.
                 ConfluenceFrontmatter::default()
             } else {
-                let keys = value.as_mapping().cloned().unwrap_or_default();
+                // A key the create does not know, such as `parent` for
+                // `parent_id`, would otherwise be dropped (issue #264). It is
+                // checked first, so a misspelt key is not hidden behind an
+                // error in another value.
+                if let Some(keys) = value.as_mapping().filter(|keys| {
+                    keys.get("type").and_then(serde_norway::Value::as_str) == Some("confluence")
+                }) {
+                    check_frontmatter_keys(keys)?;
+                }
                 match serde_norway::from_value(value)
                     .context("Failed to parse JFM frontmatter YAML")?
                 {
-                    JfmFrontmatter::Confluence(fm) => {
-                        // A key the create does not know, such as `parent` for
-                        // `parent_id`, would otherwise be dropped (issue #264).
-                        check_frontmatter_keys(&keys)?;
-                        fm
-                    }
+                    JfmFrontmatter::Confluence(fm) => fm,
                     JfmFrontmatter::Jira(_) => {
                         anyhow::bail!(
                             "Cannot create a Confluence {content_type} from JIRA frontmatter"
@@ -1228,6 +1231,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("key(s): labels."), "{err}");
+        // Nor is the key hidden behind an error in another value.
+        let doc = "---\ntype: confluence\nparent: 42\nversion: v3\n---\n\nB\n";
+        let err = resolve_confluence_create(
+            ConfluenceContentType::Page,
+            doc,
+            Some("ENG"),
+            Some("T"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("key(s): parent"), "{err}");
     }
 
     #[test]
