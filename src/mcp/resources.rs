@@ -542,12 +542,12 @@ mod tests {
             "confluence://page/./x",
             "confluence://page/...adf",
         ] {
-            match ResourceUri::parse(uri) {
-                Err(err @ UriParseError::InvalidIdentifier(..)) => {
-                    assert!(err.to_string().contains(uri), "{err}");
-                }
-                other => panic!("{uri:?}: expected InvalidIdentifier, got {other:?}"),
-            }
+            let err = ResourceUri::parse(uri).unwrap_err();
+            assert!(
+                matches!(err, UriParseError::InvalidIdentifier(..)),
+                "{uri:?}: {err:?}"
+            );
+            assert!(err.to_string().contains(uri), "{err}");
         }
     }
 
