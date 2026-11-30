@@ -1992,12 +1992,11 @@ mod tests {
     }
 
     fn confluence_frontmatter(yaml: &str) -> Result<ConfluenceFrontmatter> {
-        match JfmDocument::parse(&format!("---\ntype: confluence\n{yaml}---\n\nBody\n"))?
-            .frontmatter
-        {
-            JfmFrontmatter::Confluence(fm) => Ok(fm),
-            other => panic!("{other:?}"),
-        }
+        use JfmFrontmatter::Confluence;
+        let input = format!("---\ntype: confluence\n{yaml}---\n\nBody\n");
+        let parsed = JfmDocument::parse(&input)?.frontmatter;
+        let Confluence(fm) = parsed else { panic!() };
+        Ok(fm)
     }
 
     #[test]
@@ -2034,6 +2033,22 @@ mod tests {
             confluence_frontmatter("version: ''\n").unwrap().version,
             None
         );
+    }
+
+    #[test]
+    fn the_id_and_version_visitors_take_what_other_formats_send() {
+        // YAML sends a positive integer as unsigned and null as unit; other
+        // deserializers send signed integers and none.
+        use serde::de::value::Error;
+        use serde::de::Visitor;
+        assert_eq!(
+            IdVisitor.visit_i64::<Error>(5).unwrap().as_deref(),
+            Some("5")
+        );
+        assert!(IdVisitor.visit_i64::<Error>(-5).is_err());
+        assert_eq!(IdVisitor.visit_none::<Error>().unwrap(), None);
+        assert_eq!(VersionVisitor.visit_i64::<Error>(5).unwrap(), Some(5));
+        assert_eq!(VersionVisitor.visit_none::<Error>().unwrap(), None);
     }
 
     #[test]
