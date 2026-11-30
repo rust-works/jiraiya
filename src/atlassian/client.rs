@@ -275,19 +275,25 @@ fn partial_batch_summary(
     let succeeded = results.iter().filter(|r| r.ok).count();
     let mut summary =
         format!("{succeeded} of {total} issues were already {done} before this request failed");
-    if let (Some(first), Some(last)) = (sent.first(), sent.last()) {
-        summary.push_str(&format!(
-            ": the first {} given, {first} to {last}",
-            sent.len()
-        ));
-    }
     let failed: Vec<&str> = results
         .iter()
         .filter(|r| !r.ok)
         .map(|r| r.issue.as_str())
         .collect();
-    if !failed.is_empty() {
-        summary.push_str(&format!(", except {}", failed.join(", ")));
+    match (sent.first(), sent.last()) {
+        (Some(first), Some(last)) if succeeded > 0 => {
+            summary.push_str(&format!(
+                ": the first {} given, {first} to {last}",
+                sent.len()
+            ));
+            if !failed.is_empty() {
+                summary.push_str(&format!(", except {}", failed.join(", ")));
+            }
+        }
+        _ if !failed.is_empty() => {
+            summary.push_str(&format!(", and these were not: {}", failed.join(", ")));
+        }
+        _ => {}
     }
     summary
 }
@@ -6384,6 +6390,60 @@ mod tests {
             .map(|b| b["rankAfterIssue"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(anchors, ["PROJ-500", "PROJ-500"]);
+    }
+
+    #[test]
+    fn partial_batch_summary_names_no_range_when_nothing_was_done() {
+        let refused = |issue: &str| AgileIssueResult {
+            issue: issue.to_string(),
+            ok: false,
+            errors: vec!["No".into()],
+        };
+        assert_eq!(
+            partial_batch_summary(
+                &[refused("PROJ-1"), refused("PROJ-2")],
+                &["PROJ-1", "PROJ-2"],
+                4,
+                "ranked"
+            ),
+            "0 of 4 issues were already ranked before this request failed, and these were \
+             not: PROJ-1, PROJ-2"
+        );
+        assert_eq!(
+            partial_batch_summary(&[], &["PROJ-1"], 4, "ranked"),
+            "0 of 4 issues were already ranked before this request failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_after_an_empty_partial_answer_keeps_the_context() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207)
+                    .set_body_json(serde_json::json!({"entries": []})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/rest/agile/1.0/sprint/10/issue"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_body_string("down"))
+            .mount(&server)
+            .await;
+
+        let all = keys(1..=60);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        let client = AtlassianClient::new(&server.uri(), "user@test.com", "token").unwrap();
+        let message = format!(
+            "{:#}",
+            client.add_issues_to_sprint(10, &refs).await.unwrap_err()
+        );
+        assert!(
+            message.contains("0 of 60 issues were already added to sprint 10"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -12492,7 +12552,7 @@ impl AtlassianClient {
             .await;
             let entries = match sent {
                 Ok(entries) => entries,
-                Err(error) if results.is_empty() => return Err(error),
+                Err(error) if index == 0 => return Err(error),
                 Err(error) => {
                     let sent = &issues[..index * AGILE_ISSUE_BATCH];
                     return Err(error.context(partial_batch_summary(
