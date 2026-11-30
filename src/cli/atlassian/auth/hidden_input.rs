@@ -35,9 +35,10 @@ pub(super) trait Echo: Send + Sync + 'static {
 }
 
 /// Hides standard input when it is a terminal, until the returned guard is
-/// dropped. Ctrl-C while it is hidden puts the terminal back and ends the
-/// command, since the default action would end it with echo still off: with
-/// status 130 on Unix, and `STATUS_CONTROL_C_EXIT` on Windows.
+/// dropped. Ctrl-C (or Ctrl-Break on Windows) while it is hidden puts the
+/// terminal back and ends the command, since the default action would end it
+/// with echo still off: with status 130 on Unix, and `STATUS_CONTROL_C_EXIT`
+/// on Windows.
 pub(super) fn hide_stdin() -> Option<HiddenInput<impl Echo>> {
     if !io::stdin().is_terminal() {
         return None;
@@ -114,8 +115,8 @@ impl<T: Echo> Drop for HiddenInput<T> {
     }
 }
 
-/// Ends the command on Ctrl-C, putting `terminal` back first if it is still
-/// hidden.
+/// Ends the command on Ctrl-C (and Ctrl-Break on Windows), putting
+/// `terminal` back first if it is still hidden.
 ///
 /// A task on the command's tokio runtime does the work, so it runs on an
 /// ordinary thread rather than in a signal or console control handler, and no
