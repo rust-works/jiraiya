@@ -1466,10 +1466,10 @@ impl JiraiyaServer {
                        `reporter_account_id`), which `jira_write`'s `assignee`, the watcher \
                        tools and `jira_user_get` take; editing `assignee_account_id` reassigns \
                        the issue on write, and editing `reporter_account_id` changes its \
-                       reporter. A user-valued field in `fields` is a display name \
-                       in JFM; with `format = \"adf\"` it is Jira's raw user object, which \
-                       carries its `accountId`. `fields` adds fields by ID or name \
-                       (e.g. `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
+                       reporter. A user-valued field in `fields` is `{name, account_id}` in \
+                       JFM (a list of them for a multi-user field); with `format = \"adf\"` it \
+                       is Jira's raw user object. `fields` adds fields by ID or name (e.g. \
+                       `[\"Acceptance Criteria\", \"duedate\"]`) and `all_fields: true` \
                        adds every field with a value; with `format = \"adf\"` either returns a \
                        JSON object of the description and each field, keyed by field ID. \
                        Mirrors `jiraiya jira read`.",
