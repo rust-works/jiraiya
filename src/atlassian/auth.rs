@@ -141,7 +141,8 @@ pub(crate) fn load_credentials_from(
     env: &impl EnvSource,
     instance_override: Option<&str>,
 ) -> Result<AtlassianCredentials> {
-    let scope = scope_status_from(env);
+    let allow_insecure_http = allow_insecure_http(env);
+    let scope = scope_status_with(env, allow_insecure_http);
     if scope.configuration_state == ConfigurationState::Conflict {
         anyhow::bail!(
             "ATLASSIAN_PAT and ATLASSIAN_API_TOKEN conflict; configure only one token source"
@@ -152,6 +153,8 @@ pub(crate) fn load_credentials_from(
         .or(scope.instance_url)
         .filter(|v| !v.trim().is_empty())
         .ok_or(AtlassianError::CredentialsNotFound)?;
+    // Before the secrets are resolved, so a refused URL runs no helper.
+    let instance_url = validate_instance_url(&instance_url, allow_insecure_http)?;
     let auth = if scope.has_pat {
         AtlassianAuth::Bearer {
             token: secret_var(env, ATLASSIAN_PAT)?.ok_or(AtlassianError::CredentialsNotFound)?,
@@ -167,7 +170,6 @@ pub(crate) fn load_credentials_from(
         }
     };
     auth.validate()?;
-    let instance_url = validate_instance_url(&instance_url, allow_insecure_http(env))?;
     Ok(AtlassianCredentials { instance_url, auth })
 }
 
@@ -247,16 +249,17 @@ pub fn status() -> AuthStatus {
         .map(|(_, source)| source);
 
     let env = settings.env_source();
-    let mut status = status_from(&env);
-    for scope in &mut status.scopes {
-        apply_effective_instance(
-            scope,
-            instance_override().as_deref(),
-            configured_source.as_ref(),
-            allow_insecure_http(&env),
-        );
+    let allow_insecure_http = allow_insecure_http(&env);
+    let mut scope = scope_status_with(&env, allow_insecure_http);
+    apply_effective_instance(
+        &mut scope,
+        instance_override().as_deref(),
+        configured_source.as_ref(),
+        allow_insecure_http,
+    );
+    AuthStatus {
+        scopes: vec![scope],
     }
-    status
 }
 
 /// Replaces a scope's configured instance with the one requests go to, as
@@ -268,9 +271,10 @@ fn apply_effective_instance(
     allow_insecure_http: bool,
 ) {
     if let Some(url) = instance_override {
-        scope.instance_url = Some(url.trim_end_matches('/').to_string());
+        let (url, error) = checked_instance_url(url, allow_insecure_http);
+        scope.instance_url = Some(url);
         scope.instance_source = Some(ATLASSIAN_INSTANCE_OVERRIDE_ENV.to_string());
-        scope.instance_url_error = instance_url_error(url, allow_insecure_http);
+        scope.instance_url_error = error;
         scope.configuration_state = configuration_state(scope);
     } else if scope.instance_url.is_some() {
         scope.instance_source =
@@ -278,11 +282,16 @@ fn apply_effective_instance(
     }
 }
 
-/// Why [`validate_instance_url`] refuses `url`, if it does.
-fn instance_url_error(url: &str, allow_insecure_http: bool) -> Option<String> {
-    validate_instance_url(url, allow_insecure_http)
-        .err()
-        .map(|e| e.to_string())
+/// `url` as requests would use it, or, when [`validate_instance_url`]
+/// refuses it, as given (trimmed) with the reason.
+fn checked_instance_url(url: &str, allow_insecure_http: bool) -> (String, Option<String>) {
+    match validate_instance_url(url, allow_insecure_http) {
+        Ok(url) => (url, None),
+        Err(e) => (
+            url.trim().trim_end_matches('/').to_string(),
+            Some(e.to_string()),
+        ),
+    }
 }
 
 /// Classifies which of a scope's credential keys are present.
@@ -306,6 +315,7 @@ fn configuration_state(scope: &AtlassianScopeStatus) -> ConfigurationState {
 }
 
 /// Reports presence through an injected source, without resolving secrets.
+#[cfg(test)]
 pub(crate) fn status_from(env: &impl EnvSource) -> AuthStatus {
     AuthStatus {
         scopes: vec![scope_status_from(env)],
@@ -313,14 +323,23 @@ pub(crate) fn status_from(env: &impl EnvSource) -> AuthStatus {
 }
 
 /// Classifies credential presence without reading files or executing helpers.
+#[cfg(test)]
 fn scope_status_from(env: &impl EnvSource) -> AtlassianScopeStatus {
-    let instance_url = env
+    scope_status_with(env, allow_insecure_http(env))
+}
+
+/// Classifies credential presence without reading files or executing helpers,
+/// with the [`ALLOW_INSECURE_HTTP_ENV`] opt-in already read, so its warning
+/// about an unrecognised value is logged once.
+///
+/// [`ALLOW_INSECURE_HTTP_ENV`]: crate::atlassian::instance_url::ALLOW_INSECURE_HTTP_ENV
+fn scope_status_with(env: &impl EnvSource, allow_insecure_http: bool) -> AtlassianScopeStatus {
+    let (instance_url, instance_url_error) = env
         .var(ATLASSIAN_INSTANCE_URL)
         .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim_end_matches('/').to_string());
-    let instance_url_error = instance_url
-        .as_deref()
-        .and_then(|url| instance_url_error(url, allow_insecure_http(env)));
+        .map(|v| checked_instance_url(&v, allow_insecure_http))
+        .unzip();
+    let instance_url_error = instance_url_error.flatten();
     let has_email = env
         .var(ATLASSIAN_EMAIL)
         .is_some_and(|v| !v.trim().is_empty());
@@ -1249,6 +1268,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_instance_url_runs_no_secret_helper() {
+        let env = MapEnv::new()
+            .with(ATLASSIAN_INSTANCE_URL, "example.atlassian.net")
+            .with("ATLASSIAN_PAT_COMMAND", "/does/not/exist");
+        let msg = load_error(&env, None);
+        assert!(msg.contains("does not start with https://"), "{msg}");
+        assert!(!msg.contains("/does/not/exist"), "{msg}");
+    }
+
+    #[test]
+    fn status_shows_the_instance_url_requests_use() {
+        let scope = scope_status_from(&basic_env(" https://Org.atlassian.net/ "));
+        assert_eq!(
+            scope.instance_url.as_deref(),
+            Some("https://org.atlassian.net")
+        );
+        assert_eq!(scope.instance_url_error, None);
+        // A refused one is shown as given, trimmed.
+        let scope = scope_status_from(&basic_env(" example.atlassian.net/ "));
+        assert_eq!(scope.instance_url.as_deref(), Some("example.atlassian.net"));
+        assert!(scope.instance_url_error.is_some());
+    }
+
+    #[test]
     fn loading_honours_the_insecure_http_opt_in_from_the_env_source() {
         let env = pat_env()
             .with(ATLASSIAN_INSTANCE_URL, "http://jira.internal:8080/jira/")
@@ -1268,7 +1311,7 @@ mod tests {
         let scope = scope_status_from(&basic_env("example.atlassian.net"));
         assert_eq!(scope.configuration_state, ConfigurationState::Configured);
         let error = scope.instance_url_error.clone().unwrap();
-        assert!(error.contains("has no scheme"), "{error}");
+        assert!(error.contains("does not start with https://"), "{error}");
         let json = serde_json::to_value(&scope).unwrap();
         assert_eq!(json["instance_url_error"], error.as_str());
 
