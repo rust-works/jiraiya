@@ -141,7 +141,10 @@ resource instead. In [`src/mcp/resources.rs`](../../src/mcp/resources.rs), add a
 `read_resource`, and add a template to `resource_templates` (the integration test
 counts them). An embedded reference document is instead an entry in `REGISTRY` in
 [`src/resources.rs`](../../src/resources.rs), which serves both
-`jiraiya resources show` and `jiraiya://`.
+`jiraiya resources show` and `jiraiya://`; a `specs/` entry is also listed by
+`resources/list`, which holds concrete resources only, never a template.
+Return a failed read through `read_error`, which keeps the error chain and
+reserves `resource_not_found` for something that does not exist.
 
 ## Testing
 

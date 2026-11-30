@@ -188,7 +188,7 @@ impl ServerHandler for JiraiyaServer {
         resources::read_resource(&parsed, &uri)
             .await
             .map(Into::into)
-            .map_err(|err| resources::not_found(&uri, err))
+            .map_err(|err| resources::read_error(&uri, err))
     }
 }
 

@@ -19,6 +19,11 @@ pub struct Resource {
     pub content: &'static str,
     /// MIME type advertised to MCP clients.
     pub mime_type: &'static str,
+    /// Human-readable name, the `title` of the MCP `resources/list` entry.
+    pub title: &'static str,
+    /// What the resource is and when to read it, the `description` of the
+    /// MCP `resources/list` entry.
+    pub description: &'static str,
 }
 
 /// The complete static registry. Kept lexicographically sorted by `id` so
@@ -27,6 +32,10 @@ pub const REGISTRY: &[Resource] = &[Resource {
     id: "specs/jfm",
     content: SPEC_JFM,
     mime_type: "text/markdown",
+    title: "JFM (JIRA-Flavoured Markdown) specification",
+    description: "The JFM syntax jiraiya reads and writes for Jira and Confluence content. \
+                  Read it before writing content with `jira_write`, `jira_create`, \
+                  `confluence_write` or `confluence_create`.",
 }];
 
 /// Returns the resource with the given canonical id, or `None`.

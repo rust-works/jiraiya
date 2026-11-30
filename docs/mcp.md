@@ -192,6 +192,11 @@ A blog post's `confluence_history` keeps its header under `page`, with
 
 ## Resources
 
+`resources/list` lists the concrete resources, which a client can read as
+listed: the specs embedded in the binary (`jiraiya://specs/jfm`).
+`resources/templates/list` lists the URI templates below; fill in an issue key
+or page ID to read one.
+
 | URI template                 | Returns                                         |
 |------------------------------|-------------------------------------------------|
 | `jira://issue/{key}`         | Jira issue as JFM                               |
@@ -209,6 +214,14 @@ content with `jira_write`, `jira_edit`, `jira_create`, `jira_comment`,
 comment cannot be rendered as JFM has `comment_unrendered`, saying why, in
 place of `comment`, and a [warning](#warnings) names it; it does have a
 comment, and a `comment` sent to `jira_worklog_update` replaces it.
+
+A read that fails is a JSON-RPC error whose message is the error with its
+causes, and whose `data.uri` is the URI read. A URI that names nothing jiraiya
+can serve (an unknown scheme or path, an issue key or page ID that is not one
+path segment, an unknown spec) or an issue or page that Jira or Confluence
+answers with HTTP 404 is `-32002` (resource not found; `-32602` for a client on
+protocol `2026-07-28` or later). Every other failure, such as missing or
+rejected credentials or a network error, is `-32603` (internal error).
 
 ## Common parameters
 

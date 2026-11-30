@@ -1513,18 +1513,97 @@ fn json_rpc_frame_id(line: &str) -> Option<i64> {
     parsed.get("id").and_then(serde_json::Value::as_i64)
 }
 
+/// The JSON-RPC error a failed request came back with.
+fn mcp_error(err: rmcp::ServiceError) -> rmcp::ErrorData {
+    match err {
+        rmcp::ServiceError::McpError(data) => data,
+        other => panic!("expected a JSON-RPC error, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn list_resources_returns_all_uri_templates() -> Result<()> {
+async fn list_resources_returns_concrete_resources_only() -> Result<()> {
+    // Issue #151: `resources/list` returned the URI templates, which
+    // `resources/templates/list` serves, and not `jiraiya://specs/jfm`.
     let (client, server_handle) = spawn_server().await;
     let listing = client.list_resources(Option::default()).await?;
     let uris: Vec<&str> = listing.resources.iter().map(|r| r.uri.as_str()).collect();
-    assert!(uris.contains(&"jira://issue/{key}"));
-    assert!(uris.contains(&"jira://issue/{key}.adf"));
-    assert!(uris.contains(&"confluence://page/{id}"));
-    assert!(uris.contains(&"confluence://page/{id}.adf"));
-    assert!(uris.contains(&"jiraiya://specs/{name}"));
+    assert_eq!(uris, ["jiraiya://specs/jfm"]);
+    let jfm = &listing.resources[0];
+    assert_eq!(jfm.mime_type.as_deref(), Some("text/markdown"));
+    assert!(jfm.description.is_some());
+    // Every listed resource reads as it is listed.
+    for resource in &listing.resources {
+        let read = client
+            .read_resource(ReadResourceRequestParams::new(resource.uri.clone()))
+            .await?;
+        assert_eq!(read.contents.len(), 1);
+    }
     client.cancel().await?;
     let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_resource_without_credentials_is_internal_error_with_cause() -> Result<()> {
+    // Issue #151: this was `resource_not_found` and kept only the outermost
+    // context, "Failed to load Atlassian credentials".
+    let _env = AtlassianEnvGuard::empty()?;
+    let (client, server_handle) = spawn_server().await;
+    let err = mcp_error(
+        client
+            .read_resource(ReadResourceRequestParams::new("jira://issue/PROJ-1"))
+            .await
+            .expect_err("missing credentials should error"),
+    );
+    assert_eq!(err.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert!(
+        err.message.starts_with(
+            "Failed to load Atlassian credentials\n  Caused by: Atlassian credentials"
+        ) && err.message.contains("ATLASSIAN_API_TOKEN"),
+        "unexpected message: {}",
+        err.message
+    );
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d.get("uri")),
+        Some(&serde_json::json!("jira://issue/PROJ-1"))
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_resource_missing_issue_is_resource_not_found_with_cause() -> Result<()> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/PROJ-404"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "errorMessages": ["Issue does not exist or you do not have permission to see it."]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let _env = AtlassianEnvGuard::new(&mock.uri(), "user@example.com", "token")?;
+    let (client, server_handle) = spawn_server().await;
+    let err = mcp_error(
+        client
+            .read_resource(ReadResourceRequestParams::new("jira://issue/PROJ-404"))
+            .await
+            .expect_err("a missing issue should error"),
+    );
+    assert_eq!(err.code, rmcp::model::ErrorCode::RESOURCE_NOT_FOUND);
+    assert!(
+        err.message.contains("Failed to fetch JIRA issue PROJ-404")
+            && err.message.contains("Issue does not exist"),
+        "unexpected message: {}",
+        err.message
+    );
+    client.cancel().await?;
+    let _ = server_handle.await;
+    mock.verify().await;
     Ok(())
 }
 
@@ -1609,6 +1688,13 @@ async fn read_resource_jiraiya_specs_unknown_name_errors() -> Result<()> {
     assert!(
         rendered.contains("jiraiya://specs/bogus"),
         "missing uri in err: {rendered}"
+    );
+    let err = mcp_error(err);
+    assert_eq!(err.code, rmcp::model::ErrorCode::RESOURCE_NOT_FOUND);
+    assert!(
+        err.message.contains("unknown spec `bogus`"),
+        "{}",
+        err.message
     );
     client.cancel().await?;
     let _ = server_handle.await;
