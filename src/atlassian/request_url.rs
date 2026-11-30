@@ -260,6 +260,12 @@ mod tests {
                 "https://other.example.com",
                 "https://host.example.com/confluence/",
             ),
+            // A root that is no absolute URL has no context to find.
+            (
+                "/confluence",
+                "/confluence/rest/api/x",
+                "/confluence/confluence/rest/api/x",
+            ),
         ] {
             assert_eq!(rest_next_url(root, next), expected, "{root} {next}");
         }

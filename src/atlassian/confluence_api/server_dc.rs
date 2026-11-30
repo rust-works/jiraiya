@@ -1397,6 +1397,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreachable_listing_names_what_it_fetched() {
+        let api = ConfluenceApi::new(
+            AtlassianClient::with_auth(
+                "http://127.0.0.1:1",
+                &AtlassianAuth::Bearer {
+                    token: "pat".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let error = api
+            .list_spaces(&[], None, None, None, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Failed to fetch Confluence spaces"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_listing_is_an_error() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
