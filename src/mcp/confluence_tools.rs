@@ -34,8 +34,12 @@ use crate::atlassian::confluence_types::{
 use crate::atlassian::confluence_write::{
     check_target, plan_page_write, OnMismatch, OnStaleVersion, PageContent,
 };
-use crate::atlassian::create::{prepend_warnings, resolve_confluence_create};
-use crate::atlassian::document::{content_item_to_document, opens_frontmatter, strip_bom};
+use crate::atlassian::create::{
+    prepend_lines, prepend_warnings, resolve_confluence_create, DocumentSite,
+};
+use crate::atlassian::document::{
+    content_item_to_document, declares_jfm_frontmatter, opens_frontmatter, strip_bom,
+};
 use crate::atlassian::inline_comment::{audit_inline_comments, reanchor_inline_comment};
 use crate::atlassian::request_url::path_segment;
 use crate::cli::atlassian::confluence::comment::{
@@ -158,6 +162,8 @@ pub struct ConfluenceCreateParams {
     pub title: Option<String>,
     /// Page body. Parsed according to `format`. Required unless `document` is
     /// provided (and rejected when it is — the document body is the page body).
+    /// The body alone: one that opens with JFM frontmatter is refused, so pass
+    /// a whole document as `document`.
     ///
     /// For `format = "jfm"` (the default), this is GitHub-style markdown,
     /// NOT Confluence wiki markup. Use `##` not `h2.`, triple-backtick fences
@@ -3471,12 +3477,14 @@ pub(super) async fn create_content(
                 resolved.parent_id.as_deref(),
                 resolved.status,
                 &resolved.adf,
+                &resolved.site,
             )
             .await?;
             return Ok(prepend_warnings(&resolved.shadowed, preview));
         }
 
-        let (client, _instance_url) = create_client()?;
+        let (client, instance_url) = create_client()?;
+        let site_warning = check_site(&resolved.site, &instance_url)?;
         let api = ConfluenceApi::new(client);
         let id = api
             .create_content(
@@ -3488,9 +3496,16 @@ pub(super) async fn create_content(
                 resolved.status,
             )
             .await?;
+        let id = prepend_lines(site_warning.as_slice(), id);
         return Ok(prepend_warnings(&resolved.shadowed, id));
     }
 
+    // Frontmatter in `content` is refused first: it may be what was meant to
+    // carry the space and title.
+    let format = parse_format(params.format.as_deref())?;
+    if let (ContentFormat::Jfm, Some(content)) = (&format, content.as_deref()) {
+        refuse_frontmatter_in_content(content)?;
+    }
     let space_key = params.space_key.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "`space_key` is required (or provide a `document` whose frontmatter carries \
@@ -3507,7 +3522,6 @@ pub(super) async fn create_content(
         .ok_or_else(|| anyhow::anyhow!("`content` is required (or provide a `document`)"))?;
     check_page_title(title)?;
 
-    let format = parse_format(params.format.as_deref())?;
     let adf = match format {
         ContentFormat::Jfm => body_to_validated_adf(content)?,
         ContentFormat::Adf => ValidatedAdfDocument::try_new(AdfDocument::from_json_str(content)?)?,
@@ -3522,6 +3536,7 @@ pub(super) async fn create_content(
             params.parent_id.as_deref(),
             PageStatus::Current,
             &adf,
+            &DocumentSite::default(),
         )
         .await;
     }
@@ -3541,9 +3556,34 @@ pub(super) async fn create_content(
     Ok(id)
 }
 
-/// A create dry run: makes the checks the create makes (the space, the title
-/// and the parent), and returns the request that would be sent. Without
-/// credentials the preview still checks the input, with a warning.
+/// Refuses a `content` body that opens with JFM frontmatter, which `content`
+/// does not read: its `parent_id`, `space_key` and `title` would be dropped
+/// without a word (issue #277). A `document` is resolved from its frontmatter.
+fn refuse_frontmatter_in_content(content: &str) -> Result<()> {
+    if declares_jfm_frontmatter(content) {
+        anyhow::bail!(
+            "`content` opens with a JFM frontmatter block, which `content` does not read: pass \
+             the whole document as `document` (or `document_path`) to create from its \
+             frontmatter, or remove the block to create from the body alone"
+        );
+    }
+    Ok(())
+}
+
+/// Checks the document's site against `instance_url`, the site the create is
+/// made on (see [`DocumentSite::check`]), logging the warning it returns.
+fn check_site(site: &DocumentSite, instance_url: &str) -> Result<Option<String>> {
+    let warning = site.check(instance_url)?;
+    if let Some(warning) = &warning {
+        tracing::warn!("{warning}");
+    }
+    Ok(warning)
+}
+
+/// A create dry run: makes the checks the create makes (the document's site,
+/// the space, the title and the parent), and returns the request that would
+/// be sent. Without credentials the preview still checks the input, with a
+/// warning.
 async fn confluence_create_dry_run(
     content_type: ConfluenceContentType,
     space_key: &str,
@@ -3551,13 +3591,15 @@ async fn confluence_create_dry_run(
     parent_id: Option<&str>,
     status: PageStatus,
     adf: &ValidatedAdfDocument,
+    site: &DocumentSite,
 ) -> Result<String> {
     let (space_id, warning) = match create_client() {
-        Ok((client, _instance_url)) => {
+        Ok((client, instance_url)) => {
+            let warning = check_site(site, &instance_url)?.map(|warning| warning + "\n");
             let id = ConfluenceApi::new(client)
                 .check_new_content(content_type, space_key, title, parent_id, status)
                 .await?;
-            (Some(id), None)
+            (Some(id), warning)
         }
         Err(err) => (
             None,
@@ -4855,8 +4897,13 @@ mod tests {
         mount_space_and_page(&server, "54321").await;
         let _env = EnvGuard::set(&server.uri());
 
-        let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\npage_id: '7'\ntitle: Round-tripped\nspace_key: ENG\n---\n\nBody from document\n";
-        let id = run_confluence_create(&confluence_create_doc_params(doc, None))
+        // A document read from the site it is created on draws no warning.
+        let doc = format!(
+            "---\ntype: confluence\ninstance: {}/\npage_id: '7'\ntitle: Round-tripped\n\
+             space_key: ENG\n---\n\nBody from document\n",
+            server.uri()
+        );
+        let id = run_confluence_create(&confluence_create_doc_params(&doc, None))
             .await
             .unwrap();
         assert_eq!(id, "54321");
@@ -4873,9 +4920,7 @@ mod tests {
         let _env = EnvGuard::set(&server.uri());
 
         let body = "[desk](tel:+1555 \"Desk\")";
-        let doc = format!(
-            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: T\nspace_key: ENG\n---\n\n{body}\n"
-        );
+        let doc = format!("---\ntype: confluence\ntitle: T\nspace_key: ENG\n---\n\n{body}\n");
         let mut from_content = confluence_create_doc_params("", None);
         from_content.document = None;
         from_content.space_key = Some("ENG".to_string());
@@ -4914,7 +4959,7 @@ mod tests {
 
         for document in [
             "---\ntype: confluence\n---\n\nBody from document\n",
-            "---\ntype: confluence\ninstance: https://org.atlassian.net\nparent_id: 42\n---\n\nBody from document\n",
+            "---\ntype: confluence\nparent_id: 42\n---\n\nBody from document\n",
             "Body from document\n",
         ] {
             let params = ConfluenceCreateParams {
@@ -5016,7 +5061,7 @@ mod tests {
         let path = tmp.path().join("doc.md");
         std::fs::write(
             &path,
-            "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: From Disk\nspace_key: ENG\n---\n\nBody\n",
+            "---\ntype: confluence\ntitle: From Disk\nspace_key: ENG\n---\n\nBody\n",
         )
         .unwrap();
 
@@ -5122,6 +5167,131 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("JIRA"));
+    }
+
+    // ── #277: frontmatter in `content`, and a document from another site ──
+
+    /// A `content`-mode create of `content` with a space and title.
+    fn confluence_create_content_params(content: &str) -> ConfluenceCreateParams {
+        ConfluenceCreateParams {
+            document: None,
+            space_key: Some("ENG".to_string()),
+            title: Some("T".to_string()),
+            content: Some(content.to_string()),
+            ..confluence_create_doc_params("", None)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_refuses_frontmatter_in_content_before_any_request() {
+        // A `parent_id` in `content` made the page at the space root.
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        for content in [
+            "---\ntype: confluence\nparent_id: 42\n---\n\nBody\n",
+            "---\ninstance: https://example.atlassian.net\n---\nBody\n",
+            "---\ntype: jira\nkey: PROJ-1\n---\nBody\n",
+        ] {
+            for (dry_run, space_key) in [(false, Some("ENG")), (true, None)] {
+                let mut params = confluence_create_content_params(content);
+                params.dry_run = dry_run;
+                // Refused first, even when the space it may carry is missing.
+                params.space_key = space_key.map(String::from);
+                let err = run_confluence_create(&params).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "`content` opens with a JFM frontmatter block, which `content` does not \
+                     read: pass the whole document as `document` (or `document_path`) to create \
+                     from its frontmatter, or remove the block to create from the body alone",
+                    "{content:?}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_takes_content_opening_with_a_rule_or_as_adf() {
+        // A horizontal rule is not frontmatter, and an ADF body has none.
+        let guard = crate::atlassian::auth::test_util::EnvGuard::take();
+        let _home = guard.clear_credentials();
+        for (content, format) in [
+            ("---\nNote: read this\n---\n", None),
+            (r#"{"version":1,"type":"doc","content":[]}"#, Some("adf")),
+        ] {
+            let mut params = confluence_create_content_params(content);
+            params.format = format.map(String::from);
+            params.dry_run = true;
+            let yaml = run_confluence_create(&params).await.unwrap();
+            assert!(yaml.contains("path: /wiki/api/v2/pages"), "{yaml}");
+        }
+    }
+
+    const OTHER_SITE_DOC: &str = "---\ntype: confluence\ninstance: https://other.example.net\n\
+                                  title: T\nspace_key: ENG\n---\n\nBody\n";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_refuses_a_parent_from_another_site_before_any_request() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        let _env = EnvGuard::set(&server.uri());
+        let doc = OTHER_SITE_DOC.replace("space_key: ENG\n", "space_key: ENG\nparent_id: 42\n");
+        for dry_run in [false, true] {
+            let params = ConfluenceCreateParams {
+                dry_run,
+                ..confluence_create_doc_params(&doc, None)
+            };
+            let err = run_confluence_create(&params)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to create the page under parent 42: the document's `instance` is \
+                     https://other.example.net, but the page is being created on http://"
+                ),
+                "dry_run={dry_run}: {err}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_confluence_create_warns_of_a_document_from_another_site() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        mount_space_and_page(&server, "54321").await;
+        let _env = EnvGuard::set(&server.uri());
+        let warning = format!(
+            "warning: the document's `instance` is https://other.example.net, but it is being \
+             created on {}\n",
+            server.uri()
+        );
+        let text = run_confluence_create(&confluence_create_doc_params(OTHER_SITE_DOC, None))
+            .await
+            .unwrap();
+        assert_eq!(text, format!("{warning}54321"));
+        let params = ConfluenceCreateParams {
+            dry_run: true,
+            ..confluence_create_doc_params(OTHER_SITE_DOC, None)
+        };
+        let yaml = run_confluence_create(&params).await.unwrap();
+        assert!(
+            yaml.starts_with(&format!("{warning}dry_run: true")),
+            "{yaml}"
+        );
+        // An explicit parent is not the document's: it is created, with the
+        // warning.
+        let doc = OTHER_SITE_DOC.replace("space_key: ENG\n", "space_key: ENG\nparent_id: 42\n");
+        crate::test_support::mount_parent(&server, "11111", "current", 98765, "ENG").await;
+        let params = ConfluenceCreateParams {
+            parent_id: Some("11111".to_string()),
+            ..confluence_create_doc_params(&doc, None)
+        };
+        let text = run_confluence_create(&params).await.unwrap();
+        assert!(text.contains(&warning), "{text}");
+        assert!(text.ends_with("54321"), "{text}");
     }
 
     // The non-document (explicit-fields) path required-field errors short-circuit
@@ -5862,7 +6032,7 @@ mod tests {
             .await;
         let _env = EnvGuard::set(&server.uri());
 
-        let doc = "---\ntype: confluence\ninstance: https://org.atlassian.net\ntitle: P\nspace_key: ENG\nstatus: draft\n---\n\nBody\n";
+        let doc = "---\ntype: confluence\ntitle: P\nspace_key: ENG\nstatus: draft\n---\n\nBody\n";
         let mut params = confluence_create_doc_params(doc, None);
         let id = run_confluence_create(&params).await.unwrap();
         assert_eq!(id, "999");

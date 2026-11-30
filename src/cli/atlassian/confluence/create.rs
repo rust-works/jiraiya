@@ -9,7 +9,7 @@ use crate::atlassian::client::AtlassianClient;
 use crate::atlassian::confluence_api::ConfluenceApi;
 use crate::atlassian::confluence_links::check_links;
 use crate::atlassian::confluence_types::{check_page_title, ConfluenceContentType, PageStatus};
-use crate::atlassian::create::resolve_confluence_create;
+use crate::atlassian::create::{resolve_confluence_create, DocumentSite};
 use crate::cli::atlassian::format::ContentFormat;
 use crate::cli::atlassian::helpers::{create_client, read_input};
 
@@ -56,6 +56,9 @@ struct CreateParams {
     parent_id: Option<String>,
     status: PageStatus,
     adf: ValidatedAdfDocument,
+    /// What the document says about its site, checked once the client is
+    /// built.
+    site: DocumentSite,
 }
 
 impl CreateCommand {
@@ -92,8 +95,9 @@ impl CreateCommand {
             return dry_run(&params, make_client).await;
         }
 
-        let api = ConfluenceApi::new(make_client()?);
-        run_create(&api, &params).await
+        let client = make_client()?;
+        check_site(&params, &client)?;
+        run_create(&ConfluenceApi::new(client), &params).await
     }
 
     /// Resolves page creation parameters from input file and CLI flags.
@@ -137,6 +141,7 @@ impl CreateCommand {
             parent_id: resolved.parent_id,
             status: resolved.status,
             adf: resolved.adf,
+            site: resolved.site,
         })
     }
 
@@ -165,8 +170,18 @@ impl CreateCommand {
             parent_id: self.parent.clone(),
             status: PageStatus::Current,
             adf,
+            site: DocumentSite::default(),
         })
     }
+}
+
+/// Checks the document's site against the one `client` creates on, before any
+/// request, printing the warning for a document from another site.
+fn check_site(params: &CreateParams, client: &AtlassianClient) -> Result<()> {
+    if let Some(warning) = params.site.check(client.instance_url())? {
+        eprintln!("{warning}");
+    }
+    Ok(())
 }
 
 /// Creates a Confluence page or blog post from resolved parameters.
@@ -193,17 +208,20 @@ where
     F: FnOnce() -> Result<AtlassianClient>,
 {
     let space_id = match make_client() {
-        Ok(client) => Some(
-            ConfluenceApi::new(client)
-                .check_new_content(
-                    params.content_type,
-                    &params.space,
-                    &params.title,
-                    params.parent_id.as_deref(),
-                    params.status,
-                )
-                .await?,
-        ),
+        Ok(client) => {
+            check_site(params, &client)?;
+            Some(
+                ConfluenceApi::new(client)
+                    .check_new_content(
+                        params.content_type,
+                        &params.space,
+                        &params.title,
+                        params.parent_id.as_deref(),
+                        params.status,
+                    )
+                    .await?,
+            )
+        }
         // The input can still be checked offline.
         Err(err) => {
             eprintln!("warning: the site was not read ({err:#}); checking the input alone");
@@ -714,6 +732,7 @@ mod tests {
             parent_id: Some("11111".to_string()),
             status: PageStatus::Draft,
             adf: ValidatedAdfDocument::empty(),
+            site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, None).is_ok());
     }
@@ -727,6 +746,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, None).is_ok());
     }
@@ -758,6 +778,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            site: DocumentSite::default(),
         }
     }
 
@@ -1038,6 +1059,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_document_from_another_site_is_refused_for_its_parent() {
+        // Issue #277: a parent ID from another site names some other page,
+        // or none. Neither a create nor a dry run reaches the site.
+        let document = "---\ntype: confluence\ninstance: https://other.example.net\n\
+                        title: Child\nspace_key: ENG\nparent_id: 42\n---\n\nBody\n";
+        for dry_run in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let (_dir, mut cmd) = blog_command(document);
+            cmd.dry_run = dry_run;
+            let client = crate::atlassian::client::AtlassianClient::new(
+                &server.uri(),
+                "user@test.com",
+                "token",
+            )
+            .unwrap();
+            let err = cmd
+                .dispatch(move || Ok(client))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(
+                    "Refusing to create the page under parent 42: the document's `instance` is \
+                     https://other.example.net, but the page is being created on http://"
+                ),
+                "dry_run={dry_run}: {err}"
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_from_another_site_without_its_parent_is_created() {
+        // Without a parent from the document, another site is only reported.
+        let (result, posted) = create_page_with_flags(
+            "---\ntype: confluence\ninstance: https://other.example.net\n---\n\njust body\n",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(posted.len(), 1);
+    }
+
     #[test]
     fn a_missing_title_names_the_flag() {
         let (_dir, mut cmd) = blog_command("just body\n");
@@ -1056,6 +1120,7 @@ mod tests {
             parent_id: None,
             status: PageStatus::Current,
             adf: ValidatedAdfDocument::empty(),
+            site: DocumentSite::default(),
         };
         assert!(print_create_dry_run(&params, Some("98765")).is_ok());
     }
