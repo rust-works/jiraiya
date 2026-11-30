@@ -221,9 +221,13 @@ a document's account IDs and user fields, `--set-field` and `jira bulk edit`,
 the watcher commands, filter shares (`user:ID`, `--user`) and `filter list
 --owner`, `jira user get` and `jira user assignable --account-id`, Confluence's
 `watcher`, `restriction` and `user get` (`--account-id`), and the MCP tools
-that take the same values. With a personal access token (Server or Data
-Center), where users have no account IDs, the command is refused for that
-reason instead.
+that take the same values. Only `--assignee` (MCP: `assignee`) also takes `-1`,
+and `""` clears `--assignee` and `--reporter`. A user lookup (`user get`) does
+not fail: each value that is not an account ID gets a record with an `error`,
+and the others are looked up. With a personal access token (Server or Data
+Center), where users have no account IDs, the watcher, filter-share, user and
+Confluence commands are refused for that reason before the check; `jira write`,
+which is refused there anyway, checks `--assignee` and `--reporter` first.
 
 #### `--set-field`
 
@@ -632,8 +636,8 @@ jiraiya jira bulk create batch.yaml
     fields take JFM; numbers, dates (`2026-12-31`), URLs and estimates (`2h`)
     are taken as written. Users (the assignee, the reporter and user pickers)
     take account IDs, alone or as `{name, account_id}` mappings as `jira read`
-    writes them, checked as [`--assignee`](#writing-issues) is; a display name is
-    refused, never looked up. An empty VALUE (or `[]`) clears a labels,
+    writes them, checked like [every account ID](#writing-issues); a display name,
+    or `-1`, is refused, and a user is never looked up by name. An empty VALUE (or `[]`) clears a labels,
     components, versions, multi-select, number, date or user field, but not the
     reporter.
   - `--add-field NAME=VALUE` and `--remove-field NAME=VALUE` add values to, or

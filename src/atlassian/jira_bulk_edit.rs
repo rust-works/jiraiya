@@ -1051,7 +1051,7 @@ mod tests {
             assert!(
                 err.starts_with(&format!(
                     "Cannot set field \"{name}\" ({id}) in a bulk edit: user field '{name}': \
-                     {given:?} is not an account ID ("
+                     {given:?} is not an account ID: "
                 )),
                 "{err}"
             );

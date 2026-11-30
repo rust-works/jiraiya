@@ -749,7 +749,7 @@ pub(crate) fn check_account_id(key: &str, id: &str) -> Result<()> {
             _ => "Find",
         };
         bail!(
-            "`{key}` {id:?} is not an account ID ({ACCOUNT_ID_FORMS}). {instead} the account ID \
+            "`{key}` {id:?} is not an account ID: {ACCOUNT_ID_FORMS}. {instead} the account ID \
              with `jira user search` (MCP: `jira_user_search`)"
         );
     }
@@ -2442,7 +2442,7 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "`reporter_account_id` {id:?} is not an account ID ({ACCOUNT_ID_FORMS}). \
+                    "`reporter_account_id` {id:?} is not an account ID: {ACCOUNT_ID_FORMS}. \
                      Find the account ID with `jira user search` (MCP: `jira_user_search`)"
                 )
             );

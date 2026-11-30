@@ -23,8 +23,8 @@ use crate::atlassian::create::{
     resolve_jira_create, summary_field,
 };
 use crate::atlassian::custom_fields::{
-    apply_user_field_overrides, convert_textarea_string_values, names_user_field, on_edit_screen,
-    resolve_custom_fields,
+    apply_user_field_overrides, check_user_overrides, convert_textarea_string_values,
+    names_user_field, on_edit_screen, resolve_custom_fields,
 };
 use crate::atlassian::document::{issue_to_jfm_document, opens_frontmatter, strip_bom};
 use crate::atlassian::jira_bulk::run_bulk_create;
@@ -1042,6 +1042,8 @@ async fn run_jira_write(
     extra_fields: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
     dry_run: bool,
 ) -> Result<String> {
+    // Before any request, such as the edit screen read below.
+    check_user_overrides(assignee, reporter)?;
     let mut document: Option<JiraDocument> = None;
     let adf: Option<ValidatedAdfDocument> = match content {
         Some(c) => {
@@ -4557,6 +4559,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_jira_write_refuses_a_user_that_is_not_an_account_id_before_any_request() {
+        let server = MockServer::start().await;
+        let client = mock_client(&server.uri());
+        // A string field would otherwise read the edit screen first.
+        let fields = std::collections::BTreeMap::from([(
+            "customfield_10".to_string(),
+            serde_json::json!("text"),
+        )]);
+        for (assignee, reporter, field) in [
+            (Some("Alice Smith"), None, "assignee"),
+            (None, Some("R2-D2"), "reporter"),
+        ] {
+            let err = run_jira_write(
+                &client,
+                &mock_cache(),
+                "PROJ-1",
+                None,
+                ReadFormat::Jfm,
+                assignee,
+                reporter,
+                Some(&fields),
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.starts_with(&format!("`{field}` ")), "{err}");
+            assert!(err.contains("is not an account ID: "), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn run_jira_write_with_assignee_emits_account_id_payload() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -4719,7 +4754,7 @@ mod tests {
             "PROJ-1",
             None,
             ReadFormat::Jfm,
-            Some("y"),
+            Some("0123456789abcdef01234567"),
             None,
             Some(&extra),
             false,
@@ -4744,7 +4779,7 @@ mod tests {
             None,
             ReadFormat::Jfm,
             None,
-            Some("y"),
+            Some("0123456789abcdef01234567"),
             Some(&extra),
             false,
         )

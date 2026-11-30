@@ -1332,7 +1332,7 @@ mod tests {
             bulk_edit_yaml(&client, &params, None).await.unwrap_err()
         );
         assert!(
-            err.contains("user field 'Assignee': \"Alice Smith\" is not an account ID ("),
+            err.contains("user field 'Assignee': \"Alice Smith\" is not an account ID: "),
             "{err}"
         );
         let sent = server.received_requests().await.unwrap();
