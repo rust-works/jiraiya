@@ -3219,12 +3219,31 @@ JIRA user operations (search by name or email)
 Usage: user <COMMAND>
 
 Commands:
-  search  Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
-  get     Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
-  help    Print this message or the help of the given subcommand(s)
+  search      Searches JIRA users by the start of a word in their display name, or by email (mirrors the `jira_user_search` MCP tool)
+  get         Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool)
+  assignable  Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool)
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
+
+
+================================================================================
+
+jiraiya jira user assignable - Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool)
+
+Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool)
+
+Usage: assignable [OPTIONS] <--issue <KEY>|--project <KEY>>
+
+Options:
+      --issue <KEY>      The issue to assign (e.g. `PROJ-123`)
+      --project <KEY>    The project of a new issue, by key (case-sensitive). Several comma-separated keys list the users who can be assigned issues in those projects
+      --query <QUERY>    Search text, matched like `jira user search`'s. Without it, every assignable user is listed
+      --account-id <ID>  Checks one account: it is listed only if it can be assigned
+      --limit <LIMIT>    Maximum number of results, 0 for unlimited (default: 25) [default: 25]
+  -o, --output <OUTPUT>  Output format [default: table] [possible values: table, json, yaml, yamls, jsonl]
+  -h, --help             Print help (see more with '--help')
 
 
 ================================================================================
@@ -3745,7 +3764,7 @@ Arguments:
 Options:
       --format <FORMAT>         Input format [default: jfm] [possible values: jfm, adf]
       --no-content              Skips reading the description and leaves it untouched. Use with `--assignee`, `--reporter`, or `--set-field` to update other fields without rewriting the body
-      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user search` to resolve a name or email to an `accountId`
+      --assignee <ACCOUNT_ID>   Sets the assignee `accountId`. The empty string `""` clears the assignee; `-1` triggers JIRA automatic assignment. Use `jiraiya jira user assignable --issue KEY` (or `jira user search`) to resolve a name or email to an `accountId`
       --reporter <ACCOUNT_ID>   Sets the reporter `accountId`. The empty string `""` clears it where the project allows an issue without one; there is no automatic reporter
       --set-field <NAME=VALUE>  Set a custom field inline: `--set-field "NAME=VALUE"`. Can be used multiple times. VALUE is text, read by the field's type: a number field takes a number, rich-text fields take JFM markdown, and array fields (labels, components, versions) take comma-separated values (`Labels=a,b,c`) or a list (`Labels=[a, b]`). An empty VALUE clears the field. Overrides values from the frontmatter `custom_fields:` map for the same name. Setting the description this way needs `--no-content` (or no FILE), since a document's body is the description
       --force                   Skips the confirmation prompt

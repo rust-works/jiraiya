@@ -911,6 +911,7 @@ mod tests {
             "jira_dev",
             "jira_user_search",
             "jira_user_get",
+            "jira_user_assignable",
             "jira_move",
             "jira_bulk_transition",
             "jira_bulk_transition_list",

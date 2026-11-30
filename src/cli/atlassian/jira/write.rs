@@ -57,8 +57,8 @@ pub struct WriteCommand {
 
     /// Sets the assignee `accountId`. The empty string `""` clears the
     /// assignee; `-1` triggers JIRA automatic assignment. Use
-    /// `jiraiya jira user search` to resolve a name or email
-    /// to an `accountId`.
+    /// `jiraiya jira user assignable --issue KEY` (or `jira user search`) to
+    /// resolve a name or email to an `accountId`.
     // `allow_negative_numbers` keeps clap from reading `-1` as a flag.
     #[arg(long, value_name = "ACCOUNT_ID", allow_negative_numbers = true)]
     pub assignee: Option<String>,

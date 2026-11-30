@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::atlassian::client::AtlassianClient;
-use crate::atlassian::jira_types::{JiraUserGetResults, JiraUserSearchResults};
+use crate::atlassian::jira_types::{AssignableScope, JiraUserGetResults, JiraUserSearchResults};
 use crate::cli::atlassian::format::{output_as, OutputFormat};
 use crate::cli::atlassian::helpers::create_client;
 
@@ -23,6 +23,8 @@ pub enum UserSubcommands {
     Search(UserSearchCommand),
     /// Resolves account IDs to user records — the reverse of `search` (mirrors the `jira_user_get` MCP tool).
     Get(UserGetCommand),
+    /// Lists the users who can be assigned an issue, or new issues in one or more projects (mirrors the `jira_user_assignable` MCP tool).
+    Assignable(UserAssignableCommand),
 }
 
 impl UserCommand {
@@ -31,6 +33,7 @@ impl UserCommand {
         match self.command {
             UserSubcommands::Search(cmd) => cmd.execute().await,
             UserSubcommands::Get(cmd) => cmd.execute().await,
+            UserSubcommands::Assignable(cmd) => cmd.execute().await,
         }
     }
 }
@@ -117,6 +120,75 @@ fn print_user_results(result: &JiraUserSearchResults) {
             user.account_id, name,
         );
     }
+}
+
+/// Lists the JIRA users who can be assigned an issue, or new issues in one or
+/// more projects.
+#[derive(Parser)]
+#[command(group(
+    clap::ArgGroup::new("scope")
+        .required(true)
+        .args(["issue", "project"]),
+))]
+pub struct UserAssignableCommand {
+    /// The issue to assign (e.g. `PROJ-123`).
+    #[arg(long, value_name = "KEY")]
+    pub issue: Option<String>,
+
+    /// The project of a new issue, by key (case-sensitive). Several
+    /// comma-separated keys list the users who can be assigned issues in
+    /// those projects.
+    #[arg(long, value_name = "KEY", value_delimiter = ',')]
+    pub project: Vec<String>,
+
+    /// Search text, matched like `jira user search`'s. Without it, every
+    /// assignable user is listed.
+    #[arg(long, conflicts_with = "account_id")]
+    pub query: Option<String>,
+
+    /// Checks one account: it is listed only if it can be assigned.
+    #[arg(long = "account-id", value_name = "ID")]
+    pub account_id: Option<String>,
+
+    /// Maximum number of results, 0 for unlimited (default: 25).
+    #[arg(long, default_value_t = 25)]
+    pub limit: u32,
+
+    /// Output format.
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+}
+
+impl UserAssignableCommand {
+    /// The issue or projects the search is about.
+    fn scope(&self) -> AssignableScope {
+        match &self.issue {
+            Some(key) => AssignableScope::Issue(key.clone()),
+            None => AssignableScope::Projects(self.project.clone()),
+        }
+    }
+
+    /// Executes the assignable-user search and prints results.
+    pub async fn execute(self) -> Result<()> {
+        let (client, _instance_url) = create_client()?;
+        run_assignable(&client, &self).await
+    }
+}
+
+async fn run_assignable(client: &AtlassianClient, cmd: &UserAssignableCommand) -> Result<()> {
+    let result = client
+        .search_assignable_jira_users(
+            &cmd.scope(),
+            cmd.query.as_deref(),
+            cmd.account_id.as_deref(),
+            cmd.limit,
+        )
+        .await?;
+    if output_as(&result, &cmd.output)? {
+        return Ok(());
+    }
+    print_user_results(&result);
+    Ok(())
 }
 
 /// Resolves JIRA account IDs to user records (the reverse of `search`).
@@ -410,6 +482,158 @@ mod tests {
                 limit: 25,
                 output: OutputFormat::Yaml,
             }),
+        };
+        cmd.execute().await.unwrap();
+    }
+
+    // ── user assignable ───────────────────────────────────────────
+
+    fn parse_assignable(args: &[&str]) -> Result<UserAssignableCommand, clap::Error> {
+        let argv = ["user", "assignable"].iter().chain(args);
+        match UserCommand::try_parse_from(argv)?.command {
+            UserSubcommands::Assignable(cmd) => Ok(cmd),
+            _ => unreachable!("parsed another subcommand"),
+        }
+    }
+
+    fn assignable_cmd(scope: AssignableScope, output: OutputFormat) -> UserAssignableCommand {
+        let (issue, project) = match scope {
+            AssignableScope::Issue(key) => (Some(key), vec![]),
+            AssignableScope::Projects(keys) => (None, keys),
+        };
+        UserAssignableCommand {
+            issue,
+            project,
+            query: None,
+            account_id: None,
+            limit: 25,
+            output,
+        }
+    }
+
+    #[test]
+    fn assignable_parses_an_issue_or_a_project_list() {
+        let cmd = parse_assignable(&["--issue", "PROJ-1", "--query", "al"]).unwrap();
+        assert_eq!(cmd.scope(), AssignableScope::Issue("PROJ-1".to_string()));
+        assert_eq!(cmd.query.as_deref(), Some("al"));
+        assert_eq!(cmd.limit, 25);
+
+        let cmd = parse_assignable(&["--project", "ONE,TWO", "--account-id", "abc"]).unwrap();
+        assert_eq!(
+            cmd.scope(),
+            AssignableScope::Projects(vec!["ONE".to_string(), "TWO".to_string()])
+        );
+        assert_eq!(cmd.account_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn assignable_needs_exactly_one_scope_and_one_of_query_or_account() {
+        for args in [
+            &[][..],
+            &["--issue", "PROJ-1", "--project", "PROJ"][..],
+            &["--issue", "PROJ-1", "--query", "al", "--account-id", "abc"][..],
+        ] {
+            assert!(parse_assignable(args).is_err(), "{args:?} parsed");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_assignable_table_output_sends_the_issue_and_query() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .and(wiremock::matchers::query_param("issueKey", "PROJ-1"))
+            .and(wiremock::matchers::query_param("query", "alice"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "accountId": "abc123",
+                        "displayName": "Alice Smith",
+                        "active": true,
+                        "accountType": "atlassian"
+                    }
+                ])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = assignable_cmd(
+            AssignableScope::Issue("PROJ-1".to_string()),
+            OutputFormat::Table,
+        );
+        cmd.query = Some("alice".to_string());
+
+        run_assignable(&client, &cmd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_assignable_json_output_searches_several_projects() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/multiProjectSearch",
+            ))
+            .and(wiremock::matchers::query_param("projectKeys", "ONE,TWO"))
+            .and(wiremock::matchers::query_param("accountId", "abc123"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let mut cmd = assignable_cmd(
+            AssignableScope::Projects(vec!["ONE".to_string(), "TWO".to_string()]),
+            OutputFormat::Json,
+        );
+        cmd.account_id = Some("abc123".to_string());
+
+        run_assignable(&client, &cmd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_assignable_api_error_propagates() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .and(wiremock::matchers::query_param("project", "NOPE"))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("Not found"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = mock_client(&server.uri());
+        let cmd = assignable_cmd(
+            AssignableScope::Projects(vec!["NOPE".to_string()]),
+            OutputFormat::Table,
+        );
+
+        let err = run_assignable(&client, &cmd).await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn user_command_dispatches_to_assignable() {
+        let _lock = env_lock();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/rest/api/3/user/assignable/search",
+            ))
+            .and(wiremock::matchers::query_param("project", "PROJ"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let _env = EnvGuard::set(&server.uri());
+
+        let cmd = UserCommand {
+            command: UserSubcommands::Assignable(assignable_cmd(
+                AssignableScope::Projects(vec!["PROJ".to_string()]),
+                OutputFormat::Yaml,
+            )),
         };
         cmd.execute().await.unwrap();
     }
