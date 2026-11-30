@@ -265,6 +265,42 @@ title and body. Restore a trashed page with `confluence restore`
 (`confluence_restore` over MCP) first, or a trashed blog post with
 `confluence blog restore` (`confluence_blog_restore`), then read it again.
 
+#### The Confluence Editor's Draft
+
+Besides its published versions, a published page or blog post has a draft in
+the Confluence editor, which holds the changes nobody has published yet. jiraiya
+reads and writes only the published content, but Confluence does not keep that
+draft in step with changes made through the API. After a jiraiya change the
+draft can hold something other than the page, and anyone who then publishes
+from the editor publishes that:
+
+- **A version restore that restores the title** (`confluence restore --version
+  --restore-title`) leaves the old title in the draft, while the body follows.
+  Publishing from the editor would put back the title the restore replaced.
+- **A write that publishes the draft's own pending change** can merge that
+  change into the draft a second time, doubling the edited text.
+- **A write while the draft has pending changes** can replace them with the
+  written content, so the unpublished edits are lost.
+
+So after changing a page through jiraiya, check it in the Confluence editor
+before publishing from there.
+
+`confluence publish` (`confluence_publish` over MCP) therefore publishes only a
+draft that has never been published, and refuses a published page or blog
+post. The API offers no reliable way to publish a published item's draft:
+
+- no endpoint publishes it, so a client would have to send the draft's title
+  and body itself, and Confluence's own v1 "publish draft" request publishes
+  the draft's title over the old body;
+- the draft cannot be shown to be current. Its version number stays 1, its
+  `ncsStepVersion` was seen equal to the page's when the draft was stale and
+  higher when it was untouched, and its `createdAt` follows every change. A
+  draft that differs from the page looks the same whether it holds real edits
+  or a stale title.
+
+These were observed with drafts written through the API. Drafts made in the
+editor were not tested, so an open editor session may behave differently.
+
 #### Older Versions
 
 A document read with `confluence read --version` says `status: historical`.

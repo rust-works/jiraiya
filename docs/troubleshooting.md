@@ -167,11 +167,29 @@ Most commands call Cloud endpoints and send Cloud payloads. See
 | `Refusing to create the page under parent ...`  | A Confluence document read from another site. Create it there, pass the parent, or fix its `instance:` line.        |
 | `Refusing to create the issue under parent ...` | A Jira document read from another site. Create it there, pass the parent, or fix its `instance:` line.              |
 | `Page ... is trashed` (or `archived`)           | Restore a trashed page with `confluence restore`, then read it again.                                               |
+| `Page ... is already published`                 | `publish` publishes only a never-published draft. Publish a page's pending changes in the Confluence editor.         |
 | `Unknown Confluence frontmatter key(s): ...`    | Remove the key.                                                                                                     |
 | `Unknown JIRA frontmatter key(s): ...`          | Remove the key, or put a custom field under `custom_fields:`.                                                       |
 | `Unknown custom field '...'`                    | The field is not on that screen, or the name differs in case. The error lists the fields that are.                  |
 
 The rules are in the [JFM specification](specs/jfm.md#writing-a-confluence-document-back).
+
+## The Confluence editor shows an old title, doubled text or lost edits
+
+Confluence does not keep a published page's draft in its editor in step with
+changes made through the API, so after a jiraiya change the editor can show
+something other than the page:
+
+- after `confluence restore --version --restore-title`, the title the restore
+  replaced;
+- after a write that published a change already pending in the editor, that
+  change twice;
+- after a write while edits were pending, the written page without them.
+
+Publishing from the editor then publishes what it shows. Compare it with the
+page (`confluence read`) and fix it before publishing. jiraiya cannot publish
+the editor's changes for you: the API has no reliable way to (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
 ## Rate limits and timeouts
 

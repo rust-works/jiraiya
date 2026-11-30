@@ -1081,6 +1081,11 @@ the page first:
   refused, naming the comments, since Confluence would keep them open but
   attached to no text. `--detach-comments` writes it anyway. A span kept around
   reworded text only warns.
+- Confluence does not keep the page's draft in the Confluence editor in step
+  with a write: the draft can lose someone's unpublished edits, or hold a
+  written change twice when it was already pending there. Check the page in the
+  editor before publishing from there (see
+  [the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
 To go back to an old version, restore it with `confluence restore --version`
 (see [drafts, the trash and old versions](#drafts-the-trash-and-old-versions)).
@@ -1210,11 +1215,14 @@ jiraiya confluence restore 12345678 --version 3 --restore-title
 
 `publish` publishes a draft that has never been published, such as one created
 from a document with `status: draft`: its title and body become version 1 of
-the page. A published page is refused. Publish its unpublished changes in the
-Confluence editor: the draft that the API returns for a published page can be
-out of date, and publishing it could replace newer content. A trashed or
-archived page is refused too, and so is a draft whose title another current or
-archived page of the space holds, as Confluence would refuse to publish it.
+the page. A published page is refused: the API cannot publish its unpublished
+changes. Publish them in the Confluence editor after checking them there, as
+the editor's draft can be out of date after a change made through the API, and
+publishing it could replace newer content (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)). A
+trashed or archived page is refused too, and so is a draft whose title another
+current or archived page of the space holds, as Confluence would refuse to
+publish it.
 
 `restore` without `--version` restores a trashed page. It returns as it was,
 with its old title, body and version number. A page that is not in the trash is
@@ -1229,6 +1237,11 @@ with `--message` as its version message. The current title is kept unless
 holds the version's title now: Confluence would restore it anyway and leave
 two pages with the same title. `confluence history` lists the versions. Restore
 a trashed page from the trash before restoring one of its versions.
+
+After `--restore-title`, the page's draft in the Confluence editor keeps the
+title the restore replaced, so publishing from the editor would put it back.
+Check the title there before publishing (see
+[the Confluence editor's draft](specs/jfm.md#the-confluence-editors-draft)).
 
 A version whose body lacks the `annotation-id` span of an open inline comment
 that the page has now would detach the comment, as a write that drops the span
