@@ -1181,8 +1181,10 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
         // Keep the developer's real request log out of it (rust-works/jiraiya#225).
         .env("JIRAIYA_LOG_DISABLE", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Nothing reads them, so a pipe could fill and stall the server.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
 
     let initialize = serde_json::json!({
@@ -1213,7 +1215,7 @@ async fn mcp_binary_handshakes_and_exits() -> Result<()> {
 #[tokio::test]
 async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
     use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_jiraiya-mcp");
@@ -1223,21 +1225,15 @@ async fn mcp_binary_reports_error_on_bad_handshake() -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
 
     let mut stdin = child.stdin.take().expect("stdin pipe");
     stdin.write_all(b"not valid json\n").await?;
     drop(stdin);
 
-    let output = tokio::time::timeout(common::deadline(), async move {
-        let status = child.wait().await?;
-        let mut stderr_buf = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_end(&mut stderr_buf).await;
-        }
-        anyhow::Ok((status, stderr_buf))
-    })
-    .await??;
+    // Drains stdout and stderr while waiting, so neither pipe can fill.
+    let output = tokio::time::timeout(common::deadline(), child.wait_with_output()).await??;
     // The error branch should have run. We don't pin exit code semantics
     // since rmcp chooses, but the binary must have terminated.
     let _ = output;

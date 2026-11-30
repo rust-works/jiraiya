@@ -58,8 +58,9 @@ Thank you for your interest in contributing to jiraiya.
    `./scripts/build.sh` runs the build, format check, clippy, tests and
    documentation build in one go.
 
-   Tests that wait on a spawned binary or a server give up after 60 seconds.
-   On a machine slow enough to need longer, multiply that limit with
+   The tests that put a time limit on a spawned binary or a server use
+   `common::deadline()` (`tests/common/mod.rs`), which gives up after 60
+   seconds. On a machine slow enough to need longer, multiply that limit with
    `JIRAIYA_TEST_TIMEOUT_SCALE`, for example
    `JIRAIYA_TEST_TIMEOUT_SCALE=4 cargo test --all-features`.
 
