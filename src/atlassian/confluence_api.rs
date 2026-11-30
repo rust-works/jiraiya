@@ -1108,7 +1108,7 @@ impl ConfluenceApi {
     /// The date a blog post published at `now` would carry, or why it cannot
     /// be told (see [`blog_date::publication_date`]). Confluence dates it in
     /// the site's time zone; the user's zone, when their profile names one,
-    /// must give the same date.
+    /// must give the same date, and one not known here leaves it untold.
     async fn new_blog_post_date(&self, now: jiff::Timestamp) -> Result<jiff::civil::Date, String> {
         let site = self
             .site_time_zone()
@@ -1117,7 +1117,7 @@ impl ConfluenceApi {
         let mut zones = vec![("the site's time zone", site)];
         zones.extend(
             self.user_time_zone()
-                .await
+                .await?
                 .map(|zone| ("your time zone", zone)),
         );
         blog_date::publication_date(now, &zones)
@@ -1147,9 +1147,12 @@ impl ConfluenceApi {
             .with_context(|| format!("the time zone {name:?} is not known here"))
     }
 
-    /// The user's time zone, when their profile names one known here. Read
-    /// from the platform's user profile; any failure leaves it unknown.
-    async fn user_time_zone(&self) -> Option<jiff::tz::TimeZone> {
+    /// The user's time zone, when their profile names one, read from the
+    /// platform's user profile. A profile that names none, or cannot be
+    /// read, gives `None`. A zone not known here is an error saying so:
+    /// Confluence may date a post in the user's zone, so a date found without
+    /// it may be wrong.
+    async fn user_time_zone(&self) -> Result<Option<jiff::tz::TimeZone>, String> {
         let url = format!("{}/rest/api/3/myself", self.client.instance_url());
         let read = async {
             let response = self.client.get_json(&url).await?;
@@ -1158,15 +1161,26 @@ impl ConfluenceApi {
                 "Failed to parse the user profile",
             )
             .await?;
-            let name = user
-                .time_zone
-                .context("The user profile names no time zone")?;
-            jiff::tz::TimeZone::get(name.trim())
-                .with_context(|| format!("the time zone {name:?} is not known here"))
+            user.time_zone
+                .context("The user profile names no time zone")
         };
-        read.await
-            .inspect_err(|err| debug!(error = %err, "The user's time zone is not known"))
-            .ok()
+        let name = match read.await {
+            Ok(name) => name,
+            Err(err) => {
+                debug!(error = %err, "The user's time zone is not known");
+                return Ok(None);
+            }
+        };
+        match jiff::tz::TimeZone::get(name.trim()) {
+            Ok(zone) => Ok(Some(zone)),
+            Err(err) => {
+                debug!(error = %err, name, "The user's time zone is not known here");
+                Err(format!(
+                    "your profile's time zone {name:?} is not known here, so the date Confluence \
+                     gives the post is not known"
+                ))
+            }
+        }
     }
 
     /// The current blog post of space `space_id`, other than `except`,
@@ -2376,6 +2390,10 @@ impl ConfluenceApi {
     /// title). `message` describes the new version.
     ///
     /// The page must be published, and `version` earlier than its current one.
+    /// With `restore_title`, the title that version had must not be held by
+    /// another current or archived page of the space: Confluence restores it
+    /// regardless, leaving two pages of the space with the same title, a
+    /// state its other writes refuse to reach.
     pub async fn plan_version_restore(
         &self,
         id: &str,
@@ -2407,10 +2425,19 @@ impl ConfluenceApi {
                 current_version - 1
             );
         }
+        let restored_title = if restore_title {
+            Some(
+                self.restored_title(id, version, &page.title, &page.space_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
 
         Ok(VersionRestore {
             page_id: id.to_string(),
             title: page.title,
+            restored_title,
             current_version,
             version,
             request: ConfluenceVersionRestoreRequest {
@@ -2422,6 +2449,31 @@ impl ConfluenceApi {
                 },
             },
         })
+    }
+
+    /// The title `version` of page `id` (titled `current` now, in space
+    /// `space_id`) had, which restoring it with its title brings back. Fails
+    /// when another current or archived page of the space holds that title.
+    async fn restored_title(
+        &self,
+        id: &str,
+        version: u32,
+        current: &str,
+        space_id: &str,
+    ) -> Result<String> {
+        let old = self.fetch_page(id, &format!("?version={version}")).await?;
+        // The page holds its current title, so an unchanged one is free.
+        if old.title != current {
+            self.check_title_free(
+                id,
+                space_id,
+                &old.title,
+                &format!("Version {version} of page {id} was not restored"),
+                "Rename that page first, or restore the version without its title",
+            )
+            .await?;
+        }
+        Ok(old.title)
     }
 
     /// Sends a planned version restore, returning the number of the version
@@ -8423,33 +8475,70 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn check_new_content_ignores_a_user_zone_it_does_not_know() {
-        let _now = noon();
-        for profile in [
-            serde_json::json!({}),
-            serde_json::json!({"timeZone": "Mars/Olympus"}),
-        ] {
-            let (server, api) = mock_api().await;
-            crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
-            crate::test_support::mount_blog_title_lookup(
-                &server,
-                "98765",
-                serde_json::json!([crate::test_support::dated_blog_post(
-                    "555",
-                    "T",
-                    "2026/11/30"
-                )]),
-            )
+    /// A server whose space ENG holds blog post 555, titled "T" and published
+    /// on 2026-11-30, and whose profile read answers `status` with `profile`.
+    async fn server_with_profile(
+        status: u16,
+        profile: serde_json::Value,
+    ) -> (wiremock::MockServer, ConfluenceApi) {
+        let (server, api) = mock_api().await;
+        crate::test_support::mount_title_lookup(&server, "98765", serde_json::json!([])).await;
+        crate::test_support::mount_blog_title_lookup(
+            &server,
+            "98765",
+            serde_json::json!([crate::test_support::dated_blog_post(
+                "555",
+                "T",
+                "2026/11/30"
+            )]),
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rest/api/3/myself"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(profile))
+            .mount(&server)
             .await;
-            wiremock::Mock::given(wiremock::matchers::method("GET"))
-                .and(wiremock::matchers::path("/rest/api/3/myself"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(profile))
-                .mount(&server)
-                .await;
+        (server, api)
+    }
+
+    #[tokio::test]
+    async fn check_new_content_dates_a_blog_post_in_the_sites_zone_without_the_users() {
+        let _now = noon();
+        for (status, profile) in [
+            (200, serde_json::json!({})),
+            (200, serde_json::json!({"timeZone": null})),
+            (404, serde_json::json!({})),
+        ] {
+            let (_server, api) = server_with_profile(status, profile).await;
             let error = check_new_blog_post(&api, "T").await.unwrap_err();
             assert!(error.to_string().contains("blog post 555"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn check_new_content_does_not_check_a_title_in_a_user_zone_it_does_not_know() {
+        let _now = noon();
+        let (server, api) =
+            server_with_profile(200, serde_json::json!({"timeZone": "Mars/Olympus"})).await;
+        let unchecked = check_new_blog_post(&api, "T")
+            .await
+            .unwrap()
+            .unchecked
+            .unwrap();
+        assert_eq!(
+            unchecked,
+            "the title was not checked against the blog posts of space ENG: your profile's \
+             time zone \"Mars/Olympus\" is not known here, so the date Confluence gives the \
+             post is not known. Confluence refuses a title another blog post of the same date \
+             holds"
+        );
+        assert!(
+            !requested(&server)
+                .await
+                .iter()
+                .any(|r| r.contains("blogposts")),
+            "the blog posts were looked up"
+        );
     }
 
     #[tokio::test]
@@ -13989,6 +14078,164 @@ mod tests {
                 );
                 assert!(sent(&server, "POST").await.is_empty());
             }
+        }
+
+        /// A server whose page 12345 is current at version 5, titled "Now",
+        /// and was titled "Plan" at version 2, a title the pages `holders`
+        /// of the space hold.
+        async fn server_with_old_title(holders: serde_json::Value) -> (MockServer, ConfluenceApi) {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(query_param("version", "2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page(
+                    "historical",
+                    2,
+                    "Plan",
+                    None,
+                )))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(page("current", 5, "Now", None)),
+                )
+                .mount(&server)
+                .await;
+            crate::test_support::mount_space_title_holders(&server, "98765", holders).await;
+            let client = AtlassianClient::new(&server.uri(), "u@t.com", "tok").unwrap();
+            (server, ConfluenceApi::new(client))
+        }
+
+        /// The GET requests `server` received, with their queries.
+        async fn gets(server: &MockServer) -> Vec<String> {
+            sent(server, "GET")
+                .await
+                .iter()
+                .map(|r| {
+                    let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                    format!("{}{query}", r.url.path())
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_version_whose_title_another_page_holds_is_not_restored_with_it() {
+            for holder_status in ["current", "archived"] {
+                let (server, api) = server_with_old_title(serde_json::json!([
+                    {"id": "12345", "title": "Now", "status": "current"},
+                    {"id": "555", "title": "plan", "status": holder_status}
+                ]))
+                .await;
+                let error = api
+                    .plan_version_restore("12345", 2, None, true)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with(
+                        "Version 2 of page 12345 was not restored: its title \"Plan\" is taken \
+                         in space ENG"
+                    ),
+                    "{error}"
+                );
+                assert!(error.contains("page 555 is titled \"plan\""), "{error}");
+                assert!(
+                    error.contains(
+                        "Rename that page first, or restore the version without its title"
+                    ),
+                    "{error}"
+                );
+                let gets = gets(&server).await;
+                assert!(
+                    gets.contains(&"/wiki/api/v2/pages/12345?version=2".to_string()),
+                    "{gets:?}"
+                );
+                assert!(
+                    gets.iter()
+                        .any(|get| get.starts_with("/wiki/api/v2/spaces/98765/pages?title=Plan&")),
+                    "{gets:?}"
+                );
+                assert!(sent(&server, "POST").await.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_version_is_restored_with_its_free_title() {
+            let (server, api) = server_with_old_title(serde_json::json!([])).await;
+            let restore = api
+                .plan_version_restore("12345", 2, None, true)
+                .await
+                .unwrap();
+            assert_eq!(restore.title, "Now");
+            assert_eq!(restore.restored_title.as_deref(), Some("Plan"));
+            assert!(restore.request.params.restore_title);
+            assert!(gets(&server)
+                .await
+                .iter()
+                .any(|get| get.starts_with("/wiki/api/v2/spaces/98765/pages?title=Plan&")));
+        }
+
+        #[tokio::test]
+        async fn a_version_restore_reads_no_old_title_without_restore_title() {
+            let (server, api) = server_with_old_title(serde_json::json!([
+                {"id": "555", "title": "plan", "status": "current"}
+            ]))
+            .await;
+            let restore = api
+                .plan_version_restore("12345", 2, None, false)
+                .await
+                .unwrap();
+            assert_eq!(restore.restored_title, None);
+            assert_eq!(gets(&server).await, ["/wiki/api/v2/pages/12345"]);
+        }
+
+        #[tokio::test]
+        async fn a_version_restore_looks_up_no_unchanged_title() {
+            // Version 2 was titled "Now" too, a title page 555 claims to hold.
+            let (server, api) = server_with(page("current", 5, "Now", None)).await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/spaces/98765/pages"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"results": [{"id": "555", "title": "Now"}]}),
+                    ),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let restore = api
+                .plan_version_restore("12345", 2, None, true)
+                .await
+                .unwrap();
+            assert_eq!(restore.restored_title.as_deref(), Some("Now"));
+            assert_eq!(
+                gets(&server).await,
+                [
+                    "/wiki/api/v2/pages/12345",
+                    "/wiki/api/v2/pages/12345?version=2"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_read_of_the_old_title_stops_the_version_restore() {
+            let (server, api) = server_with(page("current", 5, "Now", None)).await;
+            Mock::given(method("GET"))
+                .and(path("/wiki/api/v2/pages/12345"))
+                .and(query_param("version", "2"))
+                .respond_with(ResponseTemplate::new(404).set_body_string("No such version"))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let error = api
+                .plan_version_restore("12345", 2, None, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+            assert!(sent(&server, "POST").await.is_empty());
         }
 
         #[tokio::test]

@@ -2285,7 +2285,8 @@ impl JiraiyaServer {
                        since, is refused. With `version`, restores that \
                        earlier version of a published page on the server: Confluence makes a new \
                        version holding that version's body exactly, with `message` as its \
-                       message, keeping the current title unless `restore_title: true`. Find \
+                       message, keeping the current title unless `restore_title: true`, which is \
+                       refused when another page of the space holds the old title now. Find \
                        version numbers with `confluence_history`. Prefer this to reading an old \
                        version and writing it back. Set `dry_run: true` to read the page and \
                        return the request that would be sent (method, path, body) without \
@@ -4021,11 +4022,11 @@ async fn restore_text(api: &ConfluenceApi, params: &ConfluenceRestoreParams) -> 
         );
     }
     let made = api.send_version_restore(&restore).await?;
-    let title = if params.restore_title {
-        " and its title"
-    } else {
-        ""
-    };
+    let title = restore
+        .restored_title
+        .as_ref()
+        .map(|title| format!(" and its title {title:?}"))
+        .unwrap_or_default();
     Ok(format!(
         "Restored version {version}{title} of page {id} as version {made}."
     ))
@@ -10949,7 +10950,7 @@ mod tests {
         let text = restore_text(&api, &params).await.unwrap();
         assert_eq!(
             text,
-            "Restored version 2 and its title of page 12345 as version 4."
+            "Restored version 2 and its title \"Plan\" of page 12345 as version 4."
         );
         let body: serde_json::Value = received_with(&server, "POST").await[0].body_json().unwrap();
         assert_eq!(
@@ -10959,6 +10960,41 @@ mod tests {
                 "params": {"versionNumber": 2, "message": "Back", "restoreTitle": true}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn restore_text_refuses_a_version_whose_title_was_taken() {
+        for dry_run in [true, false] {
+            let server = lifecycle_server_with(
+                "current",
+                serde_json::json!([{"id": "555", "title": "OLD", "status": "archived"}]),
+            )
+            .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/wiki/api/v2/pages/12345"))
+                .and(wiremock::matchers::query_param("version", "2"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "id": "12345", "title": "Old", "status": "historical", "spaceId": "1",
+                        "version": {"number": 2}
+                    }),
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let api = phase2d_mock_api(&server);
+            let mut params = restore_params(Some(2), dry_run);
+            params.restore_title = true;
+            let error = restore_text(&api, &params).await.unwrap_err().to_string();
+            assert!(
+                error.starts_with(
+                    "Version 2 of page 12345 was not restored: its title \"Old\" is taken in \
+                     space ENG: archived page 555"
+                ),
+                "{error}"
+            );
+            assert!(received_with(&server, "POST").await.is_empty());
+        }
     }
 
     #[test]

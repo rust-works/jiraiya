@@ -1449,6 +1449,9 @@ pub struct VersionRestore {
     pub page_id: String,
     /// The page's current title.
     pub title: String,
+    /// The title the restore brings back, with `restore_title`: the title
+    /// the version had.
+    pub restored_title: Option<String>,
     /// The page's current version.
     pub current_version: u32,
     /// The version to restore.
