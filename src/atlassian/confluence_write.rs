@@ -52,7 +52,11 @@ pub(crate) fn check_frontmatter_keys(mapping: &serde_norway::Mapping) -> Result<
                 Some(known) => format!("{name} (did you mean `{known}`?)"),
                 None => name.to_string(),
             }),
-            None => Some(format!("{key:?}")),
+            // A key such as `42` is named as the document writes it.
+            None => Some(
+                serde_norway::to_string(key)
+                    .map_or_else(|_| format!("{key:?}"), |key| key.trim_end().to_string()),
+            ),
         })
         .collect();
     if !unknown.is_empty() {
@@ -973,7 +977,7 @@ mod tests {
         )
         .unwrap();
         let err = check_frontmatter_keys(&mapping).unwrap_err().to_string();
-        assert!(err.contains("key(s): Number(42)."), "{err}");
+        assert!(err.contains("key(s): 42."), "{err}");
     }
 
     #[test]
