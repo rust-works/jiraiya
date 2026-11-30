@@ -169,8 +169,7 @@ pub struct AddCommand {
     #[arg(long)]
     pub sprint_id: u64,
 
-    /// Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"). Sent at most 50
-    /// per request.
+    /// Comma-separated issue keys (e.g., "PROJ-1,PROJ-2"), sent 50 per request.
     #[arg(long)]
     pub issues: String,
 
